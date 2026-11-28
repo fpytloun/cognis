@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, select, tuple_
 
+from cognis.core.usage import query_limits
 from cognis.core.usage.query_metadata import active_projection, source_meta, utc
 from cognis.core.usage.query_models import UsageSessionItem, UsageSessionPage
 from cognis.core.usage.query_populations import aggregate_columns, metrics
@@ -122,11 +123,11 @@ async def proxy_sessions(
                     row.basis,
                 )
                 .order_by(row.usage_subject_key, client, row.client_session_id)
-                .limit(1001)
+                .limit(query_limits.MAX_RESULT_ROWS + 1)
             )
         ).mappings()
     )
-    if len(values) > 1000:
+    if len(values) > query_limits.MAX_RESULT_ROWS:
         raise UsageQueryError("query_budget_exceeded", "Proxy billing strata exceeded")
     grouped: dict[tuple[str, str, str], list[Any]] = defaultdict(list)
     for value in values:

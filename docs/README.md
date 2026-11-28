@@ -31,6 +31,7 @@ The public guides explain how to run and use Cognis. The [specifications](specs/
 | [Workflows](guide/workflows.md) | Build reusable workflows and understand step behavior |
 | [Tools and Skills](guide/tools-and-skills.md) | Inspect tools, MCP-backed capabilities, reusable skills, and skill-loaded tools |
 | [Content and Temporary Sharing](guide/content-and-sharing.md) | Artifacts, documents, temporary signed links, HTML viewing, and recovery |
+| [Recordings](guide/recordings.md) | Upload audio, transcripts with speakers, retries, sharing and delete |
 | [Work Feedback](guide/work-feedback.md) | Exact-revision annotations, chat staging, reviewed routing, sharing, and result history |
 | [Rich Deliverables](guide/rich-deliverables.md) | Structured durable outputs and their renderer targets |
 | [Rich Deliverable Composition](guide/rich-deliverable-composition.md) | Compose blocks, assets, evidence, and accessible fallbacks |

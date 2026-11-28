@@ -349,6 +349,67 @@ async def test_stream_retry_fallback_stickiness_and_preparation(service, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_replayed_tool_input_with_schema_type_union_reaches_provider(service, monkeypatch):
+    """A JSON Schema nullable type in prior tool input is data, not a content part."""
+    calls = []
+
+    async def stream(self, messages, model=None, **kwargs):
+        calls.append(kwargs["provider_id"])
+        yield {"choices": [{"delta": {"content": "answer"}}]}
+
+    monkeypatch.setattr(LiteLLMProvider, "stream_generate", stream)
+    tool_input = {
+        "steps": [
+            {
+                "tool_call": {
+                    "args": {
+                        "output_schema": {
+                            "type": "object",
+                            "properties": {"roaster": {"type": ["string", "null"]}},
+                        }
+                    }
+                }
+            }
+        ]
+    }
+    messages = [
+        {"role": "user", "content": "Create the workflow."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "toolu_workflow",
+                    "type": "function",
+                    "function": {"name": "create_workflow", "arguments": "{}"},
+                }
+            ],
+            "_anthropic_native_envelope": {
+                "native_blocks": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_workflow",
+                        "name": "create_workflow",
+                        "input": tool_input,
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_workflow", "content": "created"},
+    ]
+
+    result = [
+        chunk
+        async for chunk in service.stream_generate(
+            messages, model="gpt-4o-mini", provider_id="primary"
+        )
+    ]
+
+    assert calls == ["primary"]
+    assert result[-1]["choices"][0]["delta"]["content"] == "answer"
+
+
+@pytest.mark.asyncio
 async def test_idle_failback_probe_failure_and_success(service, monkeypatch):
     from cognis.providers.llm.availability import InferenceAvailability
 
@@ -409,6 +470,100 @@ async def test_direct_nonstream_retry_uses_same_budget(service, monkeypatch):
     result = await service.generate([], model="gpt-4o-mini", provider_id="primary", max_retries=1)
     assert calls == ["primary", "primary"]
     assert result["_cognis_inference"]["provider_id"] == "primary"
+
+
+@pytest.mark.asyncio
+async def test_conversation_prefix_request_keeps_its_cache_ttls(service, monkeypatch):
+    """A one-shot request on a 1h conversation prefix must still read that cache."""
+    from cognis.models.config import ModelInfo
+    from cognis.providers.llm.anthropic.contracts import (
+        AnthropicAuthPolicy,
+        AnthropicLocation,
+        AnthropicProtocol,
+        AnthropicToolBinding,
+        CompiledAnthropicToolBundle,
+        ModelInfoCapabilitySnapshot,
+        ResolvedAnthropicRequestContext,
+    )
+    from cognis.providers.llm.anthropic.integration import (
+        NATIVE_REQUEST_CONTEXT_KWARG,
+        NATIVE_TOOL_BUNDLE_KWARG,
+        OFFICIAL_MESSAGES_ENDPOINT,
+    )
+
+    sent = []
+    info = ModelInfo(
+        model_id="gpt-4o-mini",
+        supported_cache_ttls=["5m", "1h"],
+        primary_cache_ttl="1h",
+        auxiliary_cache_ttl="5m",
+    )
+
+    async def model_info(self, model, **kwargs):
+        return info
+
+    async def generate(self, messages, **kwargs):
+        sent.append((messages, kwargs))
+        return {"choices": [{"message": {"content": "answer"}}]}
+
+    monkeypatch.setattr(LiteLLMProvider, "get_model_info", model_info)
+    monkeypatch.setattr(LiteLLMProvider, "generate", generate)
+
+    def marked(text):
+        cache_control = {"type": "ephemeral", "ttl": "1h"}
+        return [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": text, "cache_control": cache_control}],
+            }
+        ]
+
+    frozen_chain = {
+        NATIVE_REQUEST_CONTEXT_KWARG: ResolvedAnthropicRequestContext(
+            provider_id="primary",
+            model="gpt-4o-mini",
+            endpoint=OFFICIAL_MESSAGES_ENDPOINT,
+            protocol=AnthropicProtocol.ANTHROPIC_MESSAGES,
+            location=AnthropicLocation.CONTROLLER,
+            auth_policy=AnthropicAuthPolicy.API_KEY,
+            credential_ref=None,
+            model_info=ModelInfoCapabilitySnapshot.from_model_info(info),
+            thinking_fingerprint="disabled",
+            chain_id="source-chain",
+        ).to_dict(),
+        NATIVE_TOOL_BUNDLE_KWARG: CompiledAnthropicToolBundle(
+            wire_tools=(
+                {
+                    "name": "read",
+                    "description": "Read a file",
+                    "input_schema": {"type": "object"},
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                },
+            ),
+            bindings=(AnthropicToolBinding("read", "read", "builtin:read", {}),),
+        ).to_dict(),
+    }
+
+    await service.generate(
+        marked("Frozen chain."), model="gpt-4o-mini", provider_id="primary", **frozen_chain
+    )
+    await service.generate(
+        marked("Source breakpoints."),
+        model="gpt-4o-mini",
+        provider_id="primary",
+        cache_breakpoint_index=[{"index": 0, "ttl": "1h"}],
+    )
+    await service.generate(marked("Auxiliary."), model="gpt-4o-mini", provider_id="primary")
+
+    chain_messages, chain_kwargs = sent[0]
+    restored = CompiledAnthropicToolBundle.from_dict(chain_kwargs[NATIVE_TOOL_BUNDLE_KWARG])
+    assert restored.wire_tools[0]["cache_control"]["ttl"] == "1h"
+    assert chain_messages[0]["content"][0]["cache_control"]["ttl"] == "1h"
+    prefix_messages, prefix_kwargs = sent[1]
+    assert prefix_kwargs["cache_breakpoint_index"] == [{"index": 0, "ttl": "1h"}]
+    assert prefix_messages[0]["content"][0]["cache_control"]["ttl"] == "1h"
+    auxiliary_messages = sent[2][0]
+    assert auxiliary_messages[0]["content"][0]["cache_control"]["ttl"] == "5m"
 
 
 @pytest.mark.asyncio
@@ -782,3 +937,151 @@ async def test_chat_sdk_has_no_retry_owner_inside_shared_recovery(service, monke
     assert calls[0]["num_retries"] == 0
     assert calls[0]["max_retries"] == 0
     assert calls[0]["timeout"] <= 3.5
+
+
+@pytest.mark.asyncio
+async def test_fallback_candidate_with_an_exhausted_cut_compacts_before_dispatch(
+    service, monkeypatch
+):
+    """A smaller fallback model follows the same exhaustion -> compaction rule."""
+
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cognis.core.context_budget import (
+        prompt_serialization_margin_ratio_for_model,
+        resolve_context_budget,
+    )
+    from tests.unit.test_agent_loop import (
+        CHAT_POLICY,
+        AgentDefinition,
+        AgentLoop,
+        PauseWaiter,
+        SessionLock,
+        StepContext,
+        StepDefinition,
+        _FakeContextAssembler,
+        _NoopEventBus,
+        _NoopGuardrails,
+        _NoopRememberQueue,
+        _NoopSessionCache,
+        _NoopSessionManager,
+        _SessionStub,
+        _SuccessfulCompactionStrategy,
+    )
+
+    monkeypatch.setattr("cognis.providers.llm.recovery.compute_delay", lambda *args: 0)
+    original_info = service.get_model_info
+
+    async def model_info(model, *, provider_id=None, **kwargs):
+        info = await original_info(model, provider_id=provider_id, **kwargs)
+        if provider_id == "backup":
+            return info.model_copy(update={"context_window": 40_000})
+        return info
+
+    monkeypatch.setattr(service, "get_model_info", model_info)
+    backup_info = await model_info("gpt-4o-mini", provider_id="backup")
+    backup_budget = resolve_context_budget(
+        max_context_tokens=backup_info.context_window,
+        max_input_tokens=backup_info.max_input_tokens,
+        agent_max_tokens=None,
+        model_max_output_tokens=backup_info.max_output_tokens,
+        prompt_serialization_margin_ratio=prompt_serialization_margin_ratio_for_model(
+            backup_info, "gpt-4o-mini"
+        ),
+    ).available_prompt_tokens
+    # User text a cut cannot touch. With the system prompt and tool schemas
+    # (about 10k tokens) the backup request lands at about 90% of its budget,
+    # far below the primary model's trigger. One token per repeated word.
+    history = " hello" * int(0.6 * backup_budget)
+    assembler = _FakeContextAssembler(max_context_tokens=128_000)
+    original_assemble = assembler.assemble
+    assemblies = 0
+
+    async def assemble(**kwargs):
+        nonlocal assemblies
+        assemblies += 1
+        result = await original_assemble(**kwargs)
+        if assemblies == 1:
+            result.messages.insert(0, {"role": "user", "content": history})
+        return result
+
+    assembler.assemble = assemble
+    calls = []
+
+    async def stream(self, messages, model=None, **kwargs):
+        calls.append((kwargs["provider_id"], any(m.get("content") == history for m in messages)))
+        if kwargs["provider_id"] == "primary":
+            raise LLMStreamProviderError("unavailable", payload={"category": "provider_5xx"})
+        yield {"choices": [{"delta": {"content": "Fallback answer."}}]}
+        yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(LiteLLMProvider, "stream_generate", stream)
+    summary_providers = []
+
+    async def generate(self, messages, model=None, **kwargs):
+        # The summary request uses the selected (primary) target, which is down.
+        summary_providers.append(kwargs["provider_id"])
+        raise LLMStreamProviderError("unavailable", payload={"category": "provider_5xx"})
+
+    monkeypatch.setattr(LiteLLMProvider, "generate", generate)
+    cache = _NoopSessionCache()
+    cache.persist_runtime_metadata = AsyncMock()
+    compaction = _SuccessfulCompactionStrategy()
+    loop = AgentLoop(
+        providers=SimpleNamespace(llm=service, guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=cache,
+        context_assembler=assembler,
+        compaction_strategy=compaction,
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    agent = AgentDefinition(
+        agent_id="routing-agent",
+        owner_email="alice@cognis.local",
+        name="Routing",
+        llm_config={"model": "cognis/chat"},
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="fallback-session",
+            intaris_session_id="fallback-session",
+            mnemory_session_id=None,
+            user_email="alice@cognis.local",
+            agent_id=agent.agent_id,
+        ),
+        conversation=SimpleNamespace(conversation_id="fallback-conversation"),
+        agent=agent,
+        todos=[],
+        policy=CHAT_POLICY,
+        user_message="Continue.",
+        user_attachments=[],
+        attachment_notice=None,
+        prior_context=None,
+        system_initiated=True,
+        is_retry=False,
+        workflow_state=None,
+        step_run_id=None,
+        executor_environment=None,
+        cancel_event=None,
+        bootstrap_wait_for_intention=False,
+        tool_registry=None,
+        executor_connection=None,
+    )
+
+    output = await loop.run_step(ctx)
+
+    assert output.error is None
+    assert output.summary == "Fallback answer."
+    assert compaction.calls == ["pre_model_pressure"]
+    assert set(summary_providers) == {"primary"}
+    assert len(compaction.summary_errors) == 1
+    # The exhausted fallback request was never sent; after compaction the
+    # backup model answers from the compacted history.
+    assert ("backup", True) not in calls
+    assert calls[-1] == ("backup", False)

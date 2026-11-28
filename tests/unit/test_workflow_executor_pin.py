@@ -193,7 +193,12 @@ def _patch_runtime_queries(
         task.active_executor_id = executor_id
         return True
 
+    async def _no_stored_catalogs(_session, _executor_ids):
+        # The store's answer for these executors, whose catalogs are empty.
+        return set()
+
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     monkeypatch.setattr(store_queries, "get_executor_row", _get_executor_row)
     monkeypatch.setattr(store_queries, "get_conversation", _get_conversation)
     monkeypatch.setattr(store_queries, "get_task", _get_task)

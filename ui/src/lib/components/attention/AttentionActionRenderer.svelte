@@ -7,6 +7,8 @@
     QuestionSetQuestion,
   } from '$lib/types/api';
   import { isAttentionActionDetailActionable } from '$lib/attention/actions';
+  import AuthorizationLink from '$lib/components/oauth/AuthorizationLink.svelte';
+  import LoopbackCallbackForm from '$lib/components/oauth/LoopbackCallbackForm.svelte';
 
   let {
     action,
@@ -189,13 +191,12 @@
       {/if}
     {:else if action.kind === 'oauth_authorization'}
       {#if action.display.authorization_url}
-        <a
-          class="inline-flex min-h-11 items-center rounded-xl bg-warning px-4 py-2 font-medium text-on-accent"
-          href={action.display.authorization_url}
-          target="_blank"
-          rel="noreferrer"
-          onpointerdown={(event) => event.stopPropagation()}
-        >Open authorization</a>
+        <div onpointerdown={(event) => event.stopPropagation()} role="presentation" class="space-y-3">
+          <AuthorizationLink url={action.display.authorization_url} />
+          {#if action.display.mcp_server_id && (action.display.callback_mode === 'loopback_manual' || action.display.callback_mode === 'executor_loopback')}
+            <LoopbackCallbackForm serverId={action.display.mcp_server_id} />
+          {/if}
+        </div>
       {/if}
       {#if action.display.user_code}<p class="rounded-xl border border-warning-border p-3">Code: <code>{action.display.user_code}</code></p>{/if}
     {:else}

@@ -35,6 +35,20 @@ def _column_names(value: Any) -> tuple[str, ...]:
     return tuple(str(column) for column in value or ())
 
 
+def _is_expression_index(index: sa.Index) -> bool:
+    return not all(isinstance(expression, sa.Column) for expression in index.expressions)
+
+
+def _catalog_index_names(connection: Connection, table_name: str) -> set[str]:
+    # Reflection omits or cannot compare expression indexes; their names still prove presence.
+    statement = (
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = :table"
+        if connection.dialect.name == "sqlite"
+        else "SELECT indexname FROM pg_indexes WHERE tablename = :table"
+    )
+    return set(connection.execute(sa.text(statement), {"table": table_name}).scalars())
+
+
 def _expected_index_signatures(
     table: sa.Table, dialect_name: str
 ) -> set[tuple[tuple[str, ...], bool, bool]]:
@@ -48,6 +62,7 @@ def _expected_index_signatures(
             index.dialect_options[dialect_name].get("where") is not None,
         )
         for index in table.indexes
+        if not _is_expression_index(index)
     }
 
 
@@ -172,6 +187,8 @@ def assert_schema_matches_metadata(connection: Connection) -> None:
         assert _expected_index_signatures(table, inspector.bind.dialect.name) <= actual_indexes, (
             table_name
         )
+        expression_indexes = {index.name for index in table.indexes if _is_expression_index(index)}
+        assert expression_indexes <= _catalog_index_names(connection, table_name), table_name
 
         expected_index_names = {index.name for index in table.indexes}
         for index in inspector.get_indexes(table_name):

@@ -22,7 +22,7 @@ def test_steps_suppress_only_matching_rendered_marker():
             {"title": "5. Do not silently renumber", "description": "Escalate."},
         ],
     }
-    print_html = _render_timeline(block)
+    print_html = _render_timeline(block, "en")
     markdown = render_rich_markdown(
         {"blocks": [block]},
         title="Plan",

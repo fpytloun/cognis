@@ -6,12 +6,18 @@
   import Play from 'lucide-svelte/icons/play';
   import Pause from 'lucide-svelte/icons/pause';
   import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
+  import Trash2 from 'lucide-svelte/icons/trash-2';
   import RotateCw from 'lucide-svelte/icons/rotate-cw';
   import Volume2 from 'lucide-svelte/icons/volume-2';
   import { getContext, onMount, onDestroy } from 'svelte';
   import { getFeedbackContext, getFeedbackSurface } from '$lib/feedback/context';
   import { getChatMessageFeedback } from '$lib/feedback/chat-feedback-context';
   import { lazyChatFeedback as chatTextFeedback } from '$lib/feedback/lazy-chat-feedback';
+  import { chatBlockPicker } from '$lib/feedback/chat-block-picker';
+  import { getCommentWorkspace } from '$lib/feedback/comment-workspace';
+  import { getSideThreads, isFlatTranscript } from '$lib/side-threads/context';
+  import { explainMarks } from '$lib/side-threads/explain-marks-lazy';
+  import { derived } from 'svelte/store';
   import { streamReveal } from '$lib/chat-v2/stream-reveal';
   import { mermaidDiagrams } from '$lib/actions/mermaid-diagrams';
   import { CODE_COPY_FEEDBACK_MS, CODE_COPY_ICON, CODE_COPIED_ICON, CODE_EXPAND_ICON } from '$lib/chat-code-controls';
@@ -25,6 +31,7 @@
   import LiveDots from '$lib/components/LiveDots.svelte';
   import MessageAttachments from '$lib/components/MessageAttachments.svelte';
   import Popover from '$lib/components/ui/Popover.svelte';
+  import Button from '$lib/components/ui/Button.svelte';
   import { audioPlayer } from '$lib/stores/audio-player';
   import PlaybackSpeedButton from '$lib/components/PlaybackSpeedButton.svelte';
   import { autoplayDenied } from '$lib/utils/audio-priming';
@@ -32,9 +39,11 @@
   import { addToast } from '$lib/stores/toasts';
   import { now as nowStore } from '$lib/stores/now';
   import { formatAbsoluteTime, formatCompactTime } from '$lib/time';
-  import type { Agent } from '$lib/types/api';
+  import type { Agent, AttachmentRef } from '$lib/types/api';
   import { cancellationOriginLabel } from '$lib/cancellation-reason';
   import {
+    failedUserMessageActionsContext,
+    type FailedUserMessageActions,
     forkAssistantMessageContext,
     type ForkAssistantMessage
   } from '$lib/chat-message-actions';
@@ -42,6 +51,7 @@
   let {
     item,
     agent = null,
+    avatarUrl,
     compact = false,
     searchQuery = '',
     searchActive = false,
@@ -50,6 +60,7 @@
   } = $props<{
     item: MessageTimelineItem;
     agent?: Agent | null;
+    avatarUrl?: string | null;
     /**
      * Diagnostic / log-viewer mode. Drops the leading avatar column
      * and the max-width cap so the message text takes the full
@@ -66,6 +77,14 @@
   const arrivals = getContext<ChatArrivalRegistry | undefined>(chatArrivalContext);
   const feedbackSurface = getFeedbackSurface(), feedbackOrigin = getFeedbackContext(), chatFeedback = getChatMessageFeedback();
   let feedbackError = $state('');
+  const sideThreads = getSideThreads();
+  const flat = isFlatTranscript();
+  const explainThreads = $derived(sideThreads?.store?.explainFor(item.id) ?? []);
+  const explainOptions = $derived({ store: sideThreads?.store, key: item.html, text: item.content, threads: explainThreads,
+    enabled: item.role === 'assistant' && !item.streaming });
+  // Showing the chat's comments is comment mode: assistant messages get the element picker.
+  const commentWorkspace = getCommentWorkspace();
+  const commentMode = commentWorkspace ? derived(commentWorkspace.state, state => state.enabled) : undefined;
   const feedbackOptions = $derived({
     surface: feedbackSurface, binding: feedbackSurface?.binding,
     key: JSON.stringify([chatFeedback?.sourceKey, feedbackOrigin.context, item.id, item.content]),
@@ -83,7 +102,25 @@
   const agentName = $derived(
     agent ? (agent.display_name ?? agent.name) : runtimeAgentName ?? 'Assistant'
   );
-  const agentAvatarUrl = $derived(agent?.avatar_url ?? null);
+  const agentAvatarUrl = $derived(avatarUrl ?? agent?.avatar_url ?? null);
+  const failedMessageActions = getContext<FailedUserMessageActions | undefined>(failedUserMessageActionsContext);
+  let failedMessageAction = $state<'retry' | 'discard' | 'sendWithoutFailed' | null>(null);
+  const failedAttachmentCount = $derived((item.attachments ?? []).filter((attachment: AttachmentRef) => (
+    Boolean(attachment.local_id) && (attachment.upload_state === 'failed' || attachment.upload_state === 'rejected')
+  )).length);
+
+  async function actOnFailedMessage(action: 'retry' | 'discard' | 'sendWithoutFailed'): Promise<void> {
+    if (!item.clientMessageId || !failedMessageActions?.enabled(item.clientMessageId) || failedMessageAction) return;
+    failedMessageAction = action;
+    try {
+      await failedMessageActions[action](item.clientMessageId);
+    } catch (error) {
+      addToast(error instanceof Error ? error.message : 'Failed to update unsent message', 'error');
+    } finally {
+      failedMessageAction = null;
+    }
+  }
+
   const forkAssistantMessage = getContext<ForkAssistantMessage | undefined>(
     forkAssistantMessageContext
   );
@@ -580,14 +617,23 @@
         {/if}
       </div>
     {/if}
-    <article data-message-role={item.role} class={`chat-message-bubble overflow-hidden rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
+    <article data-message-role={item.role} class={flat ? `min-w-0 ${sizeClass()} ${searchRingClass()}`
+      : `chat-message-bubble overflow-hidden rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
       {#if item.html !== undefined && item.html !== null}
-        <div class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
+        <div class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
       {:else}
-        <p use:chatTextFeedback={feedbackOptions} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
+        <p use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
       {/if}
 
       {#if feedbackError}<p role="alert" class="text-xs text-danger" data-copy-exclude>{feedbackError}</p>{/if}
+      {#if explainThreads.length && sideThreads?.store}
+        <!-- Marks are painted text and not focusable; keyboard users reach each explanation here. -->
+        <div class="sr-only gap-2 text-xs focus-within:not-sr-only focus-within:flex" data-copy-exclude>
+          {#each explainThreads as explanation, index (explanation.thread_id)}
+            <Button variant="link" size="inline" class="underline" onclick={() => sideThreads.store?.openPanel(explanation.thread_id)}>Explanation {index + 1}</Button>
+          {/each}
+        </div>
+      {/if}
       {#if item.commentReplies?.length}
         <DeferredView load={() => import('$lib/components/feedback/AgentCommentReplies.svelte')} label="">
           {#snippet children(loaded)}<loaded.default replies={item.commentReplies} />{/snippet}
@@ -597,6 +643,7 @@
         <MessageAttachments attachments={item.attachments} />
       {/if}
 
+      {#if !flat}
       <div class="chat-message-meta mt-2.5 flex flex-wrap items-center justify-between gap-3 text-[11px] opacity-80 sm:mt-3" data-copy-exclude>
         <div class="flex min-w-0 items-center gap-1.5">
           <AgentAvatar name={agentName} avatarUrl={agentAvatarUrl} class="h-4 w-4 rounded-md text-[9px]" />
@@ -687,8 +734,11 @@
           {/if}
         </div>
       </div>
+      {/if}
     </article>
   </div>
+{:else if flat && item.role === 'user'}
+  <p data-message-role="user" class="w-full min-w-0 break-words text-left text-xs text-muted [overflow-wrap:anywhere]"><span class="font-medium">You:</span> {item.content}</p>
 {:else}
   <article use:messageArrival={{ id: item.id, eligible: !compact && item.arrivalEligible === true, registry: arrivals }}
     data-message-role={item.role} data-message-origin={remoteSender ? 'participant' : privateInstruction ? 'private-instruction' : undefined} class={`chat-message-bubble overflow-hidden rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
@@ -720,6 +770,19 @@
     <div class="mt-2 flex items-center justify-end gap-2 text-[11px] opacity-70 sm:mt-2.5" data-copy-exclude>
       {#if deliveryStatusLabel}
         <span class={`chat-state-handoff rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] ${deliveryStatusClass()}`}>{deliveryStatusLabel}</span>
+      {/if}
+      {#if item.role === 'user' && item.optimistic && !item.turnId && item.deliveryStatus === 'failed' && item.clientMessageId && failedMessageActions?.enabled(item.clientMessageId)}
+        <Button type="button" class="text-inherit" aria-label="Retry sending message" aria-busy={failedMessageAction === 'retry'} title="Retry sending message" variant="ghost" size="icon" disabled={failedMessageAction !== null} onclick={() => actOnFailedMessage('retry')}>
+          <RotateCcw class={`h-4 w-4 ${failedMessageAction === 'retry' ? 'animate-spin' : ''}`} />
+        </Button>
+        {#if failedAttachmentCount > 0}
+          <Button type="button" class="text-inherit" aria-busy={failedMessageAction === 'sendWithoutFailed'} variant="ghost" size="sm" disabled={failedMessageAction !== null} onclick={() => actOnFailedMessage('sendWithoutFailed')}>
+            Send without failed
+          </Button>
+        {/if}
+        <Button type="button" class="text-inherit" aria-label="Delete unsent message" aria-busy={failedMessageAction === 'discard'} title="Delete unsent message" variant="ghost" size="icon" disabled={failedMessageAction !== null} onclick={() => actOnFailedMessage('discard')}>
+          <Trash2 class="h-4 w-4" />
+        </Button>
       {/if}
       {#if explicitChatMode === 'plan' || explicitChatMode === 'build'}
         <span class={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] ${modeBadgeClass()}`} title={item.chatModeSource ?? `${explicitChatMode} mode`}>{explicitChatMode}</span>
@@ -768,6 +831,12 @@
   .chat-message-assistant > .chat-message-text,
   .chat-message-assistant > .chat-markdown {
     font-family: var(--chat-prose-font);
+  }
+  /* Comment mode: a crosshair and an outline on the element a click would pick. */
+  :global(.chat-feedback-commenting), :global(.chat-feedback-commenting *) { cursor: crosshair; }
+  :global(.chat-feedback-commenting :is(a, button, summary)) { cursor: pointer; }
+  :global(.chat-feedback-commenting [data-feedback-hover]) {
+    outline: 1px dashed rgb(var(--color-accent) / 0.7); outline-offset: 3px; border-radius: 2px;
   }
   .chat-message-assistant > .chat-message-text,
   .chat-message-assistant > .chat-message-meta,

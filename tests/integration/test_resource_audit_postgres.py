@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
@@ -12,6 +13,7 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.util import await_only
 
 from cognis.api.dashboard_issues import collect_dashboard_issues
 from cognis.core.artifact_access import _work_nodes
@@ -618,8 +620,12 @@ def forward_recipients(db, row):
     return result
 
 
+@pytest.mark.parametrize("walk", ["ancestry", "full_closure"])
 @pytest.mark.parametrize("corruption", ["none", "depth", "agent", "tenant", "root", "cycle"])
-async def test_recipient_differential(resource_db, corruption):
+async def test_recipient_differential(resource_db, corruption, walk, monkeypatch):
+    if walk == "full_closure":
+        # Too many ancestors to restrict the walk: the owner's whole edge set is used.
+        monkeypatch.setattr("cognis.core.artifact_access._ANCESTOR_WALK_LIMIT", 1)
     async with resource_db() as db:
         owner = await seed_graph(db)
         if corruption != "cycle":
@@ -746,4 +752,155 @@ async def test_recipient_query_benchmark(resource_db, agents, sessions):
             f"recipient benchmark agents={agents} sessions={sessions} "
             f"forward={old_seconds:.6f}s reverse={new_seconds:.6f}s"
         )
+        await db.rollback()
+
+
+def _plan_nodes(plan):
+    yield plan
+    for child in plan.get("Plans", []):
+        yield from _plan_nodes(child)
+
+
+async def test_recipient_lookup_reads_only_the_content_ancestry(resource_db):
+    unrelated = 3000
+    async with resource_db() as db:
+        engine = db.bind
+        if engine.dialect.name != "postgresql":
+            pytest.skip("requires PostgreSQL execution-plan counters")
+        owner = await seed_graph(db)
+        # A long work history that has nothing to do with the published content.
+        await db.execute(
+            sa.insert(Conversation),
+            [
+                {
+                    "conversation_id": f"history-c{index}",
+                    "user_email": owner,
+                    "agent_id": "a0",
+                    "context_type": "agent_direct",
+                }
+                for index in range(unrelated)
+            ],
+        )
+        await db.execute(
+            sa.insert(Session),
+            [
+                {
+                    "session_id": f"history-s{index}",
+                    "conversation_id": f"history-c{index}",
+                    "user_email": owner,
+                    "agent_id": "a0",
+                }
+                for index in range(unrelated)
+            ],
+        )
+        await db.commit()
+        for table in ("sessions", "conversations", "tasks", "step_runs"):
+            await db.execute(sa.text(f"ANALYZE {table}"))
+        row = ArtifactRecordRow(owner_email=owner, session_id="s11")
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, many):
+            if "content_work_edges" in statement:
+                statements.append((statement, parameters))
+
+        sa.event.listen(engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            recipients = set(await db.run_sync(content_recipients, row))
+        finally:
+            sa.event.remove(engine.sync_engine, "before_cursor_execute", capture)
+        assert recipients == await db.run_sync(forward_recipients, row)
+        assert statements
+        driver = (await (await db.connection()).get_raw_connection()).driver_connection
+        for statement, parameters in statements:
+            value = await driver.fetchval(
+                "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + statement, *parameters
+            )
+            plan = (json.loads(value) if isinstance(value, str) else value)[0]["Plan"]
+            sessions_read = sum(
+                (node["Actual Rows"] + node.get("Rows Removed by Filter", 0)) * node["Actual Loops"]
+                for node in _plan_nodes(plan)
+                if node.get("Relation Name") == "sessions"
+            )
+            assert sessions_read < unrelated, statement[:200]
+        await db.rollback()
+
+
+async def test_recipients_follow_an_edge_committed_after_discovery(resource_db):
+    async with resource_db() as db:
+        engine = db.bind
+        if engine.dialect.name != "postgresql":
+            pytest.skip("SQLite keeps one read snapshot per transaction")
+        owner = "late-edge@example.com"
+        db.add(User(email=owner, name="Late edge"))
+        await db.flush()
+        db.add_all(
+            [
+                Agent(agent_id=agent, owner_email=owner, name=agent)
+                for agent in ("pub", "src", "run")
+            ]
+        )
+        await db.flush()
+        db.add_all(
+            [
+                Conversation(
+                    conversation_id=f"c-{agent}",
+                    user_email=owner,
+                    agent_id=agent,
+                    context_type="agent_direct",
+                )
+                for agent in ("pub", "src")
+            ]
+        )
+        await db.flush()
+        db.add_all(
+            [
+                Session(session_id=f"s-{a}", conversation_id=f"c-{a}", user_email=owner, agent_id=a)
+                for a in ("pub", "src")
+            ]
+        )
+        await db.flush()
+        db.add(
+            Task(
+                task_id="late",
+                created_by=owner,
+                agent_id="run",
+                title="Late",
+                source_session_id="s-src",
+            )
+        )
+        await db.commit()
+        row = ArtifactRecordRow(owner_email=owner, session_id="s-pub")
+        other = await engine.connect()
+        bound: list[str] = []
+
+        def bind_session_to_task(conn, cursor, statement, parameters, context, many):
+            # Another transaction binds the publishing session to the task after
+            # the ancestry was discovered, just before the final walk runs.
+            if bound or "content_work_ancestors" not in statement:
+                return
+            bound.append(statement)
+            await_only(
+                other.execute(
+                    sa.insert(StepRun).values(
+                        step_run_id="late-step",
+                        task_id="late",
+                        step_name="execute",
+                        step_type="direct",
+                        agent_id="run",
+                        session_id="s-pub",
+                    )
+                )
+            )
+            await_only(other.commit())
+
+        sa.event.listen(engine.sync_engine, "before_cursor_execute", bind_session_to_task)
+        try:
+            recipients = set(await db.run_sync(content_recipients, row))
+        finally:
+            sa.event.remove(engine.sync_engine, "before_cursor_execute", bind_session_to_task)
+            await other.close()
+        assert bound
+        # The task's source conversation is reachable only through the new edge.
+        assert recipients == {"pub", "run", "src"}
+        assert recipients == await db.run_sync(forward_recipients, row)
         await db.rollback()

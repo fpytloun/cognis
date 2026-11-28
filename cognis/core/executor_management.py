@@ -436,6 +436,9 @@ async def update_executor_route(
 ) -> ExecutorConfigResponse:
     updates = body.model_dump(exclude_none=True)
     expected_config_version = updates.pop("expected_config_version", None)
+    body_expected_updated_at = updates.pop("expected_updated_at", None)
+    if expected_updated_at is None:
+        expected_updated_at = body_expected_updated_at
     if not updates:
         raise api_exception(400, "validation_error", "No fields to update")
     policy = await load_executor_policy(deps.session_factory)
@@ -443,7 +446,7 @@ async def update_executor_route(
     async with deps.session_factory() as session:
         await lock_local_model_dispatch_guard(session)
         existing = await get_executor_row(
-            session, executor_id, owner_email=actor.email, include_shared=True
+            session, executor_id, owner_email=actor.email, include_shared=True, for_update=True
         )
         if existing is None:
             raise api_exception(404, "not_found", "Executor not found")

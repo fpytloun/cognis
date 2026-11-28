@@ -3,7 +3,7 @@ import base from './playwright.config';
 
 export default defineConfig({
   ...base,
-  testMatch: ['library-whole-comment.spec.ts', 'public-guest-comment.spec.ts', 'document-conversation.spec.ts', 'document-search.spec.ts'],
+  testMatch: ['library-whole-comment.spec.ts', 'library-lineage-comments.spec.ts', 'public-guest-comment.spec.ts', 'document-conversation.spec.ts', 'document-search.spec.ts'],
   testIgnore: [],
   grepInvert: undefined,
   retries: 0,

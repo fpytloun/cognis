@@ -35,6 +35,9 @@ crypto:
 artifacts:
   backend: filesystem
   filesystemPath: /data/artifacts
+  # Storage encoding for new writes: none or zstd. Enable only after every
+  # replica runs a release that can read compressed objects.
+  compression: none
   s3:
     endpoint: ""
     bucket: cognis-artifacts

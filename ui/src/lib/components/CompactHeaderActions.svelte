@@ -10,9 +10,11 @@
    * ⋯ menu on phones so the document title keeps its room. `children(true)` renders them as
    * labelled menu rows.
    */
-  let { children, alwaysShowMenu = false }: {
+  let { children, alwaysShowMenu = false, menuOnly = false }: {
     children: Snippet<[boolean]>;
     alwaysShowMenu?: boolean;
+    /** The document toolbar keeps every secondary action in ⋯ on every screen size. */
+    menuOnly?: boolean;
   } = $props();
   let more = $state<HTMLDetailsElement>();
   // Touch browsers can blur the summary before the item's click lands; dismiss on outside press.
@@ -28,10 +30,10 @@
 </script>
 
 <svelte:window onpointerdown={dismiss} onkeydown={escape} />
-{#if !$isCompactViewport}
+{#if !$isCompactViewport && !menuOnly}
   {@render children(false)}
 {/if}
-{#if $isCompactViewport || alwaysShowMenu}
+{#if $isCompactViewport || alwaysShowMenu || menuOnly}
   <details class="compact-header-more" bind:this={more}>
     <summary class="document-icon-action" aria-label="More actions" title="More actions"><Ellipsis aria-hidden="true" /></summary>
     <div class="compact-header-menu" use:anchoredMenu={{ preferredSide: 'below' }}>

@@ -131,9 +131,40 @@ proxy wakes its waiters without sending them. Tool send-time checks run after
 admission, immediately before dispatch.
 
 The receiving controller enforces the same in-flight limit without blocking its
-reader, so results and cancellations can continue during a burst. Result frame
-and assembly memory limits are unchanged. During a rolling controller upgrade,
-an older receiving controller still enforces its lower limit.
+reader, so results and cancellations can continue during a burst. During a
+rolling controller upgrade, an older receiving controller still enforces its
+lower limit.
+
+One bridge frame carries at most 1 MiB. Larger results and larger calls, such
+as inference requests with inline attachments or long prompts, travel as
+verified 180 KiB chunks of up to 32 MiB in total. So do the nested tool calls
+and results of a `python_execute` program whose executor is connected to the
+other replica, and large tool output or model stream items. Each kind is
+negotiated separately (`result_chunks_v1`, `request_chunks_v1`,
+`program_rpc_chunks_v1`, `event_chunks_v1`). Each controller sends one chunked
+transfer at a time per bridge connection and gives each transfer 30 seconds; a
+transfer queued behind others waits at most that long per transfer ahead of it.
+A controller whose peer stops reading drops the bridge, and the calls on it
+settle as for a lost connection. The receiving controller holds at most 32
+incomplete transfers and 64 MiB per connection, and discards a transfer that is
+not complete after 30 seconds, that is cancelled, or whose connection drops.
+Cancelling a nested program call discards its partial transfer on both
+controllers. A controller dispatches a request only after it has received and
+verified all of it, so a transfer that fails before the write of its last frame
+starts reports `not_sent` and is safe to retry. Once that write has started,
+the receiving controller may already have dispatched the call: a lost
+connection or an expired transfer then reports `accepted_unknown`, and the
+outcome must be reconciled
+with the executor before any retry. A call above 32 MiB fails before it is
+sent. While one controller of a pair does not support a chunk capability yet,
+those payloads stay limited to one 1 MiB frame and fail as before: a larger
+call fails before sending with `Bridge frame exceeds maximum size`, and a
+larger nested program value fails its nested call.
+
+The executor keeps its own limits for programs: a program's nested results
+count toward its `output_bytes` budget of at most 1 MiB, and the kernel accepts
+at most 1 MiB per nested call. The bridge only removes the frame limit, which
+JSON escaping reaches well before those budgets for non-ASCII text.
 
 Within each controller, overlapping background-shell status reads on the same
 executor connection share one RPC per `include_completed` value. Direct and
@@ -170,10 +201,14 @@ retains active and terminal call state across WebSocket reconnects. Cognis first
 queries that same process after `accepted_unknown`: a retained terminal result
 is recovered, while an authoritative `unknown` proves the call never ran and
 permits normal dispatch recovery. If reconciliation itself remains unavailable,
-only explicitly read-only tools may be replayed; mutations are never replayed
-and remain ambiguous. Executor process restart loses retained call state, so an
-external side effect remains ambiguous when Cognis did not observe a terminal
-result.
+only read-only tools or bash commands with an affirmative replay decision may
+be replayed. `bash(retryable=true)` opts in, `false` opts out, and omitted or
+`null` asks the configured classifier about the command text only when needed.
+Ordinary mutations remain ambiguous. Durable executor receipts survive process
+replacement; when no terminal result can be recovered, an external side effect
+must not be claimed absent or completed. See
+[retryable bash commands](executors.md#retryable-bash-commands) for the bounds
+and cancellation semantics.
 
 ### Stateful executor pools
 

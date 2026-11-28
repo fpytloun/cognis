@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Annotated, Any, cast
@@ -115,12 +115,16 @@ from cognis.core import turn_latency
 from cognis.core.attachment_utils import hydrate_attachment_refs
 from cognis.core.chat_modes import parse_chat_mode_directive
 from cognis.core.command_notices import persist_command_system_notice
-from cognis.core.commands import is_system_slash_command_message
+from cognis.core.commands import is_side_thread_command, is_system_slash_command_message
+from cognis.core.document_chat_policy import DOCUMENT_CHAT_READ_ONLY, is_document_chat
 from cognis.core.historical_tool_output import tool_event_storage_id
 from cognis.core.project_access import can_read_conversation
+from cognis.core.side_threads import requester_email as side_thread_requester
+from cognis.core.side_threads import transcript_boundary
 from cognis.core.tool_backgrounding import ToolBackgroundError, ToolBackgroundErrorCode
 from cognis.core.trusted_evidence import authenticated_direct_user_origin
 from cognis.core.turn_scheduler import TurnError
+from cognis.core.untrusted_content import strip_tool_result_framing
 from cognis.core.user_message_overflow import TextArtifact, normalize_user_message_content
 from cognis.models.agent import AgentDefinition
 from cognis.models.artifact import ArtifactKind, AttachmentRef
@@ -366,7 +370,7 @@ async def _scoped_tool_output_page(
                 ),
             )
 
-    preview = str(event_data.get("result") or "")
+    preview = strip_tool_result_framing(str(event_data.get("result") or ""))
     return ToolOutputPageResponse(
         conversation_id=conversation_id,
         session_id=resolved_session_id,
@@ -1018,7 +1022,9 @@ async def chat_v2_execute_command(
         )
     if not created:
         _ensure_replayable_transaction(tx_row, payload_hash)
-        return _command_response_from_transaction(tx_row, duplicate=True)
+        return await _with_side_thread(
+            request, user.email, _command_response_from_transaction(tx_row, duplicate=True)
+        )
 
     from cognis.api.serializers import agent_to_response
     from cognis.core.session import _to_conversation_model, _to_session_model
@@ -1042,7 +1048,8 @@ async def chat_v2_execute_command(
     conversation = _to_conversation_model(conversation_row)
     active_session = _to_session_model(session_row) if session_row else None
     try:
-        if active_session is None:
+        # /btw never seeds the main session: its question is private.
+        if active_session is None and not is_side_thread_command(content):
             active_session = await request.app.state.session_manager.ensure_root_session(
                 conversation_id=conversation_id,
                 user_email=user.email,
@@ -1069,6 +1076,7 @@ async def chat_v2_execute_command(
             user_email=user.email,
             has_active_turn=runtime_turn is not None,
             has_busy_turn=runtime_turn is not None or scheduler.has_active_turn(conversation_id),
+            side_thread_surface=True,
         )
     except Exception as exc:
         logger.exception(
@@ -1098,6 +1106,18 @@ async def chat_v2_execute_command(
             },
         )
         raise api_exception(422, "invalid_command", "Slash command was not handled")
+
+    http_status = command_result.data.get("http_status")
+    if command_result.type == "error" and isinstance(http_status, int):
+        # A refused side thread (limit, busy) is an HTTP error, also on replay.
+        code = str(command_result.data.get("code") or "command_error")
+        await _complete_transaction(
+            request,
+            tx_row.transaction_id,
+            status="failed",
+            error={"code": code, "message": command_result.text, "http_status": http_status},
+        )
+        raise api_exception(http_status, code, command_result.text or "Command failed")
 
     if command_result.type == "system_message":
         notice_persisted = await persist_command_system_notice(
@@ -1139,7 +1159,38 @@ async def chat_v2_execute_command(
         status="completed",
         result=result,
     )
-    return _command_response_from_transaction(tx_row, duplicate=False)
+    from cognis.core.commands import side_thread_question
+
+    return await _with_side_thread(
+        request,
+        user.email,
+        _command_response_from_transaction(tx_row, duplicate=False),
+        submitted_question=side_thread_question(content),
+    )
+
+
+async def _with_side_thread(
+    request: Request,
+    user_email: str,
+    response: CommandV2Response,
+    *,
+    submitted_question: str | None = None,
+) -> CommandV2Response:
+    """Hydrate a ``/btw`` receipt, which stores only the thread id, with its current view.
+
+    The first response carries the question just submitted, whatever the turn
+    has recorded so far; replays show the current view.
+    """
+    if response.result_type != "side_thread_started":
+        return response
+    from cognis.api.routes.side_threads import side_thread_payload
+
+    view = await request.app.state.side_thread_service.get(
+        user_email=user_email, thread_id=response.data["thread_id"]
+    )
+    if submitted_question is not None:
+        view = replace(view, question=submitted_question)
+    return response.model_copy(update={"data": {"thread": side_thread_payload(view)}})
 
 
 async def _execute_runtime_command(
@@ -1843,6 +1894,9 @@ async def _load_session_context(request: Request, session_id: str) -> dict[str, 
         if session_row is None:
             raise api_exception(404, "not_found", "Session not found")
         require_resource_owner(request, session_row.user_email)
+        requester = side_thread_requester(session_row)
+        if requester is not None and requester != user.email:
+            raise api_exception(404, "not_found", "Session not found")
         conversation_row = await get_conversation(session, session_row.conversation_id)
         if conversation_row is None or getattr(conversation_row, "status", None) == "deleted":
             raise api_exception(404, "not_found", "Owning conversation not found")
@@ -1985,6 +2039,12 @@ async def _single_session_context(
         turn_scheduler=getattr(request.app.state, "turn_scheduler", None),
         session_cache=session_cache,
     )
+    session_refs = await _session_read_refs(
+        request,
+        session_rows,
+        user_email=user_email,
+        role="session",
+    )
     return {
         "scope": scope,
         "conversation": (
@@ -1992,12 +2052,10 @@ async def _single_session_context(
             if conversation_row is not None
             else None
         ),
-        "session_refs": await _session_read_refs(
-            request,
-            session_rows,
-            user_email=user_email,
-            role="session",
-        ),
+        "session_refs": session_refs,
+        # A side thread's history is its own transcript, not the parent chat's:
+        # before its first answer an empty timeline is the complete history.
+        "history_from_timeline": any(transcript_boundary(row) is not None for row in session_rows),
         "event_store": None,
         "cursor_secret": _cursor_secret(request),
         "queue": None,
@@ -2221,6 +2279,8 @@ async def _require_mutable_conversation(request: Request, conversation_id: str) 
     await check_agent_access(request, agent, required="use", project_id=row.project_id)
     if row.status == "archived":
         raise api_exception(409, "conflict", "Conversation is not active")
+    if is_document_chat(row):
+        raise api_exception(409, "managed_conversation_read_only", DOCUMENT_CHAT_READ_ONLY)
     if row.context_type in _MANAGED_CONVERSATION_CONTEXT_TYPES:
         raise api_exception(
             409,
@@ -3067,6 +3127,14 @@ async def _build_activity_overview(
                     session_cache=getattr(request.app.state, "session_cache", None),
                     detail=detail,
                 )
+                if scope.kind == "task_step" and scope.task_id:
+                    task = await get_task(db, scope.task_id)
+                    trigger = (task.workflow_state or {}).get("action_context") if task else None
+                    if trigger:
+                        overview.action_trigger = {
+                            key: trigger[key]
+                            for key in ("triggered_by", "surface", "deliverable_id", "action")
+                        }
                 revision_after_projection = await read_live_work_revision(db, user.email)
             if revision_after_projection != revision_after_graph:
                 continue
@@ -3111,6 +3179,11 @@ def _work_from_page(
         ),
         server_time=page.server_time,
         workstreams=graph.nodes if graph is not None else (),
+        session_stream_ids=(
+            {row.session_id: row.intaris_session_id or row.session_id for row in graph.session_rows}
+            if graph is not None
+            else None
+        ),
         graph_fingerprint=graph.fingerprint if graph is not None else None,
         graph_truncated=graph.truncated if graph is not None else False,
         work_revision=(

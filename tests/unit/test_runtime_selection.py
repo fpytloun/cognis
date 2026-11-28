@@ -95,6 +95,25 @@ def test_default_stops_inheritance(session_effort, profile_effort, expected, sou
     assert selection.reasoning_effort_source == source
 
 
+@pytest.mark.parametrize(
+    "profile_model, expected_provider",
+    [
+        ("cognis/claude-opus", None),
+        ("profile-model", "base-provider"),
+    ],
+)
+def test_profile_model_without_provider(profile_model, expected_provider) -> None:
+    agent = _agent()
+    agent.agent_profiles["developer"].provider_id = None
+    agent.agent_profiles["developer"].model = profile_model
+
+    selection = resolve_runtime_selection(agent, _session(), _conversation())
+
+    assert selection.model == profile_model
+    assert selection.provider_id == expected_provider
+    assert selection.model_source == "agent_profile"
+
+
 def test_runtime_selection_prefers_session_overrides() -> None:
     session = _session().model_copy(
         update={

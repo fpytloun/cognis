@@ -5,11 +5,11 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import contextlib
 import hashlib
 import math
-import re
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -26,7 +26,17 @@ from cognis.artifacts.store import sanitize_artifact_filename
 from cognis.core.admitted_dispatch import dispatch_admitted_tool
 from cognis.core.anchored_output import markdown_heading_anchors
 from cognis.core.artifact_revisions import ArtifactWriteParticipant, DocumentWriteFence
-from cognis.core.chat_modes import is_plan_command_tool, is_plan_mutating_tool_call
+from cognis.core.attachment_compat import (
+    finish_before_cancel,
+    is_video_mime_type,
+    native_video_slots,
+    video_size_error,
+)
+from cognis.core.chat_modes import (
+    is_plan_command_tool,
+    is_plan_mutating_tool_call,
+    violates_read_only_restriction,
+)
 from cognis.core.content_refs import (
     build_deliverable_public_url,
     continuation_scope_task_id,
@@ -48,8 +58,14 @@ from cognis.core.mcp_oauth import MCPOAuthError
 from cognis.core.memory_aliases import MemoryAliasState
 from cognis.core.program_config import PROGRAM_RUNTIME_TOOL_NAMES
 from cognis.core.session import executor_home_from_workspace_root
+from cognis.core.step_profiles import (
+    ResolvedStepProfile,
+    step_profile_is_hard,
+    step_profile_scope_admits,
+)
 from cognis.core.tool_arguments import validate_tool_arguments
 from cognis.core.tool_output_presentation import present_tool_output
+from cognis.core.untrusted_content import frame_tool_result
 from cognis.core.workflow_step_scope import (
     DeclaredWorkflowCall,
     WorkflowEvaluationBinding,
@@ -65,11 +81,11 @@ from cognis.mcp_runtime import (
     build_mcp_client,
 )
 from cognis.models.agent import AgentDefinition
-from cognis.models.artifact import ArtifactKind, AttachmentRef
+from cognis.models.artifact import ArtifactKind, AttachmentRef, published_artifact_purpose
 from cognis.models.credential import CredentialAccessError, CredentialResolution
 from cognis.models.deliverable import DeliverableRevisionError
 from cognis.models.program import PROGRAM_APPROVAL_RESULT_GRACE_SECONDS
-from cognis.models.session import SessionModel
+from cognis.models.session import SIDE_THREAD_DELEGATION_MODE, SessionModel
 from cognis.models.tool import (
     EvaluationResult,
     ExecutorHandle,
@@ -125,7 +141,11 @@ from cognis.tools.builtin.skill_management import (
     is_skill_management_tool,
 )
 from cognis.tools.builtin.system_management import SYSTEM_MANAGEMENT_TOOLS
-from cognis.tools.builtin.tool_output import handle_tool_output_tool, is_tool_output_tool
+from cognis.tools.builtin.tool_output import (
+    CurrentSessionEvents,
+    handle_tool_output_tool,
+    is_tool_output_tool,
+)
 from cognis.tools.executor.definitions import PYTHON_EXECUTE_ACTIVE_TIMEOUT_SECONDS
 from cognis.tools.introspection import validate_available_tool_call_with_context
 from cognis.tools.native_validation import NativeValidationContext
@@ -365,6 +385,7 @@ class ToolRoute(StrEnum):
     MEMORY = "memory"
     TOOL_OUTPUT = "tool_output"
     ARTIFACT = "artifact"
+    DATA_SQL = "data_sql"
     IMAGE = "image"
     VIDEO = "video"
     SPEECH = "speech"
@@ -376,6 +397,150 @@ class ToolRoute(StrEnum):
     INTARIS_MCP = "intaris_mcp"
     LOCAL = "local"
     UNKNOWN = "unknown"
+
+
+def controller_tool_route(tool_name: str) -> ToolRoute | None:
+    """Route of a tool the controller executes by name, whatever the registry holds."""
+    if is_orchestration_tool(tool_name):
+        return ToolRoute.ORCHESTRATION
+    if is_memory_tool(tool_name):
+        return ToolRoute.MEMORY
+    if is_tool_output_tool(tool_name):
+        return ToolRoute.TOOL_OUTPUT
+    if is_artifact_tool(tool_name):
+        return ToolRoute.ARTIFACT
+    if tool_name == "data_sql":
+        return ToolRoute.DATA_SQL
+    from cognis.tools.builtin.speech import SPEECH_TOOL_NAMES
+    from cognis.tools.builtin.video import VIDEO_TOOL_NAMES
+
+    if tool_name in SPEECH_TOOL_NAMES:
+        return ToolRoute.SPEECH
+    if tool_name in VIDEO_TOOL_NAMES:
+        return ToolRoute.VIDEO
+    if is_image_tool(tool_name):
+        return ToolRoute.IMAGE
+    if is_skill_management_tool(tool_name):
+        return ToolRoute.SKILL_MANAGEMENT
+    if is_schedule_tool(tool_name):
+        return ToolRoute.SCHEDULE
+    return None
+
+
+TOOL_NOT_IN_PROFILE = "tool_not_in_profile"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolScope:
+    """A turn's hard step-profile limit, checked before any dispatch effect.
+
+    Built from the turn's resolved step profile and never mutated. Inventory
+    tools are judged by the turn's classified definitions (``classified``,
+    keyed by stable tool ID), the same ones exposure used, so a tool the turn
+    exposes is never rejected and an unexposed one never admitted. The scope
+    only removes authority: Intaris still evaluates every admitted call.
+    """
+
+    profile: ResolvedStepProfile
+    classified: Mapping[str, ToolDefinition] = field(default_factory=dict)
+
+    def admits(self, definition: ToolDefinition | None) -> bool:
+        """Return whether a tool (registry or controller definition) is in scope."""
+
+        if definition is None:
+            return False
+        judged = self.classified.get(stable_tool_id(definition), definition)
+        return step_profile_scope_admits(judged, self.profile)
+
+    def admits_call(self, tool_name: str, registry: ToolRegistry) -> bool:
+        """Return whether a call by tool name is in scope.
+
+        Inventory and capability controller tools are judged by the profile.
+        Execution-contract controller tools (completion, deliverables,
+        questions, todo, discovery, profile and executor switching) have no
+        such definition and stay available. A name-routed controller tool
+        without a definition fails closed.
+        """
+
+        definition = scoped_tool_definition(tool_name, registry)
+        if definition is not None:
+            return self.admits(definition)
+        return controller_tool_route(tool_name) is None
+
+    def rejection_payload(self, tool_name: str) -> str:
+        """Return the model-facing rejection for an out-of-scope tool."""
+
+        profile = self.profile.profile_id or "inline step profile"
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason": TOOL_NOT_IN_PROFILE,
+                "action": tool_name,
+                "step_profile_id": self.profile.profile_id,
+                "message": (
+                    f"{tool_name} is not available in this step: the hard tool profile "
+                    f"({profile}) allows only its own tools. Use one of the exposed tools."
+                ),
+            },
+            separators=(",", ":"),
+        )
+
+
+def tool_scope_for(
+    profile: ResolvedStepProfile | None,
+    classified: Mapping[str, ToolDefinition] | None = None,
+) -> ToolScope | None:
+    """Return the dispatch scope of a resolved profile, or None when nothing is hard."""
+
+    if profile is None or not step_profile_is_hard(profile):
+        return None
+    return ToolScope(profile, dict(classified or {}))
+
+
+def scoped_tool_definition(tool_name: str, registry: ToolRegistry) -> ToolDefinition | None:
+    """Return the definition a tool scope judges: the registry entry or a controller tool."""
+
+    registered = registry.get(tool_name)
+    if registered is not None:
+        return registered.definition
+    return controller_capability_tool_definitions().get(tool_name)
+
+
+_CONTROLLER_CAPABILITY_TOOLS: dict[str, ToolDefinition] | None = None
+
+
+def controller_capability_tool_definitions() -> dict[str, ToolDefinition]:
+    """Return controller tools that grant capabilities, subject to hard profiles.
+
+    Orchestration and credential tools act beyond the step itself. The
+    execution-contract tools (completion, deliverables, questions, todo,
+    discovery, profile and executor switching) belong to the step contract and
+    are never profile-limited.
+    """
+
+    global _CONTROLLER_CAPABILITY_TOOLS
+    if _CONTROLLER_CAPABILITY_TOOLS is None:
+        from cognis.tools.builtin.orchestration import (
+            MANAGED_CHANNEL_CHILD_CONTROL_TOOLS,
+            orchestration_tools,
+        )
+        from cognis.tools.builtin.workflow import (
+            LIST_CREDENTIALS_TOOL,
+            REQUEST_AUTH_CHALLENGE_TOOL,
+            REQUEST_CREDENTIAL_TOOL,
+        )
+
+        _CONTROLLER_CAPABILITY_TOOLS = {
+            tool.name: tool
+            for tool in (
+                *orchestration_tools(),
+                *MANAGED_CHANNEL_CHILD_CONTROL_TOOLS,
+                REQUEST_CREDENTIAL_TOOL,
+                REQUEST_AUTH_CHALLENGE_TOOL,
+                LIST_CREDENTIALS_TOOL,
+            )
+        }
+    return _CONTROLLER_CAPABILITY_TOOLS
 
 
 @dataclass(slots=True)
@@ -648,23 +813,10 @@ class ToolRouter:
     def classify(self, tool_name: str, registry: ToolRegistry) -> ToolRoute:
         """Classify a tool call by route category."""
 
-        if is_orchestration_tool(tool_name):
-            return ToolRoute.ORCHESTRATION
-        if is_memory_tool(tool_name):
-            return ToolRoute.MEMORY
-        if is_tool_output_tool(tool_name):
-            return ToolRoute.TOOL_OUTPUT
-        if is_artifact_tool(tool_name):
-            return ToolRoute.ARTIFACT
-        from cognis.tools.builtin.speech import SPEECH_TOOL_NAMES
-        from cognis.tools.builtin.video import VIDEO_TOOL_NAMES
-
-        if tool_name in SPEECH_TOOL_NAMES:
-            return ToolRoute.SPEECH
-        if tool_name in VIDEO_TOOL_NAMES:
-            return ToolRoute.VIDEO
-        if is_image_tool(tool_name):
-            return ToolRoute.IMAGE
+        # Name routes and the registry-checked management names are disjoint.
+        route = controller_tool_route(tool_name)
+        if route is not None:
+            return route
         if is_agent_management_tool(tool_name):
             registered_tool = registry.get(tool_name)
             if registered_tool is not None and registered_tool.definition.source.type == "builtin":
@@ -680,10 +832,6 @@ class ToolRouter:
             if registered_tool is not None and registered_tool.definition.source.type == "builtin":
                 return ToolRoute.SYSTEM_MANAGEMENT
             return ToolRoute.UNKNOWN
-        if is_skill_management_tool(tool_name):
-            return ToolRoute.SKILL_MANAGEMENT
-        if is_schedule_tool(tool_name):
-            return ToolRoute.SCHEDULE
         registered_tool = registry.get(tool_name)
         if registered_tool is None:
             return ToolRoute.UNKNOWN
@@ -828,7 +976,7 @@ class ToolRouter:
         plan_command = evaluation_context.get(
             "read_only_required"
         ) is True and is_plan_command_tool(registered_tool.definition)
-        if evaluation_context.get("read_only_required") is True and is_plan_mutating_tool_call(
+        if evaluation_context.get("read_only_required") is True and violates_read_only_restriction(
             registered_tool.definition, tool_call.arguments
         ):
             return PermissionDecision(
@@ -1265,10 +1413,49 @@ class ToolRouter:
         ) or (definition.source.type == "executor" and definition.name == "artifact_publish")
         if not owns_write:
             return None
+        draft_ref = str(tool_call.arguments.get("supersedes") or "")
+        private_edit = tool_call.arguments.get("draft") or (
+            draft_ref.startswith("drf_") and not tool_call.arguments.get("publish")
+        )
         feedback_write = None
-        if self._feedback_agents is not None:
+        if self._feedback_agents is not None and not private_edit:
             scope = await self._feedback_agents.scope(session.session_id, turn_id)
             supersedes = tool_call.arguments.get("supersedes")
+            if draft_ref.startswith("drf_"):
+                if self._session_factory is None:
+                    raise ValueError("Draft storage is unavailable.")
+                from cognis.core.artifact_revisions import ContentActor
+                from cognis.core.content_refs import get_private_draft_ref
+                from cognis.core.document_drafts import publication_anchor
+
+                async with self._session_factory() as db:
+                    from sqlalchemy import select
+
+                    from cognis.store.models import ArtifactRecordRow
+
+                    replay = await db.scalar(
+                        select(ArtifactRecordRow).where(
+                            ArtifactRecordRow.source_anchor == publication_anchor(draft_ref),
+                            ArtifactRecordRow.author_email == session.user_email,
+                            ArtifactRecordRow.author_agent_id == session.agent_id,
+                            ArtifactRecordRow.conversation_id == session.conversation_id,
+                        )
+                    )
+                    if replay is not None:
+                        return transaction_fence and (
+                            lambda db, _ref, _fresh: transaction_fence(db)
+                        )
+                    draft = await get_private_draft_ref(
+                        db,
+                        draft_ref,
+                        ContentActor(
+                            session.user_email,
+                            session.agent_id,
+                            session.conversation_id,
+                            session.session_id,
+                        ),
+                    )
+                    supersedes = draft.base_revision_id
             await self._feedback_agents.before_write(
                 scope, supersedes if isinstance(supersedes, str) else None
             )
@@ -1295,15 +1482,45 @@ class ToolRouter:
         after_executor_send: Callable[[str, str | None], Coroutine[Any, Any, None]] | None = None,
         workflow_step_scope: WorkflowStepScope | None = None,
         workflow_executor_id: str | None = None,
+        admission_attempt: int = 0,
         turn_id: str | None = None,
         transaction_fence: DocumentWriteFence | None = None,
         program_policy: Callable[[Any], Awaitable[bool]] | None = None,
+        orchestration_handler: Callable[[ToolCall], Awaitable[ToolResult]] | None = None,
+        tool_scope: ToolScope | None = None,
     ) -> ToolResult:
-        """Execute a tool call using the appropriate route."""
+        """Execute a tool call using the appropriate route.
+
+        ``orchestration_handler`` runs an authorized orchestration call that a
+        Python program made; the agent loop owns those session operations.
+        ``admission_attempt`` names the Intaris admission of a declared workflow
+        call; only a reconciled replay reserves a non-zero attempt.
+        ``tool_scope`` is the turn's hard step-profile limit: a call outside it
+        is rejected here, before evidence collection, Intaris or any route.
+        """
 
         cid = tool_call.call_id
         route = self.classify(tool_call.name, registry)
         registered_tool = registry.get(tool_call.name)
+        if tool_scope is not None and not tool_scope.admits_call(tool_call.name, registry):
+            TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="denied").inc()
+            logger.info(
+                "tool call rejected by hard step profile",
+                extra={
+                    "extra_data": {
+                        "call_id": cid,
+                        "tool_name": tool_call.name,
+                        "step_profile_id": tool_scope.profile.profile_id,
+                        "profile_level": tool_scope.profile.level,
+                    }
+                },
+            )
+            return ToolResult(
+                call_id=cid,
+                output=tool_scope.rejection_payload(tool_call.name),
+                is_error=True,
+                metadata={"code": TOOL_NOT_IN_PROFILE, "execution_state": "not_dispatched"},
+            )
         if (
             tool_call.name in PROGRAM_RUNTIME_TOOL_NAMES
             and registered_tool is not None
@@ -1459,7 +1676,11 @@ class ToolRouter:
                     call_id=tool_call.call_id,
                     tool=prepared_workflow_call.name,
                     args=prepared_workflow_call.arguments,
-                    executor_id=workflow_executor_id or getattr(executor, "executor_id", "") or "",
+                    # Without an executor connection the controller executes the call.
+                    executor_id=workflow_executor_id
+                    or getattr(executor, "executor_id", None)
+                    or "controller",
+                    admission_attempt=admission_attempt,
                 )
                 try:
                     await self.guardrails.declare_workflow_step(
@@ -1579,7 +1800,15 @@ class ToolRouter:
                     runtime_metadata=tool_call.runtime_metadata,
                 )
         if route is ToolRoute.ORCHESTRATION:
-            result, _child = await handle_delegate_tool_call(tool_call)
+            if orchestration_handler is not None and program_evaluation is not None:
+                result = await orchestration_handler(tool_call)
+                result = result.model_copy(
+                    update={
+                        "metadata": {**(result.metadata or {}), "evaluation": program_evaluation}
+                    }
+                )
+            else:
+                result, _child = await handle_delegate_tool_call(tool_call)
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="success").inc()
             return self._sanitize_result(
                 tool_call.name,
@@ -1636,8 +1865,32 @@ class ToolRouter:
                 runtime_metadata=tool_call.runtime_metadata,
             )
         if route is ToolRoute.TOOL_OUTPUT:
-            if self.tool_output_store is None and not (
-                tool_call.name == "read_tool_output" and "reference" in tool_call.arguments
+            registered_tool = registry.get(tool_call.name)
+            validation_error = validate_tool_arguments(
+                tool_call.name,
+                tool_call.arguments,
+                schema=tool_input_schema(registered_tool.definition) if registered_tool else None,
+            )
+            if validation_error is not None:
+                TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="denied").inc()
+                return self._sanitize_result(
+                    tool_call.name,
+                    ToolResult(
+                        output=json.dumps(validation_error.as_tool_result()),
+                        is_error=True,
+                        metadata={"code": "invalid_tool_arguments"},
+                    ),
+                    50_000,
+                    call_id=cid,
+                    runtime_metadata=tool_call.runtime_metadata,
+                )
+            current_session = self._current_session_tool_events(session, tool_call)
+            if (
+                self.tool_output_store is None
+                and current_session is None
+                and not (
+                    tool_call.name == "read_tool_output" and "reference" in tool_call.arguments
+                )
             ):
                 result = ToolResult(output="Tool output store not available.", is_error=True)
             else:
@@ -1645,10 +1898,10 @@ class ToolRouter:
                     tool_name=tool_call.name,
                     arguments=dict(tool_call.arguments),
                     store=self.tool_output_store,
-                    pressure_mode=tool_call.runtime_metadata.get("context_pressure_mode"),
                     session_factory=self._session_factory,
                     intaris=self.guardrails,
                     user_email=current_user_email.get() or session.user_email,
+                    current_session=current_session,
                 )
             outcome = "success" if not result.is_error else "failure"
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome=outcome).inc()
@@ -2208,7 +2461,7 @@ class ToolRouter:
                 runtime_metadata=tool_call.runtime_metadata,
             )
 
-        if route is ToolRoute.LOCAL and registered_tool is not None:
+        if route in {ToolRoute.LOCAL, ToolRoute.DATA_SQL} and registered_tool is not None:
             validation_error = validate_tool_arguments(
                 guardrails_tool_call.name,
                 guardrails_tool_call.arguments,
@@ -2369,6 +2622,57 @@ class ToolRouter:
                 },
             }
         )
+        if route is ToolRoute.DATA_SQL:
+            from cognis.core.artifact_revisions import ContentActor
+            from cognis.core.data_sql import controller_sql, sql_error
+            from cognis.data_sql import executor_sql_required
+
+            sql_args = dict(tool_call.arguments)
+            packet_write = False
+            if self._feedback_agents is not None and (
+                sql_args.get("commit") or sql_args.get("save_as")
+            ):
+                scope = await self._feedback_agents.scope(session.session_id, turn_id)
+                packet_write = bool(await self._feedback_agents.scope_packets(scope))
+            if self._session_factory is None or self.artifact_store is None:
+                result = sql_error("evaluation_unavailable")
+            elif packet_write:
+                result = sql_error(
+                    "update_mode_forbidden",
+                    message="Use the feedback document writer to publish a packet result.",
+                )
+            elif executor_sql_required(sql_args):
+                result = await self._execute_sql_on_executor(
+                    scoped_tool_call,
+                    session,
+                    executor,
+                    transaction_fence=transaction_fence,
+                    before_send=before_executor_send,
+                    on_sent=after_executor_send,
+                )
+            else:
+                result = await controller_sql(
+                    sql_args,
+                    factory=self._session_factory,
+                    store=self.artifact_store,
+                    actor=ContentActor(
+                        session.user_email,
+                        session.agent_id,
+                        session.conversation_id,
+                        session.session_id,
+                    ),
+                    call_id=cid,
+                    fence=transaction_fence,
+                )
+            return self._sanitize_result(
+                tool_call.name,
+                result.model_copy(
+                    update={"metadata": {**(result.metadata or {}), "evaluation": eval_meta}}
+                ),
+                registered_tool.definition.max_result_size,
+                call_id=cid,
+                runtime_metadata=tool_call.runtime_metadata,
+            )
         provider_owned_program_tool = tool_call.name in PROGRAM_RUNTIME_TOOL_NAMES
         if registered_tool.handler is not None and not provider_owned_program_tool:
             try:
@@ -2595,19 +2899,26 @@ class ToolRouter:
             if key in _CONTROLLER_OWNED_RESULT_METADATA_KEYS
         }
         try:
-            feedback_write = await self._prepare_feedback_document_write(
-                tool_call, session, registered_tool.definition, turn_id, transaction_fence
-            )
-            result = await self._persist_browser_auth_state_if_needed(result, session, agent)
-            result = await self._materialize_inline_attachments(
-                result,
-                session,
-                tool_call.name,
-                arguments=tool_call.arguments,
-                call_id=tool_call.call_id,
-                write_participant=feedback_write,
-            )
-            result = await self._postprocess_tool_result(result, tool_call, session)
+            if tool_call.name == "data_sql":
+                from cognis.core.data_sql import recover_sql_result
+
+                result = await recover_sql_result(
+                    self._session_factory, tool_call, session, transaction_fence
+                )
+            else:
+                feedback_write = await self._prepare_feedback_document_write(
+                    tool_call, session, registered_tool.definition, turn_id, transaction_fence
+                )
+                result = await self._persist_browser_auth_state_if_needed(result, session, agent)
+                result = await self._materialize_inline_attachments(
+                    result,
+                    session,
+                    tool_call.name,
+                    arguments=tool_call.arguments,
+                    call_id=tool_call.call_id,
+                    write_participant=feedback_write,
+                )
+                result = await self._postprocess_tool_result(result, tool_call, session)
         except CredentialAccessError as exc:
             # Match ordinary execution: the credential error still flows through
             # sanitization so bounds and trust wrapping are applied uniformly.
@@ -3145,6 +3456,49 @@ class ToolRouter:
         # Executor LSP facts are counted here, before presentation rewrites
         # ``truncated`` and other metadata for the model-facing result.
         record_lsp_tool_result(tool_call.name, metadata, result.duration_ms)
+        if (
+            result.is_error
+            and metadata is not None
+            and metadata.get("code") == "tool_contract_mismatch"
+        ):
+            # The executor rejects before argument validation and execution.
+            # The caller refreshes its definition; it must not be replayed here.
+            return result.model_copy(
+                update={
+                    "output": (
+                        f"The executor rejected this {tool_call.name} call because its tool "
+                        "contract differs from the definition this session used. The call "
+                        "was not executed. The controller reloads the tool definition for "
+                        "the next step; issue the call again against the current schema if "
+                        "it is still needed. If the same rejection repeats, the executor "
+                        "catalog is not current yet."
+                    ),
+                    "metadata": {**metadata, "outcome_certainty": "known", "executed": False},
+                }
+            )
+        if (
+            tool_call.name == "python_execute"
+            and metadata is not None
+            and metadata.get("code") == "tool_manifest_mismatch"
+        ):
+            # Executors before the on-demand program tool plan (32db15c12) hash an
+            # inline tool list the controller no longer sends and reject every cell
+            # before running code; current executors never emit this code. Remove
+            # once no executor older than 32db15c12 is supported.
+            return ToolResult(
+                output=(
+                    "The executor runs an older program runtime that is incompatible with "
+                    "this controller, so python_execute did not run any code. Update the "
+                    "executor to the controller's version and restart it."
+                ),
+                is_error=True,
+                metadata={
+                    "code": "executor_program_protocol_outdated",
+                    "outcome_certainty": "known",
+                    "executed": False,
+                    "retryable": False,
+                },
+            )
         if tool_call.name != "read" or metadata is None:
             return result
         request = metadata.get("attachment_analysis_request")
@@ -3159,10 +3513,15 @@ class ToolRouter:
             )
         first = attachments[0]
         try:
+            mime_type = str(first.get("mime_type") or "application/octet-stream")
             attachment = AttachmentRef(
                 artifact_id=str(first.get("artifact_id") or ""),
-                kind=ArtifactKind(str(first.get("kind") or ArtifactKind.FILE.value)),
-                mime_type=str(first.get("mime_type") or "application/octet-stream"),
+                kind=(
+                    ArtifactKind.VIDEO
+                    if is_video_mime_type(mime_type)
+                    else ArtifactKind(str(first.get("kind") or ArtifactKind.FILE.value))
+                ),
+                mime_type=mime_type,
                 filename=str(first.get("filename") or "attachment"),
                 size_bytes=int(first.get("size_bytes") or 0),
                 url=str(first.get("url")) if isinstance(first.get("url"), str) else None,
@@ -3196,7 +3555,10 @@ class ToolRouter:
                     resolved_model,
                     resolved_provider_id,
                 )
-            if attachment_supports_model(attachment, model_info):
+            # Video is analyzed once inline; chat history never carries it natively.
+            if attachment.kind != ArtifactKind.VIDEO and attachment_supports_model(
+                attachment, model_info
+            ):
                 next_metadata.update(
                     {
                         "artifact_id": attachment.artifact_id,
@@ -3219,31 +3581,40 @@ class ToolRouter:
                         "metadata": next_metadata,
                     }
                 )
-        try:
-            content, _content_type, _filename = await self._load_binary_artifact(
-                attachment.artifact_id,
-                session.user_email,
-                conversation_id=session.conversation_id,
-                agent_id=session.agent_id,
-                session_id=session.session_id,
+        is_video = attachment.kind == ArtifactKind.VIDEO
+        if is_video and (error := video_size_error(attachment.size_bytes)) is not None:
+            return ToolResult(output=error, is_error=True, metadata=next_metadata)
+        async with native_video_slots if is_video else contextlib.nullcontext():
+            try:
+                load = self._load_binary_artifact(
+                    attachment.artifact_id,
+                    session.user_email,
+                    conversation_id=session.conversation_id,
+                    agent_id=session.agent_id,
+                    session_id=session.session_id,
+                )
+                content, _content_type, _filename = await (
+                    finish_before_cancel(load) if is_video else load
+                )
+            except Exception as exc:
+                return ToolResult(
+                    output=f"Failed to load binary artifact for analysis: {exc}",
+                    is_error=True,
+                    metadata=next_metadata,
+                )
+            analysis = await analyze_attachment_ref(
+                attachment=attachment,
+                content=content,
+                prompt=(
+                    str(request.get("prompt")) if isinstance(request.get("prompt"), str) else None
+                ),
+                llm=self.llm,
+                artifact_store=self.artifact_store,
+                session_factory=self._session_factory,
+                current_model=resolved_model,
+                current_provider_id=resolved_provider_id,
+                owner_email=session.user_email,
             )
-        except Exception as exc:
-            return ToolResult(
-                output=f"Failed to load binary artifact for analysis: {exc}",
-                is_error=True,
-                metadata=next_metadata,
-            )
-        analysis = await analyze_attachment_ref(
-            attachment=attachment,
-            content=content,
-            prompt=(str(request.get("prompt")) if isinstance(request.get("prompt"), str) else None),
-            llm=self.llm,
-            artifact_store=self.artifact_store,
-            session_factory=self._session_factory,
-            current_model=resolved_model,
-            current_provider_id=resolved_provider_id,
-            owner_email=session.user_email,
-        )
         if analysis.metadata:
             next_metadata.update(analysis.metadata)
         return analysis.model_copy(
@@ -3256,6 +3627,69 @@ class ToolRouter:
         if capabilities is None:
             capabilities = getattr(getattr(executor, "handle", None), "capabilities", None)
         return getattr(capabilities, "binary_transfers", False) is True
+
+    async def _execute_sql_on_executor(
+        self,
+        call: ToolCall,
+        session: SessionModel,
+        executor: Any,
+        *,
+        transaction_fence: DocumentWriteFence | None,
+        before_send: Any,
+        on_sent: Any,
+    ) -> ToolResult:
+        from cognis.core.artifact_revisions import ContentActor
+        from cognis.core.data_sql import executor_sql, sql_error
+        from cognis.data_sql import INTERNAL_DATA_SQL_TOOL
+
+        if executor is None or not self._supports_binary_transfer(executor):
+            return sql_error("executor_sql_unavailable")
+        assert self._session_factory is not None and self.artifact_store is not None
+
+        async def execute(
+            args: dict[str, Any], request: dict[str, Any], attempt: str = ""
+        ) -> ToolResult:
+            remote = call.model_copy(
+                update={
+                    "name": INTERNAL_DATA_SQL_TOOL,
+                    "call_id": call.call_id + attempt,
+                    "arguments": args,
+                    "runtime_metadata": {
+                        **call.runtime_metadata,
+                        "data_sql": request,
+                        "tool_contract_hash": None,
+                    },
+                }
+            )
+            try:
+                return await self._execute_binary_capable_tool(
+                    remote,
+                    session=session,
+                    executor=executor,
+                    registered_tool=None,
+                    timeout_seconds=120,
+                    before_send=before_send if attempt in {"", ".sql-rebase"} else None,
+                    on_sent=on_sent if not attempt else None,
+                )
+            except ExecutorDeliveryError as exc:
+                return ToolResult(
+                    output=json.dumps({"code": exc.code}),
+                    is_error=True,
+                    metadata={**exc.metadata(), "code": exc.code},
+                )
+
+        return await executor_sql(
+            dict(call.arguments),
+            factory=self._session_factory,
+            store=self.artifact_store,
+            actor=ContentActor(
+                session.user_email, session.agent_id, session.conversation_id, session.session_id
+            ),
+            call_id=call.call_id,
+            fence=transaction_fence,
+            execute=execute,
+            executor_id=executor.executor_id,
+        )
 
     async def _execute_binary_capable_tool(
         self,
@@ -3510,10 +3944,37 @@ class ToolRouter:
         binary_transfers: bool = False,
     ) -> ToolCall:
         arguments = dict(tool_call.arguments)
+        if tool_call.name == "artifact_publish":
+            # Reject before the executor reads or uploads the file.
+            published_artifact_purpose(arguments.get("purpose"))
+        if tool_call.name == "artifact_publish" and str(
+            arguments.get("supersedes") or ""
+        ).startswith("art_"):
+            from cognis.core.artifact_revisions import (
+                ContentActor,
+                inherit_artifact_revision_metadata,
+            )
+
+            if self._session_factory is None:
+                raise ValueError("Artifact support not available")
+            async with self._session_factory() as db:
+                filename, mime_type, _ = await inherit_artifact_revision_metadata(
+                    db,
+                    ContentActor(
+                        session.user_email,
+                        session.agent_id,
+                        session.conversation_id,
+                        session.session_id,
+                    ),
+                    arguments["supersedes"],
+                    filename=arguments.get("filename"),
+                    mime_type=arguments.get("mime_type"),
+                )
+            arguments.update(filename=filename, mime_type=mime_type)
         if tool_call.name == "artifact_save" and (
             artifact_id := arguments.get("source_artifact_id")
         ):
-            if binary_transfers:
+            if binary_transfers and not str(artifact_id).startswith("drf_"):
                 arguments["source_artifact_download"] = await self._binary_download_descriptor(
                     str(artifact_id), session, tool_call
                 )
@@ -3987,6 +4448,14 @@ class ToolRouter:
                 "auth_challenge_unavailable",
                 "Auth challenge resolution is not available for this tool call.",
             )
+        if session.delegation_mode == SIDE_THREAD_DELEGATION_MODE:
+            # A side thread is an unattended private aside: it never opens an
+            # interactive sign-in, whose notification would reach the parent chat.
+            raise CredentialAccessError(
+                "auth_challenge_unavailable",
+                "This tool needs interactive authorization, which side threads cannot "
+                "request. Authorize it in the main chat first.",
+            )
         raw = ref[len("$auth_challenge:") :]
         challenge_id, field = raw, "response"
         if "." in raw:
@@ -4216,9 +4685,18 @@ class ToolRouter:
                     accessor_session_id=accessor_session_id,
                 )
             if ref is None:
-                raise ValueError(f"Artifact not found: {artifact_id}")
+                raise await self._unavailable_content_error(
+                    artifact_id,
+                    user_email,
+                    scope_task_id=scope_task_id,
+                    accessor_conversation_id=accessor_conversation_id,
+                    accessor_agent_id=accessor_agent_id,
+                    accessor_session_id=accessor_session_id,
+                )
             await record_deliverable_access(self._session_factory, ref)
-            return ref.deliverable.content
+            from cognis.core.content_refs import deliverable_authoring_source
+
+            return deliverable_authoring_source(ref).content_bytes.decode("utf-8")
         row = await self._get_accessible_artifact_record(
             artifact_id,
             user_email,
@@ -4245,6 +4723,27 @@ class ToolRouter:
             "accessor_agent_id": session.agent_id,
             "accessor_session_id": session.session_id,
         }
+        if is_deliverable_ref(artifact_id):
+            from cognis.core.content_refs import deliverable_authoring_source
+
+            assert self._session_factory is not None
+            async with self._session_factory() as db_session:
+                ref = await get_accessible_deliverable_ref(
+                    db_session, self.artifact_store, artifact_id, session.user_email, **scope
+                )
+            if ref is None:
+                raise await self._unavailable_content_error(
+                    artifact_id, session.user_email, **scope
+                )
+            await record_deliverable_access(self._session_factory, ref)
+            source = deliverable_authoring_source(ref)
+            return DownloadDescriptor(
+                url=build_deliverable_public_url(self.artifact_store, source, ttl_seconds=1800),
+                filename=source.filename,
+                mime_type=source.mime_type,
+                size_bytes=source.size_bytes,
+                sha256=hashlib.sha256(source.content_bytes).hexdigest(),
+            ).model_dump()
         metadata = await self._get_accessible_content_ref_metadata(
             artifact_id, session.user_email, **scope
         )
@@ -4279,6 +4778,21 @@ class ToolRouter:
         accessor_agent_id: str | None = None,
         accessor_session_id: str | None = None,
     ) -> tuple[bytes, str, str]:
+        if artifact_id.startswith("drf_"):
+            if self._session_factory is None:
+                raise ValueError("Draft storage is unavailable.")
+            from cognis.core.artifact_revisions import ContentActor
+            from cognis.core.content_refs import get_private_draft_ref
+
+            async with self._session_factory() as db:
+                draft = await get_private_draft_ref(
+                    db,
+                    artifact_id,
+                    ContentActor(
+                        user_email, accessor_agent_id, accessor_conversation_id, accessor_session_id
+                    ),
+                )
+            return draft.content, draft.mime_type, draft.filename
         if is_deliverable_ref(artifact_id):
             if self._session_factory is None or self.artifact_store is None:
                 raise ValueError("Artifact support not available")
@@ -4294,7 +4808,14 @@ class ToolRouter:
                     accessor_session_id=accessor_session_id,
                 )
             if ref is None:
-                raise ValueError(f"Artifact not found: {artifact_id}")
+                raise await self._unavailable_content_error(
+                    artifact_id,
+                    user_email,
+                    scope_task_id=scope_task_id,
+                    accessor_conversation_id=accessor_conversation_id,
+                    accessor_agent_id=accessor_agent_id,
+                    accessor_session_id=accessor_session_id,
+                )
             await record_deliverable_access(self._session_factory, ref)
             return ref.content_bytes, ref.mime_type, ref.filename
         row = await self._get_accessible_artifact_record(
@@ -4321,6 +4842,22 @@ class ToolRouter:
         accessor_agent_id: str | None = None,
         accessor_session_id: str | None = None,
     ) -> dict[str, Any]:
+        if artifact_id.startswith("drf_"):
+            if self._session_factory is None:
+                raise ValueError("Draft storage is unavailable.")
+            from cognis.core.artifact_revisions import ContentActor
+            from cognis.core.content_refs import get_private_draft_ref
+            from cognis.core.document_drafts import draft_facts
+
+            async with self._session_factory() as db:
+                draft = await get_private_draft_ref(
+                    db,
+                    artifact_id,
+                    ContentActor(
+                        user_email, accessor_agent_id, accessor_conversation_id, accessor_session_id
+                    ),
+                )
+                return await draft_facts(db, draft)
         if is_deliverable_ref(artifact_id):
             if self._session_factory is None or self.artifact_store is None:
                 raise ValueError("Artifact support not available")
@@ -4336,7 +4873,14 @@ class ToolRouter:
                     accessor_session_id=accessor_session_id,
                 )
             if ref is None:
-                raise ValueError(f"Artifact not found: {artifact_id}")
+                raise await self._unavailable_content_error(
+                    artifact_id,
+                    user_email,
+                    scope_task_id=scope_task_id,
+                    accessor_conversation_id=accessor_conversation_id,
+                    accessor_agent_id=accessor_agent_id,
+                    accessor_session_id=accessor_session_id,
+                )
             await record_deliverable_access(self._session_factory, ref)
             return {
                 "filename": ref.filename,
@@ -4385,7 +4929,14 @@ class ToolRouter:
                     accessor_session_id=accessor_session_id,
                 )
             if ref is None:
-                raise ValueError(f"Artifact not found: {artifact_id}")
+                raise await self._unavailable_content_error(
+                    artifact_id,
+                    user_email,
+                    scope_task_id=scope_task_id,
+                    accessor_conversation_id=accessor_conversation_id,
+                    accessor_agent_id=accessor_agent_id,
+                    accessor_session_id=accessor_session_id,
+                )
             await record_deliverable_access(self._session_factory, ref)
             return build_deliverable_public_url(
                 self.artifact_store,
@@ -4454,16 +5005,47 @@ class ToolRouter:
             row = await get_artifact_record(db_session, artifact_id)
             from cognis.core.artifact_access import artifact_authorized_for_conversation
 
-            if not await artifact_authorized_for_conversation(
+            authorized = await artifact_authorized_for_conversation(
                 db_session,
                 artifact=row,
                 owner_email=user_email,
                 conversation_id=conversation_id,
                 agent_id=agent_id,
                 session_id=session_id,
-            ):
-                raise ValueError(f"Artifact not found: {artifact_id}")
+            )
+        if not authorized:
+            raise await self._unavailable_content_error(
+                artifact_id,
+                user_email,
+                accessor_conversation_id=conversation_id,
+                accessor_agent_id=agent_id,
+                accessor_session_id=session_id,
+            )
         return row
+
+    async def _unavailable_content_error(
+        self,
+        artifact_id: str,
+        user_email: str,
+        *,
+        scope_task_id: str | None = None,
+        accessor_conversation_id: str | None = None,
+        accessor_agent_id: str | None = None,
+        accessor_session_id: str | None = None,
+    ) -> ValueError:
+        from cognis.core.artifact_access import unavailable_content_message
+
+        return ValueError(
+            await unavailable_content_message(
+                self._session_factory,
+                artifact_id,
+                user_email=user_email,
+                agent_id=accessor_agent_id,
+                conversation_id=accessor_conversation_id,
+                session_id=accessor_session_id,
+                scope_task_id=scope_task_id,
+            )
+        )
 
     @staticmethod
     def _artifact_row_expired(row: Any) -> bool:
@@ -4492,6 +5074,57 @@ class ToolRouter:
             result = result.model_copy(update={"metadata": metadata})
         if not result.attachments or self.artifact_store is None or self._session_factory is None:
             return result
+        if tool_name == "artifact_publish" and (
+            (arguments or {}).get("draft")
+            or str((arguments or {}).get("supersedes") or "").startswith("drf_")
+        ):
+            from cognis.core.artifact_revisions import ContentActor
+            from cognis.core.binary_transfers import BinaryTransferService
+            from cognis.core.document_drafts import edit_draft
+            from cognis.transfers.models import TransferReceipt
+
+            if (arguments or {}).get("allow_comments"):
+                return ToolResult(output="Drafts cannot have comment links.", is_error=True)
+            raw = result.attachments[0]
+            staged = None
+            content = None
+            if "transfer_receipt" in raw:
+                if call_id is None:
+                    raise ValueError("A binary receipt requires its originating call")
+                staged = await BinaryTransferService(
+                    self._session_factory, self.artifact_store
+                ).claim(
+                    TransferReceipt.model_validate(raw["transfer_receipt"]),
+                    owner_email=session.user_email,
+                    session_id=session.session_id,
+                    call_id=call_id,
+                )
+            else:
+                content = base64.b64decode(raw["content_b64"])
+            try:
+                payload = await edit_draft(
+                    session_factory=self._session_factory,
+                    artifact_store=self.artifact_store,
+                    actor=ContentActor(
+                        session.user_email,
+                        session.agent_id,
+                        session.conversation_id,
+                        session.session_id,
+                    ),
+                    arguments={
+                        **(arguments or {}),
+                        "filename": raw.get("filename"),
+                        "mime_type": raw.get("mime_type"),
+                    },
+                    content=content,
+                    staged=staged,
+                    transaction_participant=write_participant,
+                    source_tool_call_id=call_id,
+                )
+            except DeliverableRevisionError as exc:
+                payload = exc.to_tool_result()
+                return ToolResult(output=json.dumps(payload), is_error=True, metadata=payload)
+            return ToolResult(output=json.dumps(payload), metadata=payload)
         changed = False
         published_artifact_id: str | None = None
         materialized: list[dict[str, Any]] = []
@@ -4601,7 +5234,6 @@ class ToolRouter:
         staged: Any = None,
         source_tool_call_id: str | None = None,
         write_participant: ArtifactWriteParticipant | None = None,
-        purpose: str = "artifact_publish",
     ) -> dict[str, Any]:
         """Persist an executor-published file as a (revisioned) artifact document."""
 
@@ -4643,17 +5275,29 @@ class ToolRouter:
             content=content,
             filename=filename,
             mime_type=mime_type,
-            kind=kind.value,
-            purpose=purpose,
+            kind=None if _optional("supersedes") else kind.value,
+            purpose=published_artifact_purpose(arguments.get("purpose")),
             supersedes=_optional("supersedes"),
             project_id=_optional("project_id"),
             staged=staged,
             source_tool_call_id=source_tool_call_id,
             transaction_participant=write_participant,
         )
-        url = await self.artifact_store.async_get_public_url(
-            row.namespace, row.artifact_id, filename
-        )
+        if is_deliverable_ref(row.artifact_id):
+            from cognis.core.content_refs import get_deliverable_ref_unscoped
+
+            async with self._session_factory() as db_session:
+                ref = await get_deliverable_ref_unscoped(
+                    db_session, self.artifact_store, row.artifact_id
+                )
+            if ref is None:
+                raise ValueError("Published deliverable is unavailable.")
+            url = build_deliverable_public_url(self.artifact_store, ref, ttl_seconds=1800)
+            filename, mime_type = row.filename, row.mime_type
+        else:
+            url = await self.artifact_store.async_get_public_url(
+                row.namespace, row.artifact_id, filename
+            )
         comment_link = await publication_comment_link(
             self._comment_sharing,
             requested=arguments.get("allow_comments") is True,
@@ -4672,6 +5316,7 @@ class ToolRouter:
             "lineage_id": view.lineage_id,
             "revision": view.revision,
             "project_id": view.project_id,
+            **view.as_dict(),
             **comment_link,
         }
 
@@ -4772,7 +5417,13 @@ class ToolRouter:
             "mime_type": primary.get("mime_type"),
             "size_bytes": primary.get("size_bytes"),
         }
-        for revision_key in ("lineage_id", "revision", "project_id", *COMMENT_LINK_FIELDS):
+        for revision_key in (
+            "lineage_id",
+            "revision",
+            "project_id",
+            "composition_hints",
+            *COMMENT_LINK_FIELDS,
+        ):
             if primary.get(revision_key) is not None:
                 enriched[revision_key] = primary[revision_key]
         output = self._replace_generic_attachment_guidance(output, primary)
@@ -4792,6 +5443,11 @@ class ToolRouter:
             pass
         summary = json.dumps({k: v for k, v in enriched.items() if v is not None}, sort_keys=True)
         guidance = self._attachment_guidance_block(materialized)
+        if primary.get("composition_hints") is not None:
+            feedback = "Composition hints: " + json.dumps(
+                primary["composition_hints"], sort_keys=True
+            )
+            guidance = "\n\n".join(part for part in (guidance, feedback) if part)
         if not output.strip():
             return guidance or summary
         return "\n\n".join([output, guidance or f"Attachment metadata: {summary}"])
@@ -4914,7 +5570,7 @@ class ToolRouter:
             return None
         if tool_call.runtime_metadata.get("read_only_required") is not True:
             return None
-        if not is_plan_mutating_tool_call(registered_tool.definition, tool_call.arguments):
+        if not violates_read_only_restriction(registered_tool.definition, tool_call.arguments):
             return None
         return self._sanitize_result(
             tool_call.name,
@@ -4975,6 +5631,32 @@ class ToolRouter:
             runtime_metadata=tool_call.runtime_metadata,
         )
 
+    def _current_session_tool_events(
+        self, session: Any, tool_call: ToolCall
+    ) -> CurrentSessionEvents | None:
+        """Locate a read_tool_output target among the current session's cached events."""
+
+        arguments = tool_call.arguments
+        call_id = arguments.get("call_id")
+        if (
+            tool_call.name != "read_tool_output"
+            or "reference" in arguments
+            or self._session_cache is None
+            or not isinstance(call_id, str)
+            or not call_id
+            or not isinstance(getattr(session, "conversation_id", None), str)
+        ):
+            return None
+        kind = "tool_call" if arguments.get("part") == "arguments" else "tool_result"
+        seqs = self._session_cache.find_tool_event_seqs(session.session_id, call_id, kind)
+        if not seqs:
+            return None
+        return CurrentSessionEvents(
+            conversation_id=session.conversation_id,
+            session_id=session.session_id,
+            seqs=seqs,
+        )
+
     def _sanitize_result(
         self,
         tool_name: str,
@@ -4985,7 +5667,6 @@ class ToolRouter:
         runtime_metadata: dict[str, Any] | None = None,
         content_trust: str = "untrusted",
     ) -> ToolResult:
-        del tool_name
         raw_output = result.output
         token_counter = None
         max_tokens = None
@@ -5032,33 +5713,27 @@ class ToolRouter:
             anchors=anchor_names,
         )
         rendered_output = presentation.result
-        if content_trust == "untrusted":
-            rendered_output = (
-                '<tool_result trust="untrusted">\n'
-                f"{_neutralize_tool_result_closing_tags(rendered_output)}\n"
-                "</tool_result>"
-            )
         metadata = dict(result.metadata or {})
+        if content_trust == "untrusted":
+            frame = frame_tool_result(rendered_output, tool_name=tool_name, call_id=call_id)
+            rendered_output = frame.text
+            if frame.signals:
+                metadata["injection_signals"] = list(frame.signals)
         metadata["wrapped"] = content_trust == "untrusted"
         metadata["content_trust"] = content_trust
         metadata["truncated"] = presentation.truncated
         metadata["original_size"] = len(raw_output)
+        producer_truncated = metadata.get("producer_truncated") is True
         metadata.update(presentation.event_fields())
+        # The presentation knows only its own truncation. Keep the producer's
+        # declaration that its output is a preview of a larger result.
+        metadata["producer_truncated"] = producer_truncated
         if max_tokens is not None:
             metadata["token_budget"] = max_tokens
         # Preserve raw output for the ToolOutputStore (before wrapping/truncation).
         # The agent loop reads this to save the full output to disk.
         metadata["_raw_output"] = raw_output
         return result.model_copy(update={"output": rendered_output, "metadata": metadata})
-
-
-_TOOL_RESULT_CLOSE_TAG_RE = re.compile(r"</\s*tool_result\s*>", re.IGNORECASE)
-
-
-def _neutralize_tool_result_closing_tags(text: str) -> str:
-    """Prevent embedded tool_result closing tags from escaping the trust wrapper."""
-
-    return _TOOL_RESULT_CLOSE_TAG_RE.sub("<\u200b/tool_result>", text)
 
 
 def _extract_output_anchor_names(

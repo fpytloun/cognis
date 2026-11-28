@@ -6,6 +6,7 @@
   import NewChatModal from '$lib/components/NewChatModal.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { api } from '$lib/api/client';
+  import { createWebConversation } from '$lib/chat/start-conversation';
   import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
   import type { Agent, HealthResponse, Project } from '$lib/types/api';
 
@@ -43,17 +44,11 @@
     creating = true;
     error = '';
     try {
-      const conversation = await api.conversations.create({
-        agent_id: selectedAgentId,
-        agent_profile_id: selectedAgentProfileId || null,
-        agent_profile_mode: selectedAgentProfileMode,
-        project_id: selectedProjectId || null,
-        context: {
-          type: 'web',
-          ref: null,
-          platform_data: {},
-          memory_labels: {}
-        }
+      const conversation = await createWebConversation({
+        agentId: selectedAgentId,
+        agentProfileId: selectedAgentProfileId,
+        agentProfileMode: selectedAgentProfileMode,
+        projectId: selectedProjectId,
       });
 
       await goto(`/chat/${conversation.conversation_id}`, { replaceState: true });

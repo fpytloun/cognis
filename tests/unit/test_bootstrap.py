@@ -18,6 +18,7 @@ from cognis.bootstrap import (
     seed_builtin_management_skills,
 )
 from cognis.config import load_config
+from cognis.core.step_profiles import STEP_PROFILE_REVISION_KEY
 from cognis.core.system_skills import get_system_skill_default
 from cognis.security import create_password_hasher
 from cognis.store.database import create_engine, create_session_factory
@@ -68,7 +69,8 @@ async def test_bootstrap_creates_keys_db_and_settings(monkeypatch: object, tmp_p
         pulse_version = await get_skill_version(session, pulse_skill.current_version_id)
         step_timeout = await get_setting(session, "session.step_timeout_seconds")
         evaluator_timeout = await get_setting(session, "evaluator.timeout_ms")
-    assert len(settings) == len(DEFAULT_SETTINGS)
+    # Default settings plus the change token written by seeding the step profiles.
+    assert {row.key for row in settings} == {*DEFAULT_SETTINGS, STEP_PROFILE_REVISION_KEY}
     assert step_timeout is not None
     assert step_timeout.value == 14400
     assert evaluator_timeout is not None
@@ -137,7 +139,10 @@ async def test_validation_mode_seeds_without_running_schema_bootstrap(
     try:
         schema_bootstrap.assert_not_awaited()
         async with factory() as session:
-            assert len(await list_settings(session)) == len(DEFAULT_SETTINGS)
+            assert {row.key for row in await list_settings(session)} == {
+                *DEFAULT_SETTINGS,
+                STEP_PROFILE_REVISION_KEY,
+            }
     finally:
         await runtime_engine.dispose()
 

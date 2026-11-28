@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   content: vi.fn(), context: vi.fn(), estimates: vi.fn(), create: vi.fn(), get: vi.fn(), cancel: vi.fn(),
   revisions: vi.fn(), item: vi.fn(), signedUrl: vi.fn(), textPreview: vi.fn(),
 }));
-vi.mock('$app/navigation', () => ({ beforeNavigate: vi.fn() }));
+vi.mock('$app/navigation', () => ({ beforeNavigate: vi.fn(), goto: vi.fn() }));
 vi.mock('$lib/app-document-audio', () => ({ appDocumentAudioClient: mocks }));
 vi.mock('$lib/api/client', () => ({ api: {
   library: { content: mocks.content, item: mocks.item },
@@ -45,11 +45,11 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Library reader audio toolbar', () => {
-  it.each(['deliverable', 'artifact'] as const)('uses the visible shared revision picker for a Library %s', async kind => {
+  it.each(['deliverable', 'artifact'] as const)('uses the shared revision picker in the toolbar menu for a Library %s', async kind => {
     const document = { ...item('markdown'), kind };
     mocks.content.mockResolvedValue({
       deliverable_id: document.id, title: document.title, format: 'markdown',
-      content: '# Reader document', metadata: {},
+      content: '# Reader document', metadata: {}, revision: 2, latest_revision: 2, is_latest: true,
     });
     mocks.signedUrl.mockResolvedValue({ url: '/file.md' });
     mocks.textPreview.mockResolvedValue({ content: '# Reader document', rich_payload: null, truncated: false });
@@ -60,11 +60,13 @@ describe('Library reader audio toolbar', () => {
     const onRevision = vi.fn();
     mocks.item.mockResolvedValue({ ...document, id: 'older-revision', revision: 1 });
     render(ResourceReader, { item: { ...document, revision: 2 }, onRevision });
-    const toggle = await screen.findByTestId('library-revision-toggle');
-    expect(toggle.closest('.chat-document-more, .compact-header-more')).toBeNull();
+    // The floating toolbar keeps revisions in its ⋯ menu.
+    await fireEvent.click((await screen.findAllByLabelText(/^More (document )?actions$/))[0]);
+    const toggle = await screen.findByText('Revision 2 of 2');
+    expect(toggle.closest('.chat-document-more, .compact-header-more')).not.toBeNull();
     expect(screen.queryByRole('combobox', { name: 'Revision history' })).toBeNull();
     await fireEvent.click(toggle);
-    const options = await screen.findAllByTestId('library-revision-option');
+    const options = await screen.findAllByRole('option');
     await fireEvent.click(options[1]);
     await waitFor(() => expect(onRevision).toHaveBeenCalledWith(expect.objectContaining({ id: 'older-revision' })));
     expect(mocks.item).toHaveBeenCalledWith(kind, 'older-revision');
@@ -91,6 +93,7 @@ describe('Library reader audio toolbar', () => {
       content: 'Readable document contents.', rich_payload: { blocks: [] }
     });
     render(ResourceReader, { item: document });
+    await screen.findByRole('button', { name: 'Listen to this document' });
     expect(screen.getAllByRole('button', { name: 'Listen to this document' })).toHaveLength(1);
     await fireEvent.click(screen.getByRole('button', { name: 'Listen to this document' }));
     await waitFor(() => expect(mocks.context).toHaveBeenCalledWith(document.id, expect.anything()));
@@ -100,5 +103,30 @@ describe('Library reader audio toolbar', () => {
     expect(mocks.create).not.toHaveBeenCalled();
     await fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.getByRole('button', { name: 'Listen to this document' })).toHaveAttribute('aria-expanded', 'false');
+  });
+});
+
+describe('Library reader fullscreen and panels', () => {
+  it('keeps a Close and Escape while a fullscreen Rich document is still loading', async () => {
+    mocks.content.mockReturnValue(new Promise(() => {}));
+    const onClose = vi.fn();
+    render(ResourceReader, { item: item('rich'), fullscreen: true, onClose });
+    const shell = await screen.findByTestId('resource-fullscreen-status');
+    expect(within(shell).getByRole('status').textContent).toContain('Loading');
+    await fireEvent.click(within(shell).getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it('opens a document with Details collapsed and stores nothing for the default', async () => {
+    localStorage.clear();
+    mocks.signedUrl.mockResolvedValue({ url: '/file.md' });
+    mocks.textPreview.mockResolvedValue({ content: '# Doc', rich_payload: null, truncated: false });
+    render(ResourceReader, { item: { ...item('text/markdown'), kind: 'artifact' } });
+    await screen.findByTestId('resource-reader');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(screen.queryByTestId('document-sidebar')).toBeNull();
+    expect(localStorage.getItem('cognis.document.panels.v2')).toBeNull();
   });
 });

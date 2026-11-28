@@ -250,7 +250,7 @@ async def test_verified_recovery_and_preview_fallback(setup_history):
     assert result.metadata["source"] == "event_preview"
     assert result.metadata["store_status"] == "missing_or_expired"
     assert result.metadata["persisted_truncated"] is True
-    assert result.output.endswith("2: second\n[Continue with offset=3.]")
+    assert result.output.endswith("2: second\n[Continue with offset=3, column=0.]")
 
 
 @pytest.mark.asyncio
@@ -314,12 +314,12 @@ async def test_pressure_pagination_never_skips_lines(setup_history, part):
                 "limit": 200,
             },
             store,
-            pressure_mode="critical",
             session_factory=lambda: _SessionContext(),
             intaris=history,
             user_email="alice@example.com",
         )
-        assert len(result.output) <= 12000
+        # 200 rows of about 310 characters exceed the 50,000-character cap.
+        assert len(result.output) <= 50_000
         count = result.metadata["returned_lines"]
         for index in range(offset - 1, offset - 1 + count):
             assert lines[index] in result.output
@@ -332,13 +332,27 @@ async def test_pressure_pagination_never_skips_lines(setup_history, part):
 
 
 @pytest.mark.asyncio
-async def test_absent_store_and_oversize_line_are_truthful(setup_history):
+async def test_absent_store_and_oversize_line_continue_within_the_line(setup_history):
     history = History({"int-1": [event(429, "tool_result", result="z" * 100_000)]})
-    result = await detail(history, None, ref())
-    assert result.metadata["store_status"] == "unavailable"
-    assert result.metadata["content_truncated"]
-    assert "cannot recover" in result.output
-    assert len(result.output) <= 50_000
+    recovered = ""
+    column = 0
+    for _ in range(30):
+        result = await handle_tool_output_tool(
+            "read_tool_output",
+            {"call_id": ref()["call_id"], "reference": ref(), "offset": 1, "column": column},
+            None,
+            session_factory=lambda: _SessionContext(),
+            intaris=history,
+            user_email="alice@example.com",
+        )
+        assert result.metadata["store_status"] == "unavailable"
+        assert len(result.output) <= 8_000
+        recovered += result.output.splitlines()[1].removeprefix("1: ")
+        if not result.metadata["has_more"]:
+            break
+        column = result.metadata["next_column"]
+        assert f"read with offset=1, column={column}." in result.output
+    assert recovered == "z" * 100_000
 
 
 @pytest.mark.asyncio

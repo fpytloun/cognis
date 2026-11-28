@@ -295,7 +295,7 @@ def test_grantee_can_load_shared_agent_avatar(monkeypatch: object, tmp_path: Pat
         shared = next(
             item for item in list_response.json()["items"] if item["agent_id"] == "shared-agent"
         )
-        assert shared["avatar_url"] == "/api/v1/images/img_shared_avatar"
+        assert shared["avatar_url"] == "/api/v1/images/img_shared_avatar?size=256"
 
         image_response = client.get(
             "/api/v1/images/img_shared_avatar",
@@ -625,6 +625,105 @@ def test_revoked_share_can_be_granted_again(monkeypatch: object, tmp_path: Path)
         assert revoke_response.status_code == 200
         assert regrant_response.status_code == 201
         assert regrant_response.json()["executor_scope"] == "grantee_executor"
+
+
+def test_disabled_users_cannot_receive_or_change_agent_shares(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    from cognis.store.queries import disable_user
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+
+        async def _seed() -> str:
+            async with app.state.session_factory() as session:
+                for email in ("owner@example.com", "guest@example.com", "gone@example.com"):
+                    await create_user(session, email=email, name=email, password_hash="hash")
+                await create_executor(
+                    session,
+                    executor_id="owner_exec",
+                    name="Owner executor",
+                    executor_type="websocket",
+                    owner_email="owner@example.com",
+                )
+                await create_agent(
+                    session,
+                    agent_id="shared-agent",
+                    owner_email="owner@example.com",
+                    name="Shared Agent",
+                    status="active",
+                    execution={"executor_id": "owner_exec"},
+                )
+                grant = await create_agent_grant(
+                    session,
+                    agent_id="shared-agent",
+                    grantee_user_email="guest@example.com",
+                    executor_scope="owner_executor",
+                    granted_by="owner@example.com",
+                )
+                for email in ("guest@example.com", "gone@example.com"):
+                    await disable_user(session, email, disabled_by="owner@example.com")
+                await session.commit()
+                return grant.grant_id
+
+        grant_id = client.portal.call(_seed)
+        owner = _auth_headers(app, email="owner@example.com")
+        created = client.post(
+            "/api/v1/agents/shared-agent/shares",
+            headers=owner,
+            json={"grantee_email": "gone@example.com", "executor_scope": "owner_executor"},
+        )
+        assert created.status_code == 404
+        changed = client.patch(
+            f"/api/v1/agents/shared-agent/shares/{grant_id}",
+            headers=owner,
+            json={"executor_scope": "grantee_executor"},
+        )
+        assert changed.status_code == 409
+
+        deps = AgentManagementDependencies(session_factory=app.state.session_factory)
+
+        async def _tool(arguments: dict[str, object]) -> None:
+            await handle_agent_management_action(
+                deps=deps,
+                actor_email="owner@example.com",
+                current_agent_id="controller-agent",
+                arguments={"agent_id": "shared-agent", **arguments},
+            )
+
+        with pytest.raises(AgentManagementError, match="not found"):
+            client.portal.call(
+                _tool,
+                {
+                    "action": "share_create",
+                    "grantee_email": "gone@example.com",
+                    "executor_scope": "owner_executor",
+                },
+            )
+        with pytest.raises(AgentManagementError, match="disabled"):
+            client.portal.call(
+                _tool,
+                {
+                    "action": "share_update",
+                    "grant_id": grant_id,
+                    "executor_scope": "grantee_executor",
+                },
+            )
+        client.portal.call(_tool, {"action": "share_revoke", "grant_id": grant_id})
+
+        async def _grants() -> list[tuple[str | None, str, bool]]:
+            from sqlalchemy import select
+
+            from cognis.store.models import AgentGrantRow
+
+            async with app.state.session_factory() as session:
+                rows = (await session.scalars(select(AgentGrantRow))).all()
+                return [
+                    (row.grantee_user_email, row.executor_scope, row.revoked_at is not None)
+                    for row in rows
+                ]
+
+        assert client.portal.call(_grants) == [("guest@example.com", "owner_executor", True)]
 
 
 def test_agent_management_tool_denies_shared_grantee_runtime() -> None:

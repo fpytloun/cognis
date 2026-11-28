@@ -1,0 +1,234 @@
+{
+  "assets": [],
+  "blocks": [
+    {
+      "badges": [
+        {
+          "label": "Doporučení: Benlemi LUCKY 120×200 + přistýlka SLEEP",
+          "tone": "success"
+        },
+        "Dítě ~4 roky",
+        "Ceny bez matrací"
+      ],
+      "dek": "Pět reálných variant z českého trhu, ceny ověřené 16. 11. 2026. Hlavní měřítko: aby vydržela do školních let a aby šlo pohodlně uspávat.",
+      "title": "Postel pro předškoláka: domeček, přistýlka, nebo palanda?",
+      "type": "hero"
+    },
+    {
+      "content": "## Jak jsem o tom přemýšlel\n\n- **Uspávání je teď, ne za deset let.** Rodič bude u postele hlavně příští 2–4 roky. Proto rozhoduje, jak pohodlně si k dítěti lehnete.\n- **Výsuvná přistýlka je nízko.** U Benlemi má šuplík 11 cm a matraci max. 12 cm, takže ležíte asi 25 cm nad zemí, o patro níž než dítě. Na podržení za ruku to stačí, na mazlení vedle sebe ne.\n- **Širší postel řeší uspávání líp než šuplík.** Do lůžka 120×200 si dospělý lehne přímo k dítěti. Benlemi uvádí nosnost 120 kg a výslovně píše „můžete na ní usínat spolu“. Matrace 120×200 navíc vydrží i puberťákovi.\n- **Palanda je pro jedináčka hlavně pelíšek.** Horní lůžko je podle ČSN EN 747-1 vhodné až od 6 let. Dva roky by tedy dítě spalo dole a nahoře by nebylo nic. Útulnost „pod střechou“ ale děti milují.\n- **Na „dlouho vydrží“ je nejsilnější Flexa,** protože je to stavebnicový systém: nízká postel jde přestavět na středně vysokou, vysokou i patrovou. Platíte za to ale zhruba dvojnásobek.",
+      "type": "markdown"
+    },
+    {
+      "columns": [
+        {
+          "key": "option",
+          "label": "Varianta"
+        },
+        {
+          "key": "parent",
+          "label": "Uspávání s rodičem"
+        },
+        {
+          "key": "longevity",
+          "label": "Jak dlouho vydrží"
+        },
+        {
+          "key": "cozy",
+          "label": "Útulnost"
+        },
+        {
+          "key": "price",
+          "label": "Cena"
+        },
+        {
+          "key": "risk",
+          "label": "Pozor na"
+        }
+      ],
+      "rows": [
+        {
+          "cozy": "Vysoká (střecha, baldachýn)",
+          "longevity": "Velmi dobře: dospělý rozměr, jde zvýšit nohami BOTTY",
+          "option": "Benlemi LUCKY 120×200 + přistýlka SLEEP",
+          "parent": "Výborné: rodič si lehne přímo vedle; přistýlka na nemoc a návštěvy",
+          "price": "Postel 8 491–11 090 Kč + SLEEP 2 889–3 290 Kč (teď −10 %)",
+          "recommended": true,
+          "risk": "S vysunutou přistýlkou potřebuje volný pruh ~2,1 m"
+        },
+        {
+          "cozy": "Nejvyšší: bunkr pod střechou, schody místo žebříku",
+          "longevity": "Výborně: tři lůžka, po 6. roce i horní patro",
+          "option": "Benlemi PLOTTY patrová se schody + přistýlka",
+          "parent": "Dobré: rodič na přistýlce nebo ve spodních 90 cm",
+          "price": "36 590 Kč nelakovaná, 42 890 Kč barevná (−10 %)",
+          "risk": "Horní lůžko až od 6 let; kotvit do zdi; nejdražší"
+        },
+        {
+          "cozy": "Vysoká (bunkr pod postelí, skluzavka)",
+          "longevity": "Výborně: modulární systém, přestavba na jinou výšku i palandu",
+          "option": "Flexa Nor středně vysoké lůžko",
+          "parent": "Slabé: nahoru si rodič pohodlně nelehne",
+          "price": "22 479 Kč; se skluzavkou 31 229 Kč",
+          "risk": "Doporučený věk pro tuto výšku jsem neověřil, potvrdit u prodejce"
+        },
+        {
+          "cozy": "Střední, spíš postel pro starší dítě",
+          "longevity": "Velmi dobře: masivní borovice, systém Flexa",
+          "option": "Flexa Classic s výsuvným lůžkem",
+          "parent": "Dobré: klasický šuplík s přistýlkou",
+          "price": "cca 30 600 Kč (Bonami, teď vyprodáno)",
+          "risk": "Drahé za to, co umí; kolísavá dostupnost"
+        },
+        {
+          "cozy": "Nízká, čistě funkční",
+          "longevity": "Střední: dřevotříska/MDF",
+          "option": "IKEA SLÄKT s přistýlkou",
+          "parent": "Dobré: přistýlka pro rodiče",
+          "price": "6 790 Kč",
+          "risk": "Ve výsuvu jen 10cm matrace; v recenzích opakovaně vrzání roštu"
+        }
+      ],
+      "title": "Porovnání variant",
+      "type": "comparison_matrix"
+    },
+    {
+      "content": "**Doporučuju Benlemi LUCKY 120×200 s bočním štítem, se zábranou a s přistýlkou SLEEP.** Splní všechny tři vaše myšlenky v rozumné ceně: domeček je útulný, přistýlka slouží na noci, kdy je potřeba být u něj, a do širší postele si k němu na uspávání lehnete přímo. Rozměr 120×200 mu vydrží i jako puberťákovi. Pokud v pokojíčku není místo na 120 cm, vezměte stejnou postel 90×200 s přistýlkou. Palandu PLOTTY bych zvažoval jen tehdy, když chcete jednou do pokoje i druhé dítě nebo přespávání kamarádů.",
+      "tone": "positive",
+      "type": "callout"
+    },
+    {
+      "blocks": [
+        {
+          "content": "Masivní domeček s bočním štítem, nosnost 120 kg, vhodné od 3 let. Na fotce verze bez zábrany; zábrana i přistýlka se volí v e-shopu.",
+          "href": "https://www.benlemi.cz/detska-postel-domecek-lucky-s-bocnim-stitem/",
+          "media": {
+            "alt": "Přírodní dřevěná domečková postel Benlemi LUCKY s bočním štítem v dětském pokoji",
+            "credit": "Benlemi",
+            "key": "media_1f5f44e13f9f395116520e6d",
+            "source_url": "https://www.benlemi.cz/detska-postel-domecek-lucky-s-bocnim-stitem/"
+          },
+          "title": "Benlemi LUCKY 120×200 + přistýlka SLEEP",
+          "type": "card",
+          "variant": "visual"
+        },
+        {
+          "content": "Dřevěný šuplík s lůžkem na kolečkách, výška 11 cm, nosnost 120 kg, matrace max. 12 cm. Pod postel 90×200 se volí rozměr 90×190.",
+          "href": "https://www.benlemi.cz/drevena-vysuvna-pristylka-sleep-pod-postel-na-koleckach/",
+          "media": {
+            "alt": "Dřevěná výsuvná přistýlka Benlemi SLEEP na kolečkách s matrací",
+            "credit": "Benlemi",
+            "key": "media_74ae3912fb9354ca9fd94582",
+            "source_url": "https://www.benlemi.cz/drevena-vysuvna-pristylka-sleep-pod-postel-na-koleckach/"
+          },
+          "title": "Přistýlka Benlemi SLEEP (doplněk k LUCKY)",
+          "type": "card",
+          "variant": "visual"
+        },
+        {
+          "content": "Domeček, palanda, schody s úložnými šuplíky a přistýlka v jednom. Na fotce je přistýlka zasunutá pod spodním lůžkem.",
+          "href": "https://www.benlemi.cz/domeckova-patrova-postel-palac-s-uloznymi-schody-90x200-cm-2/",
+          "media": {
+            "alt": "Domečková patrová postel Benlemi PLOTTY se schody s úložnými šuplíky a zasunutou přistýlkou",
+            "credit": "Benlemi",
+            "key": "media_cfd5616980cb3cf40009260c",
+            "source_url": "https://www.benlemi.cz/domeckova-patrova-postel-palac-s-uloznymi-schody-90x200-cm-2/"
+          },
+          "title": "Benlemi PLOTTY patrová se schody + přistýlka",
+          "type": "card",
+          "variant": "visual"
+        },
+        {
+          "content": "Pod postelí vznikne bunkr nebo hrací koutek. Na fotce verze se skluzavkou (31 229 Kč), bez ní 22 479 Kč.",
+          "href": "https://www.skibi.cz/flexa-midslp-slide-fwht-200x90-legs-crossbars-oak-strladder-p208342",
+          "media": {
+            "alt": "Bílé středně vysoké lůžko Flexa Nor s dubovými nohami, žebříkem a skluzavkou",
+            "credit": "Flexa / Skibi",
+            "key": "media_0b84439df4051a9cce505fd9",
+            "source_url": "https://www.skibi.cz/flexa-midslp-slide-fwht-200x90-legs-crossbars-oak-strladder-p208342"
+          },
+          "title": "Flexa Nor středně vysoké lůžko",
+          "type": "card",
+          "variant": "visual"
+        },
+        {
+          "content": "Masivní borovice, výsuvné lůžko a dvě zásuvky. Robustní, ale bez domečkového kouzla.",
+          "href": "https://www.skibi.cz/pohovka-flexa-classic-s-vysuvnou-posteli-s-dvema-zasuvkami-borovice-belena",
+          "media": {
+            "alt": "Bělená borovicová postel Flexa Classic s výsuvným lůžkem a dvěma zásuvkami",
+            "credit": "Flexa / Skibi",
+            "key": "media_a9d7e3b20e5d98cb2b298534",
+            "source_url": "https://www.skibi.cz/pohovka-flexa-classic-s-vysuvnou-posteli-s-dvema-zasuvkami-borovice-belena"
+          },
+          "title": "Flexa Classic s výsuvným lůžkem",
+          "type": "card",
+          "variant": "visual"
+        },
+        {
+          "content": "Nejlevnější cesta k výsuvné přistýlce. Hodnocení 4,4/5, několik recenzí zmiňuje vrzání roštu.",
+          "href": "https://www.ikea.com/cz/cs/p/slaekt-ram-detske-postele-luzko-a-ul-pr-bila-s89227731/",
+          "media": {
+            "alt": "Bílá postel IKEA SLÄKT s vysunutým lůžkem a dvěma zásuvkami",
+            "credit": "IKEA",
+            "key": "media_647bb21ae4314f9de105d4e3",
+            "source_url": "https://www.ikea.com/cz/cs/p/slaekt-ram-detske-postele-luzko-a-ul-pr-bila-s89227731/"
+          },
+          "title": "IKEA SLÄKT s přistýlkou",
+          "type": "card",
+          "variant": "visual"
+        }
+      ],
+      "title": "Varianty na obrázcích",
+      "type": "card_grid"
+    },
+    {
+      "content": "## Než objednáte\n\n- Změřit pokojíček: u 120×200 počítat s délkou ~210 cm a s volným pruhem pro vysunutou přistýlku.\n- Zábrana: u předškoláka ano, později jde sundat.\n- Matrace: do přistýlky SLEEP max. 12 cm.\n- Barva: ke světlému dřevu sedí nelakovaná, lazura nebo šalvějová zelená.\n- Black Week −10 % u Benlemi běží teď, doručení slibují do Vánoc.",
+      "type": "markdown"
+    },
+    {
+      "title": "Zdroje",
+      "type": "source_list"
+    }
+  ],
+  "datasets": [],
+  "exports": [],
+  "metadata": {},
+  "sources": [
+    {
+      "id": "lucky",
+      "title": "Benlemi — Dětská postel domeček LUCKY s bočním štítem",
+      "url": "https://www.benlemi.cz/detska-postel-domecek-lucky-s-bocnim-stitem/"
+    },
+    {
+      "id": "sleep",
+      "title": "Benlemi — Výsuvná přistýlka SLEEP",
+      "url": "https://www.benlemi.cz/drevena-vysuvna-pristylka-sleep-pod-postel-na-koleckach/"
+    },
+    {
+      "id": "plotty",
+      "title": "Benlemi — Domečková patrová postel PLOTTY s úložnými schody",
+      "url": "https://www.benlemi.cz/domeckova-patrova-postel-palac-s-uloznymi-schody-90x200-cm-2/"
+    },
+    {
+      "id": "flexa-nor",
+      "title": "Skibi — Flexa Nor středně vysoké lůžko",
+      "url": "https://www.skibi.cz/flexa-midslp-fwht-mdf-200x90-legs-crossbars-oak-strladder-p208340"
+    },
+    {
+      "id": "flexa-list",
+      "title": "Skibi — přehled postelí Flexa a cen",
+      "url": "https://www.skibi.cz/detsky-nabytek-postele/flexa"
+    },
+    {
+      "id": "flexa-classic",
+      "title": "Bonami — Flexa Classic s výsuvným lůžkem",
+      "url": "https://www.bonami.cz/p/seda-detska-postel-z-borovicoveho-dreva-s-pridavnym-vysuvnym-luzkem-a-uloznym-prostorem-flexa-classic"
+    },
+    {
+      "id": "slakt",
+      "title": "IKEA — SLÄKT rám dětské postele, lůžko a úl. pr.",
+      "url": "https://www.ikea.com/cz/cs/p/slaekt-ram-detske-postele-luzko-a-ul-pr-bila-s89227731/"
+    }
+  ],
+  "title": "Postel do dětského pokojíčku — varianty a porovnání",
+  "type": "report"
+}

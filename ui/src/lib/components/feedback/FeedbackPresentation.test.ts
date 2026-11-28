@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import { get, writable } from 'svelte/store';
-import { tick } from 'svelte';
+import { createRawSnippet, tick } from 'svelte';
 import FeedbackInline from './FeedbackInline.svelte';
 import FeedbackThreadItem from './FeedbackThreadItem.svelte';
 import FeedbackComments from './FeedbackComments.svelte';
@@ -48,7 +48,7 @@ it('names each inclusion checkbox by author and specific body without changing e
 function fixture() {
   const source: ResolvedFeedbackSource = { source: { kind: 'document', content_ref: crypto.randomUUID() }, content_digest: 'a'.repeat(64),
     subject_id: crypto.randomUUID(), source_token: crypto.randomUUID(), availability: 'available', permitted_locator_kinds: ['whole', 'text'],
-    context: { kind: 'standalone' }, lineage_id: null, revision: 1, latest_content_ref: null, capabilities: { read: true, comment: true, dispatch: true, moderate: false, disclose: false }, title: 'Current release', format: 'text', canonical_text: null };
+    context: { kind: 'standalone' }, lineage_id: null, revision: 1, latest_content_ref: null, capabilities: { read: true, comment: true, act: false, dispatch: true, moderate: false, disclose: false }, title: 'Current release', format: 'text', canonical_text: null };
   const thread: FeedbackThread = { thread_id: crypto.randomUUID(), subject_id: source.subject_id, version: 1, state: 'open', hidden: false, audience: 'internal',
     anchor: { schema_version: 1, anchor_id: crypto.randomUUID(), source: source.source, content_digest: source.content_digest, locator: { kind: 'text', range: { representation: 'feedback-text-v1', text_digest: 'b'.repeat(64), exact: 'Ship safely', start: 0, end: 11, prefix: '', suffix: '' } } }, entries: [] };
   thread.entries = [{ entry_id: crypto.randomUUID(), entry_version_id: crypto.randomUUID(), version: 2, thread_id: thread.thread_id,
@@ -144,6 +144,35 @@ it('links a comment on another revision to it, without a warning or a borrowed t
   expect(screen.queryByText(/another revision\.|source unavailable/)).toBeNull();
   f.state.update(value => ({ ...value, source: null })); await tick();
   expect(screen.queryByText(/another revision\.|source unavailable/)).toBeNull();
+});
+
+it('groups comments whose quote left this revision under Outdated, still actionable', async () => {
+  const f = fixture();
+  const placed = f.thread;
+  const written = { ...placed.anchor, anchor_id: crypto.randomUUID(), source: { kind: 'document' as const, content_ref: 'dlv_first' }, content_digest: 'd'.repeat(64),
+    locator: { kind: 'text' as const, range: { representation: 'feedback-text-v1' as const, text_digest: 'e'.repeat(64), exact: 'failover is not automatic', start: 0, end: 25, prefix: '', suffix: '' } } };
+  // Written on revision 1 and found again in this one: shown in the normal list on its new place.
+  placed.placement = { status: 'anchored', anchor: placed.anchor, revision: 1 };
+  placed.anchor = written;
+  const outdated: FeedbackThread = { ...placed, thread_id: crypto.randomUUID(), anchor: written, placement: { status: 'outdated', anchor: null, revision: 1 },
+    entries: [{ ...placed.entries[0], entry_id: crypto.randomUUID(), entry_version_id: crypto.randomUUID(), body: 'Is that acceptable?', delivery: [] }] };
+  f.state.update(value => ({ ...value, threads: [placed, outdated], selected: null }));
+  render(FeedbackComments, { port: f.port, review: createRawSnippet(() => ({ render: () => '<p>Send bar</p>' })) });
+
+  expect(screen.getByRole('button', { name: 'Open 2' })).toBeVisible();
+  const group = screen.getByRole('region', { name: 'Outdated comments' });
+  expect(group).toHaveTextContent('Outdated 1');
+  expect(within(group).getByText('“failover is not automatic”')).toBeVisible();
+  expect(within(group).getByRole('link', { name: 'On revision 1' })).toHaveAttribute('href', expect.stringContaining('dlv_first'));
+  expect(within(group).queryByText('Check the rollback owner.')).toBeNull();
+  // The anchored one is outside the group, under its quote in this revision, with no revision link.
+  expect(screen.getByText('“Ship safely”')).toBeVisible();
+  expect(screen.getAllByRole('link', { name: /revision/ })).toHaveLength(1);
+  // Outdated comments stay editable, resolvable and sendable.
+  expect(within(group).getByRole('button', { name: 'Edit comment: Is that acceptable?' })).toBeVisible();
+  await fireEvent.click(within(group).getByRole('button', { name: 'Resolve' }));
+  expect(f.port.resolve).toHaveBeenCalledWith(outdated);
+  expect(within(group).getByRole('checkbox', { name: 'Include in message: Is that acceptable?' })).toBeChecked();
 });
 
 it('does not invent stale selection evidence from paginated or filtered comments', async () => {

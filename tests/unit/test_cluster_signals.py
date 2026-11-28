@@ -6,6 +6,7 @@ from time import monotonic
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, call
+from uuid import uuid4
 
 import pytest
 
@@ -13,6 +14,7 @@ import cognis.core.cluster_signals as cluster_signals_module
 from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.cluster_signals import (
     MAX_DEDUP_ENTRIES,
+    MAX_PENDING_SIGNALS,
     MAX_RECONCILE_SCOPES,
     ClusterEventStoreId,
     ClusterSignal,
@@ -94,6 +96,45 @@ async def test_queue_wakeup_crosses_real_signal_dispatch_boundary() -> None:
             await service.stop()
 
 
+@pytest.mark.asyncio
+async def test_document_reconciliation_follows_reconnect_and_overflow_not_periodic_ticks() -> None:
+    callbacks: list[Any] = []
+    bus, transport = EventBus(), _FakeTransport(callbacks)
+    reconciliations: asyncio.Queue[Event] = asyncio.Queue()
+
+    async def observed(event: Event) -> None:
+        reconciliations.put_nowait(event)
+
+    bus.subscribe(EventType.DOCUMENT_RECONCILE, observed)
+    service = ClusterSignalService(
+        database_url="postgresql+asyncpg://localhost/cognis",
+        controller_id="reader",
+        session_factory=None,
+        event_bus=bus,
+        scope_provider=lambda: [],
+        transport=transport,
+        reconcile_interval_seconds=3600,
+    )
+    await service.start()
+    try:
+        await asyncio.wait_for(reconciliations.get(), 1)
+        await transport.close()
+        await asyncio.wait_for(reconciliations.get(), 3)
+        for _ in range(MAX_PENDING_SIGNALS + 1):
+            signal = ClusterSignal(
+                kind=ClusterSignalKind.LINEAGE_CHANGED,
+                origin_controller_id="writer",
+                scope=ClusterSignalScope(lineage_id="art_" + uuid4().hex),
+                revision="art_" + uuid4().hex,
+            )
+            await transport.publish(cluster_signals_module.CHANNEL, signal.encoded())
+        await asyncio.wait_for(reconciliations.get(), 1)
+        await service.reconcile_once()
+        assert reconciliations.empty()
+    finally:
+        await service.stop()
+
+
 class _SessionContext:
     async def __aenter__(self) -> _SessionContext:
         return self
@@ -172,7 +213,7 @@ async def test_only_account_sidebar_reconciliation_is_marked_metadata_only() -> 
 
 
 @pytest.mark.asyncio
-async def test_work_reconciliation_watermark_reads_durable_revision(
+async def test_work_reconciliation_heals_only_revisions_that_were_not_delivered(
     tmp_path: Path,
 ) -> None:
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / 'work-revision.db'}")
@@ -188,23 +229,67 @@ async def test_work_reconciliation_watermark_reads_durable_revision(
         )
         await db.flush()
         assert await bump_live_work_revision(db, "owner@example.com") == 1
-        assert await bump_live_work_revision(db, "owner@example.com") == 2
         await db.commit()
 
+    async def bump() -> int:
+        async with factory() as db:
+            revision = await bump_live_work_revision(db, "owner@example.com")
+            await db.commit()
+        return revision
+
+    bus = EventBus()
+    received: list[Event] = []
+    bus.subscribe(EventType.CLUSTER_SCOPE_INVALIDATED, _record_events(received))
+    scopes = [
+        {"user_email": "owner@example.com", "work_scope_key": "conversation:conv-1"},
+        {"user_email": "owner@example.com", "work_scope_key": "conversation:conv-2"},
+    ]
     service = ClusterSignalService(
         database_url="sqlite://",
         controller_id="controller",
         session_factory=factory,
-        event_bus=EventBus(),
-        scope_provider=lambda: [],
+        event_bus=bus,
+        scope_provider=lambda: scopes,
         transport=_FakeTransport([]),
         owner_token_secret="shared-secret",
     )
-    watermark = await service._scope_watermark(  # noqa: SLF001
-        ClusterSignalScope(work_scope_key="*"),
-        "owner@example.com",
-    )
-    assert "work:2" in watermark
+
+    def healed() -> list[tuple[str, str]]:
+        result = [
+            (event.data["scope"]["work_scope_key"], event.data["revision"])
+            for event in received
+            if "owner_token" not in event.data["scope"]
+        ]
+        received.clear()
+        return result
+
+    # Newly subscribed scopes are invalidated once.
+    await service.reconcile_once()
+    assert healed() == [("conversation:conv-1", "1"), ("conversation:conv-2", "1")]
+
+    # Revisions delivered live, even out of order, need no reconciliation.
+    second = await bump()
+    third = await bump()
+    for revision in (third, second):
+        await service.publish_work_invalidation(
+            scope_key="conversation:conv-9",
+            user_email="owner@example.com",
+            revision=revision,
+        )
+    await service.reconcile_once()
+    assert healed() == []
+
+    # A revision that never reached this controller invalidates every scope once.
+    await bump()
+    await service.reconcile_once()
+    assert healed() == [("conversation:conv-1", "4"), ("conversation:conv-2", "4")]
+    await service.reconcile_once()
+    assert healed() == []
+
+    # A scope subscribed later is invalidated once without waking the others.
+    scopes.append({"user_email": "owner@example.com", "work_scope_key": "conversation:conv-3"})
+    await service.reconcile_once()
+    assert healed() == [("conversation:conv-3", "4")]
     await engine.dispose()
 
 

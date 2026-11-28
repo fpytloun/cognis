@@ -191,6 +191,7 @@ class DirectTurnExecutionFence:
         session_id: str,
         turn_id: str | None,
         dispatch_state: Literal["dispatching", "sent"],
+        executor_retry_attempt: int = 0,
     ) -> None:
         if dispatch_state not in {"dispatching", "sent"}:
             raise ValueError("invalid tool dispatch state")
@@ -203,6 +204,7 @@ class DirectTurnExecutionFence:
             executor_id=executor_id,
             executor_instance_id=executor_instance_id,
             dispatch_state=dispatch_state,
+            executor_retry_attempt=executor_retry_attempt,
         )
         if result.fence_held:
             if result.status is ToolDispatchMergeStatus.UNKNOWN_CALL:

@@ -3,6 +3,20 @@ import { mapRenderedMarkdown, renderMarkdown } from './markdown';
 
 describe('canonical Markdown provenance', () => {
   it.each([
+    ['nested', '- parent item\n  - child **item**\n  - child two\n- parent two'],
+    ['continuation', '- item that wraps\n  onto `next` line\n- item two'],
+    ['numbered nested', '1. **Lead**: rest\n   1. inner one\n   2. inner two'],
+  ])('maps every word of a %s list to the same text in the source', async (_name, source) => {
+    const map = await mapRenderedMarkdown(source);
+    for (const [index, char] of [...map.text].entries()) {
+      if (!/\S/.test(char)) continue;
+      const unit = map.units[index];
+      expect(unit, `"${char}" at ${index} is commentable`).toBeTruthy();
+      expect(source.slice(unit!.start, unit!.end)).toBe(char);
+    }
+    expect(map.barriers).toEqual([]);
+  });
+  it.each([
     'Plain 😀 Unicode č text',
     'A **bold** and [link](https://host.test) with `inline` code.',
     '- first **bold**\n- second [label](https://host.test)',

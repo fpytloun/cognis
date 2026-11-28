@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, TypedDict
 
-from cognis.core.agent_profiles import resolve_conversation_agent_profile
+from cognis.core.agent_profiles import profile_provider_id, resolve_conversation_agent_profile
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationModel, SessionModel
 
@@ -51,7 +51,11 @@ def resolve_runtime_selection(
         model_source = "session_override"
     else:
         model = profile.model or (llm_config.model if llm_config else None)
-        provider_id = profile.provider_id or (llm_config.provider_id if llm_config else None)
+        provider_id = profile_provider_id(
+            profile.provider_id,
+            profile.model,
+            llm_config.provider_id if llm_config else None,
+        )
         model_source = (
             "agent_profile"
             if profile.model is not None

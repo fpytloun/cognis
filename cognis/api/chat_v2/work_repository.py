@@ -707,6 +707,9 @@ async def read_activity_overview(
         has_more_before=False,
         before_cursor=None,
         workstreams=enriched,
+        session_stream_ids={
+            row.session_id: row.intaris_session_id or row.session_id for row in session_rows
+        },
         server_time=datetime.now(UTC).isoformat(),
         newest_first=True,
         preserve_input_order=True,

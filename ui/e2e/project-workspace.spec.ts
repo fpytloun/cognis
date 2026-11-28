@@ -149,7 +149,7 @@ test(`project lists refresh on pushes and child work remains in Active now at ${
   await page.goto('/projects/proj_home?tab=conversations');
   const active = page.getByTestId('dashboard-conversations-active');
   await expect(active.getByText(title, { exact: true })).toBeVisible();
-  await expect(active.getByLabel('Background work active', { exact: true })).toBeVisible();
+  await expect(active.getByLabel(/^Background work active/)).toBeVisible();
   await page.screenshot({ path: test.info().outputPath('project-child-work-active.png') });
   await expect.poll(() => Boolean(push)).toBe(true);
   const before = [conversationReads, taskReads, activityReads, scheduleReads];
@@ -465,7 +465,7 @@ test('project icon picker saves theme-aware identity and can switch back to imag
   await expect.poll(() => model.metadata.icon).toBeNull();
 });
 
-test('SVG project avatars upload only inert PNG pixels and reject malformed SVG', async ({ page }) => {
+test('SVG project avatars upload only inert raster pixels and reject malformed SVG', async ({ page }) => {
   await projectFixture(page);
   let uploaded: Buffer | null = null;
   let uploadedCount = 0;
@@ -480,14 +480,16 @@ test('SVG project avatars upload only inert PNG pixels and reject malformed SVG'
     name: 'logo.svg', mimeType: 'image/svg+xml',
     buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><script>window.svgExecuted=true</script><rect width="64" height="32" fill="#38bdf8"/></svg>'),
   });
+  await page.getByRole('button', { name: 'Use this avatar', exact: true }).click();
   await expect.poll(() => uploadedCount).toBe(1);
-  expect(uploaded!.includes(Buffer.from('image/png'))).toBe(true);
-  expect(uploaded!.includes(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(true);
+  // Chromium encodes the framed avatar as WebP (RIFF....WEBP).
+  expect(uploaded!.includes(Buffer.from('image/webp'))).toBe(true);
+  expect(uploaded!.includes(Buffer.from('WEBP'))).toBe(true);
   expect(uploaded!.includes(Buffer.from('<svg'))).toBe(false);
   expect(await page.evaluate(() => (window as unknown as { svgExecuted?: boolean }).svgExecuted)).toBeUndefined();
   await expect(page.getByText('Project avatar uploaded', { exact: true })).toBeVisible();
   await fileInput.setInputFiles({ name: 'broken.svg', mimeType: 'image/svg+xml', buffer: Buffer.from('<svg>broken') });
-  await expect(page.getByText('Invalid SVG avatar', { exact: true })).toBeVisible();
+  await expect(page.getByText(/This image cannot be opened/)).toBeVisible();
   expect(uploadedCount).toBe(1);
 });
 
@@ -915,7 +917,7 @@ test('installed mobile PWA exposes conversation metadata and project editing in 
   const metadata = page.getByTestId('conversation-sidebar-metadata');
   await expect(metadata).toBeVisible();
   await expect(metadata.getByTitle('Copy full session ID')).toBeVisible();
-  await expect(metadata.getByTitle('Agent profile')).toContainText('developer');
+  await expect(metadata.getByTestId('conversation-agent-profile')).toContainText('developer');
   await metadata.getByTestId('conversation-project-chip').click();
   page.once('dialog', (dialog) => void dialog.accept());
   await metadata.getByRole('option', { name: 'Work' }).click();

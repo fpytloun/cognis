@@ -95,7 +95,10 @@
   @media (prefers-reduced-motion: reduce) {
     .activity-orbit { animation: none; }
   }
+  /* Explicit endpoints: WebKit runs a transform animation on the compositor only
+     when every keyframe has a transform; an implicit `none` start restyles the page each frame. */
   @keyframes activity-spin {
+    from { transform: rotate(0deg); }
     to { transform: rotate(360deg); }
   }
 </style>

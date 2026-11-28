@@ -12,6 +12,9 @@ from cognis import json_codec as json
 
 CHUNKED_JSON_PROTOCOL = "chunked-json-v1"
 CHUNK_CHARS = 64 * 1024
+# The executor's WebSocket accepts at most this per message. Chunked transfers
+# stay far below it; without chunking it bounds a whole JSON-RPC message.
+EXECUTOR_WS_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 CHUNK_IDLE_SECONDS = 60.0
 _CHUNK_METHOD = "transport.chunk"
 

@@ -71,11 +71,26 @@ def loaded_skills_context(snapshots: dict[str, dict[str, Any]]) -> dict[str, Any
     return {"skills": rows, "omitted": omitted, "authority": "context_only"}
 
 
+_OUTCOME_KEYS = (
+    "evaluation",
+    "uncertain",
+    "delivery_state",
+    "shell_id",
+    "status",
+    "exit_code",
+    "code",
+)
+
+
 def execution_outcome(
     result: ToolResult, *, executor_id: str | None, native_shell: bool = False
 ) -> dict[str, Any]:
     """Record delivery/outcome fields, never parse output for execution identity."""
-    metadata = redact_runtime_evidence(result.metadata or {})
+    # Redaction is per key, so redacting only the fields read here gives the
+    # same values; metadata can also carry the complete output (stored_output),
+    # and scanning megabytes of it held the event loop for seconds.
+    raw = result.metadata or {}
+    metadata = redact_runtime_evidence({key: raw[key] for key in _OUTCOME_KEYS if key in raw})
     evaluation = metadata.get("evaluation") or {}
     status = "error" if result.is_error else "completed"
     if metadata.get("uncertain") or metadata.get("delivery_state") == "accepted_unknown":
@@ -104,7 +119,7 @@ def execution_outcome(
 def recent_outcomes(events: list[Any], *, user_id: str, session_id: str) -> dict[str, Any]:
     """Join canonical calls/results in one session; pending events share this owner."""
     calls: dict[str, dict[str, Any]] = {}
-    rows: dict[str, dict[str, Any]] = {}
+    results: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for event in events:
         data = event.data
         call_id = data.get("call_id")
@@ -113,20 +128,25 @@ def recent_outcomes(events: list[Any], *, user_id: str, session_id: str) -> dict
         if event.type == "tool_call":
             calls[call_id] = data
         elif event.type == "tool_result" and call_id in calls:
-            call = calls[call_id]
-            outcome = data.get("execution_outcome")
-            arguments = redact_runtime_evidence(call.get("arguments", call.get("args", {})))
-            target = (
-                {
-                    key: value[:220] if isinstance(value, str) else value
-                    for key, value in arguments.items()
-                    if key in {"command", "path", "file_path", "shell_id", "target_executor"}
-                    and isinstance(value, (str, int, bool))
-                }
-                if isinstance(arguments, dict)
-                else {}
-            )
-            rows[call_id] = {
+            results[call_id] = (calls[call_id], data)
+    # Only the newest rows are reported; redacting every call's arguments in
+    # a long session was the cost of each controller tool call.
+    actions: list[dict[str, Any]] = []
+    for call_id, (call, data) in list(results.items())[-12:]:
+        outcome = data.get("execution_outcome")
+        arguments = redact_runtime_evidence(call.get("arguments", call.get("args", {})))
+        target = (
+            {
+                key: value[:220] if isinstance(value, str) else value
+                for key, value in arguments.items()
+                if key in {"command", "path", "file_path", "shell_id", "target_executor"}
+                and isinstance(value, (str, int, bool))
+            }
+            if isinstance(arguments, dict)
+            else {}
+        )
+        actions.append(
+            {
                 "call_id": call_id,
                 "tool": call.get("name"),
                 "target": target,
@@ -137,10 +157,11 @@ def recent_outcomes(events: list[Any], *, user_id: str, session_id: str) -> dict
                 else True,
                 "outcome": outcome if isinstance(outcome, dict) else {"status": "unknown"},
             }
+        )
     return {
         "user_id": user_id,
         "session_id": session_id,
-        "actions": list(rows.values())[-12:],
-        "omitted": max(0, len(rows) - 12),
+        "actions": actions,
+        "omitted": max(0, len(results) - 12),
         "source": "controller_events",
     }

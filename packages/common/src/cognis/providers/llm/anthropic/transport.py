@@ -7,7 +7,10 @@ request is about to cross the HTTP boundary.
 
 from __future__ import annotations
 
+import logging
+import re
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -22,6 +25,7 @@ from cognis.providers.llm.anthropic.contracts import (
     AnthropicNativeEnvelope,
     CompiledAnthropicToolBundle,
     ResolvedAnthropicRequestContext,
+    is_official_anthropic_endpoint,
     materialize_json,
 )
 from cognis.providers.llm.anthropic.model_policy import (
@@ -55,6 +59,25 @@ UNBOUND_ANTHROPIC_TOOL_ARGUMENT = "requested_tool_name"
 _OFFICIAL_MESSAGES_ENDPOINT = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_REQUIRED_BETAS = ("oauth-2025-04-20", "interleaved-thinking-2025-05-14")
 ANTHROPIC_EXTENDED_CACHE_TTL_BETA = "extended-cache-ttl-2025-04-11"
+# Adds thinking.block_binding and the response's input_transformations array.
+ANTHROPIC_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+# Local prefix checks drop every block they can prove changed. Any block the API
+# still rejects is dropped server-side and logged, instead of failing the turn
+# and every retry of the same history with a deterministic 400.
+_PREFIX_MISMATCH_BEHAVIOR = "drop_block"
+# Documented input_transformations values (preserved-thinking/fix-bound-to-a-
+# different-conversation); end_user_binding_mismatch was observed on an account
+# switch. Anything else is counted as unknown so logs never carry upstream text.
+_TRANSFORMATION_TYPES = frozenset({"thinking_dropped", "thinking_mismatch_allowed"})
+_ANTHROPIC_REQUEST_ID = re.compile(r"req_[A-Za-z0-9]{16,64}")
+_TRANSFORMATION_REASONS = frozenset(
+    {
+        "prefix_binding_mismatch",
+        "model_binding_mismatch",
+        "organization_binding_mismatch",
+        "end_user_binding_mismatch",
+    }
+)
 # Derived, never inlined: an independently hard-coded version here silently
 # drifts from the declared client version and Anthropic then rejects the model.
 CLAUDE_CODE_USER_AGENT = f"claude-cli/{CLAUDE_CODE_VERSION} (external, cli)"
@@ -83,6 +106,7 @@ _SUPPORTED_STOP_REASONS = frozenset(
         "refusal",
     }
 )
+logger = logging.getLogger(__name__)
 
 
 class AnthropicTransportError(LLMStreamProviderError):
@@ -114,7 +138,7 @@ def _validate_response_model(message: Mapping[str, Any], expected: str) -> None:
         and message.get("model") != expected
     ):
         raise AnthropicTransportError(
-            "Sonnet 5.5 response model differs from the requested model; "
+            f"{expected} response model differs from the requested model; "
             "cannot establish signed thinking provenance"
         )
 
@@ -152,6 +176,7 @@ def _request_headers(
     context: ResolvedAnthropicRequestContext,
     credential: str,
     request: Mapping[str, Any],
+    payload: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     headers = build_anthropic_headers(context, credential)
     extra_headers = request.get("extra_headers")
@@ -169,26 +194,25 @@ def _request_headers(
             if not normalized_key or lowered in protected or not isinstance(value, str):
                 continue
             if lowered == "anthropic-beta":
-                existing = headers.get("anthropic-beta")
-                values = dict.fromkeys(
-                    item.strip()
-                    for item in ",".join(filter(None, (existing, value))).split(",")
-                    if item.strip()
-                )
-                headers["anthropic-beta"] = ",".join(values)
+                _add_betas(headers, value)
             else:
                 headers[normalized_key] = value
     if _payload_uses_extended_cache_ttl(request):
-        existing = headers.get("anthropic-beta")
-        values = dict.fromkeys(
-            item.strip()
-            for item in ",".join(filter(None, (existing, ANTHROPIC_EXTENDED_CACHE_TTL_BETA))).split(
-                ","
-            )
-            if item.strip()
-        )
-        headers["anthropic-beta"] = ",".join(values)
+        _add_betas(headers, ANTHROPIC_EXTENDED_CACHE_TTL_BETA)
+    thinking = (payload or {}).get("thinking")
+    if isinstance(thinking, Mapping) and "block_binding" in thinking:
+        _add_betas(headers, ANTHROPIC_THINKING_BINDING_BETA)
     return headers
+
+
+def _add_betas(headers: dict[str, str], value: str) -> None:
+    existing = headers.get("anthropic-beta")
+    values = dict.fromkeys(
+        item.strip()
+        for item in ",".join(filter(None, (existing, value))).split(",")
+        if item.strip()
+    )
+    headers["anthropic-beta"] = ",".join(values)
 
 
 def _payload_uses_extended_cache_ttl(value: Any) -> bool:
@@ -269,12 +293,6 @@ def _payload(
         else:
             payload.pop("tools", None)
     elif payload["tools"]:
-        thinking = request.get("thinking")
-        thinking_enabled = isinstance(thinking, Mapping) and thinking.get("type") != "disabled"
-        if thinking_enabled and tool_choice["type"] in {"any", "tool"}:
-            raise AnthropicTransportError(
-                "Extended thinking only supports automatic or disabled tool choice"
-            )
         payload["tool_choice"] = tool_choice
     try:
         materialized = materialize_json(payload)
@@ -285,6 +303,17 @@ def _payload(
     if not isinstance(materialized, dict):
         raise AnthropicTransportError("Anthropic request payload must be a JSON object")
     prepare_thinking_replay(context, materialized, request.get(REPLAY_FINGERPRINTS, ()))
+    if anthropic_model_policy(
+        context.model
+    ).binds_thinking_to_prefix and is_official_anthropic_endpoint(context.endpoint):
+        # Custom endpoints never negotiated the beta. Block binding is a 400 with
+        # thinking off; these models think adaptively when ``thinking`` is omitted.
+        thinking = materialized.get("thinking") or {"type": "adaptive"}
+        if thinking.get("type") == "adaptive" and "block_binding" not in thinking:
+            materialized["thinking"] = {
+                **thinking,
+                "block_binding": {"prefix_mismatch_behavior": _PREFIX_MISMATCH_BEHAVIOR},
+            }
     return materialized
 
 
@@ -474,6 +503,7 @@ class AnthropicStreamDecoder:
         self.stop_reason: str | None = None
         self.stop_details: dict[str, Any] = {}
         self.message_id: str | None = None
+        self.input_transformations: Any = None
         self.started = False
         self.stopped = False
         self.terminal_delta_seen = False
@@ -509,6 +539,7 @@ class AnthropicStreamDecoder:
                 raise AnthropicTransportError("Anthropic message_start lacks message")
             _validate_response_model(message, self.model_fingerprint)
             self.message_id = message.get("id") if isinstance(message.get("id"), str) else None
+            self.input_transformations = message.get("input_transformations")
             self._merge_usage(message.get("usage"))
             return []
         if not self.started:
@@ -539,6 +570,10 @@ class AnthropicStreamDecoder:
             self.stop_reason = stop_reason
             self.stop_details = dict(delta)
             self.terminal_delta_seen = True
+            # Present here only after a mid-stream fallback, where it replaces
+            # the message_start value.
+            if event.get("input_transformations") is not None:
+                self.input_transformations = event["input_transformations"]
             self._merge_usage(event.get("usage"))
             return [
                 {
@@ -734,6 +769,80 @@ class AnthropicStreamDecoder:
         return [self._final_blocks[index] for index in sorted(self._final_blocks)]
 
 
+def _log_input_transformations(
+    context: ResolvedAnthropicRequestContext,
+    transformations: Any,
+    *,
+    attempt: UsageAttempt | None,
+    response_headers: Mapping[str, str],
+) -> None:
+    """Log what the API dropped or let through from the input, as counts only.
+
+    Diagnostics never fail a generation: any error here is logged at debug level.
+    """
+
+    try:
+        _emit_input_transformations(
+            context, transformations, attempt=attempt, response_headers=response_headers
+        )
+    except Exception as exc:
+        logger.debug("Anthropic input transformations not logged: %s", type(exc).__name__)
+
+
+def _emit_input_transformations(
+    context: ResolvedAnthropicRequestContext,
+    transformations: Any,
+    *,
+    attempt: UsageAttempt | None,
+    response_headers: Mapping[str, str],
+) -> None:
+    if not isinstance(transformations, list) or not transformations:
+        return
+    counts = Counter(_transformation_key(entry) for entry in transformations)
+    trace = attempt.context.trace if attempt is not None else None
+    # Only Anthropic's own API is trusted for this header: a custom endpoint can
+    # put request content into anything that merely looks like a request ID.
+    upstream_id = response_headers.get("request-id")
+    if (
+        not is_official_anthropic_endpoint(_request_endpoint(context))
+        or not isinstance(upstream_id, str)
+        or not _ANTHROPIC_REQUEST_ID.fullmatch(upstream_id)
+    ):
+        upstream_id = None
+    # A prefix mismatch is a Cognis bug: the local check missed a changed
+    # prefix. Model and account mismatches are expected after a switch.
+    ours = any(key.endswith(":prefix_binding_mismatch") for key in counts)
+    logger.log(
+        logging.WARNING if ours else logging.INFO,
+        "Anthropic input transformations",
+        extra={
+            "extra_data": {
+                "provider_id": context.provider_id,
+                "model": context.model,
+                "llm_request_id": trace.request_id if trace is not None else None,
+                "attempt_id": trace.attempt_id if trace is not None else None,
+                "provider_request_id": upstream_id,
+                "transformations": len(transformations),
+                "transformation_counts": dict(sorted(counts.items())),
+            }
+        },
+    )
+
+
+def _transformation_key(entry: Any) -> str:
+    if not isinstance(entry, Mapping):
+        return "unknown"
+    kind, reason = entry.get("type"), entry.get("reason")
+    if (
+        not isinstance(kind, str)
+        or not isinstance(reason, str)
+        or kind not in _TRANSFORMATION_TYPES
+        or reason not in _TRANSFORMATION_REASONS
+    ):
+        return "unknown"
+    return f"{kind}:{reason}"
+
+
 def _index(event: Mapping[str, Any]) -> int:
     value = event.get("index")
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -859,6 +968,21 @@ def _tool_chunk(
     return {"choices": [{"index": 0, "delta": {"tool_calls": [tool]}}]}
 
 
+def pooled_http_client() -> Any:
+    """Return a long-lived HTTP client for sharing across Anthropic requests.
+
+    Callers keep one per process or provider and the transport applies each
+    request's timeout. Cookies are never stored, so pooled connections carry
+    no upstream session state from one credential to another.
+    """
+
+    from http.cookiejar import CookieJar, DefaultCookiePolicy
+
+    import httpx
+
+    return httpx.AsyncClient(cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])))
+
+
 class AnthropicMessagesClient:
     """Auth-agnostic native Messages client.
 
@@ -918,6 +1042,12 @@ class AnthropicMessagesClient:
                 thinking_fingerprint=context.thinking_fingerprint,
             )
             envelope = seal_thinking_replay(envelope, context, payload)
+            _log_input_transformations(
+                context,
+                data.get("input_transformations"),
+                attempt=attempt,
+                response_headers=response.headers,
+            )
             result = _chat_response(data, context.model, envelope, bundle)
             if usage_binding is not None:
                 usage_binding.request.mark_generated()
@@ -942,10 +1072,16 @@ class AnthropicMessagesClient:
         provider_fingerprint: str,
         model_fingerprint: str,
         usage_binding: UsageBinding | None = None,
+        on_payload: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Execute a streaming request, closing response/client on cancellation."""
+        """Execute a streaming request, closing response/client on cancellation.
+
+        ``on_payload`` observes the final request body before it is sent.
+        """
 
         payload = _payload(context, request, bundle, stream=True)
+        if on_payload is not None:
+            on_payload(payload)
         response, owned_client, attempt = await self._request(
             context,
             payload,
@@ -965,6 +1101,12 @@ class AnthropicMessagesClient:
                 for chunk in decoder.feed(event):
                     yield chunk
             envelope = seal_thinking_replay(decoder.envelope(), context, payload)
+            _log_input_transformations(
+                context,
+                decoder.input_transformations,
+                attempt=attempt,
+                response_headers=response.headers,
+            )
             yield {
                 "anthropic_native_envelope": envelope.to_dict(),
                 "anthropic_native_events": [{"type": "message_stop"}],
@@ -991,7 +1133,7 @@ class AnthropicMessagesClient:
         if context.credential_ref is None:
             raise ValueError("Anthropic Messages transport requires credential_ref")
         credential = await self._credential_resolver(context.credential_ref)
-        headers = _request_headers(context, credential, request)
+        headers = _request_headers(context, credential, request, payload)
         if self._http_client is None:
             raise AnthropicTransportError(
                 "Anthropic Messages transport requires an HTTP client adapter"
@@ -1000,8 +1142,13 @@ class AnthropicMessagesClient:
         client = self._http_client
         attempt: UsageAttempt | None = None
         try:
+            # The timeout is per request so callers can share one pooled client.
             http_request = client.build_request(
-                "POST", _request_endpoint(context), headers=headers, json=payload
+                "POST",
+                _request_endpoint(context),
+                headers=headers,
+                json=payload,
+                timeout=self._timeout,
             )
             if usage_binding is not None:
                 attempt = usage_binding.begin(

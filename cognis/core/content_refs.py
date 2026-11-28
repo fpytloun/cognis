@@ -5,9 +5,9 @@ from __future__ import annotations
 import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from sqlalchemy import select
@@ -17,7 +17,7 @@ from cognis.artifacts.store import sanitize_artifact_filename
 from cognis.core.content_projects import ContentAccess, content_project_ids
 from cognis.models.deliverable import DeliverableRevisionError
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
-from cognis.store.models import AuditLog, DeliverableRow, StepRun, Task
+from cognis.store.models import AuditLog, DeliverableRow, DocumentDraftRow, StepRun, Task
 from cognis.store.queries import (
     get_deliverable,
     get_managed_conversation_ancestry,
@@ -26,6 +26,19 @@ from cognis.store.queries import (
 )
 
 DELIVERABLE_REF_PREFIX = "dlv_"
+RICH_SOURCE_MIME_TYPE = "application/vnd.cognis.rich+json"
+
+if TYPE_CHECKING:
+    from cognis.core.artifact_revisions import ContentActor
+
+
+async def get_private_draft_ref(
+    session: AsyncSession, ref_id: str, actor: ContentActor
+) -> DocumentDraftRow:
+    """Resolve a mutable drf_ reference without granting a public capability."""
+    from cognis.core.document_drafts import resolve_draft
+
+    return await resolve_draft(session, ref_id, actor)
 
 
 @dataclass(frozen=True)
@@ -48,6 +61,26 @@ class DeliverableContentRef:
     @property
     def size_bytes(self) -> int:
         return len(self.content_bytes)
+
+
+def deliverable_authoring_source(ref: DeliverableContentRef) -> DeliverableContentRef:
+    """Select editable Rich JSON without changing presentation/export bytes."""
+    from copy import deepcopy
+
+    from cognis import json_codec as json
+
+    if ref.deliverable.format != "rich":
+        return ref
+    payload = deepcopy(ref.deliverable.rich_payload)
+    if payload is None:
+        raise ValueError("Rich source is unavailable")
+    payload.pop("media_manifest", None)
+    payload.setdefault("type", payload.get("metadata", {}).get("presentation") or "report")
+    content = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    filename = ref.filename.removesuffix(".md") + ".rich.json"
+    return replace(ref, filename=filename, mime_type=RICH_SOURCE_MIME_TYPE, content_bytes=content)
 
 
 def is_deliverable_ref(ref_id: str) -> bool:
@@ -282,8 +315,11 @@ async def authorize_supersedes_target(
 ) -> DeliverableRow:
     """Return a revision target the accessor may revise, or raise a correctable error.
 
-    A private document is revised only by the agent that owns it. A project
-    document is revised by any agent session with write access to its project.
+    The canonical content predicate decides: the owner agent, an agent assigned
+    to the document's project, or an explicit write share, from any work
+    context, capped by the person's role on the document's project. A denied
+    target the person owns raises ``supersedes_access_denied`` with the reason;
+    anything else stays ``supersedes_not_found``.
     With ``lock`` the target row is locked first, so the decision holds until
     the caller's transaction commits.
     """
@@ -303,7 +339,7 @@ async def authorize_supersedes_target(
         )
     else:
         deliverable = await get_deliverable(session, deliverable_id)
-    from cognis.core.artifact_access import content_read_predicate
+    from cognis.core.artifact_access import content_access_denial, content_read_predicate
 
     predicate = await content_read_predicate(
         session,
@@ -319,6 +355,17 @@ async def authorize_supersedes_target(
             DeliverableRow.deliverable_id == deliverable_id, predicate
         )
     ):
+        denial = await content_access_denial(
+            session,
+            deliverable_id,
+            user_email=user_email,
+            agent_id=accessor_agent_id,
+            conversation_id=accessor_conversation_id,
+            session_id=accessor_session_id,
+            access="write",
+        )
+        if denial is not None:
+            raise DeliverableRevisionError("supersedes_access_denied", denial)
         raise DeliverableRevisionError(
             "supersedes_not_found",
             "The deliverable to supersede was not found or is not accessible.",

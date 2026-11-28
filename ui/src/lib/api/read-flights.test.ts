@@ -58,6 +58,29 @@ describe('metadata read flights', () => {
     await expect(third).resolves.toBe('fresh');
   });
 
+  it('lets a sealed read finish while later reads see newer state', async () => {
+    const flights = new ReadFlights();
+    const old = deferred<string>();
+    const fresh = deferred<string>();
+    const first = flights.run('same', () => old.promise);
+    flights.seal();
+    const second = flights.run('same', () => fresh.promise);
+    old.resolve('before hint');
+    fresh.resolve('after hint');
+    await expect(first).resolves.toBe('before hint');
+    await expect(second).resolves.toBe('after hint');
+  });
+
+  it('still fences a sealed read when access or data is invalidated', async () => {
+    const flights = new ReadFlights();
+    const old = deferred<string>();
+    const first = flights.run('same', () => old.promise);
+    flights.seal();
+    flights.invalidate();
+    old.resolve('before revocation');
+    await expect(first).rejects.toBeInstanceOf(MetadataReadInvalidatedError);
+  });
+
   it('releases rejected flights for retry and rejects an already cancelled consumer', async () => {
     const flights = new ReadFlights();
     await expect(flights.run('same', async () => { throw new Error('offline'); })).rejects.toThrow('offline');

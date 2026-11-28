@@ -26,6 +26,7 @@
       "type": "object",
       "properties": {
         "backend": {"type": "string", "enum": ["filesystem", "s3"]},
+        "compression": {"type": "string", "enum": ["none", "zstd"]},
         "s3": {
           "type": "object",
           "properties": {

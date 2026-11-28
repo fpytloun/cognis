@@ -4,6 +4,8 @@
   import { api, asApiError } from '$lib/api/client';
   import CredentialRequestForm from '$lib/components/CredentialRequestForm.svelte';
   import EscalationPrompt from '$lib/components/EscalationPrompt.svelte';
+  import AuthorizationLink from '$lib/components/oauth/AuthorizationLink.svelte';
+  import LoopbackCallbackForm from '$lib/components/oauth/LoopbackCallbackForm.svelte';
   import PendingRequestPanel from '$lib/components/PendingRequestPanel.svelte';
   import AttentionPanel from '$lib/components/task-cockpit/AttentionPanel.svelte';
   import { wsClient, wsState } from '$lib/ws/client';
@@ -78,6 +80,8 @@
       executorName: typeof values.oauth_executor_name === 'string'
         ? values.oauth_executor_name
         : typeof values.oauth_executor_id === 'string' ? values.oauth_executor_id : null,
+      mcpServerId: values.provider === 'mcp' && typeof values.subject_id === 'string' ? values.subject_id : null,
+      redirectUri: typeof values.redirect_uri === 'string' ? values.redirect_uri : null,
     };
   });
 
@@ -344,13 +348,15 @@
           <article class="rounded-2xl border border-warning-border bg-warning-subtle px-4 py-3 text-sm text-foreground">
             <p class="text-xs font-semibold uppercase tracking-[0.2em] text-warning">Authorization required</p>
             <p class="mt-2">{typeof inputRequest.payload.message === 'string' ? inputRequest.payload.message : 'Complete authorization in the provider window.'}</p>
+            {#if oauthAuthorization}
+              <div class="mt-3 space-y-3">
+                <AuthorizationLink url={oauthAuthorization.url} />
+                {#if oauthAuthorization.mcpServerId && (oauthAuthorization.callbackMode === 'loopback_manual' || oauthAuthorization.callbackMode === 'executor_loopback')}
+                  <LoopbackCallbackForm serverId={oauthAuthorization.mcpServerId} redirectUri={oauthAuthorization.redirectUri} onCompleted={refresh} />
+                {/if}
+              </div>
+            {/if}
             <div class="mt-3 flex flex-wrap gap-2">
-              {#if oauthAuthorization?.callbackMode === 'executor_loopback'}
-                <span class="w-full text-xs text-secondary">Open this URL on executor {oauthAuthorization.executorName ?? 'selected executor'}:</span>
-                <code class="w-full break-all rounded-xl bg-inset px-3 py-2">{oauthAuthorization.url}</code>
-              {:else if oauthAuthorization}
-                <a class="rounded-xl bg-accent px-3 py-2 font-medium text-on-accent hover:bg-accent-hover" href={oauthAuthorization.url} target="_blank" rel="noreferrer">Open authorization</a>
-              {/if}
               {#if oauthAuthorization?.userCode}
                 <span class="rounded-xl border border-control-border px-3 py-2">Code: <code>{oauthAuthorization.userCode}</code></span>
               {/if}

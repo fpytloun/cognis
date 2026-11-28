@@ -29,7 +29,7 @@ function binding(): FeedbackSurfaceBinding {
   return { source: { subject_id: 'pdf-subject', source_token: 'pdf-source', source: { kind: 'document', content_ref: 'art_pdf_page' },
     content_digest: 'pdf-bytes', availability: 'available', permitted_locator_kinds: ['pdf', 'whole'], context: { kind: 'standalone' },
     lineage_id: null, revision: 1, latest_content_ref: null, title: 'PDF', format: 'pdf',
-    canonical_text: null, capabilities: { read: true, comment: true, moderate: false, dispatch: false, disclose: false } },
+    canonical_text: null, capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: false, disclose: false } },
     context: { kind: 'standalone' }, mode: 'view', selected_thread_id: null, completeness: 'available', highlights: [], supported_locator_kinds: ['pdf', 'whole'],
     onAnchorCandidate: vi.fn(), onSelectThread: vi.fn(), onInteractionChange: vi.fn(), resolveTextScope: vi.fn(), registerAdapter: vi.fn(() => () => {}) };
 }

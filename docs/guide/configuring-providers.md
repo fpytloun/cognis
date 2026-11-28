@@ -205,42 +205,88 @@ enabled only when the model advertises tool search, native search,
 `defer_loading`, and `pause_turn`; otherwise Cognis falls back to controller
 tool discovery. Prompt-cache controls remain capability-gated.
 
+#### Preserved thinking
+
+On Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1 and 5.2, and Mythos 5.1
+and 5.2, each thinking block's signature binds the system prompt, the tools and
+every earlier message. A block whose prefix changed fails Anthropic's
+[prefix check](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
+These models require the native Messages transport, because only it sends
+signed thinking back. Cognis follows Anthropic's per-model
+[thinking table](https://platform.claude.com/docs/en/build-with-claude/thinking#configuring-thinking)
+and rejects unsupported settings before sending:
+
+| Model | `disabled` thinking | Manual budget (`enabled`) | Forced tool choice |
+|---|---|---|---|
+| Opus 5.5, Fable 5.1/5.2, Mythos 5.1/5.2 | no | no | no |
+| Sonnet 5.5 | no (`between_tools` at `high` effort or below) | no | no |
+| Haiku 5.5 | at `high` effort or below | no | yes |
+
+Forced tool choice is also rejected with a manual budget on any model.
+
+On the native Messages transport:
+
+- **Continuation:** empty signed thinking and redacted blocks are persisted
+  unchanged. Cognis stores local prefix fingerprints with native envelopes and
+  verifies the system prompt, tools, and preceding messages before replay.
+  Cache annotations can change. Valid thinking, including the open tool loop's,
+  is always sent back unchanged.
+- **Edited history:** after a projection, compaction, or a change of tools,
+  thinking whose prefix changed is left out of the outgoing request, together
+  with every later block produced after it, so the blocks that are sent always
+  follow the block they were produced after. Earlier thinking and reasoning
+  generated against the new prefix stay. This also applies inside an open tool
+  loop: Anthropic drops such a block itself (verified on Opus 5.5 and Sonnet
+  5.5), so leaving it out sends the model the same input on every endpoint.
+  Legacy thinking without provenance is left out the same way. These request
+  projections never rewrite durable history; resets are logged with model and
+  block counts, not content.
+- **Safety net:** on `api.anthropic.com`, requests send the
+  `thinking-binding-controls-2026-08-01` beta and, with adaptive thinking,
+  `prefix_mismatch_behavior: "drop_block"`. A block the local check missed is
+  dropped by Anthropic instead of failing the turn and every retry with the same
+  history. Custom endpoints get neither unless the request sets `block_binding`
+  itself. The response's `input_transformations` are logged as
+  `Anthropic input transformations` with counts per documented type and reason
+  (anything else counts as `unknown`), the Cognis `llm_request_id` and
+  `attempt_id`, and Anthropic's request ID only when it has Anthropic's format;
+  `prefix_binding_mismatch` entries log at WARNING because they are a Cognis bug.
+- **Model and account switching:** switching models or falling back to another
+  account on `api.anthropic.com` keeps every block in the request, as Anthropic
+  requires. The API leaves out, without an error or a charge, what the new model
+  or account cannot read, and reads it again after switching back. A switch to
+  an earlier model (for example Opus 5) leaves preserved thinking out, because
+  earlier models read none. Blocks from earlier models carry no prefix binding
+  and stay in the request after a switch to a newer one (for example Opus 5 to
+  Opus 5.5), as long as the provider and endpoint are the same.
+- **Endpoint boundary:** private reasoning never crosses an endpoint, on every
+  model the native transport serves, including earlier models such as Opus 5.
+  Thinking produced on `api.anthropic.com` is never sent to a custom endpoint,
+  and thinking produced on a custom endpoint is sent only to the same provider
+  and endpoint. Legacy thinking stored without a native envelope has no
+  recorded origin and is never sent. Moving a conversation between endpoints
+  keeps the visible history and starts fresh reasoning.
+
+Native-envelope corruption and incomplete tool-result groups remain errors,
+rather than being repaired by discarding tool history.
+
 #### Claude Sonnet 5.5
 
 `claude-sonnet-5-5` is available in the bundled catalog alongside Sonnet 5.
 It uses a 1M-token context window, a 128K-token output limit, and $2/$10 per
 million input/output tokens. Cognis supports it through the native Messages
 transport (API key on controller or executor, or subscription OAuth). The
-LiteLLM compatibility transport is rejected for this model because it cannot
-provide the native signed-history validation described below.
+LiteLLM compatibility transport is rejected for this model.
 
 - **Thinking:** adaptive by default, with `low`, `medium`, `high`, `xhigh`,
   and `max` effort. `none`, native `disabled`, and manual budgets fail before
   sending. They are never mapped to `between_tools`. An explicitly supplied
   native `thinking: {"type": "between_tools"}` is accepted at `low`, `medium`,
-  or `high` effort; it still allows thinking between tool calls.
+  or `high` effort; it still allows thinking between tool calls and also binds
+  the effort level.
 - **Tools:** automatic or disabled tool selection only. Required or named
   tool choice fails before sending. Keep workflows that require a tool call
   on a compatible model; automatic selection is not an equivalent guarantee.
-- **Continuation:** empty signed thinking and redacted blocks are persisted
-  unchanged. Cognis stores local prefix fingerprints with native envelopes
-  and verifies the provider, system prompt, tools, and preceding messages
-  before replay. Cache annotations can change. `between_tools` also binds the
-  effort level.
-- **Model switching:** switching between Opus, Sonnet 5, and Sonnet 5.5
-  preserves visible messages, tool calls, and tool results. Only incompatible
-  private reasoning is removed from the outgoing request. Cognis starts fresh
-  reasoning without failing the turn or resetting the visible conversation.
-  Returning to a previous model does not reintroduce pre-switch reasoning.
-- **Edited history:** after a prefix edit, compaction, or a change of provider
-  or tools, unproven thinking is removed from the outgoing request. Valid
-  reasoning generated against the new prefix remains reusable on subsequent
-  turns. Legacy thinking without provenance is handled the same way.
-  These request projections never rewrite durable history; reasoning resets
-  are logged with model and block counts, not content. Anthropic still validates
-  signatures and account ownership. Native-envelope corruption and incomplete
-  tool-result groups remain errors, rather than being repaired by discarding
-  tool history.
 
 See Anthropic's [migration guide](https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide).
 
@@ -259,6 +305,43 @@ network-local LiteLLM inference call and tool execution boundary.
 ### Ollama
 
 Use this for local models exposed through Ollama. Make sure the selected model is already installed and reachable from the Cognis host or executor.
+
+Chat requests use Ollama's native `/api/chat` endpoint (LiteLLM's
+`ollama_chat/` route), so tool calls, parallel tool calls, thinking output and
+token usage come from Ollama directly. Catalog IDs stay `ollama/<name>` (or the
+bare installed name); Cognis maps them to the chat route when it sends a
+request, so existing provider configurations need no change. Embeddings keep
+using Ollama's `/api/embed`.
+
+Cognis reads each model's capabilities from `/api/show` on the Ollama instance
+that serves it, including through an executor. A model is offered tools only
+when Ollama reports the `tools` capability, and reasoning effort only when it
+reports `thinking`. A saved catalog entry can switch a capability off but
+cannot switch on one the installed model lacks. **Discover models** lists the
+installed runtime names; an entry already saved under the `ollama/` prefix or
+the bare name is matched to the same installed model rather than duplicated.
+
+Every request sends Ollama `num_ctx` for the effective context window: the
+installed model's maximum (or a Modelfile `num_ctx`), capped by the agent or
+profile context-window limit. The window includes the output reserve; it is not
+only the prompt budget. A smaller limit reduces the KV cache Ollama allocates.
+`ollama ps` shows the loaded context.
+
+The optional provider setting `keep_alive` (add it under the provider's
+**Advanced settings**) controls how long Ollama keeps the
+model loaded after a request: a duration such as `"30m"`, a number of seconds,
+or `-1` to keep it loaded. When it is unset, Cognis does not send it and
+Ollama's server default applies (`OLLAMA_KEEP_ALIVE`, normally five minutes).
+Unloading a model also drops its KV/prefix cache, so the next request
+re-processes the full prompt.
+
+Recommended setup for small local models (for example 7–14B):
+
+- Give the agent a lean tool profile that uses tool discovery rather than many
+  direct schemas, so the system prompt and tool schemas stay small.
+- Set a context-window limit of about 32–64k tokens on the agent or profile.
+  The full model maximum rarely fits in local memory and slows every request.
+- Set `keep_alive` if the model should stay warm between turns.
 
 For a WebSocket executor, configure Ollama in **Settings → Executors → Local
 inference**. Cognis accepts only an integer port from 1 through 65535 and

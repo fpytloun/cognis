@@ -52,10 +52,10 @@ async def test_anthropic_generation_normalizes_many_images_before_native_seriali
     # This unit test owns adapter serialization, not durable route resolution.
     service = LiteLLMProvider(_session_factory, artifact_store=store, inference_router=object())
     monkeypatch.setattr(
-        service, "_resolve_model_target", AsyncMock(return_value=("claude-opus-5-5", row))
+        service, "_resolve_model_target", AsyncMock(return_value=("claude-opus-5", row))
     )
     monkeypatch.setattr(
-        service, "get_model_info", AsyncMock(return_value=ModelInfo(model_id="claude-opus-5-5"))
+        service, "get_model_info", AsyncMock(return_value=ModelInfo(model_id="claude-opus-5"))
     )
     monkeypatch.setattr(service, "_resolve_provider_kwargs", AsyncMock(return_value={}))
     record = SimpleNamespace(
@@ -100,8 +100,8 @@ async def test_anthropic_generation_normalizes_many_images_before_native_seriali
         # Inspect the same native image representation regardless of dispatch route.
         _context, payload, _bundle = build_native_request(
             provider=row,
-            model="claude-opus-5-5",
-            model_info=ModelInfo(model_id="claude-opus-5-5"),
+            model="claude-opus-5",
+            model_info=ModelInfo(model_id="claude-opus-5"),
             messages=messages,
             request_kwargs={},
             credential_ref="$credential:anthropic",
@@ -149,7 +149,7 @@ async def test_anthropic_generation_normalizes_many_images_before_native_seriali
     messages[0]["content"].append({"type": "image_url", "image_url": {"url": external_url}})
     original_messages = copy.deepcopy(messages)
     identity = {
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5",
         "provider_id": row.provider_id,
         "acting_user_email": "owner@test.local",
         "cognis_conversation_id": "conv_images",
@@ -170,13 +170,12 @@ async def test_anthropic_generation_normalizes_many_images_before_native_seriali
             for block in blocks
             if block["type"] == "image" and block["source"]["type"] == "base64"
         ]
-        external_images = [
-            block
+        # Remote image URLs never reach the provider; the model gets a notice.
+        assert external_url not in str(payloads[0])
+        assert any(
+            block["type"] == "text" and "remote image URL was not sent" in block["text"]
             for block in blocks
-            if block["type"] == "image" and block["source"]["type"] == "url"
-        ]
-        assert len(external_images) == 1
-        assert external_images[0]["source"]["url"] == external_url
+        )
         if authorized:
             assert len(images) == 21
             for image in images:

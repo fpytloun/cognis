@@ -42,7 +42,8 @@ _TOOLS: dict[str, tuple[type[BaseModel], str]] = {
     "speech_transcribe": (
         TranscribeArguments,
         "Transcribe an authorized audio artifact through the speech_to_text route. "
-        "Returns text, detected language and duration when available. Maximum audio size is 25MB.",
+        "Returns text, detected language and duration when available. The selected model's "
+        "size limit applies.",
     ),
 }
 SPEECH_TOOL_NAMES = frozenset(_TOOLS)

@@ -21,8 +21,9 @@ from starlette.testclient import TestClient
 from cognis.api.authentication import AuthenticatedUser
 from cognis.api.middleware import AuthenticationMiddleware
 from cognis.api.routes import deliverables as deliverable_routes
-from cognis.core import deliverable_links
+from cognis.core import deliverable_links, deliverable_pdf
 from cognis.models.deliverable import CANONICAL_CHART_TYPES as MODEL_CHART_TYPES
+from cognis.models.deliverable import RichPayloadValidationError, normalize_rich_payload
 from cognis.rendering import offline_deliverables
 from cognis.rendering.deliverables import (
     DeliverableRenderError,
@@ -177,6 +178,109 @@ def test_standalone_resolves_mermaid_and_source_list_compatibility_aliases() -> 
     assert "Source 1" not in rendered
 
 
+def test_static_export_formats_units_footers_metric_tone_and_chart_provenance() -> None:
+    rendered = render_standalone_html(
+        _row(
+            rich_payload={
+                "number_format": {"locale": "cs-CZ", "grouping": "."},
+                "blocks": [
+                    {
+                        "type": "metric",
+                        "title": "Zbývá",
+                        "value": -120000,
+                        "unit": "currencyCZK",
+                        "tone": "critical",
+                    },
+                    {
+                        "type": "key_value",
+                        "title": "Stav",
+                        "items": [
+                            {
+                                "label": "STK",
+                                "value": "do 22. 1. 2026 – po termínu",
+                                "tone": "critical",
+                            },
+                            {"label": "Pojištění", "value": "platné"},
+                        ],
+                    },
+                    {
+                        "type": "timeline",
+                        "items": [
+                            {"title": "STK", "tone": "warning"},
+                            {"title": "Servis", "tone": "positive", "status": "hotovo"},
+                        ],
+                    },
+                    {
+                        "type": "data_table",
+                        "title": "Faktury",
+                        "row_key": "id",
+                        "columns": [
+                            {"key": "id", "label": "Dodavatel"},
+                            {"key": "amount", "unit": "currencyCZK", "footer": "sum"},
+                        ],
+                        "rows": [
+                            {"id": "A", "amount": 9349277},
+                            {"id": "B", "amount": 350000},
+                            {"id": "C", "amount": "470.000 Kč"},
+                        ],
+                    },
+                    {
+                        "type": "chart",
+                        "spec_version": "cognis.chart.v1",
+                        "chart_type": "donut",
+                        "title": "Komu šly peníze",
+                        "series": [
+                            {
+                                "id": "series-1",
+                                "unit": "currencyCZK",
+                                "points": [
+                                    {"x": "Stavba", "y": 750000},
+                                    {"x": "Projekt", "y": 250000},
+                                ],
+                            }
+                        ],
+                        "source": "Účetnictví",
+                        "observed_at": "2026-11-26",
+                    },
+                ],
+            }
+        )
+    )
+
+    soup = BeautifulSoup(rendered, "html.parser")
+    assert soup.html["lang"] == "cs"
+    metric = soup.select_one(".block-metric")
+    assert metric is not None and "tone-critical" in metric["class"]
+    # An icon named in the document language marks the tone; the raw enum is never shown.
+    marker = metric.select_one(".tone-marker")
+    assert marker["role"] == "img" and marker["aria-label"] == "Kritické"
+    assert marker["lang"] == "cs"
+    assert "critical" not in metric.get_text().lower()
+    assert metric.select_one(".metric-value").get_text() == "-120.000\u00a0Kč"
+    toned, plain = soup.select(".block-kv dl > div")
+    assert "tone-critical" in toned["class"]
+    assert toned.select_one("dd .tone-marker")["aria-label"] == "Kritické"
+    assert toned.select_one("dd").get_text() == "do 22. 1. 2026 – po termínu"
+    assert plain.select_one(".tone-marker") is None
+    # A bare timeline tone is a marker only; an authored status stays as written beside it.
+    bare, written = soup.select(".block-timeline li small")
+    assert bare.get_text() == "" and bare.select_one(".tone-marker")["aria-label"] == "Upozornění"
+    assert written.get_text() == "hotovo"
+    assert written.select_one(".tone-marker")["aria-label"] == "V pořádku"
+    footer = soup.select_one("tfoot")
+    assert footer is not None
+    # 9 349 277 + 350 000; the pre-formatted text cell is not summed.
+    assert [cell.get_text() for cell in footer.select("td")] == ["Total", "Sum: 9.699.277\u00a0Kč"]
+    disclosure = soup.select_one("details.chart-data")
+    assert disclosure is not None
+    # A lone unlabelled series is named after the chart, not by its generated id.
+    assert [th.get_text() for th in disclosure.select("thead th")][1] == "Komu šly peníze"
+    assert "750.000\u00a0Kč" in disclosure.get_text()
+    assert "75\u00a0%" in disclosure.get_text()
+    # Provenance closes the data table inside the disclosure.
+    assert disclosure.find_all(recursive=False)[-1].get_text().startswith("Source: Účetnictví")
+
+
 @pytest.mark.parametrize("split_blocks", [False, True])
 def test_markdown_outline_keeps_siblings_and_children_in_export(split_blocks: bool) -> None:
     headings = ["## Overview", "### Verification", "#### Browser checks", "## Rollout"]
@@ -244,6 +348,101 @@ def test_publication_toc_policy_overrides_depth_and_duplicate_heading_ids() -> N
         _row(rich_payload={"metadata": {"toc": False}, "blocks": blocks})
     )
     assert 'aria-label="Table of contents"' not in forced_off
+
+
+_INLINE_HTML_TAGS = ("small", "sub", "sup", "kbd", "mark", "abbr", "ins", "del", "s", "u")
+_RAW_HTML_ATTACKS = (
+    '<div onclick="x()">div attack</div>',
+    '<span style="color:red">span attack</span>',
+    '<img src="x" onerror="y()">',
+    "<script>alert(1)</script>",
+    '<a href="https://example.com">link attack</a>',
+    "<details open><summary>details attack</summary></details>",
+    '<span title="<br> <https://example.org>">attribute attack</span>',
+)
+_RAW_HTML_MARKDOWN = "\n\n".join(
+    [
+        " ".join(
+            f'<{tag} title="meaning" class="x" style="color:red" onclick="a()">**Sources:** note</{tag}>'
+            for tag in _INLINE_HTML_TAGS
+        )
+        + ' a<br class="x">b',
+        f"Inline {' '.join(_RAW_HTML_ATTACKS)} end",
+        *_RAW_HTML_ATTACKS,
+        "<mark>\n**block** <span>nested</span>\n</mark>",
+    ]
+)
+
+
+def _author_markup(document: str) -> Any:
+    article = BeautifulSoup(document, "html.parser").select_one("article.document")
+    assert article is not None
+    article.select_one("header.document-header").decompose()
+    return article.select_one(".block-markdown") or article
+
+
+@pytest.mark.parametrize("target", ["html", "pdf"])
+@pytest.mark.parametrize(
+    "row",
+    [
+        _row(rich_payload={"blocks": [{"type": "markdown", "content": _RAW_HTML_MARKDOWN}]}),
+        _row(format="markdown", content=_RAW_HTML_MARKDOWN, rich_payload=None),
+    ],
+    ids=["rich-markdown-block", "markdown-deliverable"],
+)
+def test_static_exports_render_only_allowlisted_raw_html(row: SimpleNamespace, target: str) -> None:
+    markup = _author_markup(render_standalone_html(row, render_target=target))
+
+    for tag in _INLINE_HTML_TAGS:
+        element = markup.find(tag)
+        assert element.attrs == ({"title": "meaning"} if tag == "abbr" else {})
+        assert element.strong.get_text() == "Sources:"
+    assert markup.find("br").attrs == {}
+    assert markup.find_all("mark")[-1].strong.get_text() == "block"
+    assert {element.name for element in markup.find_all(True)} <= {
+        "p",
+        "strong",
+        "br",
+        *_INLINE_HTML_TAGS,
+    }
+    text = markup.get_text()
+    for attack in (*_RAW_HTML_ATTACKS, "<span>nested</span>"):
+        assert attack in text
+
+
+@pytest.mark.asyncio
+async def test_pdf_renderer_input_has_no_live_raw_html(monkeypatch: pytest.MonkeyPatch) -> None:
+    # WeasyPrint runs in a child process; this is the exact document sent to it.
+    documents: list[str] = []
+    render = deliverable_pdf.render_pdf_bytes
+
+    async def capture(html_document: str) -> Any:
+        documents.append(html_document)
+        return await render(html_document)
+
+    async def update_cache(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(deliverable_pdf, "render_pdf_bytes", capture)
+    monkeypatch.setattr(deliverable_pdf, "update_deliverable_cache_key", update_cache)
+    row = _row(
+        rich_payload={"blocks": [{"type": "markdown", "content": _RAW_HTML_MARKDOWN}]},
+        pdf_cache_key=None,
+        storage_namespace="deliverables",
+        storage_object_id="dlv_raw_html",
+    )
+
+    pdf = await deliverable_routes._cached_pdf(
+        _single_flight_request(_SingleFlightStore()), row, access_scope="owner@example.com"
+    )
+
+    [document] = documents
+    soup = BeautifulSoup(document, "html.parser")
+    assert soup.select("[onclick], [onerror], img, details, a[href^='https://example']") == []
+    assert soup.select('[style*="color:red"]') == []
+    assert [script for script in soup.find_all("script") if "alert" in script.get_text()] == []
+    pdf_text = "".join(page.extract_text() for page in PdfReader(BytesIO(pdf)).pages)
+    assert "<script>alert(1)</script>" in pdf_text
 
 
 def test_markdown_headings_skips_fenced_code_like_the_web_renderer() -> None:
@@ -1541,6 +1740,53 @@ async def test_many_bibliography_backreferences_wrap_as_individual_compact_links
 
 
 @pytest.mark.asyncio
+async def test_pdf_charts_use_the_document_font_and_tone_markers_keep_their_colour() -> None:
+    rendered = render_standalone_html(
+        _row(
+            rich_payload={
+                "number_format": {"locale": "cs-CZ", "grouping": "."},
+                "blocks": [
+                    {
+                        "type": "key_value",
+                        "items": [{"label": "STK", "value": "po termínu", "tone": "critical"}],
+                    },
+                    {
+                        "type": "chart",
+                        "spec_version": CHART_SPEC_VERSION,
+                        "chart_type": "bar",
+                        "title": "Výdaje",
+                        "x_axis": {"type": "category"},
+                        "y_axis": {"type": "linear", "unit": "currencyCZK"},
+                        "series": [
+                            {
+                                "id": "s",
+                                "points": [{"x": "Leden", "y": 359000}, {"x": "Únor", "y": 719000}],
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+    )
+    page = PdfReader(BytesIO((await render_pdf_bytes(rendered)).content)).pages[0]
+
+    def base_fonts(resources: Any) -> set[str]:
+        fonts = {
+            str(ref.get_object()["/BaseFont"]) for ref in (resources.get("/Font") or {}).values()
+        }
+        for xobject in (resources.get("/XObject") or {}).values():
+            fonts |= base_fonts(xobject.get_object().get("/Resources") or {})
+        return fonts
+
+    # Chart text is set in the body typeface, not WeasyPrint's SVG default (Noto Sans).
+    fonts = base_fonts(page["/Resources"])
+    assert "600" in page.extract_text()
+    assert not any("Noto-Sans" in font for font in fonts), fonts
+    # The critical marker strokes in the danger colour #b42318, not black.
+    assert "0.705882 0.137255 0.094118 RG" in page.get_contents().get_data().decode("latin-1")
+
+
+@pytest.mark.asyncio
 async def test_safe_inline_svg_figure_renders_with_alt_number_and_caption() -> None:
     safe_svg = (
         "data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 "
@@ -1926,7 +2172,8 @@ def test_standalone_html_renders_metric_context() -> None:
         )
     )
 
-    assert '<p class="metric-value">4.2<span class="metric-unit">s</span></p>' in rendered
+    # `s` is a unit ID, so the value is unit-formatted instead of a separate suffix.
+    assert '<p class="metric-value">4.2\u00a0s</p>' in rendered
     assert '<p class="metric-delta">-0.6 s</p>' in rendered
     assert "Improved after queue backpressure tuning." in rendered
 
@@ -1965,7 +2212,7 @@ def test_standalone_html_metric_uses_content_fallback_and_value_precedence() -> 
 
     assert '<p class="metric-value">Fallback value</p>' in content_only
     assert "Fallback metric context." in content_only
-    assert '<p class="metric-value">0<span class="metric-unit">ms</span></p>' in explicit_value
+    assert '<p class="metric-value">0\u00a0ms</p>' in explicit_value
     assert '<p class="metric-delta">stable</p>' in explicit_value
     assert "Must not render" not in explicit_value
 
@@ -2144,7 +2391,9 @@ def test_standalone_html_typed_cells_use_display_labels_once() -> None:
 
     assert "~118 s" in rendered
     assert "~118 s: 118" not in rendered
-    assert "1.08M → 0 (critical)" in rendered
+    badge = BeautifulSoup(rendered, "html.parser").select_one(".table-badge.tone-critical")
+    assert badge.get_text() == "1.08M → 0"
+    assert badge.select_one(".tone-marker")["aria-label"] == "Critical"
 
 
 @pytest.mark.parametrize("data_field", ["metrics", "items", "cards"])
@@ -2320,6 +2569,177 @@ def test_standalone_html_action_block_respects_explicit_variant_override() -> No
     # are actually used on the page.
     assert "block-card card-variant-status" in rendered
     assert "block-card card-variant-action" not in rendered
+
+
+def test_pdf_actions_block_lists_actions_without_controls() -> None:
+    payload, _ = normalize_rich_payload(
+        {
+            "actions": {
+                "add": {"label": "Přidat kávu", "chat": "Add a coffee"},
+                "calibrate": {"label": "Kalibrovat zásobu", "chat": "Calibrate"},
+            },
+            "blocks": [
+                {
+                    "type": "actions",
+                    "title": "Akce",
+                    "items": [
+                        {"run": "add", "label": "Koupil jsem kávu", "icon": "plus"},
+                        {"run": "calibrate"},
+                    ],
+                }
+            ],
+        }
+    )
+    rendered = render_standalone_html(_row(rich_payload=payload), render_target="pdf")
+    section = BeautifulSoup(rendered, "html.parser").select_one(".block-actions")
+
+    assert section is not None
+    assert [item.get_text(strip=True) for item in section.select("li")] == [
+        "Koupil jsem kávu",
+        "Kalibrovat zásobu",
+    ]
+    assert "Available in the live document." in section.get_text()
+    assert section.select("button, form, input, a") == []
+
+
+@pytest.mark.parametrize(
+    "items",
+    [[], [{"run": "missing"}], [{"run": "add", "icon": "rocket"}], [{"run": "add", "label": ""}]],
+)
+def test_actions_block_items_name_declared_actions(items: list[dict]) -> None:
+    with pytest.raises(RichPayloadValidationError):
+        normalize_rich_payload(
+            {
+                "actions": {"add": {"label": "Add", "chat": "Add"}},
+                "blocks": [{"type": "actions", "items": items}],
+            }
+        )
+
+
+def test_pdf_live_action_in_accordion_describes_the_declared_action() -> None:
+    rendered = render_standalone_html(
+        _row(
+            rich_payload={
+                "actions": {
+                    "record": {
+                        "label": "Přidat balíček",
+                        "description": "Vyfoť etiketu nebo vyplň údaje ručně.",
+                        "chat": "Add a bag",
+                    }
+                },
+                "blocks": [
+                    {
+                        "type": "accordion",
+                        "items": [
+                            {
+                                "title": "Nový balíček",
+                                "blocks": [{"type": "action", "run": "record"}],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
+        render_target="pdf",
+    )
+    card = BeautifulSoup(rendered, "html.parser").select_one(".card-variant-action")
+
+    assert card is not None
+    text = card.get_text(" ", strip=True)
+    assert "Přidat balíček" in text
+    assert "Vyfoť etiketu nebo vyplň údaje ručně." in text
+    assert "Available in the live document." in text
+
+
+def test_pdf_tables_omit_live_row_actions() -> None:
+    rendered = render_standalone_html(
+        _row(
+            rich_payload={
+                "actions": {"edit": {"label": "Upravit nákup", "chat": "Edit it"}},
+                "blocks": [
+                    {
+                        "type": kind,
+                        "row_key": "id",
+                        "columns": [{"key": "id", "label": "Nákup"}],
+                        "rows": [{"id": "p1", "source": "manual"}],
+                        "row_action": {"run": "edit", "input": "id"},
+                        "row_actions": [
+                            {
+                                "run": "edit",
+                                "label": "Upravit",
+                                "icon": "pencil",
+                                "when": {"column": "source", "equals": "manual"},
+                            }
+                        ],
+                    }
+                    for kind in ("table", "data_table")
+                ],
+            }
+        ),
+        render_target="pdf",
+    )
+    soup = BeautifulSoup(rendered, "html.parser")
+    tables = soup.select("table")
+
+    assert len(tables) == 2
+    for table in tables:
+        assert [th.get_text(strip=True) for th in table.select("th")] == ["Nákup"]
+        assert table.select("button, summary, form") == []
+        assert "Upravit" not in table.get_text()
+
+
+def test_pdf_data_table_image_column_embeds_only_manifest_images() -> None:
+    shown = "art_" + "1" * 32
+    unauthorized = "art_" + "2" * 32
+    key = "media_" + "1" * 32
+    resolved = ResolvedMedia(
+        src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+        mime_type="image/png",
+        filename="label.png",
+    )
+    requested: list[str] = []
+
+    def resolver(reference: object, _target: object) -> ResolvedMedia:
+        requested.append(reference.ref_id)  # type: ignore[attr-defined]
+        return resolved
+
+    rendered = render_standalone_html(
+        _row(
+            rich_payload={
+                "media_manifest": {key: {"artifact_ref": shown, "mime_type": "image/png"}},
+                "blocks": [
+                    {
+                        "type": "data_table",
+                        "row_key": "name",
+                        "columns": [
+                            {"key": "name", "label": "Name"},
+                            {
+                                "key": "photo",
+                                "label": "Label",
+                                "format": "image",
+                                "images": [{"key": key}],
+                            },
+                        ],
+                        "rows": [
+                            {"name": "Ethiopia", "photo": shown},
+                            {"name": "Kenya", "photo": unauthorized},
+                            {"name": "Brazil", "photo": None},
+                        ],
+                    }
+                ],
+            }
+        ),
+        media_resolver=resolver,
+        render_target="pdf",
+    )
+    cells = BeautifulSoup(rendered, "html.parser").select("td.cell-image")
+
+    assert [cell.img["src"] if cell.img else None for cell in cells] == [resolved.src, None, None]
+    assert cells[0].img["alt"] == "Label"
+    assert cells[1].get_text(strip=True) == "Image unavailable"
+    assert cells[2].get_text(strip=True) == ""
+    assert shown not in rendered and unauthorized not in rendered
+    assert requested == [key]
 
 
 def test_standalone_html_accordion_item_summary_is_shown_once_as_inline_label() -> None:
@@ -3045,7 +3465,9 @@ class _SingleFlightStore:
 
 
 def _single_flight_request(store: _SingleFlightStore) -> SimpleNamespace:
-    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(artifact_store=store)))
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(artifact_store=store, session_factory=None))
+    )
 
 
 @pytest.mark.asyncio
@@ -3079,8 +3501,8 @@ async def test_pdf_cache_single_flight_fans_out_one_render_and_documents_stay_in
     async def update_cache(*_args: object, **_kwargs: object) -> None:
         return None
 
-    monkeypatch.setattr(deliverable_routes, "render_pdf_bytes", render_once)
-    monkeypatch.setattr(deliverable_routes, "_update_cache_key", update_cache)
+    monkeypatch.setattr(deliverable_pdf, "render_pdf_bytes", render_once)
+    monkeypatch.setattr(deliverable_pdf, "update_deliverable_cache_key", update_cache)
     tasks = [
         *[
             asyncio.create_task(
@@ -3099,7 +3521,7 @@ async def test_pdf_cache_single_flight_fans_out_one_render_and_documents_stay_in
     assert await asyncio.gather(*tasks) == [b"%PDF-single-flight"] * 9
     await asyncio.sleep(0)
     assert calls == 2
-    assert deliverable_routes._pdf_render_flights == {}
+    assert deliverable_pdf._pdf_render_flights == {}
 
 
 @pytest.mark.asyncio
@@ -3122,8 +3544,8 @@ async def test_pdf_cache_single_flight_failure_cleans_up_and_allows_retry(
     async def update_cache(*_args: object, **_kwargs: object) -> None:
         return None
 
-    monkeypatch.setattr(deliverable_routes, "render_pdf_bytes", render)
-    monkeypatch.setattr(deliverable_routes, "_update_cache_key", update_cache)
+    monkeypatch.setattr(deliverable_pdf, "render_pdf_bytes", render)
+    monkeypatch.setattr(deliverable_pdf, "update_deliverable_cache_key", update_cache)
     failures = await asyncio.gather(
         *[
             deliverable_routes._cached_pdf(request, row, access_scope="owner@example.com")
@@ -3133,7 +3555,7 @@ async def test_pdf_cache_single_flight_failure_cleans_up_and_allows_retry(
     )
     assert all(getattr(error, "status_code", None) == 503 for error in failures)
     await asyncio.sleep(0)
-    assert deliverable_routes._pdf_render_flights == {}
+    assert deliverable_pdf._pdf_render_flights == {}
     assert (
         await deliverable_routes._cached_pdf(request, row, access_scope="owner@example.com")
         == b"%PDF-retry"
@@ -3331,7 +3753,7 @@ async def test_pdf_without_media_keeps_restricted_local_fonts(
         documents.append(document)
         return SimpleNamespace(content=b"%PDF-local-fonts")
 
-    monkeypatch.setattr(deliverable_routes, "render_pdf_bytes", render)
+    monkeypatch.setattr(deliverable_pdf, "render_pdf_bytes", render)
     with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
         response = client.get("/api/v1/deliverables/dlv_rich/download.pdf")
     assert response.status_code == 200
@@ -3359,7 +3781,7 @@ async def test_single_html_embeds_manifest_media_and_fails_if_missing(
         return image, {"mime_type": "image/png", "filename": "pixel.png"}, None
 
     monkeypatch.setattr(deliverable_routes, "_authorized_deliverable", authorized)
-    monkeypatch.setattr(deliverable_routes, "resolve_deliverable_media", media)
+    monkeypatch.setattr("cognis.core.deliverable_preview.resolve_deliverable_media", media)
     with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
         response = client.get("/api/v1/deliverables/dlv_render/download.html")
         assert response.status_code == 200
@@ -3371,13 +3793,14 @@ async def test_single_html_embeds_manifest_media_and_fails_if_missing(
         assert "/api/v1/deliverables/" not in response.text
 
         monkeypatch.setattr(
-            deliverable_routes, "resolve_deliverable_media", AsyncMock(return_value=None)
+            "cognis.core.deliverable_preview.resolve_deliverable_media",
+            AsyncMock(return_value=None),
         )
         missing = client.get("/api/v1/deliverables/dlv_render/download.html")
         assert missing.status_code == 409
         assert missing.json()["detail"]["code"] == "deliverable_media_unavailable"
 
-        monkeypatch.setattr(deliverable_routes, "resolve_deliverable_media", media)
+        monkeypatch.setattr("cognis.core.deliverable_preview.resolve_deliverable_media", media)
         monkeypatch.setattr(deliverable_routes, "MAX_SINGLE_HTML_BYTES", 100)
         oversized = client.get("/api/v1/deliverables/dlv_render/download.html")
         assert oversized.status_code == 413
@@ -3671,7 +4094,7 @@ async def test_pdf_endpoint_reports_renderer_failure(
     async def fail_pdf(_html: str) -> object:
         raise DeliverableRenderError("render_timeout")
 
-    monkeypatch.setattr(deliverable_routes, "render_pdf_bytes", fail_pdf)
+    monkeypatch.setattr(deliverable_pdf, "render_pdf_bytes", fail_pdf)
     with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
         response = client.get("/api/v1/deliverables/dlv_rich/download.pdf")
     assert response.status_code == 503
@@ -3951,10 +4374,11 @@ def test_server_chart_renderer_owns_deterministic_accessible_svg_and_table(
     assert "https://" not in str(svg)
     if chart_type not in {"progress", "donut", "sparkline"}:
         axis_titles = [title.get_text(strip=True) for title in svg.select(".chart-axis-title")]
-        assert axis_titles == ["Weekday (local)", "Services (%)"]
+        # The value axis carries its unit in every tick, not in the title.
+        assert axis_titles == ["Weekday (local)", "Services"]
         tick_labels = [label.get_text(strip=True) for label in svg.select(".chart-axis-label")]
-        assert "0" in tick_labels
-        assert "10" in tick_labels
+        assert "0\u00a0%" in tick_labels
+        assert "10\u00a0%" in tick_labels
     if chart_type == "area":
         assert svg.select_one("polygon.chart-area")["fill"].startswith("url(#chart-")
     if chart_type == "stacked_bar":
@@ -3968,7 +4392,11 @@ def test_server_chart_renderer_owns_deterministic_accessible_svg_and_table(
     assert soup.select_one(".chart-data summary").get_text(strip=True) == "View data table"
     assert [
         cell.get_text(strip=True) for cell in soup.select(".chart-data tbody tr")[-1].select("td")
-    ] == (["Wed", "5–7", "0–2"] if chart_type == "range" else ["Wed", "6", "1"])
+    ] == (
+        ["Wed", "5\u00a0%–7\u00a0%", "0\u00a0%–2\u00a0%"]
+        if chart_type == "range"
+        else ["Wed", "6\u00a0%", "1\u00a0%"]
+    )
     assert "Operations data" in first
     assert "2026-07-14T08:00:00Z" in first
 
@@ -4024,31 +4452,22 @@ def test_chart_legend_flows_inside_viewbox_without_overlapping_plot(position: st
         )
 
 
-@pytest.mark.parametrize(
-    ("palette_token", "expected_color"),
-    [
-        ("default", "#0e7490"),
-        ("cool", "#0369a1"),
-        ("warm", "#c2410c"),
-        ("categorical", "#2563eb"),
-    ],
-)
-def test_chart_palette_token_selects_renderer_owned_palette(
-    palette_token: str,
-    expected_color: str,
-) -> None:
-    model = normalize_chart(
-        _canonical_chart(
-            palette_token=palette_token,
-            x_axis={"type": "category"},
-            series=[{"id": "value", "label": "Value", "points": [{"x": "A", "y": 4}]}],
+def test_chart_palette_token_selects_renderer_owned_palette() -> None:
+    colors = set()
+    for palette_token in ("default", "cool", "warm"):
+        model = normalize_chart(
+            _canonical_chart(
+                palette_token=palette_token,
+                x_axis={"type": "category"},
+                series=[{"id": "value", "label": "Value", "points": [{"x": "A", "y": 4}]}],
+            )
         )
-    )
-    assert model is not None
+        assert model is not None
+        svg = BeautifulSoup(render_chart_svg(model), "html.parser")
+        assert f"palette-{palette_token}" in svg.svg["class"]
+        colors.add(svg.select_one('stop[offset="0%"]')["stop-color"])
 
-    svg = render_chart_svg(model)
-    assert f"palette-{palette_token}" in svg
-    assert f'stop-color="{expected_color}"' in svg
+    assert len(colors) == 3
 
 
 @pytest.mark.parametrize(
@@ -4080,6 +4499,173 @@ def test_chart_preserves_incompatible_one_sided_y_bound(
     svg = BeautifulSoup(render_chart_svg(model), "html.parser")
     ticks = [label.get_text(strip=True) for label in svg.select(".chart-axis-label")]
     assert expected_endpoint in ticks
+
+
+def test_currency_axis_uses_round_steps_and_room_for_the_longest_tick() -> None:
+    # A family budget chart in CZK: values up to ~719 000 Kč.
+    model = normalize_chart(
+        _canonical_chart(
+            chart_type="bar",
+            x_axis={"type": "category"},
+            y_axis={"type": "linear", "unit": "currencyCZK"},
+            series=[
+                {
+                    "id": "spend",
+                    "label": "Výdaje",
+                    "points": [{"x": "Leden", "y": 359000}, {"x": "Únor", "y": 719000}],
+                }
+            ],
+        ),
+        number_format={"locale": "cs-CZ", "grouping": "."},
+    )
+    assert model is not None
+
+    svg = BeautifulSoup(render_chart_svg(model), "html.parser")
+    labels = svg.select('.chart-axis-label[text-anchor="end"]')
+    assert [label.get_text() for label in labels] == [
+        "0\u00a0Kč",
+        *(f"{value}\u00a0tis.\u00a0Kč" for value in (200, 400, 600, 800)),
+    ]
+    # Right-aligned ticks end at their x; the longest must still start inside the SVG at
+    # a conservative 0.6em (7.2 units) per character of 12px text.
+    right_edge = float(labels[0]["x"])
+    assert right_edge - 7.2 * max(len(label.get_text()) for label in labels) >= 0
+
+
+def _y_ticks_of(chart: dict[str, Any]) -> list[str]:
+    model = normalize_chart(_canonical_chart(x_axis={"type": "category"}, **chart))
+    assert model is not None
+    svg = BeautifulSoup(render_chart_svg(model), "html.parser")
+    return [label.get_text() for label in svg.select('.chart-axis-label[text-anchor="end"]')]
+
+
+def _series(*values: float, stack: str | None = None, name: str = "a") -> dict[str, Any]:
+    return {
+        "id": name,
+        "label": name,
+        "stack": stack,
+        "points": [{"x": f"p{index}", "y": value} for index, value in enumerate(values)],
+    }
+
+
+@pytest.mark.parametrize(
+    ("chart", "expected"),
+    [
+        # Authored bounds that are not round steps are labelled and replace a crowded tick.
+        (
+            {"y_axis": {"type": "linear", "min": 0.95, "max": 4}, "series": [_series(1, 3)]},
+            ["0.95", "2", "3", "4"],
+        ),
+        # A mixed-sign stack keeps one even step across zero.
+        (
+            {
+                "chart_type": "stacked_bar",
+                "y_axis": {"type": "linear"},
+                "series": [_series(2.8, -1.2, stack="s"), _series(0, 0, stack="s", name="b")],
+            },
+            ["-2", "-1", "0", "1", "2", "3"],
+        ),
+    ],
+)
+def test_y_axis_ticks_are_even_steps_and_keep_authored_bounds(
+    chart: dict[str, Any], expected: list[str]
+) -> None:
+    assert _y_ticks_of(chart) == expected
+
+
+def test_a_tiny_y_range_places_one_gridline_per_step_inside_the_plot() -> None:
+    model = normalize_chart(
+        _canonical_chart(
+            x_axis={"type": "category"},
+            y_axis={"type": "linear", "min": 1e-11, "max": 4e-11},
+            series=[_series(2e-11)],
+        )
+    )
+    assert model is not None
+    svg = BeautifulSoup(render_chart_svg(model), "html.parser")
+    rows = [float(line["y1"]) for line in svg.select(".chart-gridline")]
+    # 340 high with 24 top and 62 bottom margins: the plot spans y 24..278.
+    assert len(set(rows)) == len(rows) == 4
+    assert all(24 <= row <= 278 for row in rows)
+
+
+@pytest.mark.parametrize("chart_type", ["bar", "line"])
+@pytest.mark.parametrize(
+    ("base", "peak"),
+    [(0, 5e-324), (0, 2e-323), (0, 6.9e305), (0, 1.79e308), (-1.79e308, 1.79e308)],
+)
+def test_y_axis_handles_ranges_at_the_float_limits(
+    chart_type: str, base: float, peak: float
+) -> None:
+    model = normalize_chart(
+        _canonical_chart(
+            chart_type=chart_type,
+            x_axis={"type": "category"},
+            y_axis={"type": "linear"},
+            series=[_series(base, peak)],
+        )
+    )
+    assert model is not None
+    rendered = render_chart_svg(model)
+    svg = BeautifulSoup(rendered, "html.parser")
+    assert svg.select(".chart-axis-label")
+    # Every coordinate is a finite number inside the 720 × 340 canvas.
+    coordinates = [
+        float(value)
+        for element in svg.select(".chart-gridline, rect, circle, polyline")
+        for name in ("x", "y", "y1", "y2", "height", "cy")
+        if (value := element.get(name)) is not None
+    ]
+    assert coordinates and all(-1 <= value <= 721 for value in coordinates)
+    assert "inf" not in rendered and "nan" not in rendered
+
+
+@pytest.mark.parametrize("glyph", ["x", "W", "m"])
+def test_a_long_unit_shortens_ticks_instead_of_squeezing_the_plot(glyph: str) -> None:
+    unit = "suffix: " + glyph * 95
+    model = normalize_chart(
+        _canonical_chart(
+            chart_type="bar",
+            x_axis={"type": "category"},
+            y_axis={"type": "linear", "unit": unit},
+            series=[_series(1, 2)],
+        )
+    )
+    assert model is not None
+    svg = BeautifulSoup(render_chart_svg(model), "html.parser")
+    tick = svg.select_one('.chart-axis-label[text-anchor="end"]')
+    text = tick.get_text()
+    assert text.startswith("0\u00a0") and text.endswith("…")
+    # The plot keeps most of the 720-unit width.
+    assert float(tick["x"]) < 720 / 2
+    # At 1em (12 units) per capital and 0.6em otherwise, the shortened tick starts inside
+    # the SVG.
+    width = sum(12 if char.isupper() or char in "mw" else 7.2 for char in text)
+    assert float(tick["x"]) - width >= 0
+    # The data table still shows the full unit.
+    assert chart_rows(model)[1][0][1].endswith(glyph * 95)
+
+
+def test_chart_data_table_marks_missing_points() -> None:
+    model = normalize_chart(
+        _canonical_chart(
+            chart_type="bar",
+            x_axis={"type": "category"},
+            y_axis={"type": "linear"},
+            series=[
+                {
+                    "id": "a",
+                    "label": "Jana",
+                    "points": [{"x": "2025", "y": 1}, {"x": "2026", "y": 2}],
+                },
+                {"id": "b", "label": "Petr", "points": [{"x": "2026", "y": 3}]},
+            ],
+        )
+    )
+    assert model is not None
+    headers, rows = chart_rows(model, "Najeto")
+    assert headers[1:] == ["Jana", "Petr"]
+    assert rows[0][2] == "–"
 
 
 def test_naive_time_axis_geometry_is_host_timezone_independent(
@@ -4442,7 +5028,7 @@ async def test_pdf_media_resolver_uses_only_controller_manifest_keys(
             SimpleNamespace(),
         )
     )
-    monkeypatch.setattr(deliverable_routes, "resolve_deliverable_media", resolved_media)
+    monkeypatch.setattr("cognis.core.deliverable_preview.resolve_deliverable_media", resolved_media)
     artifact_store = SimpleNamespace()
     request = SimpleNamespace(
         app=SimpleNamespace(
@@ -4806,9 +5392,26 @@ def test_normalize_chart_has_frozen_fields_and_orders_temporal_multi_series() ->
         "source_url",
         "observed_at",
         "description",
+        "number_format",
+        "color_pins",
     ]
-    assert [field.name for field in fields(ChartAxis)] == ["type", "label", "unit", "min", "max"]
-    assert [field.name for field in fields(ChartSeries)] == ["id", "label", "points", "stack"]
+    assert [field.name for field in fields(ChartAxis)] == [
+        "type",
+        "label",
+        "unit",
+        "min",
+        "max",
+        "decimals",
+    ]
+    assert [field.name for field in fields(ChartSeries)] == [
+        "id",
+        "label",
+        "points",
+        "stack",
+        "unit",
+        "decimals",
+        "named",
+    ]
     assert model.x_axis == ChartAxis(type="time", label="Time", unit="UTC", min=None, max=None)
     assert model.y_axis == ChartAxis(
         type="linear",
@@ -4826,9 +5429,9 @@ def test_normalize_chart_has_frozen_fields_and_orders_temporal_multi_series() ->
     assert chart_rows(model) == (
         ["Label", "Requests", "Errors"],
         [
-            ["2026-07-15T08:00:00Z", "10", "1"],
-            ["2026-07-15T09:00:00Z", "", "2"],
-            ["2026-07-15T10:00:00Z", "20", ""],
+            ["2026-07-15T08:00:00Z", "10\u00a0req/s", "1\u00a0req/s"],
+            ["2026-07-15T09:00:00Z", "–", "2\u00a0req/s"],
+            ["2026-07-15T10:00:00Z", "20\u00a0req/s", "–"],
         ],
     )
 
@@ -4877,8 +5480,15 @@ def test_normalize_chart_preserves_ranges_for_rows_and_trends() -> None:
 
     assert model is not None
     assert model.series[0].points[0].y == (10.0, 20.0)
-    assert chart_rows(model)[1] == [["p50", "10–20"], ["p95", "30–50"]]
-    assert chart_trend_text(model) == "Latency: 10–20 → 30–50 (up 20–30)"
+    # Free-text `req/s` is not a unit ID, so it is a suffix on every value.
+    rps = "\u00a0req/s"
+    assert chart_rows(model)[1] == [
+        ["p50", f"10{rps}–20{rps}"],
+        ["p95", f"30{rps}–50{rps}"],
+    ]
+    assert chart_trend_text(model) == (
+        f"Latency: 10{rps}–20{rps} → 30{rps}–50{rps} (up 20{rps}–30{rps})"
+    )
 
 
 @pytest.mark.parametrize(("chart_type", "selector"), [("progress", "rect"), ("donut", "path")])
@@ -4945,10 +5555,14 @@ def test_donut_svg_uses_magnitude_and_category_color_for_each_ring() -> None:
     assert model is not None
     svg = BeautifulSoup(render_chart_svg(model), "html.parser")
     assert len(svg.select("path.chart-donut-segment")) == 4
+    rings = []
     for series_index, series_id in enumerate(("planned", "actual"), start=1):
         segments = svg.select(f'path.chart-series-{series_index}[data-series="{series_id}"]')
         assert len(segments) == 2
-        assert [segment["fill"] for segment in segments] == ["#0369a1", "#0891b2"]
+        rings.append([segment["fill"] for segment in segments])
+    # A category keeps its colour in every ring, and categories differ.
+    assert rings[0] == rings[1]
+    assert rings[0][0] != rings[0][1]
 
 
 def test_progress_svg_expands_for_high_cardinality_payloads() -> None:

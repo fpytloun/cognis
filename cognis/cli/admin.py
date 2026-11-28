@@ -16,7 +16,6 @@ from cognis.store.queries import (
     count_admins,
     create_api_key,
     create_user,
-    delete_user_cascade,
     disable_user,
     enable_user,
     get_user,
@@ -213,7 +212,9 @@ def enable_user_command(email: str) -> None:
             if target.is_active:
                 typer.echo(f"User {email} is already active")
                 raise typer.Exit(code=1)
-            await enable_user(session, email)
+            if await enable_user(session, email) is None:
+                typer.echo(f"User {email} not found")
+                raise typer.Exit(code=1)
             await session.commit()
         typer.echo(f"Enabled user {email}")
 
@@ -225,29 +226,46 @@ def delete_user_command(
     email: str,
     confirm: bool = typer.Option(False, "--confirm", help="Confirm permanent deletion"),
 ) -> None:
-    """Permanently delete a user and all their data."""
+    """Permanently delete a disabled user's data, unless others depend on it."""
     import asyncio
 
+    from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
+    from cognis.core.user_deletion import UserDeletionError, delete_user_data
+
     if not confirm:
-        typer.echo("This will permanently delete the user and all their data.")
+        typer.echo("This will permanently delete the disabled user's data.")
         typer.echo("Run with --confirm to proceed.")
         raise typer.Exit(code=1)
 
     async def _run() -> None:
         _, _, session_factory = await _get_runtime()
+        config = load_config()
+        # Deliverable payloads are deleted from the configured store after commit.
+        artifact_store = ArtifactStore(
+            ArtifactStoreConfig(
+                backend=config.artifact_backend,
+                path=str(config.artifact_path),
+                s3_endpoint=config.artifact_s3_endpoint,
+                s3_access_key=config.artifact_s3_access_key,
+                s3_secret_key=config.artifact_s3_secret_key,
+                s3_bucket=config.artifact_s3_bucket,
+                s3_region=config.artifact_s3_region,
+            )
+        )
         async with session_factory() as session:
-            target = await get_user(session, email)
-            if target is None:
-                typer.echo(f"User {email} not found")
-                raise typer.Exit(code=1)
-            if target.role == "admin":
-                admin_count = await count_admins(session)
-                if admin_count <= 1:
-                    typer.echo("Cannot delete the last admin user")
-                    raise typer.Exit(code=1)
-            await delete_user_cascade(session, email)
+            try:
+                deleted = await delete_user_data(
+                    session, email, actor_email="cli", artifact_store=artifact_store
+                )
+            except UserDeletionError as exc:
+                typer.echo(exc.message)
+                for kind, count in ((exc.details or {}).get("blocking") or {}).items():
+                    typer.echo(f"  {kind}: {count}")
+                raise typer.Exit(code=1) from exc
             await session.commit()
-        typer.echo(f"Deleted user {email} and all associated data")
+        typer.echo(f"Deleted data of user {email}")
+        for table, count in sorted(deleted.items()):
+            typer.echo(f"  {table}: {count}")
 
     asyncio.run(_run())
 

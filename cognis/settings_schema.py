@@ -36,7 +36,6 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "usage.detail_retention_days": ("usage", 30),
     "usage.quota_history_retention_days": ("usage", 365),
     "usage.bookkeeping_retention_days": ("usage", 30),
-    "session.compaction_threshold": ("session", 0.85),
     "session.compaction_preserve_turns": ("session", 10),
     "session.compaction_max_input_tokens": ("session", 0),
     "session.compaction_llm_max_attempts": ("session", 2),
@@ -64,8 +63,13 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "session.escalation_timeout_seconds": ("session", 300),
     "session.step_request_questions_timeout_seconds": ("session", 3600),
     "session.cache_max_entries": ("session", 200),
+    "session.prior_thinking_projection_enabled": ("session", True),
+    "session.follow_up_context_replay_enabled": ("session", True),
     "work.source_preview_max_lifetime_seconds": ("work", 0),
     "managed_conversations.cleanup_retention_days": ("managed_conversations", 7),
+    "goal.default_max_turns": ("goal", 20),
+    "loop.default_expiry_days": ("loop", 7),
+    "loop.max_expiry_days": ("loop", 30),
     "search.display_min_score": ("search", 0.2),
     "evaluator.timeout_ms": ("evaluator", 180000),
     "decision_engine.inline_max_length": ("decision_engine", 200),
@@ -131,7 +135,6 @@ _HIDDEN_KEYS: Final[set[str]] = {
 }
 
 _HOT_KEYS: Final[set[str]] = {
-    "session.compaction_threshold",
     "session.step_timeout_seconds",
     "session.llm_stream_idle_timeout_seconds",
     "session.llm_stream_max_retries",
@@ -170,7 +173,12 @@ _NEXT_OPERATION_KEYS: Final[set[str]] = {
     "session.max_queued_messages",
     "session.escalation_timeout_seconds",
     "session.step_request_questions_timeout_seconds",
+    "session.prior_thinking_projection_enabled",
+    "session.follow_up_context_replay_enabled",
     "managed_conversations.cleanup_retention_days",
+    "goal.default_max_turns",
+    "loop.default_expiry_days",
+    "loop.max_expiry_days",
     "search.display_min_score",
     "security.mfa_policy",
     "executors.secondary_assignment_ttl_seconds",
@@ -208,8 +216,10 @@ _RANGES: Final[dict[str, tuple[int | float | None, int | float | None]]] = {
     "usage.detail_retention_days": (30, 36500),
     "usage.quota_history_retention_days": (1, 36500),
     "usage.bookkeeping_retention_days": (1, 36500),
-    "session.compaction_threshold": (0.3, 0.99),
     "session.max_llm_cycles_per_turn": (1, 1000),
+    "goal.default_max_turns": (1, 200),
+    "loop.default_expiry_days": (1, 365),
+    "loop.max_expiry_days": (1, 365),
     "session.optional_recall_timeout_seconds": (0.1, None),
     "search.display_min_score": (0.0, 1.0),
 }
@@ -229,8 +239,9 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
     ),
     "usage.quota_history_retention_days": "Days to retain quota and credit gauges; these are not spend counters.",
     "usage.bookkeeping_retention_days": "Days to retain completed projection outboxes and maintenance history.",
-    "session.compaction_threshold": (
-        "Context utilization ratio that triggers automatic compaction."
+    "goal.default_max_turns": (
+        "Turns a /goal may run before it stops as not met, unless the command sets --max N. "
+        "Applies to goals set after the change."
     ),
     "session.step_timeout_seconds": (
         "Default wall-clock timeout for a workflow step; agent execution overrides take precedence."
@@ -248,6 +259,17 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
     "session.route_failback_idle_seconds": "Idle time before probing a higher-priority route target; capped by the serving model's known cache lifetime.",
     "session.max_delegation_depth": "Maximum permitted primary-agent delegation chain depth.",
     "session.cache_max_entries": "Maximum in-memory session-state entries retained by this worker.",
+    "session.prior_thinking_projection_enabled": (
+        "Let the first request of a turn leave out earlier turns' thinking when it projects "
+        "context. Turn off only while upgrading several replicas from a version without it; "
+        "once used, roll back by disabling it, not by downgrading below this version."
+    ),
+    "session.follow_up_context_replay_enabled": (
+        "Keep follow-up guidance in conversation history after its turn so the next turn "
+        "does not rewrite the provider prompt cache. Turn off only while upgrading several "
+        "replicas from a version without it; once used, roll back by disabling it, not by "
+        "downgrading below this version."
+    ),
     "session.optional_recall_timeout_seconds": (
         "Total timeout for optional per-turn memory search. Core memory bootstrap uses its "
         "separate reliable loading policy."
@@ -260,6 +282,11 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
         "Maximum message length eligible for deterministic inline classification."
     ),
     "evaluator.timeout_ms": "Wall-clock timeout for the semantic step evaluator.",
+    "loop.default_expiry_days": (
+        "Days a new /loop keeps firing when it is started without --for. "
+        "Values above loop.max_expiry_days are capped to it."
+    ),
+    "loop.max_expiry_days": "Longest lifetime a /loop may request with --for.",
     "security.non_bypassable_tools": (
         "Tool-name patterns that must always pass through guardrail evaluation."
     ),
@@ -298,6 +325,8 @@ _UNITS.update(
         "usage.bookkeeping_retention_days": "days",
         "evaluator.timeout_ms": "milliseconds",
         "managed_conversations.cleanup_retention_days": "days",
+        "loop.default_expiry_days": "days",
+        "loop.max_expiry_days": "days",
         "tts.cache_ttl_days": "days",
         "web.rate_limit.tavily_qps": "requests/second",
         "web.rate_limit.brave_qps": "requests/second",

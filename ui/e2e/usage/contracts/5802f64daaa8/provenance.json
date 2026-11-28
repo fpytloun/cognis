@@ -1,0 +1,30 @@
+{
+  "format_version": 1,
+  "model_source_commit": "5802f64daaa8003b47d2cd6491dbe568f45df25f",
+  "model_source_tree": "7647c2917bc136bc354e6b8f15bd28c81bdfff2b",
+  "sources": {
+    "cognis/core/usage/query_models.py": {
+      "git_blob": "2ecf5923a84474120cdd4b4b2057a0fea4f434b4",
+      "sha256": "528ad558b7f36b448ce1fc16aa9614fde9ae4889e5f9c5a1f249f70b03dd3517"
+    },
+    "packages/common/src/cognis/models/usage.py": {
+      "git_blob": "ba52710722ab36d7d3c04c4f025e8f045b0ae103",
+      "sha256": "42ca538edb530e6b2b9d9ed6a1143b9ffef0f1fa0d969428d127fe25c4d128be"
+    },
+    "docs/specs/usage-query-api.md": {
+      "git_blob": "4a766beeb172462af68b0e74e62330eb1d9678a0",
+      "sha256": "847dc939717b0d7f592b67333f1c48504274399f25303cdcfe9871a9dcfe7876"
+    }
+  },
+  "generator": {
+    "path": "scripts/export_usage_query_contract.py",
+    "sha256": "a7f4444be232298c005339ed6bdf01086c1b7375ddb1006d1b7308688dcedf3a",
+    "pydantic_version": "2.12.5",
+    "request_mode": "validation",
+    "response_mode": "serialization"
+  },
+  "files": {
+    "usage-query-contract.json": "46df2086e8d39de72ebc31415d30eab0f0cb14fa1152067388795a9df1de3b23",
+    "usage-query-api.md": "847dc939717b0d7f592b67333f1c48504274399f25303cdcfe9871a9dcfe7876"
+  }
+}

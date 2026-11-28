@@ -6,6 +6,8 @@
   background: transparent;
   box-shadow: none;
   overflow: visible;
+  /* The page bar sticks over the chat canvas, not over a card surface. */
+  --rich-page-bar-surface: rgb(var(--color-canvas));
 
   & .rich-document.rich-inline-document {
     display: block; padding: 0; margin: 0; max-width: none;
@@ -13,6 +15,11 @@
   /* Chat documents share the message text column, so the body adds no inset. */
   &:not(.hosted) .rich-document.rich-inline-document > .rich-body { padding: 0; }
   &.hosted .rich-document.rich-inline-document { padding: 18px 16px 40px; }
+  /* A hosted full view (Library) keeps its contents as a persistent panel on the left of the text. */
+  &.hosted .rich-document.rich-inline-document.inline-toc-sidebar {
+    display: grid; grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr); gap: 1.4rem; align-items: start;
+  }
+  &.hosted .rich-document.rich-inline-document.inline-toc-sidebar > .rich-body { padding: 0; }
   & .rich-document.rich-inline-document.chat-toc-enabled {
     display: grid; grid-template-columns: minmax(0, 1fr) 2rem; gap: .5rem;
   }

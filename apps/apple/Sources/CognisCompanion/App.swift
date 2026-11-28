@@ -2,6 +2,7 @@ import AppKit
 import WebKit
 import Carbon
 import CompanionContract
+import RecordingCore
 
 @MainActor
 final class DesktopPanel: NSPanel {
@@ -55,6 +56,8 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var updates: UpdateCoordinator!
     private let executor = LocalExecutorAdapter()
     private var notifications: NativeNotificationCoordinator!
+    private var recordings: RecordingCoordinator!
+    private var recorder: RecorderController!
     private var settings: NativeSettingsWindow?
     private var pendingReview: NotificationReview?
     private var login: LoginCoordinator!
@@ -163,6 +166,12 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 || observed(self.conversationWindows[target.target])
         }
         executor.onChange = { [weak self] in self?.updateMenu() }
+        recordings = RecordingCoordinator(store: RecordingStore(root: RecorderController.storeRoot())) { _ in
+            [MicrophoneCaptureSource(), SystemAudioCaptureSource()]
+        }
+        recorder = RecorderController(coordinator: recordings)
+        recorder.rebuildMenu = { [weak self] in self?.updateMenu() }
+        recorder.openRoute = { [weak self] path in self?.openMain(); self?.navigate(path) }
         installApplicationMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let template = NSImage(size: NSSize(width: 18, height: 18))
@@ -178,6 +187,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         template.accessibilityDescription = appName
         statusItem.button?.image = template
         statusItem.button?.toolTip = appName + " — " + configuration.flavor.rawValue
+        recorder.statusItem = statusItem
         desktopVisible = defaults.object(forKey: "desktopVisible") as? Bool ?? true
         createWindows()
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -298,6 +308,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pendingLink = nil
         previousApplication = nil
         notifications.invalidate()
+        recorder.setAccount(nil, profile: nil)
         compatibilityTask?.cancel()
         bundleWeb?.invalidate()
         invalidateSecondaryDocuments()
@@ -384,6 +395,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let host = bundleWeb { relayWorkspace(frame, from: host) }
         case .notificationScope(let scope, let account):
             notifications.setScope(scope, account: account, profile: profile?.origin.absoluteString)
+            recorder.setAccount(account, profile: profile)
         case .notification(let intent):
             Task { await notifications.receive(intent) }
         case .notificationReview:
@@ -907,6 +919,8 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(withTitle: "Quit " + appName, action: #selector(quit), keyEquivalent: "")
         menu.autoenablesItems = false
         for item in menu.items where item.action != nil { item.target = self }
+        // Recorder items keep their own target and enabled state.
+        for (index, item) in (recorder?.menuItems() ?? []).enumerated() { menu.insertItem(item, at: index) }
         statusItem.menu = menu
     }
     private func clamp(_ window: NSWindow) {
@@ -988,6 +1002,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openMain(); return true
     }
     func applicationWillTerminate(_ notification: Notification) {
+        recorder?.terminate()
         hotKey.unregister()
         NSAppleEventManager.shared().removeEventHandler(forEventClass: AEEventClass(kInternetEventClass),
                                                        andEventID: AEEventID(kAEGetURL))

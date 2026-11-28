@@ -432,6 +432,11 @@ def project_attention_detail(
                 if isinstance(metadata.get("oauth_executor_name"), str)
                 else None
             ),
+            mcp_server_id=(
+                metadata.get("subject_id")
+                if metadata.get("provider") == "mcp" and isinstance(metadata.get("subject_id"), str)
+                else None
+            ),
         )
         if authorization_url:
             actions = [

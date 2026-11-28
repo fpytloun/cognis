@@ -108,7 +108,8 @@ def test_static_renderer_preserves_dashboard_primitives_and_accessible_progress(
         is not None
     )
     assert "Capacity: 72 of 100" in soup.get_text(" ", strip=True)
-    assert "Healthy (positive)" in soup.get_text(" ", strip=True)
+    assert "Healthy" in soup.get_text(" ", strip=True)
+    assert soup.select_one('.tone-marker[data-tone="positive"][aria-label]') is not None
     assert "Usage: 7 of 10" in soup.get_text(" ", strip=True)
 
 
@@ -200,6 +201,97 @@ def test_standalone_manifest_resolution_and_asset_confinement(
     )
 
 
+def test_standalone_shell_preloads_the_lazy_block_chunks_a_document_uses(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    build_dir = tmp_path / "standalone-build"
+    (build_dir / ".vite").mkdir(parents=True)
+    (build_dir / "assets").mkdir()
+    for name in (
+        "standalone-8ALe6GL-.js",
+        "standalone-DjsgwGF9.css",
+        "runtime-Bg_95ya4.js",
+        "ResearchAnswerBlock-BKZSQziR.js",
+        "evidence-DWk2z8dE.js",
+        "IncidentBlock-DDlu3CbF.js",
+        "IncidentBlock-Dzk6uJE5.css",
+    ):
+        (build_dir / "assets" / name).write_text("", encoding="utf-8")
+    research = "src/lib/components/rich/blocks/ResearchAnswerBlock.svelte"
+    incident = "src/lib/components/rich/blocks/IncidentBlock.svelte"
+    (build_dir / ".vite" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "src/standalone.ts": {
+                    "file": "assets/standalone-8ALe6GL-.js",
+                    "isEntry": True,
+                    "css": ["assets/standalone-DjsgwGF9.css"],
+                    "imports": ["_runtime-Bg_95ya4.js"],
+                    "dynamicImports": [research, incident],
+                },
+                "_runtime-Bg_95ya4.js": {"file": "assets/runtime-Bg_95ya4.js"},
+                "_evidence-DWk2z8dE.js": {"file": "assets/evidence-DWk2z8dE.js"},
+                research: {
+                    "file": "assets/ResearchAnswerBlock-BKZSQziR.js",
+                    "isDynamicEntry": True,
+                    "imports": [
+                        "_runtime-Bg_95ya4.js",
+                        "src/standalone.ts",
+                        "_evidence-DWk2z8dE.js",
+                    ],
+                },
+                incident: {
+                    "file": "assets/IncidentBlock-DDlu3CbF.js",
+                    "isDynamicEntry": True,
+                    "imports": ["_runtime-Bg_95ya4.js"],
+                    "css": ["assets/IncidentBlock-Dzk6uJE5.css"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("cognis.ui_assets.resolve_standalone_build_dir", lambda: build_dir)
+    prefix = "/api/v1/deliverables/standalone-assets/assets/"
+
+    def head_links(payload: dict[str, object]) -> tuple[list[str], list[str], list[str]]:
+        document = rendering.render_standalone_shell(
+            _row(rich_payload=payload),
+            media_base="/api/v1/deliverables/dlv_standalone/media",
+            standalone_url="/api/v1/deliverables/dlv_standalone/view",
+            pdf_url="/api/v1/deliverables/dlv_standalone/download.pdf",
+        )
+        head = BeautifulSoup(document, "html.parser").head
+        return (
+            [link["href"] for link in head.select('link[rel="modulepreload"]')],
+            [link["href"] for link in head.select('link[rel="stylesheet"]')],
+            [link["href"] for link in head.select('link[rel="preload"][as="style"]')],
+        )
+
+    nested = {
+        "blocks": [
+            {"type": "markdown", "content": "Intro"},
+            {"type": "tabs", "tabs": [{"blocks": [{"type": "research_answer", "answer": "Yes"}]}]},
+            {"type": "checklist", "items": [{"text": "Verify backup"}]},
+        ]
+    }
+    assert head_links(nested) == (
+        [
+            f"{prefix}IncidentBlock-DDlu3CbF.js",
+            f"{prefix}evidence-DWk2z8dE.js",
+            f"{prefix}ResearchAnswerBlock-BKZSQziR.js",
+        ],
+        # Only the entry's styles block rendering; a lazy block's styles are fetched early.
+        [f"{prefix}standalone-DjsgwGF9.css"],
+        [f"{prefix}IncidentBlock-Dzk6uJE5.css"],
+    )
+    assert head_links({"blocks": [{"type": "markdown", "content": "Plain"}]}) == (
+        [],
+        [f"{prefix}standalone-DjsgwGF9.css"],
+        [],
+    )
+
+
 def test_offline_manifest_requires_confined_script_and_styles(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -265,7 +357,8 @@ def test_standalone_shell_headers_use_exact_csp_and_token_no_store() -> None:
     assert headers["Content-Security-Policy"] == (
         "sandbox allow-scripts allow-same-origin allow-downloads; default-src 'none'; "
         "script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
-        "img-src 'self' data:; font-src 'self' data:; media-src 'self' data:"
+        "img-src 'self' data:; font-src 'self' data:; media-src 'self' data:; "
+        "frame-src 'self'"
     )
 
 

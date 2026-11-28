@@ -26,7 +26,8 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from cognis.core.usage.access import UsageAccessError, UsageInvocation
+from cognis.core.usage import query_limits
+from cognis.core.usage.access import UsageAccessError
 from cognis.core.usage.dimensions import UsageDimensions, encode_usage_dimensions
 from cognis.core.usage.query_models import UsageFilters, UsageQuery, UsageScope, UsageSummaryRequest
 from cognis.core.usage.query_populations import MEASURES
@@ -716,53 +717,6 @@ async def test_pg_consumer_authority_is_not_agent_provider_ownership(
 
 
 @pytest.mark.asyncio
-async def test_pg_invoking_agent_fences_and_revocation_do_not_revoke_human_accounting(
-    pg_accounting: PgAccounting,
-) -> None:
-    pg = pg_accounting
-    await pg.observation("root")
-    await pg.managed()
-    invocation = UsageInvocation(
-        agent_id="agent_root",
-        agent_owner_email=ACTOR,
-        conversation_id="conv_root",
-    )
-    result = await pg.service.query(ACTOR, pg.cost_query(), invocation=invocation)
-    assert result.total.finalized_attempts == 1
-    item = (await pg.summary(inclusion="inclusive", invocation=invocation)).items[0]
-    assert item.available and item.metrics.finalized_attempts == 1
-    outside = (
-        await pg.summary(
-            kind="execution",
-            identifier="conv_managed_root",
-            inclusion="inclusive",
-            invocation=invocation,
-        )
-    ).items[0]
-    assert not outside.available and outside.metrics is None
-    with pytest.raises(UsageAccessError):
-        await pg.service.query(
-            ACTOR,
-            pg.cost_query(filters=UsageFilters(agent_ids=["agent_worker"])),
-            invocation=invocation,
-        )
-    shared = UsageInvocation(
-        agent_id="agent_worker",
-        agent_owner_email=OTHER,
-        conversation_id="conv_managed",
-    )
-    before = await pg.service.query(ACTOR, pg.cost_query(), invocation=shared)
-    assert before.total.finalized_attempts == 1
-    async with pg.factory() as db:
-        await revoke_agent_grant(db, pg.shared_grant_id)
-        await db.commit()
-    with pytest.raises(UsageAccessError):
-        await pg.service.query(ACTOR, pg.cost_query(), invocation=shared)
-    human = (await pg.summary(inclusion="inclusive")).items[0]
-    assert human.available and human.metrics.finalized_attempts == 2
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("visibility_change", ["private", "contact_bound", "deleted", "moved"])
 async def test_pg_project_contributors_require_current_resource_and_membership_authority(
     pg_accounting: PgAccounting,
@@ -1096,9 +1050,11 @@ async def test_pg_public_owner_uses_real_repeatable_read_only_snapshot(
 
 @pytest.mark.asyncio
 async def test_pg_statement_budget_refuses_and_releases_failed_read_transaction(
-    pg_accounting: PgAccounting,
+    pg_accounting: PgAccounting, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pg = pg_accounting
+    # Shorten the production budget so the expiry fixture stays fast.
+    monkeypatch.setattr(query_limits, "STATEMENT_TIMEOUT", "1s")
     await pg.observation("root")
     async with pg.factory() as db:
         original_settings = tuple((await db.execute(REQUEST_SQL_SETTINGS)).one())
@@ -1108,7 +1064,6 @@ async def test_pg_statement_budget_refuses_and_releases_failed_read_transaction(
         settings = tuple((await session.execute(REQUEST_SQL_SETTINGS)).one())
         assert settings[:3] == ("off", "1s", original_settings[2])
         observed_pids.append(settings[3])
-        # The public owner sets 1000ms; do not increase it or wait for an expiry fixture.
         assert (
             await session.scalar(
                 sa.text(
@@ -1175,9 +1130,10 @@ async def test_pg_membership_budget_refuses_instead_of_truncating(
 
 @pytest.mark.asyncio
 async def test_pg_fixed_marginal_budget_refuses_instead_of_returning_top_groups(
-    pg_accounting: PgAccounting,
+    pg_accounting: PgAccounting, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pg = pg_accounting
+    monkeypatch.setattr(query_limits, "MAX_RESULT_ROWS", 1000)
     await pg.observation("root")
     async with pg.factory() as db:
         original = (await db.execute(sa.select(UsageDailyTotalRow))).scalar_one()

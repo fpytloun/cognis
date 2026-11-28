@@ -1459,3 +1459,61 @@ test('hero documentation', async ({ page, browser }) => {
     provenance_note: 'Seeded fixture data; the feedback reply is a real turn against the isolated local mock model.',
   }, null, 2), { mode: 0o600 });
 });
+
+test('coffee-docs: living Coffee Lab desktop, phone and simulated day', async ({ page, browser }) => {
+  const { seed, output, ownerPassword } = await inputs();
+  const coffee = JSON.parse(await readFile(resolve(process.env.SHOWCASE_MANIFEST!, '../coffee.json'), 'utf8'));
+  if (new URL(coffee.view_url).origin !== new URL(seed.base_url).origin) {
+    throw new Error('Coffee Lab capture must use the isolated showcase origin');
+  }
+  await signIn(page, seed, seed.users.owner_email, ownerPassword);
+  await page.goto(coffee.view_url);
+  await expect(page.getByRole('heading', { name: 'Good coffee. A living ledger.' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Simulate a day', exact: true })).toBeEnabled();
+  const stock = page.getByRole('article')
+    .filter({ hasText: 'Estimated stock' }).locator('strong');
+  await expect(stock).toHaveText(/^\d[\d,.]*$/);
+  await page.evaluate(async () => { await document.fonts.ready; });
+  const still = async (view: Page, filename: string) => {
+    const png = await view.screenshot({ type: 'png', animations: 'disabled' });
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0',
+      '-c:v', 'libwebp', '-quality', '92', '-y', resolve(output, filename)], { input: png });
+  };
+  await still(page, 'rich-coffee-desktop.webp');
+  const phone = await browser.newContext({
+    viewport: { width: 390, height: 848 }, deviceScaleFactor: 2,
+    isMobile: true, hasTouch: true, reducedMotion: 'reduce',
+    storageState: await page.context().storageState(),
+  });
+  try {
+    const mobile = await phone.newPage();
+    await mobile.goto(coffee.view_url);
+    await expect(mobile.getByRole('heading', { name: 'Good coffee. A living ledger.' })).toBeVisible();
+    await expect(mobile.getByRole('button', { name: 'Simulate a day', exact: true })).toBeEnabled();
+    await expect(mobile.getByRole('article').filter({ hasText: 'Estimated stock' }).locator('strong'))
+      .toHaveText(/^\d[\d,.]*$/);
+    await mobile.evaluate(async () => { await document.fonts.ready; });
+    await still(mobile, 'rich-coffee-phone.webp');
+  } finally {
+    await phone.close();
+  }
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const before = Number((await stock.innerText()).replace(/[^\d.-]/g, ''));
+  const simulate = page.getByRole('button', { name: 'Simulate a day', exact: true });
+  await stock.evaluate(element => element.closest('article')!.scrollIntoView({ block: 'start' }));
+  await recordGif(page, output, 'rich-coffee-live', async () => {
+    await page.waitForTimeout(700);
+    await press(page, simulate);
+    await expect(stock).toHaveText(String(before - 76), { timeout: 120_000 });
+    await stock.evaluate(element => element.closest('article')!.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+    await page.waitForTimeout(1500);
+  });
+  await writeFile(resolve(output, 'coffee-capture.json'), JSON.stringify({
+    source_revision: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(),
+    deliverable_id: coffee.deliverable_id,
+    desktop: { width: 1280, height: 800, deviceScaleFactor: 2 },
+    phone: { width: 390, height: 848, deviceScaleFactor: 2 },
+    files: ['rich-coffee-desktop.webp', 'rich-coffee-phone.webp', 'rich-coffee-live.gif'],
+    provenance: 'Seeded synthetic coffee data; the Simulate action runs the real workflow and artifact-revision path.',
+  }, null, 2));
+});

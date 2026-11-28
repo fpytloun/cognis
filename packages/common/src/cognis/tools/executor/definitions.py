@@ -408,6 +408,15 @@ BASH_TOOL = ToolDefinition(
                 "type": "boolean",
                 "description": "Start the command in the background and return a shell_id for later inspection. Background commands continue until completion, bash_kill, or executor cleanup. While running, brief status is injected on later turns; when the command completes, the conversation receives a follow-up event.",
             },
+            "retryable": {
+                "type": ["boolean", "null"],
+                "description": (
+                    "Whether the command may be repeated after executor interruption or an "
+                    "unknown outcome, including partial or overlapping execution. True permits "
+                    "recovery retries; false forbids them. Omit or use null to classify the "
+                    "command conservatively only when recovery needs a replay decision."
+                ),
+            },
         },
         "required": ["command"],
     },
@@ -680,11 +689,22 @@ PYTHON_EXECUTE_TOOL = ToolDefinition(
     capabilities=[ToolCapability.WRITE, ToolCapability.PRIVILEGED],
     description=(
         "Execute a Python program in the explicitly enabled executor's persistent "
-        "IPython kernel. Python has the executor host's full user-level filesystem, "
+        "IPython kernel. Use it with nested tool calls "
+        "(`await cognis.tools.<name>(...)`) for bulk reads: loops over many items, "
+        "joins across tools, and large outputs you only need to filter or aggregate. "
+        "Nested results arrive complete and stay in the kernel, up to 32 MiB per run; "
+        "only the emitted value and printed output, at most 1 MiB, enter your "
+        "context. Call tools directly for one or "
+        "two small calls, writes, or anything that may need approval or a user answer "
+        "mid-run. Probe one call's shape before looping; a nested call returns a "
+        "ToolValue whose `.data` holds parsed JSON (None for non-JSON or truncated "
+        "output; then read `.text`). Catch errors per call and emit partial results "
+        "with the errors. Python has the executor host's full user-level filesystem, "
         "credential, and network access and is not a sandbox. Nested Cognis tools "
         "are separately routed through normal controller governance. Supply a clear "
-        "description, code, optional JSON inputs/output schema, and an expected "
-        "kernel generation after the first call. Use top-level await; use "
+        "description, code, optional JSON inputs/output schema, and after the first "
+        "call expected_generation set to the previous result's kernel_generation. "
+        "Use top-level await; use "
         "cognis.create_task() for managed tasks, which are canceled at the cell "
         "boundary if left pending. Finish workflow results with "
         "await cognis.emit(json_value). State is scoped by Cognis, not by arguments. "

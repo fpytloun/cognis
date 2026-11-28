@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
@@ -62,6 +62,10 @@ def _freeze_json(value: Any) -> Any:
 
 def _thaw_json(value: Any) -> Any:
     return materialize_json(value)
+
+
+def _frozen(value: Any) -> Any:
+    return value
 
 
 def materialize_json(value: Any) -> Any:
@@ -128,8 +132,10 @@ def _materialize_json_mapping(
 
 def canonical_json(value: Any) -> str:
     """Encode JSON-compatible data with a stable versioned representation."""
+    # Materializing already rejects everything freezing would; freezing first
+    # only added a second full copy for every native envelope in history.
     return json.dumps(
-        _thaw_json(_freeze_json(value)),
+        _thaw_json(value),
         ensure_ascii=False,
         allow_nan=False,
         separators=(",", ":"),
@@ -292,6 +298,18 @@ class AnthropicProtocolResolution:
     location: AnthropicLocation
 
 
+def is_official_anthropic_endpoint(endpoint: str) -> bool:
+    """Report whether ``endpoint`` is Anthropic's own Messages API."""
+    return urlparse(endpoint).hostname == "api.anthropic.com"
+
+
+def native_chain_id(*, provider_id: str, model: str, endpoint: str, protocol: str) -> str:
+    """Identify the provider, model, endpoint and protocol a native response used."""
+    return sha256_fingerprint(
+        {"provider_id": provider_id, "model": model, "endpoint": endpoint, "protocol": protocol}
+    )
+
+
 def resolve_anthropic_protocol(
     requested: AnthropicProtocol,
     *,
@@ -308,10 +326,9 @@ def resolve_anthropic_protocol(
         return AnthropicProtocolResolution(AnthropicProtocol.ANTHROPIC_MESSAGES, location)
 
     if requested is AnthropicProtocol.AUTO:
-        hostname = urlparse(endpoint).hostname
         protocol = (
             AnthropicProtocol.ANTHROPIC_MESSAGES
-            if hostname == "api.anthropic.com"
+            if is_official_anthropic_endpoint(endpoint)
             else AnthropicProtocol.LITELLM
         )
     else:
@@ -665,16 +682,30 @@ class AnthropicNativeEnvelope:
             raise ValueError("Anthropic native tool-use IDs must be globally unique")
         object.__setattr__(self, "stop_details", _freeze_json(self.stop_details))
         object.__setattr__(self, "usage", _freeze_json(self.usage))
-        if len(self.to_json().encode("utf-8")) > MAX_ENVELOPE_BYTES:
+        # Envelopes are rebuilt from history for every provider request, so the
+        # limit is measured on the frozen fields: key order does not change the
+        # canonical length, and copying and sorting everything only to count
+        # its bytes dominated request preparation on long sessions.
+        encoded = json.dumps(
+            self._fields(_frozen),
+            default=dict,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(encoded) > MAX_ENVELOPE_BYTES:
             raise ValueError(f"Anthropic native envelope exceeds {MAX_ENVELOPE_BYTES} bytes")
 
     def to_dict(self) -> dict[str, Any]:
+        return self._fields(_thaw_json)
+
+    def _fields(self, values: Callable[[Any], Any]) -> dict[str, Any]:
         return {
             "contract_version": self.contract_version,
-            "native_blocks": _thaw_json(self.native_blocks),
+            "native_blocks": values(self.native_blocks),
             "stop_reason": self.stop_reason,
-            "stop_details": _thaw_json(self.stop_details),
-            "usage": _thaw_json(self.usage),
+            "stop_details": values(self.stop_details),
+            "usage": values(self.usage),
             "pending_client_message_id": self.pending_client_message_id,
             "pending_server_message_id": self.pending_server_message_id,
             "bundle_fingerprint": self.bundle_fingerprint,

@@ -4,15 +4,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from cognis.bootstrap import run_schema_bootstrap
 from cognis.core import onboarding
 from cognis.models.config import ModelInfo
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.llm.routing import EMBEDDING_ROUTES
+from cognis.store.database import create_engine, create_session_factory
+from cognis.store.queries import create_executor, executor_ids_with_observed_tools, update_executor
 
 
 @pytest.fixture
 def configured(monkeypatch):
     executor = SimpleNamespace(
+        executor_id="connected-workstation",
         runtime_state="active",
         applied_config_version=2,
         desired_config_version=2,
@@ -26,6 +30,11 @@ def configured(monkeypatch):
     )
     monkeypatch.setattr(onboarding, "load_executor_policy", AsyncMock(return_value=None))
     monkeypatch.setattr(onboarding, "list_executors", AsyncMock(return_value=[executor]))
+
+    async def with_tools(session, executor_ids):
+        return {executor.executor_id} if executor.observed_tools else set()
+
+    monkeypatch.setattr(onboarding, "executor_ids_with_observed_tools", with_tools)
     monkeypatch.setattr(
         onboarding, "list_agent_readiness_snapshots", AsyncMock(return_value=[agent])
     )
@@ -145,3 +154,25 @@ async def test_readiness_reuses_only_the_current_owners_request_snapshot(configu
         await onboarding.configuration_readiness(
             configured.sessions, configured.llm, "other@localhost", agents=[configured.agent]
         )
+
+
+async def test_executor_tool_catalog_presence_is_read_from_the_database(tmp_path):
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / 'catalog.db'}")
+    await run_schema_bootstrap(engine)
+    factory = create_session_factory(engine)
+    async with factory() as session:
+        for executor_id in ("with-tools", "empty", "never-observed"):
+            await create_executor(
+                session, executor_id=executor_id, name=executor_id, executor_type="websocket"
+            )
+        await session.commit()
+    async with factory() as session:
+        await update_executor(session, "with-tools", observed_tools=[{"name": "bash"}])
+        await update_executor(session, "empty", observed_tools=[])
+        await session.commit()
+    async with factory() as session:
+        found = await executor_ids_with_observed_tools(
+            session, ["with-tools", "empty", "never-observed", "missing"]
+        )
+    await engine.dispose()
+    assert found == {"with-tools"}

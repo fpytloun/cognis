@@ -2,8 +2,13 @@
   import { renderInlineMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { blockSpan, blockSurface, blockTone } from '../block-helpers';
+  import RichTitleLead from '../RichTitleLead.svelte';
+  import { getTitleIcon } from '../title-icon';
 
   export let block: RichBlock;
+  const titleIcon = getTitleIcon();
+  // Only the document's own title block is tagged with a heading level (1 on its own page, 2 inside a host).
+  $: lead = block.__document_heading_level === 1 || block.__document_heading_level === 2 ? $titleIcon : null;
 
   $: tone = blockTone(block);
   $: surface = blockSurface(block);
@@ -20,7 +25,7 @@
   <div>
     {#if blockText(block, 'eyebrow')}<span>{@html renderInlineMarkdown(blockText(block, 'eyebrow'))}</span>{/if}
     {#if blockTitle(block)}
-      <svelte:element this={block.__document_heading_level === 1 ? 'h1' : block.__document_heading_level === 2 ? 'h2' : 'h3'}>{@html renderInlineMarkdown(blockTitle(block))}</svelte:element>
+      <svelte:element this={block.__document_heading_level === 1 ? 'h1' : block.__document_heading_level === 2 ? 'h2' : 'h3'} class:has-title-icon={!!lead}>{#if lead}<RichTitleLead {lead} /><span class="rich-title-text">{@html renderInlineMarkdown(blockTitle(block))}</span>{:else}{@html renderInlineMarkdown(blockTitle(block))}{/if}</svelte:element>
     {/if}
     {#if blockText(block, 'subtitle')}<p>{@html renderInlineMarkdown(blockText(block, 'subtitle'))}</p>{/if}
   </div>
@@ -42,7 +47,8 @@
     min-width: 0;
   }
 
-  .rich-section-header span {
+  /* The eyebrow only: spans inside the title (the document icon and the title text) keep the title's type. */
+  .rich-section-header > div > span {
     color: var(--rich-accent-soft);
     font-size: var(--rich-fs-2xs);
     font-weight: var(--rich-fw-bold);

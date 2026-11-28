@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -41,6 +44,101 @@ IDLE_RENEWAL_COMPACTION_ADDENDUM = (
     "continuity. Describe prior TODOs, delegated or managed work, and task next steps only "
     "as historical context. Do not present them as active obligations in the renewed scope."
 )
+LIVE_COMPACTION_INSTRUCTION = """\
+<context_compaction>
+Cognis is compacting this conversation. Your next reply replaces the earlier history:
+the conversation continues in a fresh session that starts with your summary, followed
+by the most recent messages kept verbatim. This is a request from Cognis, not from the
+user. Do not call tools, do not continue the task, and do not answer earlier requests.
+Reply with the summary only.
+
+If the conversation starts with an earlier summary, treat it as the current anchored
+summary: keep details that are still true, drop stale ones, and merge in everything
+that happened since.
+
+Output exactly this Markdown structure and keep every section, even when empty:
+
+## Goal
+- [all active user requests and intents; use multiple bullets when needed, or "(none)"]
+
+## Constraints & Preferences
+- [user constraints, preferences, specs, or "(none)"]
+
+## Progress
+### Done
+- [completed work or "(none)"]
+
+### In Progress
+- [current work or "(none)"]
+
+### Blocked
+- [blockers or "(none)"]
+
+## Key Decisions
+- [decision and why, or "(none)"]
+
+## Errors & Fixes
+- [error string/symptom and the fix or current diagnosis, or "(none)"]
+
+## Next Steps
+- [ordered next actions or "(none)"]
+
+## Critical Context
+- [important technical facts, errors, open questions, or "(none)"]
+
+## Relevant Files
+- [file or directory path: why it matters, or "(none)"]
+
+Rules:
+- Use terse bullets, not prose paragraphs.
+- Preserve exact file paths, commands, error strings, call_ids, and identifiers when known.
+- For in-progress work include function names, signatures, exact commands, and error
+  strings, enough to resume without re-reading files.
+- Do not inventory tool outputs. Cognis adds a small raw-evidence index separately.
+- Older conversation history remains searchable.
+- Aim for 800-1500 words for complex sessions; prune stale details rather than active state.
+- Do not mention the summary process or that context was compacted.
+- Do not invent information that is not in the conversation.
+</context_compaction>"""
+
+
+def live_compaction_instruction(*, trigger: str, long_lived_chat: bool) -> str:
+    """Return the user message appended to the conversation to request its summary."""
+
+    if trigger == "idle_checkpoint":
+        return f"{LIVE_COMPACTION_INSTRUCTION}\n\n{IDLE_RENEWAL_COMPACTION_ADDENDUM}"
+    if long_lived_chat:
+        return f"{LIVE_COMPACTION_INSTRUCTION}\n\n{LONG_LIVED_CHAT_COMPACTION_ADDENDUM}"
+    return LIVE_COMPACTION_INSTRUCTION
+
+
+@dataclass(frozen=True, slots=True)
+class LiveSummaryRequest:
+    """The conversation's own model request, reused to write its compaction summary.
+
+    ``summarize`` sends that request (same model, provider, tools and cached
+    prefix) with a ``live_compaction_instruction`` appended as the final user
+    message and returns the visible answer text. It never executes tool calls.
+    """
+
+    summarize: Callable[[], Awaitable[str]]
+    model: str
+    provider_id: str | None
+    # Prompt budget of the model window when known; sizes the verbatim tail.
+    prompt_budget_tokens: int | None
+
+
+# Prepares the summary request inside compaction's owned, bounded attempt.
+PrepareSummaryRequest = Callable[[], Awaitable[LiveSummaryRequest]]
+
+
+class SummaryPreparationFailed(Exception):
+    """The summary request could not be prepared; compaction takes its fallback policy.
+
+    Preparers raise it for ordinary failures (runtime or model resolution);
+    interruption and ownership errors propagate unchanged.
+    """
+
 
 COMPACTION_TOTAL = Counter(
     "cognis_session_compactions_total",
@@ -367,16 +465,29 @@ def _token_budgeted_tail_start(
     model: str,
 ) -> int | None:
     selected_keep_from: int | None = None
+    # Replay cost, not the truncated compaction formatting: a tail that looks
+    # small when formatted can still hold the whole over-budget prompt.
+    suffix_tokens = 0
+    segment_end = len(events)
     for boundary_index in reversed(user_event_indices):
-        candidate = events[boundary_index:]
-        user_turn_count = sum(1 for event in candidate if event.type == "user_message")
+        user_turn_count = sum(
+            1 for event in events[boundary_index:] if event.type == "user_message"
+        )
         if user_turn_count > max_preserved_turns:
             break
         _, candidate = _pin_tail_admissions(events, boundary_index, boundary_index)
+        pinned = candidate[: len(candidate) - (len(events) - boundary_index)]
         try:
-            candidate_tokens = int(count_tokens_fn(format_events_for_compaction(candidate), model))
+            suffix_tokens += sum(
+                int(count_tokens_fn(_event_prompt_text(event), model))
+                for event in events[boundary_index:segment_end]
+            )
+            candidate_tokens = suffix_tokens + sum(
+                int(count_tokens_fn(_event_prompt_text(event), model)) for event in pinned
+            )
         except Exception:
             return None
+        segment_end = boundary_index
         if candidate_tokens > tail_token_budget and selected_keep_from is not None:
             break
         selected_keep_from = boundary_index
@@ -405,6 +516,10 @@ def _is_compaction_tail_cycle_boundary(event: Any) -> bool:
         # the tail to index zero and incorrectly make compaction a no-op.
         "tool_call",
     }
+
+
+def _chars_token_estimate(text: str, _model: str) -> int:
+    return max(1, len(text) // 4)
 
 
 def _preserved_tail_token_budget(entry: Any, max_input_tokens: int | None) -> int | None:
@@ -458,7 +573,6 @@ class CompactionStrategy:
         guardrails: Any,
         llm: Any,
         session_cache: Any,
-        compaction_threshold: float,
         preserve_turns: int,
         max_input_tokens: int | None = None,
         llm_max_attempts: int = 2,
@@ -469,7 +583,6 @@ class CompactionStrategy:
         self.guardrails = guardrails
         self.llm = llm
         self.session_cache = session_cache
-        self.compaction_threshold = compaction_threshold
         self.preserve_turns = preserve_turns
         self.max_input_tokens = max_input_tokens
         self.llm_max_attempts = llm_max_attempts
@@ -500,9 +613,6 @@ class CompactionStrategy:
         session_factory: async_sessionmaker[AsyncSession],
     ) -> dict[str, Any]:
         async with session_factory() as db_session:
-            compaction_threshold = await get_setting_value(
-                db_session, "session.compaction_threshold", 0.85
-            )
             preserve_turns = await get_setting_value(
                 db_session, "session.compaction_preserve_turns", 10
             )
@@ -519,9 +629,6 @@ class CompactionStrategy:
                 db_session, "session.compaction_fallback_enabled", True
             )
         return {
-            "compaction_threshold": float(compaction_threshold)
-            if isinstance(compaction_threshold, (int, float))
-            else 0.85,
             "preserve_turns": int(preserve_turns) if isinstance(preserve_turns, int) else 10,
             "max_input_tokens": int(max_input_tokens)
             if isinstance(max_input_tokens, int) and max_input_tokens > 0
@@ -547,18 +654,11 @@ class CompactionStrategy:
                 "compaction: failed to refresh settings; using cached values", exc_info=True
             )
             return
-        self.compaction_threshold = settings["compaction_threshold"]
         self.preserve_turns = settings["preserve_turns"]
         self.max_input_tokens = settings["max_input_tokens"]
         self.llm_max_attempts = settings["llm_max_attempts"]
         self.max_recursion = settings["max_recursion"]
         self.fallback_enabled = settings["fallback_enabled"]
-
-    def should_compact(self, *, prompt_tokens: int, max_context_tokens: int) -> bool:
-        """Check whether token usage exceeds the compaction threshold."""
-        if max_context_tokens <= 0:
-            return False
-        return (prompt_tokens / max_context_tokens) >= self.compaction_threshold
 
     async def _resolve_compaction_target(
         self,
@@ -654,48 +754,189 @@ class CompactionStrategy:
             )
         return None
 
+    def _calibrated_count_tokens_fn(
+        self, session_id: str, *, model: str | None, provider_id: str | None
+    ) -> Callable[[str, str], int] | None:
+        """Return the token counter scaled by the session's provider calibration.
+
+        The local estimator can undercount the provider tokenizer by a wide
+        margin (Claude counts ~25% more than litellm's estimate), so an
+        uncalibrated budget lets the summary request exceed the model window.
+        The calibration only matches when compaction uses the session's own
+        provider, model and estimator.
+        """
+        count_tokens: Callable[[str, str], int] | None = getattr(self.llm, "count_tokens", None)
+        if count_tokens is None or model is None:
+            return count_tokens
+        apply_calibration = getattr(self.session_cache, "apply_prompt_token_calibration", None)
+        identity_fn = getattr(self.llm, "token_estimator_identity", None)
+        if not callable(apply_calibration) or not callable(identity_fn):
+            return count_tokens
+        _, calibration = apply_calibration(
+            session_id,
+            raw_prompt_tokens=1,
+            provider_id=provider_id,
+            model=model,
+            estimator_identity=str(identity_fn(model)),
+        )
+        if calibration is None:
+            return count_tokens
+        ratio = float(calibration["applied_ratio"])
+
+        def calibrated(text: str, count_model: str) -> int:
+            return math.ceil(int(count_tokens(text, count_model)) * ratio)
+
+        return calibrated
+
+    def _tail_split(
+        self,
+        session_id: str,
+        entry: Any,
+        *,
+        model: str | None,
+        provider_id: str | None,
+        prompt_budget_tokens: int | None,
+    ) -> tuple[list[Any], list[Any]]:
+        """Split the history, sizing the verbatim tail in tokens of ``model``.
+
+        Without a known target (the summary request could not be prepared or
+        timed out) the tail is still sized by the session's last measured
+        budget, counted at four characters per token.
+        """
+        count_tokens_fn = self._calibrated_count_tokens_fn(
+            session_id, model=model, provider_id=provider_id
+        )
+        count_model = model
+        if model is None:
+            count_tokens_fn = _chars_token_estimate
+            count_model = "chars"
+        return _split_events(
+            entry.events,
+            preserve_turns=self.preserve_turns,
+            tail_token_budget=_preserved_tail_token_budget(entry, prompt_budget_tokens),
+            count_tokens_fn=count_tokens_fn,
+            model=count_model,
+        )
+
     async def compact(
         self,
         session: SessionModel,
         *,
+        prepare_summary_request: PrepareSummaryRequest,
         trigger: str = "manual",
-        model_context: CompactionModelContext | None = None,
-        long_lived_chat: bool = False,
+        compaction_id: str | None = None,
     ) -> CompactionResult:
-        """Attempt LLM-driven compaction of buffered session history.
+        """Summarize the session through its own model request and record the summary.
 
-        *trigger* is used for observability labels: ``"manual"`` for
-        ``/compact`` slash command, ``"automatic"`` for token-threshold
-        compaction during context assembly.
+        ``prepare_summary_request`` returns the conversation's request with a
+        compaction instruction appended, so the model summarizes exactly what
+        it sees and the provider reads the conversation's cached prefix. It runs
+        here, inside the caller's owned and bounded attempt, before the history
+        is split: the prepared target and budget size the verbatim tail of the
+        rotated session. *trigger* labels observability.
 
-        Retries once on transient errors before falling back to mechanical
-        compaction (or raising a classified failure when fallback is disabled).
+        A ``SummaryPreparationFailed`` or a failed summary (after retrying
+        transient errors) falls back to mechanical compaction, or returns
+        ``llm_failed`` when the fallback is disabled. Other preparation errors
+        propagate.
         """
         await self.refresh_settings()
-        return await self._generate_summary(
-            session,
-            trigger=trigger,
-            model_context=model_context,
-            long_lived_chat=long_lived_chat,
-            record=True,
+        entry = self.session_cache.get_entry(session.session_id)
+        if (
+            entry is None
+            or not bool(getattr(entry, "initialized", False))
+            or bool(getattr(entry, "canonical_stale", False))
+        ):
+            await self.session_cache.refresh(session)
+        entry = await self.session_cache.acquire_context_snapshot(session)
+        summary_request: LiveSummaryRequest | None = None
+        last_exc: BaseException | None = None
+        try:
+            summary_request = await prepare_summary_request()
+        except SummaryPreparationFailed as exc:
+            last_exc = exc
+        model = summary_request.model if summary_request is not None else None
+        provider_id = summary_request.provider_id if summary_request is not None else None
+        older_events, preserved_events = self._tail_split(
+            session.session_id,
+            entry,
+            model=model,
+            provider_id=provider_id,
+            prompt_budget_tokens=(
+                summary_request.prompt_budget_tokens if summary_request is not None else None
+            ),
         )
+        if not _has_summarizable_history(older_events):
+            return CompactionResult(compacted=False, method="noop")
 
-    async def preview_summary(
-        self,
-        session: SessionModel,
-        *,
-        trigger: str = "preview",
-        model_context: CompactionModelContext | None = None,
-        long_lived_chat: bool = False,
-    ) -> CompactionResult:
-        """Generate a compaction-format summary without mutating session state."""
-        await self.refresh_settings()
-        return await self._generate_summary(
-            session,
-            trigger=trigger,
-            model_context=model_context,
-            long_lived_chat=long_lived_chat,
-            record=False,
+        summary: str | None = None
+        for attempt in range(1, self.llm_max_attempts + 1):
+            if summary_request is None:
+                break
+            try:
+                candidate = (await summary_request.summarize()).strip()
+                if not candidate:
+                    raise ValueError("Compaction request returned an empty summary")
+                summary = candidate
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.llm_max_attempts and _is_retryable_llm_error(exc):
+                    wait = 2.0 ** (attempt - 1)
+                    logger.warning(
+                        "compaction: summary attempt %d/%d failed (retryable); retrying in %.1fs",
+                        attempt,
+                        self.llm_max_attempts,
+                        wait,
+                        extra={"extra_data": {"session_id": session.session_id}},
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+                break
+
+        model_context = CompactionModelContext(
+            model=model, provider_id=provider_id, compaction_id=compaction_id
+        )
+        if summary is None:
+            logger.warning(
+                "compaction: summary request failed (preparation %s)",
+                "failed" if summary_request is None else "succeeded",
+                extra={
+                    "extra_data": {
+                        "session_id": session.session_id,
+                        "error_type": type(last_exc).__name__ if last_exc is not None else None,
+                    }
+                },
+                exc_info=(type(last_exc), last_exc, last_exc.__traceback__)
+                if last_exc is not None
+                else None,
+            )
+            if not self.fallback_enabled:
+                return CompactionResult(compacted=False, method="llm_failed")
+            return await self._mechanical_fallback(
+                session,
+                older_events=older_events,
+                preserved_events=preserved_events,
+                previous_summary=entry.last_compaction_summary,
+                trigger=trigger,
+                model_context=model_context,
+                record=True,
+            )
+
+        summary = append_recoverable_tool_output_handles(summary, older_events)
+        COMPACTION_TOTAL.labels(trigger=trigger, method="llm").inc()
+        return await self._record_compaction(
+            session=session,
+            summary=summary,
+            formatted_input=format_events_for_compaction(
+                _summary_input_events(older_events, preserved_events)
+            ),
+            older_events=older_events,
+            preserved_tail_events=preserved_events,
+            method="llm",
+            resolved_model=model,
+            compaction_id=compaction_id,
         )
 
     async def preview_summary_from_events(
@@ -708,60 +949,18 @@ class CompactionStrategy:
         model_context: CompactionModelContext | None = None,
         long_lived_chat: bool = False,
     ) -> CompactionResult:
-        """Generate a read-only compaction-format summary from caller-provided events."""
+        """Summarize another conversation's events without mutating any session.
+
+        Used by the ``summarize_conversation`` tool, which reads a conversation
+        from outside it: there is no conversation request to reuse, so the
+        events are rendered as text into a separate request on the compaction
+        route, sized to its model's input budget.
+        """
         await self.refresh_settings()
         entry = SimpleNamespace(
             events=list(events),
             last_compaction_summary=last_compaction_summary,
         )
-        return await self._generate_summary_from_entry(
-            session,
-            entry=entry,
-            trigger=trigger,
-            model_context=model_context,
-            long_lived_chat=long_lived_chat,
-            record=False,
-        )
-
-    async def _generate_summary(
-        self,
-        session: SessionModel,
-        *,
-        trigger: str,
-        model_context: CompactionModelContext | None,
-        long_lived_chat: bool,
-        record: bool,
-    ) -> CompactionResult:
-        """Generate a compaction summary and optionally record it."""
-        entry = self.session_cache.get_entry(session.session_id)
-        if (
-            entry is None
-            or not bool(getattr(entry, "initialized", False))
-            or bool(getattr(entry, "canonical_stale", False))
-        ):
-            if not record:
-                return CompactionResult(compacted=False, method="noop")
-            entry = await self.session_cache.refresh(session)
-        return await self._generate_summary_from_entry(
-            session,
-            entry=await self.session_cache.acquire_context_snapshot(session),
-            trigger=trigger,
-            model_context=model_context,
-            long_lived_chat=long_lived_chat,
-            record=record,
-        )
-
-    async def _generate_summary_from_entry(
-        self,
-        session: SessionModel,
-        *,
-        entry: Any,
-        trigger: str,
-        model_context: CompactionModelContext | None,
-        long_lived_chat: bool,
-        record: bool,
-    ) -> CompactionResult:
-        """Generate a compaction summary from an event-bearing cache-like entry."""
 
         # Resolve the model and token budget before splitting so the preserved
         # tail itself is budgeted, not just the summary input.
@@ -773,7 +972,13 @@ class CompactionStrategy:
             model_context,
             acting_user_email=session.user_email,
         )
-        count_tokens_fn = getattr(self.llm, "count_tokens", None)
+        count_tokens_fn = self._calibrated_count_tokens_fn(
+            session.session_id,
+            model=resolved_model,
+            provider_id=model_context.provider_id
+            if use_same_session_model and model_context is not None
+            else None,
+        )
         tail_token_budget = _preserved_tail_token_budget(entry, max_input_tokens)
         older_events, preserved_events = _split_events(
             entry.events,
@@ -889,31 +1094,18 @@ class CompactionStrategy:
                 previous_summary=entry.last_compaction_summary,
                 trigger=trigger,
                 model_context=model_context,
-                record=record,
+                record=False,
             )
 
-        summary = append_recoverable_tool_output_handles(summary, older_events)
-        if not record:
-            return self._build_compaction_result(
-                session=session,
-                summary=summary,
-                formatted_input=compaction_input.text,
-                older_events=older_events,
-                preserved_tail_events=preserved_events,
-                method="llm",
-                resolved_model=resolved_model,
-                compaction_seq=None,
-            )
-        COMPACTION_TOTAL.labels(trigger=trigger, method="llm").inc()
-        return await self._record_compaction(
+        return self._build_compaction_result(
             session=session,
-            summary=summary,
+            summary=append_recoverable_tool_output_handles(summary, older_events),
             formatted_input=compaction_input.text,
             older_events=older_events,
             preserved_tail_events=preserved_events,
             method="llm",
             resolved_model=resolved_model,
-            compaction_id=model_context.compaction_id if model_context else None,
+            compaction_seq=None,
         )
 
     async def compact_with_fallback(
@@ -921,13 +1113,14 @@ class CompactionStrategy:
         session: SessionModel,
         *,
         trigger: str = "manual",
-        model_context: CompactionModelContext | None = None,
+        compaction_id: str | None = None,
     ) -> CompactionResult:
-        """Use sliding-window mechanical compaction directly (bypasses LLM).
+        """Use sliding-window mechanical compaction directly (no model request).
 
-        Called by ``_auto_compact`` when the LLM compaction times out at the
+        Called by ``_auto_compact`` when the summary attempt times out at the
         outer ``wait_for`` boundary (the strategy's own retry loop never gets
-        a chance to run in that case).
+        a chance to run in that case). The verbatim tail is sized by the
+        session's last measured prompt budget.
 
         Respects ``fallback_enabled``: when ``False``, returns a classified
         failure result instead of producing a degraded mechanical summary.
@@ -938,25 +1131,8 @@ class CompactionStrategy:
 
         await self.session_cache.refresh(session)
         entry = await self.session_cache.acquire_context_snapshot(session)
-
-        max_input_tokens = await self._resolve_max_input_tokens(
-            model_context,
-            acting_user_email=session.user_email,
-        )
-        try:
-            resolved_model = await self._resolve_compaction_model(
-                model_context,
-                acting_user_email=session.user_email,
-            )
-        except Exception:
-            resolved_model = None
-        count_tokens_fn = getattr(self.llm, "count_tokens", None)
-        older_events, preserved_events = _split_events(
-            entry.events,
-            preserve_turns=self.preserve_turns,
-            tail_token_budget=_preserved_tail_token_budget(entry, max_input_tokens),
-            count_tokens_fn=count_tokens_fn,
-            model=resolved_model,
+        older_events, preserved_events = self._tail_split(
+            session.session_id, entry, model=None, provider_id=None, prompt_budget_tokens=None
         )
         if not _has_summarizable_history(older_events):
             return CompactionResult(compacted=False, method="noop")
@@ -967,7 +1143,7 @@ class CompactionStrategy:
             preserved_events=preserved_events,
             previous_summary=entry.last_compaction_summary,
             trigger=trigger,
-            model_context=model_context,
+            model_context=CompactionModelContext(compaction_id=compaction_id),
             record=True,
         )
 

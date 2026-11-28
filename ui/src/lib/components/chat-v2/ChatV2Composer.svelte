@@ -1,5 +1,8 @@
 <script module lang="ts">
   let slashAutocompleteInstance = 0;
+  // The recorder is large and not needed to read or type; it loads once, on first use of a composer.
+  type MicRecorderComponent = typeof import('$lib/components/MicRecorderButton.svelte').default;
+  let loadedMicRecorder: MicRecorderComponent | null = null;
 </script>
 
 <script lang="ts">
@@ -13,7 +16,6 @@
   import ComposerAttachments from '$lib/components/ComposerAttachments.svelte';
   import FeedbackComposerTray from '$lib/components/feedback/FeedbackComposerTray.svelte';
   import type { IncludedFeedback } from '$lib/feedback/types';
-  import MicRecorderButton from '$lib/components/MicRecorderButton.svelte';
   import SlashCommandSuggestions from '$lib/components/chat-v2/SlashCommandSuggestions.svelte';
   import { api } from '$lib/api/client';
   import { shouldSendComposerMessage } from '$lib/chat-v2/composer-keyboard';
@@ -61,6 +63,7 @@
     settings,
     feedback = null,
     focusRequest = null,
+    draftPersisted = false,
   } = $props<{
     value?: string;
     attachments?: AttachmentRef[];
@@ -95,7 +98,24 @@
     settings?: Snippet;
     feedback?: IncludedFeedback | null;
     focusRequest?: string | null;
+    /** The owner saves `value` as a draft, so unmounting loses no text. */
+    draftPersisted?: boolean;
   }>();
+
+  let MicRecorder = $state<MicRecorderComponent | null>(loadedMicRecorder);
+  let micRecorder = $state<{ isIdle(): boolean } | undefined>();
+
+  /** True when unmounting the composer loses no voice capture in progress. */
+  export function canPark(): boolean {
+    return micRecorder?.isIdle() ?? true;
+  }
+  $effect(() => {
+    if (!showMic || MicRecorder) return;
+    void import('$lib/components/MicRecorderButton.svelte').then((module) => {
+      loadedMicRecorder = module.default;
+      MicRecorder = module.default;
+    });
+  });
 
   let focusedRequest: string | null = null;
   $effect(() => {
@@ -366,6 +386,7 @@
     <textarea
       bind:this={textarea}
       bind:value
+      data-draft-persisted={draftPersisted || undefined}
       rows={1}
       class={`chat-composer-input max-h-[200px] min-w-0 flex-1 resize-none self-center bg-transparent px-1 py-[0.4rem] leading-5 text-foreground placeholder:text-quiet focus:outline-none focus-visible:outline-none focus-visible:ring-0 focus-visible:ring-offset-0 ${compact ? 'min-h-10' : 'min-h-[36px]'}`}
       {placeholder}
@@ -434,14 +455,20 @@
           <Headphones class="h-4 w-4" />
         </button>
       {/if}
-      <MicRecorderButton
-        disabled={disabled || busy}
-        onrecorded={(attachment) => {
-          attachments = [...attachments, attachment];
-          onRecorded?.(attachment);
-        }}
-        onsendrecorded={() => onSendRecorded ? onSendRecorded() : onSend()}
-      />
+      {#if MicRecorder}
+        <MicRecorder
+          bind:this={micRecorder}
+          disabled={disabled || busy}
+          onrecorded={(attachment) => {
+            attachments = [...attachments, attachment];
+            onRecorded?.(attachment);
+          }}
+          onsendrecorded={() => onSendRecorded ? onSendRecorded() : onSend()}
+        />
+      {:else}
+        <!-- Same footprint as the idle recorder button (h-9 w-9), so the composer does not shift when it loads. -->
+        <span class="inline-flex h-9 w-9 shrink-0" aria-hidden="true"></span>
+      {/if}
     {/if}
   </div>
 </div>

@@ -88,6 +88,7 @@ from cognis.store.queries import (
     enqueue_knowledgebase_reindex,
     enqueue_retry_knowledgebase_job,
     get_active_knowledgebase_grant,
+    get_active_user,
     get_artifact_record,
     get_deleted_knowledgebase_for_owner,
     get_knowledgebase_artifact,
@@ -1025,6 +1026,7 @@ class KnowledgebaseService:
                         grant_id=grant.grant_id,
                         user_email=grant.grantee_user_email,
                         user_name=user.name if user else None,
+                        user_disabled=user is not None and not user.is_active,
                         permission="view",
                         granted_at=grant.granted_at,
                         note=grant.note,
@@ -1074,8 +1076,8 @@ class KnowledgebaseService:
             )
             if resolved is None or resolved.knowledgebase.status != "active":
                 return None
-            user = await get_user(session, payload.user_email)
-            if user is None or not user.is_active or user.role == "system":
+            user = await get_active_user(session, payload.user_email)
+            if user is None:
                 raise KnowledgebaseRequestError("share recipient is unavailable")
             if not await lock_knowledgebase_share_transition(
                 session, knowledgebase_id=knowledgebase_id

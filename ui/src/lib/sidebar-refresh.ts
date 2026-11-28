@@ -99,9 +99,10 @@ export class SidebarRefreshController {
     if (this.blocked) return Promise.resolve();
     if (this.flight && this.flight.scope !== scope) this.flight.abort.abort();
     const previous = this.pending?.scope === scope ? this.pending : null;
+    const full = Boolean(options.full || previous?.full);
     this.pending = {
       scope,
-      full: Boolean(options.full || previous?.full),
+      full,
       urgent: Boolean(options.urgent || previous?.urgent),
     };
     // Background recovery must not hold initial loads or event callers for minutes.

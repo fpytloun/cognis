@@ -24,6 +24,7 @@ from cognis.core.speech_streaming import can_finalize_speech, render_speech_stre
 from cognis.core.voice_resolution import provider_default_voice_from_config, resolve_voice
 from cognis.models.artifact import ArtifactKind
 from cognis.models.speech import SpeechStreamingCapabilities, speech_streaming_capabilities
+from cognis.providers.llm.stt_segments import AudioTooLarge
 from cognis.store.models import ArtifactRecordRow
 from cognis.store.models import LLMProvider as ProviderRow
 from cognis.store.queries import (
@@ -35,7 +36,8 @@ from cognis.store.queries import (
 )
 
 MAX_SPEECH_CHUNK = 3500
-MAX_AUDIO_BYTES = 25 * 1024 * 1024
+# Ceiling for audio held in memory; the selected model's limit applies at dispatch.
+SPEECH_MEMORY_MAX_BYTES = 200 * 1024 * 1024
 
 
 class AudioNarrativeError(ValueError):
@@ -750,10 +752,14 @@ class SpeechService:
                 )
         if not allowed:
             raise PermissionError("Audio artifact not found")
+        if row.kind == "recording" or row.purpose in {"recording", "recording_segment"}:
+            raise ValueError(
+                "Recordings are transcribed by Cognis; use artifact_read with the recording id"
+            )
         if not row.mime_type.startswith("audio/"):
             raise ValueError("Artifact is not audio")
-        if row.size_bytes > MAX_AUDIO_BYTES:
-            raise ValueError("Audio exceeds 25MB transcription limit")
+        if row.size_bytes > SPEECH_MEMORY_MAX_BYTES:
+            raise AudioTooLarge("Audio exceeds the transcription size limit")
         audio, mime = await self.artifacts.async_load(row.namespace, row.object_id, row.filename)
         return await self.transcribe_bytes(
             actor,
@@ -775,8 +781,10 @@ class SpeechService:
         prompt: str | None = None,
     ) -> Any:
         """Apply the same limits for HTTP uploads and stored artifacts."""
-        if not audio or len(audio) > MAX_AUDIO_BYTES:
-            raise ValueError("Audio must contain between 1 byte and 25MB")
+        if not audio:
+            raise ValueError("Audio is empty")
+        if len(audio) > SPEECH_MEMORY_MAX_BYTES:
+            raise AudioTooLarge("Audio exceeds the transcription size limit")
         return await self.llm.transcribe(
             audio,
             mime_type=mime_type,

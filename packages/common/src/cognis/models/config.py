@@ -225,6 +225,15 @@ class Cost(BaseModel):
     provider: str = ""
 
 
+class SpeechSegment(BaseModel):
+    """One timed utterance relative to the start of the transcribed audio."""
+
+    start_ms: int
+    end_ms: int
+    text: str
+    speaker: str | None = None
+
+
 class SpeechToTextResult(BaseModel):
     """Result of a speech-to-text transcription call."""
 
@@ -232,6 +241,8 @@ class SpeechToTextResult(BaseModel):
     model: str
     language: str | None = None
     duration_seconds: float | None = None
+    # Only when segments were requested and the model supports them.
+    segments: list[SpeechSegment] | None = None
 
 
 class TextToSpeechResult(BaseModel):

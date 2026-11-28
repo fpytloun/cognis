@@ -3,26 +3,30 @@
   import {
     blockText,
     blockTitle,
+    richMediaDisplayUrl,
     safeImageUrl,
     safeUrl,
     type RichBlock,
     type RichMediaUrlFor,
   } from '$lib/rich-deliverable';
+  import { LIGHTBOX_LOAD_ERROR, lightboxOwner } from '../lightbox';
 
   export let block: RichBlock;
   export let mediaUrlFor: RichMediaUrlFor = () => '';
-  let previewOpen = false;
-  let imageViewer: typeof import('../ImageViewer.svelte')['default'] | null = null;
+  const openLightbox = lightboxOwner();
   let previewTrigger: HTMLButtonElement;
   let previewError = '';
 
   async function openPreview() {
     previewError = '';
+    const caption = blockText(block, 'caption') || blockTitle(block);
     try {
-      imageViewer = (await import('../ImageViewer.svelte')).default;
-      previewOpen = true;
+      const credit = sourceLabel || (typeof media.credit === 'string' ? media.credit : '');
+      await openLightbox([{ src, alt, caption, credit: credit || undefined, sourceUrl: sourceUrl || undefined }], 0, {
+        label: blockTitle(block) || alt || 'Image preview', returnFocus: previewTrigger,
+      });
     } catch {
-      previewError = 'Image preview could not load. Reload the page to retry.';
+      previewError = LIGHTBOX_LOAD_ERROR;
     }
   }
 
@@ -44,7 +48,7 @@
 <figure class="rich-figure" data-rich-block-type="figure">
   {#if src}
     <button class="figure-preview" type="button" bind:this={previewTrigger} aria-label={`Enlarge image: ${alt || blockTitle(block) || 'Figure'}`} on:click={openPreview}>
-      <img src={src} {alt} loading="lazy" />
+      <img src={richMediaDisplayUrl(src, 1280)} {alt} loading="lazy" decoding="async" />
     </button>
   {/if}
   {#if previewError}<p role="status">{previewError}</p>{/if}
@@ -66,10 +70,6 @@
     </p>
   {/if}
 </figure>
-
-{#if previewOpen && src && imageViewer}
-  <svelte:component this={imageViewer} {src} {alt} returnFocus={previewTrigger} label={blockTitle(block) || alt || 'Image preview'} on:close={() => previewOpen = false} />
-{/if}
 
 <style>
   .figure-preview { display: block; width: fit-content; max-width: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; text-align: inherit; }

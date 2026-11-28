@@ -12,37 +12,59 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import unquote, unquote_to_bytes
+from urllib.parse import quote, unquote, unquote_to_bytes, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import markdown  # type: ignore[import-untyped]
-from bs4 import BeautifulSoup, Comment
+from bs4 import BeautifulSoup, Comment, Tag
 from bs4.element import PageElement
+from markdown.inlinepatterns import InlineProcessor  # type: ignore[import-untyped]
 
 from cognis import json_codec as json
+from cognis.core.svg_sanitizer import sanitize_svg
+from cognis.rendering.chart_colors import SERIES_COLORS_KEY, SeriesColor
 from cognis.rendering.rich_visuals import (
+    RICH_ICON_SYMBOLS,
     MediaResolver,
     RenderTarget,
     ResolvedMedia,
     chart_rows,
+    document_series_colors,
     icon_symbol,
     media_reference,
     normalize_chart,
+    product_criterion_text,
+    product_price_text,
     render_chart_svg,
+)
+from cognis.rendering.value_format import (
+    TONE_ALIASES,
+    format_column_value,
+    format_metric_value,
+    metric_unit_spec,
+    resolve_number_format,
+    table_footer,
+    tone_label,
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v25"
+RENDERER_VERSION = "standalone-deliverable-v27"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
-PDF_RENDER_TIMEOUT_SECONDS = 20.0
+# The deadline includes waiting for a render slot. A 6-page dashboard with 60 blocks
+# per page took 37-60 s in WeasyPrint on a loaded host; the two real 6-page
+# dashboards it was sized for took 7-15 s.
+PDF_RENDER_TIMEOUT_SECONDS = 90.0
+# Each render is a child process with its own address-space ceiling.
+_PDF_RENDER_SLOT = asyncio.Semaphore(2)
 _PDF_DIAGRAM_SEMAPHORE = asyncio.Semaphore(2)
 
 _ALLOWED_TAGS = {
@@ -104,6 +126,7 @@ _ALLOWED_TAGS = {
 }
 _ALLOWED_ATTRS = {
     "a": {"href", "title"},
+    "abbr": {"title"},
     "img": {"alt", "src", "title"},
     "th": {"colspan", "rowspan"},
     "td": {"colspan", "rowspan"},
@@ -111,6 +134,31 @@ _ALLOWED_ATTRS = {
     "progress": {"value", "max", "aria-label"},
     "*": {"class"},
 }
+MARKDOWN_INLINE_HTML_TAGS = (
+    "small",
+    "sub",
+    "sup",
+    "kbd",
+    "mark",
+    "abbr",
+    "ins",
+    "del",
+    "s",
+    "u",
+    "br",
+)
+"""Raw HTML tags that render in Markdown; keep in sync with ui/src/lib/markdown.ts."""
+_HTML_ATTRIBUTES_RE = r"(?:\s(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?/?>"
+_INLINE_HTML_TAG_RE = (
+    r"(?i)</(" + "|".join(tag for tag in MARKDOWN_INLINE_HTML_TAGS if tag != "br") + r")\s*>"
+    r"|<(" + "|".join(MARKDOWN_INLINE_HTML_TAGS) + r")" + _HTML_ATTRIBUTES_RE
+)
+_RAW_HTML_TEXT_RE = (
+    r"(?i)<!--.*?-->|</?(?!(?:"
+    + "|".join(MARKDOWN_INLINE_HTML_TAGS)
+    + r")[\s/>])[a-z][a-z0-9-]*"
+    + _HTML_ATTRIBUTES_RE
+)
 _ALLOWED_HREF_PROTOCOLS = ("http://", "https://", "mailto:", "#")
 _ALLOWED_SRC_PROTOCOLS = ("data:image/",)
 
@@ -225,6 +273,66 @@ class DocumentIdAllocator:
         return candidate
 
 
+_METRIC_TONES = frozenset({"positive", "warning", "critical", "info"})
+# Lucide shapes, the same icons the web viewer shows: the shape tells tones apart without colour.
+_TONE_ICONS = {
+    "positive": '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+    "warning": (
+        '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>'
+        '<path d="M12 9v4"/><path d="M12 17h.01"/>'
+    ),
+    "critical": (
+        '<path d="M12 16h.01"/><path d="M12 8v4"/><path d="M15.312 2a2 2 0 0 1 1.414.586l4.688 '
+        "4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688"
+        "a2 2 0 0 1-1.414-.586l-4.688-4.688A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688"
+        'A2 2 0 0 1 8.688 2z"/>'
+    ),
+    "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+}
+# Light-theme tone colours as SVG presentation attributes: WeasyPrint resolves neither
+# inherited currentColor nor document CSS inside inline SVG. Screen CSS overrides them.
+_TONE_STROKES = {
+    "positive": "#087f5b",
+    "warning": "#b45309",
+    "critical": "#b42318",
+    "info": "#174f7a",
+}
+# The print typeface (see the @media print :root rule), set on chart SVGs for the same reason.
+# Unquoted: WeasyPrint's SVG attribute parser ignores quoted family names.
+_PRINT_FONT_FAMILY = "Archivo Print, DejaVu Sans, sans-serif"
+
+
+def _document_locale(context: PublicationContext | None) -> str:
+    return resolve_number_format(context.number_format if context else None).locale
+
+
+def _html_lang(rich_payload: object) -> str:
+    """Document language from the document ``number_format`` locale, so readers and
+    screen readers pronounce localized labels in the right language."""
+
+    layer = rich_payload.get("number_format") if isinstance(rich_payload, dict) else None
+    return html.escape(resolve_number_format(layer).locale.split("-")[0].lower(), quote=True)
+
+
+def _tone_marker(tone: str, locale: str) -> str:
+    """Icon and accessible name for a status tone; never the raw enum as visible text."""
+
+    canonical = TONE_ALIASES.get(tone, tone)
+    named = tone_label(canonical, locale)
+    icon = _TONE_ICONS.get(canonical)
+    if named is None or icon is None:
+        return ""
+    language, label = named
+    name = html.escape(label, quote=True)
+    return (
+        f'<span class="tone-marker" data-tone="{canonical}" role="img" lang="{language}" '
+        f'aria-label="{name}" title="{name}">'
+        '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" '
+        f'stroke="{_TONE_STROKES[canonical]}" stroke-width="2" stroke-linecap="round" '
+        f'stroke-linejoin="round">{icon}</svg></span>'
+    )
+
+
 class PublicationContext:
     """Deterministic document-wide navigation, numbering, and citation state."""
 
@@ -237,9 +345,28 @@ class PublicationContext:
     ) -> None:
         metadata = payload.get("metadata")
         self.metadata = metadata if isinstance(metadata, dict) else {}
-        self.presentation = _class_token(self.metadata.get("presentation"), fallback="default")
-        self.blocks = _object_list(payload.get("blocks"))
+        self.presentation = _class_token(
+            payload.get("type", self.metadata.get("presentation")), fallback="default"
+        )
+        from cognis.rendering.rich_pages import rich_export_blocks
+
+        self.blocks = rich_export_blocks(payload)
         self.assets = _object_list(payload.get("assets"))
+        manifest = payload.get("media_manifest")
+        self.media_manifest: dict[str, Any] = manifest if isinstance(manifest, dict) else {}
+        actions = payload.get("actions")
+        self.actions: dict[str, Any] = actions if isinstance(actions, dict) else {}
+        number_format = payload.get("number_format")
+        self.number_format: dict[str, Any] = (
+            number_format if isinstance(number_format, dict) else {}
+        )
+        # An evaluated copy carries the live view's map; a static document derives it.
+        evaluated_colors = payload.get(SERIES_COLORS_KEY)
+        self.series_colors: dict[str, SeriesColor] = (
+            evaluated_colors
+            if isinstance(evaluated_colors, dict)
+            else document_series_colors(payload)
+        )
         self.media_resolver = media_resolver
         self.render_target = render_target
         self.heading_ids: dict[int, str] = {}
@@ -461,16 +588,28 @@ def render_standalone_html(
     download_pdf_url: str | None = None,
     media_resolver: MediaResolver | None = None,
     render_target: RenderTarget = "html",
+    page_media_resolver: MediaResolver | None = None,
 ) -> str:
-    """Render a deliverable as a static, self-contained, sanitized HTML document."""
+    """Render a deliverable as a static, self-contained, sanitized HTML document.
+
+    `page_media_resolver` resolves the addresses a hosted page publishes in its
+    head (favicon, link preview) when the body embeds its media instead.
+    """
 
     title = str(getattr(row, "title", None) or "Deliverable")
     rich_payload = getattr(row, "rich_payload", None)
     metadata_value = rich_payload.get("metadata") if isinstance(rich_payload, dict) else None
     metadata: dict[str, Any] = metadata_value if isinstance(metadata_value, dict) else {}
-    presentation = _class_token(metadata.get("presentation"), fallback="default")
+    presentation = _class_token(
+        rich_payload.get("type", metadata.get("presentation"))
+        if isinstance(rich_payload, dict)
+        else metadata.get("presentation"),
+        fallback="default",
+    )
     canvas = _class_token(metadata.get("canvas"), fallback="standard")
-    raw_blocks = rich_payload.get("blocks") if isinstance(rich_payload, dict) else None
+    from cognis.rendering.rich_pages import rich_export_blocks
+
+    raw_blocks = rich_export_blocks(rich_payload) if isinstance(rich_payload, dict) else None
     density_blocks: list[dict[str, Any]] = (
         [block for block in raw_blocks if isinstance(block, dict)]
         if isinstance(raw_blocks, list)
@@ -513,6 +652,8 @@ def render_standalone_html(
             else "local('sans-serif')"
         ),
     )
+    if render_target == "pdf":
+        stylesheet += _PDF_ICON_CSS
     if render_target == "html":
         for name, filename in (
             ("archivo", "archivo.woff2"),
@@ -525,13 +666,26 @@ def render_standalone_html(
                     (Path(__file__).parent / "assets" / "publication" / filename).read_bytes()
                 ).decode("ascii"),
             )
+    icon_links = (
+        _static_icon_links(rich_payload, page_media_resolver, "html")
+        if page_media_resolver
+        else _static_icon_links(rich_payload, media_resolver, render_target)
+    )
+    payload_meta = rich_payload.get("metadata") if isinstance(rich_payload, dict) else None
+    identity = payload_meta.get("viewer_identity") if isinstance(payload_meta, dict) else None
+    identity_icon = identity.get("icon") if isinstance(identity, dict) else None
+    image_fallback = (
+        f'  <script data-cognis-runtime="identity-image-fallback">{_IDENTITY_IMAGE_FALLBACK}</script>\n'
+        if isinstance(identity_icon, dict) and isinstance(identity_icon.get("key"), str)
+        else ""
+    )
     return f"""<!doctype html>
-<html lang="en">
+<html lang="{_html_lang(rich_payload)}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title)}</title>
-  <script data-cognis-runtime="theme-bootstrap">{_STANDALONE_THEME_BOOTSTRAP}</script>
+{icon_links}{image_fallback}  <script data-cognis-runtime="theme-bootstrap">{_STANDALONE_THEME_BOOTSTRAP}</script>
   <style>{stylesheet}</style>
 </head>
 <body class="presentation-{presentation}" data-rich-density="{density}" data-rich-canvas="{canvas}">
@@ -549,6 +703,40 @@ def render_standalone_html(
 </html>"""
 
 
+# Block renderers the standalone client loads as their own chunks (mirrors LOADERS in
+# ui/src/lib/components/rich/specialized-blocks-lazy.ts). The shell preloads the ones a
+# document uses so they arrive with the entry script.
+_STANDALONE_LAZY_BLOCK_SOURCES = {
+    "research_answer": "src/lib/components/rich/blocks/ResearchAnswerBlock.svelte",
+    "evidence_report": "src/lib/components/rich/blocks/EvidenceReportBlock.svelte",
+    "claim_cards": "src/lib/components/rich/blocks/EvidenceReportBlock.svelte",
+    "decision_matrix": "src/lib/components/rich/blocks/DecisionMatrixBlock.svelte",
+    "comparison_matrix": "src/lib/components/rich/blocks/DecisionMatrixBlock.svelte",
+    "day_agenda": "src/lib/components/rich/blocks/DayAgendaBlock.svelte",
+    "incident_timeline": "src/lib/components/rich/blocks/IncidentBlock.svelte",
+    "incident_checklist": "src/lib/components/rich/blocks/IncidentBlock.svelte",
+    "checklist": "src/lib/components/rich/blocks/IncidentBlock.svelte",
+    "source_list": "src/lib/components/rich/blocks/SourceListBlock.svelte",
+}
+
+
+def _lazy_block_types(value: Any, found: set[str], depth: int = 0) -> set[str]:
+    """Lazily loaded block types anywhere in a payload, like the client's preload walk."""
+
+    if depth > 64:
+        return found
+    if isinstance(value, list):
+        for item in value:
+            _lazy_block_types(item, found, depth + 1)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key == "type" and isinstance(item, str) and item in _STANDALONE_LAZY_BLOCK_SOURCES:
+                found.add(item)
+            elif isinstance(item, (dict, list)):
+                _lazy_block_types(item, found, depth + 1)
+    return found
+
+
 def render_standalone_shell(
     row: Any,
     *,
@@ -561,6 +749,7 @@ def render_standalone_shell(
     share_expired: bool = False,
     embedded_document_url: str = "",
     theme_family: str | None = None,
+    media_query: str = "",
 ) -> str:
     """Render a client-mounted standalone shell backed by same-origin assets.
 
@@ -609,8 +798,25 @@ def render_standalone_shell(
         for path in manifest.styles
     )
     script_url = standalone_asset_url(manifest.script)
+    preload_scripts: list[str] = []
+    preload_styles: list[str] = []
+    for source in sorted(
+        {_STANDALONE_LAZY_BLOCK_SOURCES[kind] for kind in _lazy_block_types(payload, set())}
+    ):
+        scripts, chunk_styles = manifest.lazy_chunk_assets(source)
+        preload_scripts.extend(path for path in scripts if path not in preload_scripts)
+        preload_styles.extend(path for path in chunk_styles if path not in preload_styles)
+    # Fetched early but never render-blocking: the client applies a chunk's styles when it
+    # imports the chunk, so another page's blocks cannot hold back the page that opens.
+    preloads = "".join(
+        f'\n  <link rel="preload" as="style" href="{html.escape(standalone_asset_url(path), quote=True)}">'
+        for path in preload_styles
+    ) + "".join(
+        f'\n  <link rel="modulepreload" href="{html.escape(standalone_asset_url(path), quote=True)}">'
+        for path in preload_scripts
+    )
     return f"""<!doctype html>
-<html lang="en">
+<html lang="{_html_lang(payload)}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -620,12 +826,13 @@ def render_standalone_shell(
   <meta property="og:title" content="{html.escape(title, quote=True)}">
   <meta property="og:description" content="{html.escape(description, quote=True)}">
   <meta property="og:url" content="{html.escape(standalone_url, quote=True)}">
-{styles}
+{_standalone_icon_links(payload, media_base, media_query)}{styles}{preloads}
 </head>
 <body>
   <template id="cognis-deliverable-payload"
     data-share-expired="{"true" if share_expired else "false"}"
     data-media-base="{html.escape(media_base, quote=True)}"
+    data-media-query="{html.escape(media_query, quote=True)}"
     data-pdf-url="{html.escape(pdf_url, quote=True)}"
     data-html-url="{html.escape(html_url, quote=True)}"
     data-markdown-url="{html.escape(markdown_url, quote=True)}"
@@ -635,6 +842,76 @@ def render_standalone_shell(
   <script type="module" src="{html.escape(script_url, quote=True)}"></script>
 </body>
 </html>"""
+
+
+def _standalone_icon_links(payload: dict[str, Any], media_base: str, media_query: str = "") -> str:
+    """Favicon (and, for images, link-preview image) for the identity icon."""
+    metadata = payload.get("metadata")
+    identity = metadata.get("viewer_identity") if isinstance(metadata, dict) else None
+    icon = identity.get("icon") if isinstance(identity, dict) else None
+    name = icon.get("name") if isinstance(icon, dict) else None
+    if isinstance(name, str) and name in RICH_ICON_SYMBOLS:
+        # A registered name becomes a generated tile from the fixed symbol table.
+        tile = (
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+            "<rect width='64' height='64' rx='14' fill='#e8edf5'/>"
+            "<text x='32' y='45' font-size='38' text-anchor='middle' fill='#1f3a5f'>"
+            f"{RICH_ICON_SYMBOLS[name]}</text></svg>"
+        )
+        tile_href = html.escape("data:image/svg+xml," + quote(tile), quote=True)
+        return (
+            f'  <link rel="icon" type="image/svg+xml" href="{tile_href}" '
+            'data-testid="deliverable-favicon">\n'
+        )
+    key = icon.get("key") if isinstance(icon, dict) else None
+    manifest = payload.get("media_manifest")
+    item = manifest.get(key) if isinstance(manifest, dict) and isinstance(key, str) else None
+    if not isinstance(item, dict) or not re.fullmatch(r"media_[0-9a-f]{24}", str(key)):
+        return ""
+    # Raster icons are served as a downscaled WebP, so only SVG declares its type.
+    query = f"&{media_query}" if media_query else ""
+    return _icon_link_tags(
+        f"{media_base}/{key}?w=160{query}", item.get("mime_type") == "image/svg+xml"
+    )
+
+
+def _static_icon_links(
+    payload: object, media_resolver: MediaResolver | None, render_target: RenderTarget
+) -> str:
+    """Favicon tags for the server-rendered page, resolved like its other media."""
+    if not isinstance(payload, dict):
+        return ""
+    named = _standalone_icon_links(payload, "")
+    if "data:image/svg+xml," in named:
+        return named
+    metadata = payload.get("metadata")
+    identity = metadata.get("viewer_identity") if isinstance(metadata, dict) else None
+    icon = identity.get("icon") if isinstance(identity, dict) else None
+    key = icon.get("key") if isinstance(icon, dict) else None
+    # Any target: live-data pages render with the embedding (pdf) resolver, and a
+    # PDF renderer ignores head links.
+    if media_resolver is None or not isinstance(key, str):
+        return ""
+    reference = media_reference({"media": {"key": key}}, _object_list(payload.get("assets")))
+    resolved = media_resolver(reference, render_target) if reference else None
+    source = _safe_resolved_media(resolved)
+    if not source or resolved is None:
+        return ""
+    return _icon_link_tags(source, resolved.mime_type == "image/svg+xml")
+
+
+def _icon_link_tags(source: str, svg: bool) -> str:
+    href = html.escape(source, quote=True)
+    kind = ' type="image/svg+xml"' if svg else ""
+    links = f'  <link rel="icon"{kind} href="{href}" data-testid="deliverable-favicon">\n'
+    if source.startswith("data:"):
+        # An embedded export icon has no address a link preview could fetch.
+        return links
+    return (
+        f"{links}"
+        f'  <link rel="apple-touch-icon" href="{href}">\n'
+        f'  <meta property="og:image" content="{href}">\n'
+    )
 
 
 def _standalone_description(payload: dict[str, Any], content: str) -> str:
@@ -653,23 +930,33 @@ def _truncate_description(value: str) -> str:
 
 
 async def render_pdf_bytes(html_document: str) -> RenderedPdf:
-    """Render PDF bytes from standalone HTML in a worker thread with guardrails."""
+    """Render PDF bytes from standalone HTML in a bounded child process.
+
+    One deadline covers the diagram slot, diagram rendering, the PDF slot and
+    the PDF child itself.
+    """
 
     if len(html_document.encode("utf-8")) > PDF_INPUT_MAX_BYTES:
         raise DeliverableRenderError("render_input_too_large")
+    from cognis.rendering.render_worker import RenderWorkerError, run_render_worker
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + PDF_RENDER_TIMEOUT_SECONDS
     try:
-        if "block-mermaid" in html_document:
-            async with _PDF_DIAGRAM_SEMAPHORE:
-                html_document = await asyncio.wait_for(
-                    asyncio.to_thread(_embed_pdf_mermaid, html_document),
-                    timeout=50,
+        async with asyncio.timeout_at(deadline):
+            if "block-mermaid" in html_document:
+                html_document = await _embed_mermaid_in_slot(
+                    html_document, time.monotonic() + PDF_RENDER_TIMEOUT_SECONDS
                 )
-        if len(html_document.encode("utf-8")) > PDF_INPUT_MAX_BYTES:
-            raise DeliverableRenderError("render_input_too_large")
-        content = await asyncio.wait_for(
-            asyncio.to_thread(_render_pdf_sync, html_document),
-            timeout=PDF_RENDER_TIMEOUT_SECONDS,
-        )
+            encoded = html_document.encode("utf-8")
+            if len(encoded) > PDF_INPUT_MAX_BYTES:
+                raise DeliverableRenderError("render_input_too_large")
+            try:
+                _, (content,) = await run_render_worker(
+                    "pdf", encoded, timeout=deadline - loop.time(), slot=_PDF_RENDER_SLOT
+                )
+            except RenderWorkerError as exc:
+                raise DeliverableRenderError(f"pdf_render_failed: {exc.category}") from exc
     except TimeoutError as exc:
         raise DeliverableRenderError("render_timeout") from exc
     except DeliverableRenderError:
@@ -681,13 +968,40 @@ async def render_pdf_bytes(html_document: str) -> RenderedPdf:
     return RenderedPdf(content=content)
 
 
-def _embed_pdf_mermaid(document: str) -> str:
-    """Rasterize authored Mermaid before WeasyPrint; retain source on failure."""
+async def _embed_mermaid_in_slot(document: str, stop_at: float) -> str:
+    """Run diagram rendering in a thread that owns its slot until the thread exits.
+
+    A thread cannot be stopped, so a deadline that expires meanwhile keeps the slot
+    until the diagram being drawn finishes: no diagram starts after ``stop_at`` and
+    each Mermaid subprocess is killed after 15 s.
+    """
+    async with _PDF_DIAGRAM_SEMAPHORE:
+        work = asyncio.ensure_future(asyncio.to_thread(_embed_pdf_mermaid, document, stop_at))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            while not work.done():
+                try:
+                    await asyncio.wait({work})
+                except asyncio.CancelledError:
+                    continue
+            if not work.cancelled():
+                work.exception()
+            raise
+
+
+def _embed_pdf_mermaid(document: str, stop_at: float | None = None) -> str:
+    """Rasterize authored Mermaid before WeasyPrint; retain source on failure.
+
+    No diagram starts once ``time.monotonic()`` passes ``stop_at``.
+    """
     if "block-mermaid" not in document:
         return document
     soup = BeautifulSoup(document, "html.parser")
     nodes = soup.select(".block-mermaid > pre")
     for pre in nodes[:3]:
+        if stop_at is not None and time.monotonic() >= stop_at:
+            break
         source = html.unescape(pre.get_text())
         if not source.strip() or len(source.encode("utf-8")) > 32_768:
             continue
@@ -836,6 +1150,12 @@ def _blocked_url_fetcher(url: str) -> dict[str, object]:
             "string": base64.b64decode(font_match.group(1), validate=True),
             "mime_type": "font/ttf",
         }
+    svg_match = re.fullmatch(r"data:image/svg\+xml;base64,([A-Za-z0-9+/=]+)", url)
+    if svg_match:
+        # Embedded authorized media; the bytes are sanitized again at this boundary.
+        sanitized = sanitize_svg(base64.b64decode(svg_match.group(1), validate=True))
+        if sanitized is not None:
+            return {"string": sanitized, "mime_type": "image/svg+xml"}
     safe_source = _safe_image_src(url)
     if safe_source and safe_source.lower().startswith("data:image/svg+xml,"):
         return {
@@ -930,7 +1250,9 @@ def _render_document(
     if format_name == "rich":
         payload = getattr(row, "rich_payload", None)
         if isinstance(payload, dict):
-            blocks = payload.get("blocks")
+            from cognis.rendering.rich_pages import rich_export_blocks
+
+            blocks = rich_export_blocks(payload)
             if isinstance(blocks, list) and blocks:
                 valid_blocks = [block for block in blocks if isinstance(block, dict)]
                 payload_sources = payload.get("sources")
@@ -947,7 +1269,10 @@ def _render_document(
                 first = valid_blocks[0] if valid_blocks else None
                 if first and str(first.get("type") or "") == "hero":
                     intro = _render_intro(
-                        first, fallback_title=title, metadata=payload.get("metadata")
+                        first,
+                        fallback_title=title,
+                        metadata=payload.get("metadata"),
+                        context=context,
                     )
                     hero_content = (
                         _markdown_to_html(_block_content(first)) if _block_content(first) else ""
@@ -958,7 +1283,7 @@ def _render_document(
                     valid_blocks = valid_blocks[1:]
                 else:
                     intro = _render_intro(
-                        {}, fallback_title=title, metadata=payload.get("metadata")
+                        {}, fallback_title=title, metadata=payload.get("metadata"), context=context
                     )
                     hero_children = ""
                 body = hero_children + "".join(
@@ -985,6 +1310,7 @@ def _render_intro(
     *,
     fallback_title: str,
     metadata: object = None,
+    context: PublicationContext | None = None,
 ) -> str:
     meta = metadata if isinstance(metadata, dict) else {}
     title = _block_title(block) or _text(meta, "title") or fallback_title
@@ -992,7 +1318,7 @@ def _render_intro(
     eyebrow = _text(block, "eyebrow") or _text(meta, "eyebrow")
     badges = block.get("badges") or block.get("tags") or meta.get("badges")
     badge_html = _render_badges(badges)
-    viewer_identity_html = _render_viewer_identity(meta.get("viewer_identity"))
+    viewer_identity_html = _render_viewer_identity(meta.get("viewer_identity"), context)
     subtitle_html = f'<p class="subtitle">{html.escape(subtitle)}</p>' if subtitle else ""
     eyebrow_html = f'<p class="eyebrow">{html.escape(eyebrow)}</p>' if eyebrow else ""
     return (
@@ -1071,6 +1397,22 @@ def _render_block_content(
             child_html=child_html,
             context=context,
         )
+    if block_type == "actions":
+        definitions = context.actions if context else {}
+        names = []
+        for item in block.get("items") or []:
+            run = item.get("run") if isinstance(item, dict) else None
+            definition = definitions.get(run) if isinstance(run, str) else None
+            label = _text(item, "label") if isinstance(item, dict) else ""
+            if not label and isinstance(definition, dict):
+                label = _text(definition, "label")
+            if label:
+                names.append(f"<li>{html.escape(label)}</li>")
+        return (
+            f'<section class="block block-actions">{_eyebrow(block)}{heading}'
+            f"{f'<ul class="action-list">{"".join(names)}</ul>' if names else ''}"
+            '<p class="action-note">Available in the live document.</p></section>'
+        )
     if block_type in {"card", "callout", "action"}:
         # "action" is a standalone block type with no dedicated visual
         # treatment of its own -- it shares the existing card "action"
@@ -1082,6 +1424,10 @@ def _render_block_content(
             if not isinstance(block.get("variant"), str):
                 block = {**block, "variant": "action"}
             wrapper_type = "card"
+            if isinstance(block.get("run"), str):
+                block, content, child_html = _static_run_action(
+                    block, content=content, child_html=child_html, context=context
+                )
         else:
             wrapper_type = block_type
         return _render_card(
@@ -1106,10 +1452,21 @@ def _render_block_content(
         )
     if block_type == "metric":
         label = _text(block, "label") or title
-        value = _scalar_text(block.get("value"))
-        if not value:
-            value = content
         unit = _scalar_text(block.get("unit"))
+        formatted = format_metric_value(
+            block,
+            resolve_number_format(
+                context.number_format if context else None, block.get("number_format")
+            ),
+        )
+        value = formatted if formatted is not None else _scalar_text(block.get("value")) or content
+        if metric_unit_spec(block) is not None:
+            unit = ""
+        tone = _class_token(block.get("tone"), fallback="")
+        tone = TONE_ALIASES.get(tone, tone)
+        tone_class = f" tone-{tone}" if tone in _METRIC_TONES else ""
+        # Colour is never the only signal: an icon with the tone's localized name marks it.
+        tone_html = _tone_marker(tone, _document_locale(context)) if tone in _METRIC_TONES else ""
         delta = _scalar_text(block.get("delta")) or _scalar_text(block.get("trend"))
         description = _text(block, "description") or _text(block, "summary") or _text(block, "dek")
         unit_html = f'<span class="metric-unit">{html.escape(unit)}</span>' if unit else ""
@@ -1119,8 +1476,8 @@ def _render_block_content(
         )
         progress_html = _render_progress(block.get("progress"), class_name="metric-progress")
         return (
-            '<section class="block block-metric">'
-            f'<p class="metric-label">{html.escape(label)}</p>'
+            f'<section class="block block-metric{tone_class}">'
+            f'<p class="metric-label">{html.escape(label)}{tone_html}</p>'
             f'<p class="metric-value">{html.escape(value)}{unit_html}</p>'
             f"{delta_html}{progress_html}{description_html}{child_html}</section>"
         )
@@ -1163,7 +1520,8 @@ def _render_block_content(
         variant = _class_token(block.get("variant"), fallback="standard")
         return (
             f'<section class="block block-kv" data-variant="{variant}">'
-            f"{heading}{_render_items_as_definitions(block)}{child_html}</section>"
+            f"{heading}{_render_items_as_definitions(block, _document_locale(context))}"
+            f"{child_html}</section>"
         )
     if block_type in {"timeline", "steps"}:
         # `steps` shares the timeline renderer but adds a `block-steps`
@@ -1175,7 +1533,7 @@ def _render_block_content(
         )
         return (
             f'<section class="{wrapper_class}">'
-            f"{heading}{_render_timeline(block)}{child_html}</section>"
+            f"{heading}{_render_timeline(block, _document_locale(context))}{child_html}</section>"
         )
     if block_type == "day_agenda":
         variant = _class_token(block.get("variant"), fallback="timeline")
@@ -1208,16 +1566,27 @@ def _render_block_content(
             f'<section class="block block-{html.escape(block_type)}">{heading}'
             f"{_render_matrix(block, sources=available_sources, number=number, context=context)}{child_html}</section>"
         )
-    if block_type == "table":
+    if block_type == "product_comparison":
+        return (
+            '<section class="block block-product-comparison">'
+            f"{heading}{_render_product_comparison(block, context=context)}{child_html}</section>"
+        )
+    if block_type in {"select", "date_range", "toggle", "search", "segmented"}:
+        return (
+            f'<section class="block block-filter">{heading}'
+            f"<p>{html.escape(_scalar_text(block.get('value', block.get('param'))))}</p></section>"
+        )
+    if block_type in {"table", "data_table"}:
         number = context.table_numbers.get(id(block)) if context else None
         return (
             f'<section class="block block-{html.escape(block_type)}">{heading}'
-            f"{_render_table(block, number=number)}{child_html}</section>"
+            f"{_render_table(block, number=number, context=context)}{child_html}</section>"
         )
     if block_type == "chart":
         return (
             '<section class="block block-chart">'
-            f"{heading}{_render_chart(block)}{child_html}</section>"
+            f"{heading}{_render_chart(block, context.number_format if context else None, context.series_colors if context else None)}"
+            f"{child_html}</section>"
         )
     if block_type == "mermaid":
         source = _text(block, "source") or _text(block, "code") or content
@@ -1246,6 +1615,18 @@ def _render_block_content(
         )
     if block_type == "divider":
         return f'<section class="block block-divider"><hr>{child_html}</section>'
+    if block_type == "custom":
+        # Static HTML and PDF never run custom code; they show the declared fallback.
+        fallback = _text(block, "fallback")
+        body = (
+            _markdown_to_html(fallback)
+            if fallback
+            else '<p class="action-note">Interactive view. Open the live document to use it.</p>'
+        )
+        return (
+            '<section class="block block-custom">'
+            f"{heading}{_render_card_media(block, context=context)}{body}</section>"
+        )
     return f'<section class="block block-{html.escape(block_type)}">{heading}{_markdown_to_html(content) if content else _render_key_values(block)}{child_html}</section>'
 
 
@@ -1400,7 +1781,7 @@ def _render_card(
     media_html = _render_card_media(
         block,
         context=context,
-        placement_override="background" if variant == "visual" else None,
+        placement_override="top" if variant == "visual" else None,
     )
     rendered_variant = variant if variant != "visual" or media_html else "feature"
     return (
@@ -1446,6 +1827,109 @@ def _render_card_media(
         f'{dimensions} loading="eager" decoding="sync">'
         f"{caption}</figure>"
     )
+
+
+def _product_cell_class(product: dict[str, Any]) -> str:
+    return ' class="recommended"' if product.get("recommended") is True else ""
+
+
+def _render_product_comparison(block: dict[str, Any], *, context: PublicationContext | None) -> str:
+    """Static/PDF product cards (image first) followed by the comparison table."""
+
+    criteria = _object_list(block.get("criteria"))
+    products = _object_list(block.get("products"))
+    dek = _text(block, "dek")
+    cards: list[str] = []
+    for product in products:
+        title = _text(product, "title")
+        recommended = product.get("recommended") is True
+        badge = _text(product, "badge") or ("Recommended" if recommended else "")
+        media = _object_list(product.get("media"))
+        media_html = (
+            _render_card_media(
+                {"media": media[0], "title": title}, context=context, placement_override="top"
+            )
+            if media
+            else ""
+        )
+        raw_price = product.get("price")
+        price_data: dict[str, Any] = raw_price if isinstance(raw_price, dict) else {}
+        price = product_price_text(price_data)
+        price_note = _text(price_data, "note")
+        href = _safe_href(_text(product, "href"))
+        shop = _text(product, "shop") or (
+            (urlsplit(href).hostname or "").removeprefix("www.") if href else ""
+        )
+        brand = _text(product, "brand")
+        facts = "".join(
+            [
+                f'<span class="product-brand">{html.escape(brand)}</span> ' if brand else "",
+                f'<strong class="product-price">{html.escape(price)}</strong> ' if price else "",
+                f'<span class="product-price-note">{html.escape(price_note)}</span>'
+                if price_note
+                else "",
+            ]
+        )
+        raw_values = product.get("values")
+        values: dict[str, Any] = raw_values if isinstance(raw_values, dict) else {}
+        chip_items = []
+        for criterion in criteria:
+            value = product_criterion_text(product, criterion)
+            if criterion.get("kind") == "price" or not value:
+                continue
+            raw = values.get(_text(criterion, "key"))
+            note = _text(raw, "note") if isinstance(raw, dict) else ""
+            chip_items.append(
+                f"<li><span>{html.escape(_text(criterion, 'label'))}</span> "
+                f"<strong>{html.escape(value)}</strong>"
+                + (f" <small>{html.escape(note)}</small>" if note else "")
+                + "</li>"
+            )
+        chips = "".join(chip_items)
+        pros = "".join(f"<li>{html.escape(str(item))}</li>" for item in product.get("pros") or [])
+        cons = "".join(f"<li>{html.escape(str(item))}</li>" for item in product.get("cons") or [])
+        summary = _text(product, "summary")
+        parts = [
+            media_html,
+            f'<p class="product-badge">{html.escape(badge)}</p>' if badge else "",
+            f"<h4>{html.escape(title)}</h4>",
+            f'<p class="product-facts">{facts}</p>' if facts else "",
+            f'<p class="product-summary">{html.escape(summary)}</p>' if summary else "",
+            f'<ul class="product-criteria">{chips}</ul>' if chips else "",
+            f'<ul class="product-pros">{pros}</ul>' if pros else "",
+            f'<ul class="product-cons">{cons}</ul>' if cons else "",
+            f'<a class="product-link" href="{html.escape(href, quote=True)}">'
+            f"{html.escape(shop or 'Shop')} ↗</a>"
+            if href
+            else "",
+        ]
+        cards.append(
+            f'<article class="product-card{" recommended" if recommended else ""}">'
+            f"{''.join(parts)}</article>"
+        )
+    table = ""
+    if criteria and len(products) > 1:
+        header = "".join(
+            f'<th scope="col"{_product_cell_class(product)}>'
+            f"{html.escape(_text(product, 'title'))}</th>"
+            for product in products
+        )
+        rows = "".join(
+            f'<tr><th scope="row">{html.escape(_text(criterion, "label"))}</th>'
+            + "".join(
+                f"<td{_product_cell_class(product)}>"
+                f"{html.escape(product_criterion_text(product, criterion) or '—')}</td>"
+                for product in products
+            )
+            + "</tr>"
+            for criterion in criteria
+        )
+        table = (
+            '<div class="table-scroll"><table class="product-table">'
+            f"<thead><tr><td></td>{header}</tr></thead><tbody>{rows}</tbody></table></div>"
+        )
+    dek_html = f'<p class="dek">{html.escape(dek)}</p>' if dek else ""
+    return f'{dek_html}<div class="product-cards">{"".join(cards)}</div>{table}'
 
 
 def _positive_dimension(value: Any) -> int | None:
@@ -1939,6 +2423,7 @@ def _safe_href(url: str) -> str:
 
 
 def _safe_image_src(value: str) -> str:
+    """Accept an authored image source only when it cannot load or run anything."""
     source = value.strip()
     lowered = source.lower()
     if re.match(r"^data:image/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=\s]+$", source, re.I):
@@ -1967,6 +2452,11 @@ def _safe_resolved_media(media: ResolvedMedia | None) -> str:
         return ""
     source = media.src.strip()
     if source.startswith("/api/v1/deliverables/"):
+        return source
+    # Resolvers embed SVG only from the sanitized media read, as base64.
+    if media.mime_type.lower() == "image/svg+xml" and re.fullmatch(
+        r"data:image/svg\+xml;base64,[A-Za-z0-9+/=]+", source
+    ):
         return source
     return _safe_image_src(source)
 
@@ -2321,7 +2811,15 @@ def _render_badges(values: object) -> str:
     return f'<p class="badges">{badges}</p>' if badges else ""
 
 
-def _render_viewer_identity(value: object) -> str:
+_TYPE_GLYPHS = {
+    "dashboard": '<rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" '
+    'width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/>'
+    '<rect x="13" y="13" width="7" height="7" rx="1"/>',
+    "": '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h5M10 16h5"/>',
+}
+
+
+def _render_viewer_identity(value: object, context: PublicationContext | None = None) -> str:
     if not isinstance(value, dict):
         return ""
     label = value.get("label")
@@ -2330,14 +2828,43 @@ def _render_viewer_identity(value: object) -> str:
     icon_name = icon.get("name") if isinstance(icon, dict) else None
     icon_alt = icon.get("alt") if isinstance(icon, dict) else None
     symbol = icon_symbol(icon_name)
-    if not label_text and not symbol:
+    icon_key = icon.get("key") if isinstance(icon, dict) else None
+    # An image icon resolves through the same authorized media path as figures.
+    reference = (
+        media_reference({"media": {"key": icon_key}}, context.assets)
+        if context and isinstance(icon_key, str)
+        else None
+    )
+    resolved = (
+        context.media_resolver(reference, context.render_target)
+        if context and context.media_resolver and reference
+        else None
+    )
+    image_src = _safe_resolved_media(resolved)
+    image_icon = isinstance(icon_key, str)
+    if not label_text and not symbol and not image_icon:
         return ""
     accessible_name = str(label_text or icon_alt)
-    icon_html = (
-        f'<span class="viewer-identity-icon" aria-hidden="true">{html.escape(symbol)}</span>'
-        if symbol
-        else ""
-    )
+    if image_icon:
+        # The slot always holds 24x24. The type glyph shows when no image resolved
+        # or when _IDENTITY_IMAGE_FALLBACK hides an image that failed to load.
+        glyph = _TYPE_GLYPHS.get(context.presentation if context else "", _TYPE_GLYPHS[""])
+        image_html = (
+            f'<img class="viewer-identity-image" src="{html.escape(image_src, quote=True)}" '
+            'width="24" height="24" alt="">'
+            if image_src
+            else ""
+        )
+        icon_html = (
+            '<span class="viewer-identity-slot" aria-hidden="true">'
+            f'{image_html}<svg class="viewer-identity-type" viewBox="0 0 24 24">{glyph}</svg></span>'
+        )
+    else:
+        icon_html = (
+            f'<span class="viewer-identity-icon" aria-hidden="true">{html.escape(symbol)}</span>'
+            if symbol
+            else ""
+        )
     label_html = f"<span>{html.escape(label_text)}</span>" if label_text else ""
     return (
         f'<p class="viewer-identity" aria-label="{html.escape(accessible_name, quote=True)}">'
@@ -2476,13 +3003,46 @@ def _render_sources(sources: list[dict[str, Any]]) -> str:
     )
 
 
-def _markdown_to_html(value: str) -> str:
-    rendered = markdown.markdown(
-        value,
-        extensions=["extra", "sane_lists", "tables"],
-        output_format="html5",
+def _raw_tag_text(processor: Any, m: re.Match[str]) -> str:
+    """Return a matched raw tag with earlier inline placeholders and escapes as plain text."""
+    return cast(
+        str, processor.md.treeprocessors["unescape"].unescape(processor.unescape(m.group(0)))
     )
-    return sanitize_html(rendered)
+
+
+class _InlineHtmlTag(InlineProcessor):  # type: ignore[misc]
+    """Stash an allowlisted raw tag rebuilt without attributes other than an abbr title."""
+
+    def handleMatch(self, m: re.Match[str], data: str) -> tuple[str, int, int]:
+        if m.group(1):
+            markup = f"</{m.group(1).lower()}>"
+        else:
+            tag = m.group(2).lower()
+            markup = f"<{tag}>"
+            if tag == "abbr":
+                element = BeautifulSoup(_raw_tag_text(self, m), "html.parser").find("abbr")
+                title = element.get("title") if isinstance(element, Tag) else None
+                if title:
+                    markup = f'<abbr title="{html.escape(str(title), quote=True)}">'
+        return self.md.htmlStash.store(markup), m.start(0), m.end(0)
+
+
+class _RawHtmlText(InlineProcessor):  # type: ignore[misc]
+    """Stash any other raw tag as escaped text that later Markdown patterns cannot change."""
+
+    def handleMatch(self, m: re.Match[str], data: str) -> tuple[str, int, int]:
+        return self.md.htmlStash.store(html.escape(_raw_tag_text(self, m))), m.start(0), m.end(0)
+
+
+def _markdown_to_html(value: str) -> str:
+    md = markdown.Markdown(extensions=["extra", "sane_lists", "tables"], output_format="html5")
+    # Raw HTML stays text except the allowlisted inline tags, as in ui/src/lib/markdown.ts.
+    # Other tags become opaque text after code spans and before links can read their attributes;
+    # allowlisted tags are rebuilt after links, so link titles never hold a rebuilt tag.
+    md.preprocessors.deregister("html_block")
+    md.inlinePatterns.register(_RawHtmlText(_RAW_HTML_TEXT_RE, md), "html_text", 175)
+    md.inlinePatterns.register(_InlineHtmlTag(_INLINE_HTML_TAG_RE, md), "html", 90)
+    return sanitize_html(md.convert(value))
 
 
 def _markdown_with_publication_heading(
@@ -2566,7 +3126,55 @@ def _render_key_values(block: dict[str, Any]) -> str:
     return f"<table>{''.join(rows)}</table>" if rows else ""
 
 
-def _render_table(block: dict[str, Any], *, number: int | None = None) -> str:
+def _static_run_action(
+    block: dict[str, Any],
+    *,
+    content: str,
+    child_html: str,
+    context: PublicationContext | None,
+) -> tuple[dict[str, Any], str, str]:
+    """Describe a published live action, which static output cannot run."""
+    definition = context.actions.get(block["run"]) if context else None
+    definition = definition if isinstance(definition, dict) else {}
+    label = _text(definition, "label")
+    if label and not _text(block, "dek") and _block_title(block) != label:
+        block = {**block, "dek": label}
+    note = '<p class="action-note">Available in the live document.</p>'
+    return block, content or _text(definition, "description"), note + child_html
+
+
+def _render_table_image(
+    value: object, column: dict[str, Any], context: PublicationContext | None
+) -> str:
+    """Embed an image cell only through the authorized manifest and media resolver."""
+    images = column.get("images")
+    if context is None or context.media_resolver is None or not isinstance(images, list):
+        return ""
+    for image in images:
+        if not isinstance(image, dict) or not isinstance(image.get("key"), str):
+            continue
+        entry = context.media_manifest.get(image["key"])
+        if not isinstance(entry, dict) or entry.get("artifact_ref") != value:
+            continue
+        reference = media_reference({"media": image}, [])
+        resolved = context.media_resolver(reference, context.render_target) if reference else None
+        source = _safe_resolved_media(resolved)
+        if not source:
+            return ""
+        alt = _scalar_text(image.get("alt")) or _scalar_text(column.get("label")) or "Image"
+        return (
+            f'<img class="table-image" src="{html.escape(source, quote=True)}" '
+            f'alt="{html.escape(alt, quote=True)}" loading="eager" decoding="sync">'
+        )
+    return ""
+
+
+def _render_table(
+    block: dict[str, Any],
+    *,
+    number: int | None = None,
+    context: PublicationContext | None = None,
+) -> str:
     rows = block.get("rows") or block.get("data")
     if not isinstance(rows, list) or not rows:
         return _render_key_values(block)
@@ -2592,6 +3200,19 @@ def _render_table(block: dict[str, Any], *, number: int | None = None) -> str:
         header_values = []
         header_labels = []
     head = "".join(f"<th>{html.escape(label)}</th>" for label in header_labels)
+    column_defs = [
+        column if isinstance(column, dict) else {}
+        for column in (headers if isinstance(headers, list) else [])
+    ]
+    number_format = resolve_number_format(
+        context.number_format if context else None, block.get("number_format")
+    )
+    raw_rows: list[list[Any]] = []
+    image_columns = {
+        index: column
+        for index, column in enumerate(headers if isinstance(headers, list) else [])
+        if isinstance(column, dict) and column.get("format") == "image"
+    }
     body_rows = []
     for row in rows:
         if isinstance(row, dict):
@@ -2600,7 +3221,27 @@ def _render_table(block: dict[str, Any], *, number: int | None = None) -> str:
             cells = row
         else:
             cells = [row]
-        body_rows.append("".join(_render_table_cell(cell) for cell in cells))
+        raw_rows.append(list(cells))
+        rendered_cells = []
+        for index, cell in enumerate(cells):
+            formatted = (
+                format_column_value(cell, column_defs[index], number_format)
+                if index < len(column_defs)
+                else None
+            )
+            if formatted is not None:
+                rendered_cells.append(f'<td class="cell-number">{html.escape(formatted)}</td>')
+            elif index in image_columns:
+                image = _render_table_image(cell, image_columns[index], context)
+                rendered_cells.append(
+                    f'<td class="cell-image">{image}</td>'
+                    if image or cell in (None, "")
+                    else '<td class="cell-image"><span class="table-image-missing">'
+                    "Image unavailable</span></td>"
+                )
+            else:
+                rendered_cells.append(_render_table_cell(cell, number_format.locale))
+        body_rows.append("".join(rendered_cells))
     caption = _text(block, "caption") or _text(block, "description")
     label = f"Table {number}. " if number is not None else ""
     caption_html = (
@@ -2609,10 +3250,18 @@ def _render_table(block: dict[str, Any], *, number: int | None = None) -> str:
         else ""
     )
     short = ' class="short-table"' if len(rows) <= 4 else ""
-    return f"<table{short}>{caption_html}<thead><tr>{head}</tr></thead><tbody>{''.join(f'<tr>{row}</tr>' for row in body_rows)}</tbody></table>"
+    footer = table_footer(column_defs, raw_rows, number_format)
+    foot = (
+        "<tfoot><tr>"
+        + "".join(f"<td>{html.escape(text)}</td>" for text in footer)
+        + "</tr></tfoot>"
+        if footer is not None
+        else ""
+    )
+    return f"<table{short}>{caption_html}<thead><tr>{head}</tr></thead><tbody>{''.join(f'<tr>{row}</tr>' for row in body_rows)}</tbody>{foot}</table>"
 
 
-def _render_table_cell(cell: object) -> str:
+def _render_table_cell(cell: object, locale: str) -> str:
     if not isinstance(cell, dict) or "type" not in cell:
         return f"<td>{html.escape(_scalar_text(cell))}</td>"
     cell_type = _class_token(cell.get("type"), fallback="text")
@@ -2626,8 +3275,10 @@ def _render_table_cell(cell: object) -> str:
     if cell_type == "code":
         content = f"<code>{html.escape(_scalar_text(value))}</code>"
     elif cell_type == "badge":
-        semantic = f"{text} ({tone})" if tone != "neutral" else text
-        content = f'<span class="table-badge tone-{tone}">{html.escape(semantic)}</span>'
+        content = (
+            f'<span class="table-badge tone-{tone}">{_tone_marker(tone, locale)}'
+            f"{html.escape(text)}</span>"
+        )
     elif cell_type == "progress":
         content = _render_progress(
             {"value": value, "max": cell.get("max"), **({"label": label} if label else {})},
@@ -2724,7 +3375,7 @@ def _render_matrix(
     return f"<table{short}>{caption_html}<thead><tr>{head}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>"
 
 
-def _render_items_as_definitions(block: dict[str, Any]) -> str:
+def _render_items_as_definitions(block: dict[str, Any], locale: str) -> str:
     items = block.get("items") or block.get("data") or block.get("steps")
     if isinstance(items, dict):
         values = [
@@ -2743,12 +3394,12 @@ def _render_items_as_definitions(block: dict[str, Any]) -> str:
         tone = _class_token(item.get("tone"), fallback="neutral")
         values.append(
             f'<div class="tone-{tone}"><dt>{html.escape(label)}</dt>'
-            f"<dd>{html.escape(str(value))}</dd></div>"
+            f"<dd>{_tone_marker(tone, locale)}{html.escape(str(value))}</dd></div>"
         )
     return f"<dl>{''.join(values)}</dl>" if values else ""
 
 
-def _render_timeline(block: dict[str, Any]) -> str:
+def _render_timeline(block: dict[str, Any], locale: str) -> str:
     items = block.get("items") or block.get("data") or block.get("steps")
     if not isinstance(items, list):
         return ""
@@ -2761,10 +3412,12 @@ def _render_timeline(block: dict[str, Any]) -> str:
         if block.get("type") == "steps":
             title = re.sub(rf"^{re.escape(marker)}[.)]\s+", "", title, count=1)
         content = _text(item, "content") or _text(item, "description")
-        status = _scalar_text(item.get("status")) or _scalar_text(item.get("tone"))
+        # An authored status is shown as written; the tone adds its marker.
+        status = _scalar_text(item.get("status"))
+        tone_html = _tone_marker(_class_token(item.get("tone"), fallback=""), locale)
         rendered.append(
             f"<li><span>{html.escape(marker)}</span><div><strong>{html.escape(title)}</strong>"
-            f"{f'<small>{html.escape(status)}</small>' if status else ''}"
+            f"{f'<small>{tone_html}{html.escape(status)}</small>' if status or tone_html else ''}"
             f"{_markdown_to_html(content)}</div></li>"
         )
     return f"<ol>{''.join(rendered)}</ol>" if rendered else ""
@@ -3001,8 +3654,12 @@ def _agenda_marker(now: datetime) -> str:
     )
 
 
-def _render_chart(block: dict[str, Any]) -> str:
-    model = normalize_chart(block)
+def _render_chart(
+    block: dict[str, Any],
+    number_format: dict[str, Any] | None = None,
+    series_colors: dict[str, SeriesColor] | None = None,
+) -> str:
+    model = normalize_chart(block, number_format)
     description = _text(block, "description")
     source_label = _text(block, "source") or _text(block, "source_label")
     source_url = _safe_href(_text(block, "source_url"))
@@ -3024,8 +3681,10 @@ def _render_chart(block: dict[str, Any]) -> str:
         else ""
     )
     if model is not None:
-        headers, rows = chart_rows(model)
-        table = _render_table({"columns": headers, "rows": rows, "caption": "Chart data"})
+        headers, rows = chart_rows(model, _block_title(block) or None)
+        # Explicit labels: bare string columns would be title-cased like identifiers.
+        columns = [{"key": f"c{index}", "label": label} for index, label in enumerate(headers)]
+        table = _render_table({"columns": columns, "rows": rows, "caption": "Chart data"})
         accessible = html.escape(model.description)
         description_id = (
             "chart-description-"
@@ -3036,13 +3695,14 @@ def _render_chart(block: dict[str, Any]) -> str:
         return (
             description_html
             + f'<div class="chart-visual" aria-describedby="{description_id}">'
-            + render_chart_svg(model)
+            + render_chart_svg(model, font_family=_PRINT_FONT_FAMILY, series_colors=series_colors)
             + "</div>"
             + f'<p class="sr-only" id="{description_id}">{accessible}</p>'
+            # Provenance closes the data table; print CSS expands it after the table.
             + '<details class="chart-data"><summary>View data table</summary>'
             + table
-            + "</details>"
             + source_line
+            + "</details>"
         )
     return (
         description_html
@@ -3064,6 +3724,17 @@ _STANDALONE_THEME_BOOTSTRAP = r"""
   root.dataset.resolvedTheme = 'dark';
   root.style.colorScheme = 'dark';
 })();
+"""
+
+# Runs in <head>, before the header is parsed: image error events do not bubble,
+# so a capturing listener hides a failed icon and its type glyph takes its place.
+_IDENTITY_IMAGE_FALLBACK = r"""
+document.addEventListener('error', (event) => {
+  const target = event.target;
+  if (target instanceof HTMLImageElement && target.classList.contains('viewer-identity-image')) {
+    target.hidden = true;
+  }
+}, true);
 """
 
 _STANDALONE_INTERACTIONS = r"""
@@ -3217,6 +3888,15 @@ _STANDALONE_INTERACTIONS = r"""
 """
 
 
+# WeasyPrint clips an absolutely placed image inside an inline-grid tile to a thin strip, so the PDF lays the
+# document icon out in normal flow; browser HTML keeps the rules in `_CSS`.
+_PDF_ICON_CSS = """
+.viewer-identity-slot { position: relative; display: inline-block; flex: none; width: 1.5rem; height: 1.5rem; overflow: hidden; box-sizing: border-box; border: 1px solid var(--badge-line); border-radius: .375rem; color: var(--accent); }
+.viewer-identity-type { display: block; width: 1rem; height: 1rem; margin: .1875rem auto; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
+.viewer-identity-image { position: static; inset: auto; display: block; width: 100%; max-width: 100%; height: 100%; object-fit: cover; }
+"""
+
+
 _CSS = """
 @font-face { font-family: "Archivo Print"; src: url('cognis-asset:archivo'); font-weight: 400; }
 @font-face { font-family: "JetBrains Print"; src: url('cognis-asset:jetbrains-mono'); font-weight: 400; }
@@ -3319,6 +3999,10 @@ body[data-rich-canvas="wide"] .page { width: min(calc(100% - 2rem), 92rem); }
 .eyebrow { margin: 0 0 .6rem; color: var(--eyebrow); font-size: var(--rich-fs-2xs); font-weight: var(--rich-fw-bold); letter-spacing: var(--rich-ls-wider); text-transform: uppercase; }
 .viewer-identity { display: inline-flex; align-items: center; gap: .35rem; margin: 0 0 .65rem; color: var(--label); font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-semibold); }
 .viewer-identity-icon { display: inline-grid; width: 1.3rem; height: 1.3rem; place-items: center; border: 1px solid var(--badge-line); border-radius: var(--rich-radius-pill); color: var(--accent); }
+.viewer-identity-slot { position: relative; display: inline-grid; flex: none; width: 1.5rem; height: 1.5rem; place-items: center; overflow: hidden; box-sizing: border-box; border: 1px solid var(--badge-line); border-radius: .375rem; color: var(--accent); }
+.viewer-identity-type { width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
+.viewer-identity-image { position: absolute; inset: -1px; display: block; width: 1.5rem; max-width: 1.5rem; height: 1.5rem; object-fit: cover; }
+.viewer-identity-image[hidden], .viewer-identity-image:not([hidden]) + .viewer-identity-type { display: none; }
 h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs-display); line-height: var(--rich-lh-tight); letter-spacing: var(--rich-ls-tight); }
 .subtitle { max-width: 48rem; margin: .8rem 0 0; color: var(--muted); font-size: var(--rich-fs-md); line-height: var(--rich-lh-relaxed); }
 .badges { display: flex; flex-wrap: wrap; gap: .4rem; margin: .9rem 0 0; }
@@ -3365,11 +4049,26 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .block-card.card-variant-editorial, .block-card.card-variant-feature { background: linear-gradient(145deg, var(--surface-accent), var(--surface-raised) 72%); }
 .block-card.card-variant-editorial { border-bottom: 1px solid var(--row-line); background: transparent; }
 .block-card.card-variant-feature { min-height: 11rem; border-radius: var(--rich-radius-sm-plus); padding: clamp(1.1rem, 3vw, 1.6rem); box-shadow: 0 8px 24px var(--shadow); }
-.block-card.card-variant-visual { position: relative; isolation: isolate; min-height: 16rem; overflow: hidden; border-radius: var(--rich-radius-sm-plus); padding: clamp(1.2rem, 4vw, 2rem); color: #fff; background: #12243d; box-shadow: 0 12px 28px var(--shadow); }
-.block-card.card-variant-visual::after { content: ""; position: absolute; z-index: -1; inset: 0; background: linear-gradient(15deg, rgba(8, 19, 34, .94), rgba(8, 19, 34, .2) 72%); }
-.block-card.card-variant-visual .card-media { position: absolute; z-index: -2; inset: 0; margin: 0; }
-.block-card.card-variant-visual .card-media img { width: 100%; height: 100%; object-fit: cover; }
-.block-card.card-variant-visual h3, .block-card.card-variant-visual h4, .block-card.card-variant-visual p, .block-card.card-variant-visual .citation-links { color: inherit; }
+.block-card.card-variant-visual { overflow: hidden; border: 1px solid var(--line); border-radius: var(--rich-radius-sm-plus); background: var(--surface-raised); padding: 0 clamp(1rem, 3vw, 1.4rem) 1rem; box-shadow: 0 8px 24px var(--shadow); }
+.block-card.card-variant-visual .card-media { margin: 0 calc(-1 * clamp(1rem, 3vw, 1.4rem)) .9rem; border-radius: 0; }
+.block-card.card-variant-visual .card-media img { aspect-ratio: 4 / 3; max-height: none; }
+.product-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: var(--rich-space-3); margin: .6rem 0 1rem; }
+.product-card { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: var(--rich-radius-sm-plus); background: var(--surface-raised); padding: 0 1rem 1rem; break-inside: avoid; }
+.product-card.recommended { border: 2px solid var(--accent); }
+.product-card .card-media { margin: 0 -1rem .8rem; border-radius: 0; }
+.product-card .card-media img { aspect-ratio: 4 / 3; max-height: none; }
+.product-card h4 { margin: .2rem 0 .3rem; }
+.product-badge { align-self: flex-start; margin: 0 0 .3rem; border-radius: var(--rich-radius-pill); background: var(--accent); color: var(--surface); padding: .1rem .6rem; font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-bold); }
+.product-facts { margin: 0 0 .4rem; color: var(--muted); font-size: var(--rich-fs-sm); }
+.product-price { color: var(--text); font-size: var(--rich-fs-md); }
+.product-summary { margin: 0 0 .5rem; }
+.product-criteria { display: flex; flex-wrap: wrap; gap: .3rem; margin: 0 0 .5rem; padding: 0; list-style: none; font-size: var(--rich-fs-xs); }
+.product-criteria li { border-radius: var(--rich-radius-xs); background: var(--soft); padding: .15rem .45rem; }
+.product-pros, .product-cons { margin: 0 0 .4rem; padding-left: 1.1rem; font-size: var(--rich-fs-sm); }
+.product-pros li::marker { content: "✓  "; color: var(--positive); }
+.product-cons li::marker { content: "✗  "; color: var(--danger); }
+.product-link { margin-top: auto; align-self: flex-start; font-weight: var(--rich-fw-bold); }
+.product-table th.recommended, .product-table td.recommended { background: var(--surface-accent); }
 .block-card.card-variant-action { border-left: .28rem solid var(--accent); background: var(--surface-raised); padding: var(--rich-space-3) var(--rich-space-4); }
 .block-card.card-variant-status { border-radius: var(--rich-radius-sm); background: var(--surface-raised); padding: var(--rich-space-3) var(--rich-space-4); box-shadow: inset 0 .22rem 0 var(--decorative); }
 .block-card.card-variant-metric { border-radius: var(--rich-radius-sm); background: linear-gradient(160deg, var(--surface-raised), var(--surface-accent)); padding: var(--rich-space-3) var(--rich-space-4); }
@@ -3393,11 +4092,30 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .block-metric { display: inline-block; min-width: 10rem; margin-right: 1rem; border-top: 2px solid var(--strong-line); padding-top: .55rem; vertical-align: top; }
 .metric-label, .metric-delta { margin: 0; color: var(--subtle); font-size: var(--rich-fs-xs); }
 .metric-value { margin: .18rem 0; font-size: 1.8rem; font-weight: var(--rich-fw-bold); letter-spacing: var(--rich-ls-tighter); }
+.block-metric.tone-positive { border-top-color: var(--positive); }
+.block-metric.tone-positive .metric-value { color: var(--positive); }
+.block-metric.tone-warning { border-top-color: var(--warning); }
+.block-metric.tone-critical { border-top-color: var(--danger); }
+.block-metric.tone-critical .metric-value { color: var(--danger); }
+.block-metric.tone-info { border-top-color: var(--accent); }
+.tone-marker { display: inline-block; margin-right: .35em; vertical-align: -.12em; line-height: 0; }
+.metric-label .tone-marker { margin: 0 0 0 .5em; }
+.tone-marker[data-tone="positive"], .tone-positive > dd { color: var(--positive); }
+.tone-marker[data-tone="warning"], .tone-warning > dd { color: var(--warning); }
+.tone-marker[data-tone="critical"], .tone-critical > dd { color: var(--danger); }
+.tone-marker[data-tone="info"], .tone-info > dd { color: var(--accent); }
+/* Follow the theme on screen; print keeps the light-theme stroke attributes. */
+@media screen { .tone-marker svg { stroke: currentColor; } }
+td.cell-number, tfoot td { font-variant-numeric: tabular-nums; }
+td.cell-number { text-align: right; white-space: nowrap; }
+tfoot td { border-top: 2px solid var(--strong-line); font-weight: var(--rich-fw-bold); }
 .metric-unit, .dashboard-value span { margin-left: .25rem; font-size: .48em; font-weight: var(--rich-fw-semibold); letter-spacing: 0; }
 .metric-description { max-width: 22rem; margin: .45rem 0 0; color: var(--muted); font-size: var(--rich-fs-sm); }
 .metric-progress, .table-progress { display: grid; gap: .25rem; color: var(--subtle); font-size: var(--rich-fs-xs); }
 .metric-progress progress, .table-progress progress { width: 100%; accent-color: var(--accent); }
 .table-badge { display: inline-block; border: 1px solid var(--badge-line); border-radius: var(--rich-radius-pill); padding: .1rem .45rem; }
+.table-image { display: block; width: 3.5rem; height: 3.5rem; object-fit: cover; border-radius: var(--rich-radius-xs); }
+.table-image-missing, .action-note { color: var(--subtle); font-size: var(--rich-fs-xs); }
 td[data-align="center"] { text-align: center; }
 td[data-align="end"] { text-align: right; }
 td.emphasis-strong { font-weight: var(--rich-fw-bold); }
@@ -3449,7 +4167,7 @@ td.emphasis-muted { color: var(--muted); }
 .chart-visual { margin: .7rem 0; border-radius: var(--rich-radius-sm-plus); background: linear-gradient(180deg, var(--surface-raised), transparent); padding: .55rem; }
 .chart-svg { display: block; width: 100%; max-height: 22rem; overflow: hidden; }
 .chart-gridline { stroke: var(--row-line); stroke-width: 1; }
-.chart-axis-label, .chart-axis-title, .chart-legend text, .chart-progress-value, .chart-donut-total { fill: var(--subtle); font: 12px Inter, sans-serif; }
+.chart-axis-label, .chart-axis-title, .chart-legend text, .chart-progress-value, .chart-donut-total { fill: var(--subtle); font-family: inherit; font-size: 12px; }
 .chart-axis-title { fill: var(--muted); font-weight: 700; }
 .chart-line { stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
 .chart-area, .chart-bar, .chart-donut-segment { stroke: none; }
@@ -3706,7 +4424,7 @@ img, svg { max-width: 100%; height: auto; }
   .chart-data summary { display: none !important; }
   .pdf-mermaid-image { display: block; width: 100%; max-height: 120mm; object-fit: contain; }
   .recommendation { display: block; margin-top: 1.5mm; color: #006649; font-size: 7pt; }
-  tr.recommended { background: #eaf7f1; }
+  tr.recommended, .product-table .recommended { background: #eaf7f1; }
   .block-callout.tone-positive { border-left-color: #007457; background: #edf8f3; }
   code, dt, .eyebrow { font-family: "JetBrains Print", monospace; }
   .block-kv[data-variant="summary"] dl { grid-template-columns: repeat(3, minmax(0, 1fr)); break-inside: avoid; }

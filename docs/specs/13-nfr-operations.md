@@ -249,6 +249,11 @@ cognis_event_read_cache_entries
 cognis_event_read_cache_bytes
 ```
 
+Relay drops with reason `superseded` include older revisions and updates arriving
+after a terminal update. They are expected ordering/coalescing rejections, not
+delivery failures. Reason `stale` remains reserved for expired or
+authority-rejected deliveries and should remain actionable in alert rules.
+
 Aggregate and attributed observability families may use canonical user email and
 bounded configured agent/provider/model/profile/origin/status labels. Never use
 conversation, session, controller, executor UUID, Redis key/channel, prompt,

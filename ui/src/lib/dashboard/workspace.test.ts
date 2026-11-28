@@ -69,6 +69,17 @@ describe('document workspace windows', () => {
     expect(manager.snapshot()).toHaveLength(1);
     expect(manager.snapshot()[0]).toMatchObject({ ...next, key: 'artifact:art_next', minimized: false });
   });
+
+  it('replaces the document icon on a revision change and does not persist it', () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    const icon = { kind: 'name' as const, name: 'check', alt: 'Done' };
+    manager.open({ kind: 'deliverable', entityId: 'dlv_old', title: 'Old', canonicalHref: '/library/deliverable/dlv_old', icon });
+    expect(parseWorkspaceWindows(serializeWorkspaceWindows(manager.snapshot()), safe)[0].icon).toBeUndefined();
+    manager.navigateDocument('deliverable:dlv_old', {
+      kind: 'deliverable', entityId: 'dlv_new', title: 'New', canonicalHref: '/library/deliverable/dlv_new', icon: null,
+    });
+    expect(manager.snapshot()[0].icon).toBeNull();
+  });
 });
 
 describe('workspace geometry interaction sessions', () => {

@@ -43,7 +43,7 @@ describe('AttachmentPreviewModal', () => {
   it('wraps focus through visible find controls rather than the replaced toolbar actions', async () => {
     mocks.textPreview.mockResolvedValue({ content: 'Ready for review.', rich_payload: null, truncated: false });
     const rects = vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(function (this: HTMLElement) {
-      return (this.closest('[data-find-toolbar][data-find-open] [data-find-actions]')
+      return (this.closest('[data-find-toolbar][data-find-open] :is([data-find-actions], .document-toolbar-title)')
         ? [] : [{ width: 100, height: 44, top: 0, left: 0, right: 100, bottom: 44 }]) as unknown as DOMRectList;
     });
     const stop = installFind();
@@ -70,7 +70,7 @@ describe('AttachmentPreviewModal', () => {
     } finally { stop(); rects.mockRestore(); }
   });
 
-  it('shows revision controls outside overflow and switches chat attachment content', async () => {
+  it('shows revision controls in the toolbar menu and switches chat attachment content', async () => {
     mocks.revisions.mockResolvedValue({ revisions: [
       { artifact_id: 'att_preview', filename: 'report.md', mime_type: 'text/markdown', revision: 2, is_latest: true },
       { artifact_id: 'att_older', filename: 'report-old.md', mime_type: 'text/markdown', revision: 1, is_latest: false },
@@ -81,8 +81,10 @@ describe('AttachmentPreviewModal', () => {
       attachment: attachment('report.md', 'text/markdown'), kind: 'markdown',
       onClose, resolveDownloadUrl: vi.fn(),
     });
+    // The floating toolbar keeps revisions in its ⋯ menu.
+    await fireEvent.click(await screen.findByLabelText('More actions'));
     const toggle = await screen.findByTestId('artifact-revision-toggle');
-    expect(toggle.closest('.compact-header-more')).toBeNull();
+    expect(toggle.closest('.compact-header-more')).not.toBeNull();
     await fireEvent.click(toggle);
     const options = await screen.findAllByTestId('artifact-revision-option');
     await fireEvent.keyDown(toggle, { key: 'Escape' });

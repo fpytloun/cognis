@@ -2,7 +2,8 @@
   import type { Snippet } from 'svelte';
   import { fade, fly } from 'svelte/transition';
 
-  import { isTopOverlay, registerOverlay } from '$lib/stores/overlays';
+  import { isTopOverlay, overlayStack, registerOverlay } from '$lib/stores/overlays';
+  import { portal } from '$lib/actions/portal';
   import { cn } from '$lib/utils';
 
   /**
@@ -35,6 +36,8 @@
     maxHeight?: string;
     children: Snippet;
     header?: Snippet;
+    footer?: Snippet;
+    portalTarget?: HTMLElement;
     headerDivider?: boolean;
     dismissible?: boolean;
     backdropDismissible?: boolean;
@@ -54,6 +57,8 @@
     maxHeight = '90dvh',
     children,
     header,
+    footer,
+    portalTarget,
     headerDivider = true,
     dismissible = true,
     backdropDismissible = true,
@@ -70,6 +75,20 @@
   let dragging = $state(false);
   let overlayId = $state<string | null>(null);
   let unregisterOverlay: (() => void) | null = null;
+
+  function portalPanel(node: HTMLDivElement) {
+    if (!portalTarget || !modal) return;
+    const style = getComputedStyle(node);
+    for (const property of style) {
+      if (property.startsWith('--rich-') || property.startsWith('--color-')) {
+        node.style.setProperty(property, style.getPropertyValue(property));
+      }
+    }
+    node.style.fontFamily = style.fontFamily;
+    node.style.fontSize = style.fontSize;
+    node.style.color = style.color;
+    return portal(node, portalTarget);
+  }
 
   function focusPanel(): void {
     if (!panelEl) return;
@@ -180,8 +199,10 @@
 
 {#if open}
   <div
+    use:portalPanel
     class={modal ? 'app-viewport-overlay z-[80] isolate min-h-0 overflow-hidden' : 'contents'}
     style={modal ? '--sheet-top-inset: calc(var(--app-shell-notice-height, 0px) + var(--app-shell-top-offset, 0px)); top: calc(var(--app-viewport-offset-top, 0px) + var(--sheet-top-inset)); bottom: auto; height: max(0px, calc(var(--app-viewport-height, 100dvh) - var(--sheet-top-inset) - var(--app-shell-bottom-offset, 0px)));' : undefined}
+    style:z-index={modal ? 80 + Math.max(0, $overlayStack.findIndex(entry => entry.id === overlayId)) : undefined}
     role={modal ? 'dialog' : undefined}
     aria-modal={modal ? 'true' : undefined}
     aria-label={modal ? label : undefined}
@@ -246,6 +267,11 @@
       <div class={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${modal ? 'bg-elevated px-5 pb-5 pt-4' : 'px-4 pb-4 pt-6'}`} data-testid="sheet-content-surface">
         {@render children()}
       </div>
+      {#if footer}
+        <div class="shrink-0 border-t border-separator/80 bg-elevated px-5 py-4" data-testid="sheet-footer-surface">
+          {@render footer()}
+        </div>
+      {/if}
     </div>
   </div>
 {/if}

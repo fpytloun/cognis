@@ -20,7 +20,8 @@ vi.mock('$lib/stores/auth', async () => {
   const { writable } = await import('svelte/store');
   return { auth: writable({ user: null }) };
 });
-vi.mock('$lib/api/client', () => ({
+vi.mock('$lib/api/client', async (importOriginal) => ({
+  ApiError: (await importOriginal<typeof import('$lib/api/client')>()).ApiError,
   api: {
     library: { item: mocks.item, favorite: mocks.favorite },
     deliverables: { getForStepRun: mocks.step },
@@ -115,7 +116,7 @@ describe('Favorites at task and chat integration boundaries', () => {
     });
     await fireEvent.click(await screen.findByRole('button', { name: 'Open fullscreen' }));
     const dialog = within(await screen.findByRole('dialog'));
-    await fireEvent.click(dialog.getByTitle('More document actions'));
+    await fireEvent.click(await dialog.findByTitle('More document actions'));
     const button = await dialog.findByRole('button', { name: 'Add to favorites' });
     await waitFor(() => expect(button).toBeEnabled());
     expect(button.textContent?.trim()).toBe('Add to favorites');

@@ -36,7 +36,9 @@ chat's comment-mode state, so mobile users need not close Work to enable it.
 
 In chat, showing the comments (the Comments icon or the comments chip by the
 input) turns on comment mode, so blocks, tables, images and documents in the
-chat get the same picker as documents; closing the comments ends it.
+chat get the same picker as documents; closing the comments ends it. In
+assistant messages, hovering outlines a paragraph, list item, heading or table
+cell, and a click or tap comments on it.
 Normal text selection in a finalized assistant message also offers a subtle
 **Add comment** icon without comment mode. Each assistant message also
 has an icon for commenting on the complete message. Work diff lines provide the
@@ -127,6 +129,25 @@ HTML selections remain untrusted observations of the rendered preview.
 Local development permits those previews as Blob frames; the preview's opaque
 sandbox, network policy and untrusted-observation checks are unchanged.
 
+### Comments across revisions
+
+Comments belong to the document, not to the revision they were written on.
+Viewing any revision, normally the latest, lists the document's comments from
+every revision you can read. A comment written on another revision is placed
+again when the list is read: when the same block still contains its quoted
+text, or the quote appears exactly once elsewhere in the document, it is
+highlighted there and **Locate** scrolls to it. Otherwise it is listed under
+**Outdated** with its original quote and an **On revision N** link. Outdated
+comments can still be replied to, edited, resolved and sent. Nothing is copied
+per revision; the original anchor stays the comment's only stored target.
+
+Sending a comment written on an earlier revision sends it on the current
+revision, at its new place or marked as outdated, so the agent works on the
+latest document. When the agent writes a new revision, its tool result reports
+whether each of those comments is still anchored. Access is unchanged: a
+comment is listed only to people who can read the revision it was written on,
+and public comment links show only that link's own comments.
+
 ## Review and send
 
 Document listings in Library, Work, Recent Work, project resources, task outputs
@@ -136,8 +157,8 @@ not add another count. It is private to the document owner, even when the docume
 is shared. Counts refresh after saving, resolving, reopening or removing a comment,
 and when returning to the app. A dash means the count could not be refreshed.
 
-1. Open feedback for a work document or file diff. The source identifies an
-   exact revision, not whichever revision becomes latest later.
+1. Open feedback for a work document or file diff. Each comment records the
+   exact revision it was written on.
 2. Add comments. Text selections and visual annotations retain their source
    context. Personal drafts and staging remain private.
 3. Each comment shows its status: **Not sent**, **Sent** (the agent is on it),
@@ -153,8 +174,9 @@ and when returning to the app. A dash means the count could not be refreshed.
 5. Only this explicit action admits work. A short notice confirms the send with
    **Open conversation**; the rows change to Sent.
 
-The agent answers or resolves every comment it receives. Answered comments
-offer **Resolve**, and **Resolve N answered** closes them all at once.
+The agent answers every comment it receives, and its answer resolves the
+comment unless the reply asks you a question back. Comments left answered but
+open offer **Resolve**, and **Resolve N answered** closes them all at once.
 
 Inside a chat, ready comments appear as a chip in the message input row, like an
 attachment. Clicking **+N** adds them all to the next message. The chip and its
@@ -217,8 +239,8 @@ for exact anchors and dispositions but are optional.
 ## Agent replies
 
 Sending comments does not resolve them. The receiving agent answers each comment
-with `comment_reply`: a reply to the author (what changed, or why not), a
-resolution, or both. The answer appears under the comment with an **Agent** mark,
+with `comment_reply`: a reply to the author (what changed, or why not), which
+resolves the comment unless the agent keeps it open to ask a question. The answer appears under the comment with an **Agent** mark,
 in chat, on the document, and for guests on links that allow comments. If a turn
 or task step ends with unanswered comments, the agent gets exactly one reminder
 listing them; anything still unanswered afterwards simply stays open. You can
@@ -235,6 +257,18 @@ For a turn receiving comments, the runtime supplies the comment tools directly
 in the model's callable tools before its first response. No tool search or
 comment-read call is required. The optional packet read/record tools use the
 same controller routing and still require that exact execution's packet access.
+
+If the agent keeps a comment open to ask you a question, you can answer in the
+chat instead of under the comment. While such a comment stays open, later turns
+of the same conversation keep `comment_reply` available, so the agent can reply
+to it or resolve it. It cannot answer other comments this way, and it gets no
+reminder about older open questions. Once no such comment is open, the tool
+rejects new replies.
+
+After the first comment turn, the agent's current chat session keeps all comment
+tools in its tool list, so later turns do not invalidate the prompt cache. Each
+call is still checked against the comments that the call is allowed to answer.
+A new session (for example after compaction) starts without them.
 
 ## Delivery, work, and discussion
 

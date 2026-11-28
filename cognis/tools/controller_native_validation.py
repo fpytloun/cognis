@@ -462,6 +462,7 @@ async def _validate_write_deliverable_rich(
                 issues.append(
                     NativeValidationIssue(code=exc.code, path="$.supersedes", message=exc.message)
                 )
+                return issues
 
     format_name = (
         "rich" if normalized_rich is not None else str(arguments.get("format") or "markdown")
@@ -496,7 +497,9 @@ async def _validate_write_deliverable_rich(
             for issue in daily_brief_issues
         )
 
-    if normalized_rich is None or not rich_payload_has_media(normalized_rich):
+    if normalized_rich is None or (
+        not rich_payload_has_media(normalized_rich) and "media_manifest" not in normalized_rich
+    ):
         return issues
     if (
         context.session_factory is None
@@ -522,6 +525,7 @@ async def _validate_write_deliverable_rich(
                 accessor_conversation_id=context.conversation_id,
                 accessor_agent_id=context.conversation_agent_id,
                 retain=False,
+                base_revision_id=supersedes if isinstance(supersedes, str) else None,
             )
     except RichPayloadValidationError as exc:
         issues.extend(_rich_payload_validation_issues(exc))

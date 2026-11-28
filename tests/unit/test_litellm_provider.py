@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import json
@@ -7,12 +8,13 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import ANY
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -928,7 +930,7 @@ async def test_chatgpt_generate_uses_streaming_direct_codex_transport(
             },
         ]
 
-    monkeypatch.setattr(LLMService, "_prepare_native_image_messages", _prepare)
+    monkeypatch.setattr(LLMService, "_inline_attachments", _prepare)
     result = await provider.generate(
         messages=[
             {"role": "system", "content": "Answer tersely."},
@@ -1018,6 +1020,68 @@ async def test_direct_codex_prompt_cache_key_rejection_retries_and_caches_fallba
     assert calls[0]["prompt_cache_key"] == "9f1c6a48-5c5d-4f98-ae57-82bd54017773"
     assert "prompt_cache_key" not in calls[1]
     assert ("chatgpt", "gpt-5.6-sol") in provider._prompt_cache_key_broken_keys
+    await provider.aclose()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_direct_codex_forked_child_uses_its_source_session_cache_routing(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="codex",
+                display_name="ChatGPT Subscription",
+                location="controller",
+                backend="litellm",
+                config={"preset": "chatgpt", "codex_transport": "direct"},
+                status="active",
+            )
+        )
+        await session.commit()
+
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_auth(self: LiteLLMProvider, row: LLMProvider) -> codex_support.CodexAuth:
+        return codex_support.CodexAuth(access_token="token", account_id="account")
+
+    async def _completed_stream() -> object:
+        yield {
+            "type": "response.output_item.added",
+            "item": {"type": "message", "id": "msg_1", "content": []},
+        }
+        yield {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "ok"}
+        yield {"type": "response.completed", "response": {"status": "completed"}}
+
+    async def _fake_responses(self: Any, **kwargs: object) -> object:
+        calls.append(dict(kwargs))
+        return _completed_stream()
+
+    monkeypatch.setattr(LLMService, "_chatgpt_codex_auth", _fake_auth)
+    monkeypatch.setattr(litellm_provider_module.DirectCodexTransport, "responses", _fake_responses)
+    provider = LLMService(session_factory)
+    source = "sess_9f1c6a485c5d4f98ae5782bd54017773"
+    for session_ids in (
+        {"cognis_session_id": source},
+        {"cognis_session_id": "sess_hook_" + "ab" * 32, "cognis_affinity_session_id": source},
+    ):
+        [
+            chunk
+            async for chunk in provider.stream_generate(
+                [{"role": "user", "content": "hi"}],
+                model="gpt-5.6-sol",
+                provider_id="codex",
+                **session_ids,
+            )
+        ]
+
+    source_call, child_call = calls
+    assert child_call["prompt_cache_key"] == "9f1c6a48-5c5d-4f98-ae57-82bd54017773"
+    assert child_call["prompt_cache_key"] == source_call["prompt_cache_key"]
+    for header in ("x-session-affinity", "session-id", "thread-id"):
+        assert child_call["extra_headers"][header] == source_call["extra_headers"][header]
     await provider.aclose()
     await engine.dispose()
 
@@ -1225,7 +1289,7 @@ async def test_chatgpt_stream_uses_direct_codex_transport_by_default(
             }
         ]
 
-    monkeypatch.setattr(LLMService, "_prepare_native_image_messages", _prepare)
+    monkeypatch.setattr(LLMService, "_inline_attachments", _prepare)
     chunks = [
         chunk
         async for chunk in provider.stream_generate(
@@ -2979,6 +3043,18 @@ async def test_litellm_provider_transcribe_routes_to_executor(tmp_path: object) 
     assert captured["model"] == "gpt-4o-mini-transcribe"
     assert captured["provider_preset"] == "openai"
     assert captured["executor_labels"] == {"location": "local"}
+    # Plain speech-to-text still reaches executors without the segments protocol.
+    assert captured["require_segments_protocol"] is False
+
+    # A recording job routed through the plain speech-to-text role still needs it.
+    await provider.transcribe(
+        b"audio-bytes",
+        mime_type="audio/mpeg",
+        filename="chunk.mp3",
+        task_type="speech_to_text",
+        segments=True,
+    )
+    assert captured["require_segments_protocol"] is True
     await engine.dispose()
 
 
@@ -3679,6 +3755,42 @@ async def test_litellm_provider_applies_gpt5_metadata_floor_when_lookup_fails(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_id", ["gpt-6.2-astra", "gpt-6.2-sol"])
+async def test_litellm_provider_applies_gpt62_metadata_floor_when_lookup_fails(
+    model_id: str,
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="openai",
+                display_name="OpenAI",
+                location="controller",
+                backend="litellm",
+                config={"preset": "openai", "default_model": model_id},
+                status="active",
+            )
+        )
+        await session.commit()
+
+    monkeypatch.setattr(
+        "cognis.providers.llm.litellm.litellm.get_model_info",
+        lambda **_: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    provider = LiteLLMProvider(session_factory)
+    model_info = await provider.get_model_info(model_id, provider_id="openai")
+
+    assert model_info.context_window == 1_050_000
+    assert model_info.max_context_window == 1_050_000
+    assert model_info.max_input_tokens == 922_000
+    assert model_info.max_output_tokens == 128_000
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_litellm_provider_returns_default_model_info_when_missing(tmp_path: object) -> None:
     engine, session_factory = await _session_factory(tmp_path)
     provider = LiteLLMProvider(session_factory)
@@ -3979,8 +4091,15 @@ async def test_litellm_provider_routes_executor_location_via_inference_router(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context_window_limit", "expected_num_ctx"),
+    [(None, 16384), (8192, 8192), (65536, 16384)],
+)
 async def test_litellm_provider_maps_ollama_context_window_to_num_ctx(
-    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+    context_window_limit: int | None,
+    expected_num_ctx: int,
 ) -> None:
     engine, session_factory = await _session_factory(tmp_path)
     async with session_factory() as session:
@@ -4026,11 +4145,15 @@ async def test_litellm_provider_maps_ollama_context_window_to_num_ctx(
 
     monkeypatch.setattr(provider, "_executor_generate", _fake_executor_generate)
 
-    result = await provider.generate(messages=[{"role": "user", "content": "hi"}])
+    result = await provider.generate(
+        messages=[{"role": "user", "content": "hi"}],
+        _cognis_context_window_limit=context_window_limit,
+    )
 
     assert result["choices"][0]["message"]["content"] == "ok"
-    assert captured["model"] == "ollama/llama3.2"
-    assert captured["num_ctx"] == 16384
+    assert captured["model"] == "ollama_chat/llama3.2"
+    assert captured["num_ctx"] == expected_num_ctx
+    assert "_cognis_context_window_limit" not in captured
     await engine.dispose()
 
 
@@ -5223,6 +5346,404 @@ async def test_public_native_anthropic_rejects_incompatible_replay_before_final_
     await engine.dispose()
 
 
+_CACHE_MODEL = "claude-sonnet-4-6"
+_CACHE_MESSAGES = [
+    {"role": "system", "content": "Stable instructions"},
+    {"role": "user", "content": "Run the test suite"},
+]
+_CACHE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_tests",
+            "description": "Run tests",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+]
+
+
+def _streamed_cache_write() -> str:
+    usage = {"input_tokens": 3, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 5000}
+    events = [
+        {
+            "type": "message_start",
+            "message": {"id": "msg_1", "model": _CACHE_MODEL, "content": [], "usage": usage},
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 1},
+        },
+        {"type": "message_stop"},
+    ]
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+def _zero_output_cache_read() -> dict[str, object]:
+    return {
+        "id": "msg_2",
+        "type": "message",
+        "role": "assistant",
+        "model": _CACHE_MODEL,
+        "content": [],
+        "stop_reason": "max_tokens",
+        "usage": {
+            "input_tokens": 3,
+            "cache_read_input_tokens": 5000,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 0,
+        },
+    }
+
+
+@contextlib.asynccontextmanager
+async def _native_cache_provider(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+    refresh_response: Callable[[], httpx.Response],
+    *,
+    usage_capture: object | None = None,
+) -> AsyncIterator[tuple[LLMService, list[dict[str, object]]]]:
+    """An API-key Anthropic provider whose HTTP calls go to a recording mock."""
+
+    from cognis.providers.llm.anthropic.transport import AnthropicMessagesClient
+
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="anthropic",
+                display_name="Anthropic",
+                location="controller",
+                backend="litellm",
+                config={
+                    "preset": "anthropic",
+                    "default_model": _CACHE_MODEL,
+                    "api_base": "https://api.anthropic.com",
+                    "auth_config": {"mode": "secret", "secret_name": "anthropic"},
+                },
+                status="active",
+            )
+        )
+        await session.commit()
+
+    sent: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        if body["stream"]:
+            return httpx.Response(200, text=_streamed_cache_write())
+        return refresh_response()
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def native_client(*_args: object, **_kwargs: object):
+        async def credential(_reference: str) -> str:
+            return "secret"
+
+        return AnthropicMessagesClient(credential, http_client=http_client), (
+            "$credential:anthropic-api-key"
+        )
+
+    monkeypatch.setattr(LiteLLMProvider, "_native_anthropic_client", native_client)
+    try:
+        yield LLMService(session_factory, usage_capture=usage_capture), sent
+    finally:
+        await http_client.aclose()
+        await engine.dispose()
+
+
+async def _send_cached_request(provider: LLMService, request_id: str, **extra: object) -> None:
+    async for _chunk in provider.stream_generate(
+        list(_CACHE_MESSAGES),
+        model=_CACHE_MODEL,
+        provider_id="anthropic",
+        cognis_llm_request_id=request_id,
+        cache_breakpoint_index=[{"index": 1, "ttl": "5m"}],
+        **extra,
+    ):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_prompt_cache_refresh_resends_the_exact_request_without_output(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A keepalive must hit the same cache entry: identical prefix, no generation."""
+
+    from cognis.core.prompt_cache_keepalive import PROMPT_CACHE_KEEPALIVE_KWARG
+
+    keep = {PROMPT_CACHE_KEEPALIVE_KWARG: True}
+    async with _native_cache_provider(
+        tmp_path, monkeypatch, lambda: httpx.Response(200, json=_zero_output_cache_read())
+    ) as (provider, sent):
+        await _send_cached_request(provider, "llmr_plain")
+        await _send_cached_request(provider, "llmr_kept", **keep)
+
+        assert await provider.refresh_prompt_cache("llmr_plain") is None
+        refreshed = await provider.refresh_prompt_cache("llmr_kept")
+
+        assert refreshed is not None and refreshed["cache_read_input_tokens"] == 5000
+        assert len(sent) == 3
+        assert sent[2] == {**sent[1], "stream": False, "max_tokens": 0}
+        assert sent[1]["messages"] == sent[0]["messages"]
+
+        provider.release_prompt_cache_template("llmr_kept")
+        assert await provider.refresh_prompt_cache("llmr_kept") is None
+        assert len(sent) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_options", "refreshable"),
+    [
+        # Anthropic rejects max_tokens 0 when the request implies output.
+        ({"thinking": {"type": "enabled", "budget_tokens": 1024}, "max_tokens": 4096}, False),
+        (
+            {"output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}},
+            False,
+        ),
+        # Forced tool choice requires thinking to be off.
+        (
+            {"tools": _CACHE_TOOLS, "tool_choice": "required", "thinking": {"type": "disabled"}},
+            False,
+        ),
+        (
+            {
+                "tools": _CACHE_TOOLS,
+                "tool_choice": {"type": "function", "function": {"name": "run_tests"}},
+                "thinking": {"type": "disabled"},
+            },
+            False,
+        ),
+        # Adaptive thinking and automatic tool choice are accepted.
+        ({"thinking": {"type": "adaptive"}}, True),
+        ({"tools": _CACHE_TOOLS, "tool_choice": "auto"}, True),
+    ],
+)
+async def test_only_requests_that_accept_zero_output_are_refreshed(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+    request_options: dict[str, object],
+    refreshable: bool,
+) -> None:
+    from cognis.core.prompt_cache_keepalive import PROMPT_CACHE_KEEPALIVE_KWARG
+
+    async with _native_cache_provider(
+        tmp_path, monkeypatch, lambda: httpx.Response(200, json=_zero_output_cache_read())
+    ) as (provider, sent):
+        await _send_cached_request(
+            provider, "llmr_kept", **request_options, **{PROMPT_CACHE_KEEPALIVE_KWARG: True}
+        )
+
+        refreshed = await provider.refresh_prompt_cache("llmr_kept")
+
+        assert (refreshed is not None) is refreshable
+        assert len(sent) == (2 if refreshable else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [(400, "invalid_request_error"), (429, "rate_limit_error"), (529, "overloaded_error")],
+)
+async def test_failed_prompt_cache_refresh_stays_inside_the_keepalive(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    usage_capture: object,
+    usage_events: list[object],
+    status: int,
+    error_type: str,
+) -> None:
+    """A rejected refresh is logged and recorded, then stops; inference is unaffected."""
+
+    from cognis.core.prompt_cache_keepalive import (
+        PROMPT_CACHE_KEEPALIVE_KWARG,
+        PROMPT_CACHE_KEEPALIVE_PURPOSE,
+        KeepaliveTarget,
+        PromptCacheKeepalive,
+        RefreshReaper,
+        keepalive_target,
+    )
+    from cognis.models.config import ModelInfo
+
+    provider_message = "max_tokens: 0 is not supported for this request (private detail)"
+    clock = [1_000.0]
+
+    async def virtual_sleep(seconds: float) -> None:
+        clock[0] += seconds
+        await asyncio.sleep(0)
+
+    async def published(target: KeepaliveTarget) -> bool:
+        del target
+        return True
+
+    async with _native_cache_provider(
+        tmp_path,
+        monkeypatch,
+        lambda: httpx.Response(
+            status,
+            json={"type": "error", "error": {"type": error_type, "message": provider_message}},
+        ),
+        usage_capture=usage_capture,
+    ) as (provider, sent):
+        await _send_cached_request(provider, "llmr_kept", **{PROMPT_CACHE_KEEPALIVE_KWARG: True})
+        keepalive = PromptCacheKeepalive(
+            refresh=provider.refresh_prompt_cache,
+            release=provider.release_prompt_cache_template,
+            publish=published,
+            reaper=RefreshReaper(),
+            clock=lambda: clock[0],
+            sleep=virtual_sleep,
+        )
+        target = keepalive_target(
+            llm_request_id="llmr_kept",
+            session_id="sess",
+            started_at=clock[0],
+            ttl="5m",
+            usage={"cache_creation_input_tokens": 5000},
+            model_info=ModelInfo(model_id=_CACHE_MODEL, input_cost_per_mtok=4.0),
+        )
+        assert target is not None
+
+        with caplog.at_level("WARNING"):
+            keepalive.arm(target)
+            for _ in range(200):
+                await asyncio.sleep(0)
+            # A later response in the same turn is not kept warm again.
+            keepalive.arm(target)
+            for _ in range(200):
+                await asyncio.sleep(0)
+
+        refreshes = [body for body in sent if body["stream"] is False]
+        assert len(refreshes) == 1
+        assert keepalive.enabled is False
+        assert "prompt cache keepalive refresh failed" in caplog.text
+        assert provider_message not in caplog.text
+        keepalive_attempts = [
+            event
+            for event in usage_events
+            if getattr(event, "outcome", None) is not None
+            and event.context.attribution.purpose == PROMPT_CACHE_KEEPALIVE_PURPOSE
+        ]
+        assert [event.outcome for event in keepalive_attempts] == ["error"]
+
+        # The same account keeps serving the turn's next model call.
+        await _send_cached_request(provider, "llmr_next")
+        assert len(sent) == 3 and sent[-1]["stream"] is True
+
+
+@pytest.mark.asyncio
+async def test_subscription_refresh_resolves_the_current_oauth_token_at_dispatch(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refresh authenticates like any request; the retained request holds no token."""
+
+    from cognis.core.prompt_cache_keepalive import PROMPT_CACHE_KEEPALIVE_KWARG
+    from cognis.ownership import SYSTEM_USER_EMAIL
+    from cognis.providers.llm.anthropic_subscription import ANTHROPIC_OAUTH_TOKEN_URL
+
+    class _ScopedSecrets:
+        def __init__(self) -> None:
+            self.values: dict[tuple[str, str], str] = {}
+
+        async def get_secret(self, name: str, user_id: str, agent_id: str | None = None) -> str:
+            del agent_id
+            if (user_id, name) not in self.values:
+                raise KeyError(name)
+            return self.values[(user_id, name)]
+
+        async def set_secret(self, name: str, value: str, user_id: str, **_: object) -> None:
+            self.values[(user_id, name)] = value
+
+    secret_name = "claude-subscription-oauth"
+    secrets = _ScopedSecrets()
+    # The stored access token has expired: the first request refreshes it.
+    await secrets.set_secret(
+        secret_name,
+        json.dumps({"access_token": "expired", "refresh_token": "refresh-1", "expires_at": 1.0}),
+        SYSTEM_USER_EMAIL,
+    )
+    token_requests: list[dict[str, object]] = []
+    messages_requests: list[tuple[str | None, dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            # Model discovery may run; the bundled catalog covers the model.
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        body = json.loads(request.content)
+        if str(request.url) == ANTHROPIC_OAUTH_TOKEN_URL:
+            token_requests.append(body)
+            return httpx.Response(
+                200,
+                json={"access_token": "fresh", "refresh_token": "refresh-2", "expires_in": 3600},
+            )
+        assert request.url.path == "/v1/messages"
+        messages_requests.append((request.headers.get("authorization"), body))
+        if body["stream"]:
+            return httpx.Response(200, text=_streamed_cache_write())
+        return httpx.Response(200, json=_zero_output_cache_read())
+
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(*args, transport=transport, **kwargs),
+    )
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="anthropic",
+                display_name="Claude subscription",
+                location="controller",
+                backend="litellm",
+                config={
+                    "preset": "anthropic",
+                    "default_model": _CACHE_MODEL,
+                    "auth_config": {
+                        "mode": "oauth",
+                        "provider": "anthropic_subscription",
+                        "token_secret_name": secret_name,
+                    },
+                },
+                status="active",
+            )
+        )
+        await session.commit()
+    provider = LLMService(session_factory, secrets_provider=secrets, usage_capture=None)
+    try:
+        await _send_cached_request(provider, "llmr_kept", **{PROMPT_CACHE_KEEPALIVE_KWARG: True})
+        # Another worker rotates the token while the turn waits for its tool.
+        await secrets.set_secret(
+            secret_name,
+            json.dumps(
+                {"access_token": "rotated", "refresh_token": "refresh-3", "expires_at": 4e9}
+            ),
+            SYSTEM_USER_EMAIL,
+        )
+
+        refreshed = await provider.refresh_prompt_cache("llmr_kept")
+    finally:
+        await engine.dispose()
+
+    assert refreshed is not None and refreshed["cache_read_input_tokens"] == 5000
+    assert [request["refresh_token"] for request in token_requests] == ["refresh-1"]
+    assert [authorization for authorization, _body in messages_requests] == [
+        "Bearer fresh",
+        "Bearer rotated",
+    ]
+    original, refresh = (body for _authorization, body in messages_requests)
+    assert refresh == {**original, "stream": False, "max_tokens": 0}
+
+
 @pytest.mark.asyncio
 async def test_litellm_provider_responses_sets_cache_key_and_store_false(
     tmp_path: object,
@@ -5982,6 +6503,7 @@ async def test_litellm_provider_responses_bridge_translates_tools_shape(
             "name": "search_tools",
             "description": "Search tools",
             "parameters": {"type": "object", "properties": {}},
+            "strict": False,
         }
     ]
     await engine.dispose()
@@ -6744,7 +7266,20 @@ async def test_litellm_provider_discover_models_routes_ollama_to_executor(
     provider = LiteLLMProvider(session_factory, inference_router=router)
     models = await provider.discover_models("ollama")
 
-    assert models == [{"model_id": "ollama/ornith:9b", "name": "ornith:9b"}]
+    assert models == [
+        {
+            "model_id": "ollama/ornith:9b",
+            "name": "ornith:9b",
+            "display_name": "ornith:9b",
+            "source": "ollama",
+            "confidence": "discovered",
+            "provider_metadata": {
+                "provider": "ollama",
+                "source": "ollama:/api/tags",
+                "name": "ornith:9b",
+            },
+        }
+    ]
     assert router.calls == [
         {
             "preset": "ollama",
@@ -7385,6 +7920,8 @@ async def test_ollama_discovery_enriches_tags_with_show(
                 "context_source": "parameters.num_ctx",
             },
             "supports_tools": True,
+            "supports_parallel_tools": True,
+            "supports_reasoning": False,
             "supports_vision": False,
             "supports_embedding": False,
             "supports_streaming": True,
@@ -7466,7 +8003,7 @@ async def test_ollama_discovery_tag_only_does_not_synthesize_num_ctx(
     await engine.dispose()
 
 
-def test_ollama_preset_prefixes_manual_model_ids() -> None:
+def test_ollama_preset_maps_catalog_ids_to_chat_route() -> None:
     row = LLMProvider(
         provider_id="ollama",
         display_name="Ollama",
@@ -7476,12 +8013,20 @@ def test_ollama_preset_prefixes_manual_model_ids() -> None:
         status="active",
     )
 
-    assert LiteLLMProvider._apply_model_prefix("llama3.2:latest", row) == "ollama/llama3.2:latest"
-    assert LiteLLMProvider._apply_model_prefix("hf.co/acme/custom-llama", row) == (
-        "ollama/hf.co/acme/custom-llama"
+    assert LiteLLMProvider._apply_model_prefix("llama3.2:latest", row) == (
+        "ollama_chat/llama3.2:latest"
     )
     assert LiteLLMProvider._apply_model_prefix("ollama/llama3.2:latest", row) == (
-        "ollama/llama3.2:latest"
+        "ollama_chat/llama3.2:latest"
+    )
+    assert LiteLLMProvider._apply_model_prefix("hf.co/acme/custom-llama", row) == (
+        "ollama_chat/hf.co/acme/custom-llama"
+    )
+    assert LiteLLMProvider._embedding_wire_model("ollama/nomic-embed-text", row) == (
+        "ollama/nomic-embed-text"
+    )
+    assert LiteLLMProvider._embedding_wire_model("nomic-embed-text", row) == (
+        "ollama/nomic-embed-text"
     )
 
 

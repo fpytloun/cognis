@@ -4,7 +4,7 @@
   import type { ActivityOverviewResponse, TimelineScope, WorkCategory, WorkstreamRef } from '$lib/chat-v2/types';
   import InspectorOverview from '$lib/components/inspector/LazyInspectorOverview.svelte';
   import SessionDetailsContent, { type SessionDetailsData } from '$lib/components/session/SessionDetailsContent.svelte';
-  import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
+  import InspectorTabStrip from './InspectorTabStrip.svelte';
   import WorkView from '$lib/components/work/LazyWorkView.svelte';
   import {
     getActivityOverviewEntry,
@@ -25,7 +25,6 @@
     agents = [],
     initialTab = 'overview',
     activeTab = $bindable<ConversationInfoTab>('overview'),
-    headerOnly = false,
     idPrefix = 'shared-inspector',
     testIdPrefix = 'shared-inspector',
     onChange,
@@ -46,7 +45,6 @@
     agents?: Agent[];
     initialTab?: ConversationInfoTab;
     activeTab?: ConversationInfoTab;
-    headerOnly?: boolean;
     idPrefix?: string;
     testIdPrefix?: string;
     onChange?: (tab: ConversationInfoTab) => void;
@@ -87,7 +85,6 @@
   );
 
   async function load(tab = activeTab): Promise<void> {
-    if (headerOnly) return;
     const scopeGeneration = generation;
     const requestGeneration = tab === 'overview'
       ? ++overviewGeneration
@@ -147,8 +144,8 @@
     }
   }
 
-  function selectTab(id: string): void {
-    activeTab = id as typeof activeTab;
+  function selectTab(id: ConversationInfoTab): void {
+    activeTab = id;
     onChange?.(activeTab);
   }
 
@@ -170,7 +167,7 @@
     sessionLoading = false;
     overviewError = null;
     sessionError = null;
-    if (!headerOnly && untrack(() => activeTab !== 'usage')) activeTab = initialTab;
+    if (untrack(() => activeTab !== 'usage')) activeTab = initialTab;
     generation += 1;
   });
 
@@ -191,7 +188,8 @@
         scopeKey?: string;
         overviewAdvanced?: boolean;
       }>).detail;
-      if (detail?.overviewAdvanced === false) return;
+      // Another tab reads its own data; Overview reloads when it is shown.
+      if (detail?.overviewAdvanced === false || untrack(() => activeTab) !== 'overview') return;
       const invalidated = detail?.scopeKey;
       if (!invalidated || invalidated === scopeKey) void load('overview');
     };
@@ -201,17 +199,7 @@
 </script>
 
 <div class="bg-transparent" data-testid="shared-inspector-tabs">
-  <AccessibleTabs
-    tabs={[{ id: 'overview', label: 'Overview' }, { id: 'work', label: 'Work' }, { id: 'session', label: 'Session' }, ...($usageAnalyticsEnabled ? [{ id: 'usage', label: 'Usage' }] : [])]}
-    activeId={activeTab}
-    {idPrefix}
-    ariaLabel="Session inspector"
-    edgeFade={false}
-    divider={false}
-    onChange={selectTab}
-    {testIdPrefix}
-  />
-  {#if !headerOnly}
+  <InspectorTabStrip {activeTab} {idPrefix} {testIdPrefix} onChange={selectTab} />
   <div id={`${idPrefix}-panel-${activeTab}`} class="mt-4" role="tabpanel" aria-labelledby={`${idPrefix}-tab-${activeTab}`}>
     {#if (activeTab === 'overview' && (overviewLoading || (overviewError && net.hideErrors)) && !overview) || (activeTab === 'session' && (sessionLoading || (sessionError && net.hideErrors)) && !session)}
       <p class="text-xs text-quiet">Loading inspector…</p>
@@ -240,5 +228,4 @@
       />
     {/if}
   </div>
-  {/if}
 </div>

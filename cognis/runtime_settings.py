@@ -6,7 +6,6 @@ from typing import Any, Final, cast
 
 HOT_APPLIED_SETTING_KEYS: Final[frozenset[str]] = frozenset(
     {
-        "session.compaction_threshold",
         "session.step_timeout_seconds",
         "session.llm_stream_idle_timeout_seconds",
         "session.llm_stream_max_retries",
@@ -36,10 +35,7 @@ async def apply_runtime_setting(app: Any, key: str, value: object) -> None:
 
     state = app.state
     raw = cast(Any, value)
-    if key == "session.compaction_threshold":
-        state.context_assembler.compaction_threshold = float(raw)
-        await state.compaction_strategy.refresh_settings()
-    elif key == "session.step_timeout_seconds":
+    if key == "session.step_timeout_seconds":
         state.agent_loop.default_step_timeout_seconds = max(1, int(raw))
     elif key == "session.llm_stream_idle_timeout_seconds":
         state.agent_loop.default_llm_stream_idle_timeout_seconds = max(1, int(raw))

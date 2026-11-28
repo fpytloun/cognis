@@ -1,21 +1,23 @@
 <script lang="ts">
-  import { prepareProjectAvatar } from '$lib/projects/avatar-upload';
   import { openProjectWindow } from '$lib/projects/window';
   import ProjectAvatar from '$lib/components/projects/ProjectAvatar.svelte';
   import ProjectIconPicker from '$lib/components/projects/ProjectIconPicker.svelte';
   import { untrack } from 'svelte';
   import { wsClient } from '$lib/ws/client';
-  import { subscribeDashboardRealtime } from '$lib/dashboard/realtime';
+  import { projectRealtimeLoads, type ProjectRealtimeLoad } from '$lib/projects/realtime';
   import { RefreshCooldown, SidebarRefreshController } from '$lib/sidebar-refresh';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { api } from '$lib/api/client';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import UserIdentity from '$lib/components/UserIdentity.svelte';
+  import AvatarField from '$lib/components/AvatarField.svelte';
   import ImageLightbox from '$lib/components/ImageLightbox.svelte';
   import AvatarGenerateModal from '$lib/components/agents/AvatarGenerateModal.svelte';
   import { addToast } from '$lib/stores/toasts';
   import { confirmAction } from '$lib/stores/confirm';
+  import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import ExternalLink from 'lucide-svelte/icons/external-link';
   import Card from '$lib/components/ui/Card.svelte';
@@ -33,9 +35,11 @@
   import ResourceBrowser from '$lib/components/library/ResourceBrowser.svelte';
   import SchedulesWorkspace from '$lib/components/schedules/SchedulesWorkspace.svelte';
   import NewChatModal from '$lib/components/NewChatModal.svelte';
+  import { createWebConversation } from '$lib/chat/start-conversation';
   import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
   import { formatRelativeTime } from '$lib/time';
   import { auth } from '$lib/stores/auth';
+  import { userAvatarUrl } from '$lib/user-avatar';
   import { rememberProject } from '$lib/projects/navigation';
   import type {
     Agent,
@@ -67,9 +71,12 @@
     if (projectId) openProjectWindow(projectId, page.url);
   }
   let project = $state<Project | null>(null);
+  // A primitive: session refreshes publish a new auth state for the same user,
+  // which must not reload the project or reconfigure its feeds.
+  const userEmail = $derived($auth.user?.email ?? null);
   $effect(() => {
     if (project?.project_id === projectId && projectId) {
-      rememberProject($auth.user?.email, projectId, page.url.searchParams.get('tab'));
+      rememberProject(userEmail ?? undefined, projectId, page.url.searchParams.get('tab'));
     }
   });
   let workflows = $state<Workflow[]>([]);
@@ -80,10 +87,11 @@
   let savingSource = $state(false);
   let savingGrant = $state(false);
   let savingWorkflow = $state(false);
-  let uploadingAvatar = $state(false);
   let showAvatarModal = $state(false);
   let showAvatarLightbox = $state(false);
   let editingSourceId = $state<string | null>(null);
+  let showSourceForm = $state(false);
+  let sourceFormBaseline = $state('');
 
   let projectForm = $state({ name: '', description: '', instructions: '', default_workflow_id: '', color: '#38bdf8', automaticColor: true, icon: '' });
   let sourceForm = $state({ name: '', local_path: '', remote_url: '', default_branch: '', credential_ref: '', instructions: '' });
@@ -166,12 +174,8 @@
     creatingChat = true;
     const targetProject = project.project_id;
     try {
-      const conversation = await api.conversations.create({
-        agent_id: chatAgentId,
-        agent_profile_id: chatProfileId || null,
-        agent_profile_mode: chatProfileMode,
-        project_id: targetProject,
-        context: { type: 'web' }
+      const conversation = await createWebConversation({
+        agentId: chatAgentId, agentProfileId: chatProfileId, agentProfileMode: chatProfileMode, projectId: targetProject,
       });
       if (projectId !== targetProject) return;
       showNewChat = false;
@@ -188,11 +192,11 @@
     creatingChat = true;
     const targetProject = project.project_id;
     try {
-      const conversation = await api.conversations.create({
-        agent_id: source.agent_id,
-        project_id: targetProject,
+      const conversation = await createWebConversation({
+        agentId: source.agent_id,
+        projectId: targetProject,
         title: `Continue: ${source.title ?? 'Shared conversation'}`,
-        context: { type: 'web', platform_data: { continued_from_conversation_id: source.conversation_id } }
+        platformData: { continued_from_conversation_id: source.conversation_id },
       });
       if (projectId !== targetProject) return;
       await loadActivity();
@@ -235,19 +239,19 @@
   $effect(() => {
     const id = projectId;
     const agentId = conversationAgentFilter;
-    if (!id || !$auth.user) return;
+    if (!id || !userEmail) return;
     untrack(() => conversationFeed.configure((cursor, signal) => api.projects.conversationsPage(id, cursor, agentId, signal)));
     return () => conversationFeed.dispose();
   });
   $effect(() => {
     const id = projectId;
-    if (!id || !$auth.user) return;
+    if (!id || !userEmail) return;
     untrack(() => taskFeed.configure((cursor, signal) => api.projects.tasksPage(id, cursor, signal)));
     return () => taskFeed.dispose();
   });
   $effect(() => {
     const id = projectId;
-    const owner = $auth.user?.email;
+    const owner = userEmail;
     const agentId = conversationAgentFilter;
     waitingConversations = [];
     waitingError = null;
@@ -268,39 +272,47 @@
     }, new RefreshCooldown());
     controller.setLifecycle({ scope, eligible: true });
     const refresh = () => { void controller.request(scope); };
+    // The project's realtime listener below decides when Waiting is stale.
     refreshWaiting = refresh;
     refresh();
-    const stop = subscribeDashboardRealtime(wsClient, refresh);
     const visible = () => { if (document.visibilityState === 'visible') refresh(); };
     window.addEventListener('focus', visible);
     document.addEventListener('visibilitychange', visible);
     return () => {
+      refreshWaiting = () => {};
       controller.dispose();
-      stop();
       window.removeEventListener('focus', visible);
       document.removeEventListener('visibilitychange', visible);
     };
   });
   $effect(() => {
     const id = projectId;
-    const owner = $auth.user?.email;
+    const owner = userEmail;
     if (!id || !owner) return;
+    const pending = new Set<ProjectRealtimeLoad>();
     const controller = new SidebarRefreshController(async ({ signal }) => {
-      await loadActivity(signal);
+      const loads = new Set(pending);
+      pending.clear();
+      await loadSections(loads, signal);
     }, new RefreshCooldown());
     controller.setLifecycle({ scope: id, eligible: true });
-    const refresh = () => { void controller.request(id); };
-    const stopDashboard = subscribeDashboardRealtime(wsClient, refresh);
-    const stopWork = wsClient.subscribe((event) => {
-      if (event.type === 'work_invalidated') refresh();
+    const refresh = (loads: Iterable<ProjectRealtimeLoad>) => {
+      for (const load of loads) pending.add(load);
+      if (pending.size) void controller.request(id);
+    };
+    const stopEvents = wsClient.subscribe((event) => {
+      const loads = projectRealtimeLoads(event, id);
+      if (loads.has('conversations')) refreshWaiting();
+      refresh(loads);
     });
-    const visible = () => { if (document.visibilityState === 'visible') refresh(); };
+    const visible = () => {
+      if (document.visibilityState === 'visible') refresh(['conversations', 'tasks', 'schedules', 'activity']);
+    };
     window.addEventListener('focus', visible);
     document.addEventListener('visibilitychange', visible);
     return () => {
       controller.dispose();
-      stopDashboard();
-      stopWork();
+      stopEvents();
       window.removeEventListener('focus', visible);
       document.removeEventListener('visibilitychange', visible);
     };
@@ -337,21 +349,35 @@
     return value ? formatRelativeTime(value) : '';
   }
 
-  async function loadActivity(signal?: AbortSignal): Promise<void> {
+  function loadActivity(signal?: AbortSignal): Promise<void> {
+    return loadSections(ALL_SECTIONS, signal);
+  }
+
+  const ALL_SECTIONS: ReadonlySet<ProjectRealtimeLoad> = new Set(['conversations', 'tasks', 'schedules', 'activity']);
+  const MOUNT_SECTIONS: ReadonlySet<ProjectRealtimeLoad> = new Set(['schedules', 'activity']);
+
+  async function loadSections(loads: ReadonlySet<ProjectRealtimeLoad>, signal?: AbortSignal): Promise<void> {
     if (!projectId) return;
     const requestedProject = projectId;
-    scheduleError = '';
+    if (loads.has('schedules')) scheduleError = '';
     const [nextActivity, nextSchedules] = await Promise.all([
-      api.projects.activity(projectId, { limit: 30 }).catch(() => ({ deliverables: [], artifacts: [] }) as ProjectActivity),
-      api.schedules.list({ project_id: projectId }).catch(() => {
-        if (requestedProject === projectId) scheduleError = 'Schedules could not be loaded. Other project work is still available.';
-        return [] as Schedule[];
-      })
+      loads.has('activity')
+        ? api.projects.activity(projectId, { limit: 30 }).catch(() => ({ deliverables: [], artifacts: [] }) as ProjectActivity)
+        : null,
+      loads.has('schedules')
+        ? api.schedules.list({ project_id: projectId }).catch(() => {
+          if (requestedProject === projectId) scheduleError = 'Schedules could not be loaded. Other project work is still available.';
+          return [] as Schedule[];
+        })
+        : null,
     ]);
     if (signal?.aborted || requestedProject !== projectId) return;
-    activity = nextActivity;
-    schedules = nextSchedules;
-    await Promise.all([conversationFeed.refresh(), taskFeed.refresh()]);
+    if (nextActivity) activity = nextActivity;
+    if (nextSchedules) schedules = nextSchedules;
+    await Promise.all([
+      loads.has('conversations') ? conversationFeed.refresh() : null,
+      loads.has('tasks') ? taskFeed.refresh() : null,
+    ]);
   }
 
   async function openArtifact(artifactId: string): Promise<void> {
@@ -465,7 +491,14 @@
     };
   }
 
-  async function load(): Promise<void> {
+  function openSourceForm(source?: ProjectSource): void {
+    resetSourceForm(source);
+    sourceFormBaseline = JSON.stringify(sourceForm);
+    showSourceForm = true;
+  }
+
+  /** Reload the project; `sections` defaults to everything a mutation can change. */
+  async function load(sections: ReadonlySet<ProjectRealtimeLoad> = ALL_SECTIONS): Promise<void> {
     if (!projectId) return;
     const requestedProject = projectId;
     error = null;
@@ -480,7 +513,7 @@
       workflows = nextWorkflows;
       ownAgents = nextAgents;
       resetProjectForm(nextProject);
-      void loadActivity();
+      void loadSections(sections);
     } catch (err) {
       if (requestedProject === projectId) error = err instanceof Error ? err.message : 'Failed to load project';
     }
@@ -520,32 +553,19 @@
     }
   }
 
-  async function handleAvatarUpload(event: Event): Promise<void> {
-    const input = event.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file || !project || readonly) return;
-    uploadingAvatar = true;
+  async function changeAvatar(imageId: string | null, avatarUrl: string | null): Promise<void> {
     try {
-      const result = await api.images.upload(await prepareProjectAvatar(file));
-      await updateAvatar(result.image_id, result.url);
-      addToast('Project avatar uploaded', 'success');
-    } catch (err) {
-      addToast(err instanceof Error ? err.message : 'Failed to upload avatar', 'error');
-    } finally {
-      uploadingAvatar = false;
-      input.value = '';
+      await updateAvatar(imageId, avatarUrl);
+    } catch {
+      return; // updateAvatar already reported the failure.
     }
+    addToast(imageId ? 'Project avatar uploaded' : 'Project avatar removed', 'success');
   }
 
   async function handleGeneratedAvatar(imageId: string, avatarUrl: string): Promise<void> {
     await updateAvatar(imageId, avatarUrl);
     showAvatarModal = false;
     addToast('Project avatar updated', 'success');
-  }
-
-  async function removeAvatar(): Promise<void> {
-    await updateAvatar(null, null);
-    addToast('Project avatar removed', 'success');
   }
 
   async function saveSource(): Promise<void> {
@@ -567,6 +587,7 @@
         await api.projects.addSource(project.project_id, payload);
         addToast('Source added', 'success');
       }
+      showSourceForm = false;
       resetSourceForm();
       await load();
     } catch (err) {
@@ -647,14 +668,17 @@
 
   $effect(() => {
     const id = projectId;
-    currentUserEmail = $auth.user?.email ?? null;
+    currentUserEmail = userEmail;
     if (!id || !currentUserEmail) return;
     untrack(() => {
       project = null;
       schedules = [];
       activity = { deliverables: [], artifacts: [] };
       showNewChat = false;
-      void load();
+      showSourceForm = false;
+      resetSourceForm();
+      // The feed effects above load their first pages when configured.
+      void load(MOUNT_SECTIONS);
     });
   });
 </script>
@@ -872,7 +896,10 @@
         <div class="min-w-0 space-y-4">
           <ResourceBrowser projectId={project.project_id} />
           <Card class="p-4">
-            <h2 class="text-lg font-semibold text-strong">Sources</h2>
+            <div class="flex items-center justify-between gap-3">
+              <h2 class="text-lg font-semibold text-strong">Sources</h2>
+              {#if !readonly}<Button size="sm" variant="secondary" onclick={() => openSourceForm()}>Add source</Button>{/if}
+            </div>
             <div class="mt-4 grid gap-3">
               {#each project.sources as source}
                 <div class="rounded-xl border border-separator bg-canvas/50 p-3">
@@ -884,22 +911,35 @@
                       {#if source.credential_ref}<p class="mt-1 text-xs text-quiet">Credential clue: {source.credential_ref}</p>{/if}
                       {#if source.instructions}<p class="mt-2 whitespace-pre-wrap text-sm text-secondary">{source.instructions}</p>{/if}
                     </div>
-                    {#if !readonly}<div class="flex gap-2"><Button size="sm" variant="secondary" onclick={() => resetSourceForm(source)}>Edit</Button><Button size="sm" variant="danger" onclick={() => deleteSource(source)}>Delete</Button></div>{/if}
+                    {#if !readonly}<div class="flex gap-2"><Button size="sm" variant="secondary" onclick={() => openSourceForm(source)}>Edit</Button><Button size="sm" variant="danger" onclick={() => deleteSource(source)}>Delete</Button></div>{/if}
                   </div>
                 </div>
               {/each}
               {#if project.sources.length === 0}<p class="text-sm text-muted">No source hints configured.</p>{/if}
             </div>
-            {#if !readonly}
-              <form class="mt-5 grid gap-3 md:grid-cols-2" onsubmit={(event) => { event.preventDefault(); void saveSource(); }}>
-                <Input bind:value={sourceForm.name} placeholder="Source name" />
-                <Input bind:value={sourceForm.local_path} placeholder="Local path hint" />
-                <Input bind:value={sourceForm.remote_url} placeholder="Remote URL" />
-                <Input bind:value={sourceForm.default_branch} placeholder="Default branch" />
-                <Input bind:value={sourceForm.credential_ref} placeholder="Credential reference clue" />
-                <textarea bind:value={sourceForm.instructions} class="min-h-20 rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground md:col-span-2" placeholder="Source-specific instructions"></textarea>
-                <div class="flex gap-2 md:col-span-2"><Button type="submit" disabled={savingSource || !sourceForm.name.trim()}>{savingSource ? 'Saving…' : editingSourceId ? 'Update source' : 'Add source'}</Button>{#if editingSourceId}<Button type="button" variant="secondary" onclick={() => resetSourceForm()}>Cancel edit</Button>{/if}</div>
-              </form>
+            {#if showSourceForm && !readonly}
+              {#snippet sourceHeader()}<h3 class="text-lg font-semibold text-strong">{editingSourceId ? 'Edit source' : 'Add source'}</h3>{/snippet}
+              {#snippet sourceFooter()}
+                <div class="flex justify-end gap-2">
+                  <Button variant="secondary" disabled={savingSource} onclick={() => { showSourceForm = false; }}>Cancel</Button>
+                  <Button type="submit" form="project-source-form" disabled={savingSource || !sourceForm.name.trim()}>{savingSource ? 'Saving…' : editingSourceId ? 'Save' : 'Add source'}</Button>
+                </div>
+              {/snippet}
+              <BlockingDialog label={editingSourceId ? 'Edit source' : 'Add source'} panelClass="max-w-2xl"
+                onClose={() => { showSourceForm = false; }} dismissible={!savingSource}
+                backdropDismissible={JSON.stringify(sourceForm) === sourceFormBaseline}
+                header={sourceHeader} footer={sourceFooter}>
+                <form id="project-source-form" class="grid gap-3 md:grid-cols-2" onsubmit={(event) => { event.preventDefault(); void saveSource(); }}>
+                  <label class="space-y-1 text-sm text-foreground"><span>Name</span><Input bind:value={sourceForm.name} placeholder="Source name" /></label>
+                  <label class="space-y-1 text-sm text-foreground"><span>Default branch</span><Input bind:value={sourceForm.default_branch} placeholder="main" /></label>
+                  <label class="space-y-1 text-sm text-foreground"><span>Local path</span><Input bind:value={sourceForm.local_path} placeholder="Local path hint" /></label>
+                  <label class="space-y-1 text-sm text-foreground"><span>Remote URL</span><Input bind:value={sourceForm.remote_url} placeholder="Remote URL" /></label>
+                  <label class="space-y-1 text-sm text-foreground md:col-span-2"><span>Credential reference</span><Input bind:value={sourceForm.credential_ref} placeholder="Credential reference clue" /></label>
+                  <label class="space-y-1 text-sm text-foreground md:col-span-2"><span>Instructions</span>
+                    <textarea bind:value={sourceForm.instructions} class="min-h-24 w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" placeholder="Source-specific instructions"></textarea>
+                  </label>
+                </form>
+              </BlockingDialog>
             {/if}
           </Card>
           <Card class="p-4">
@@ -945,14 +985,21 @@
           </div>
           {#if activeGrants.length > 0 || project.is_shared_with_me}<p class="mt-2 text-xs text-warning/80">Instructions apply to every member's chats in this project.</p>{/if}
           {#if !readonly}
+            <div class="mt-4">
+              <AvatarField
+                name={project.name}
+                avatarUrl={project.avatar_url ?? null}
+                round={false}
+                onChange={changeAvatar}
+                onError={(message: string) => addToast(message, 'error')}
+              >
+                {#snippet actions()}
+                  <Button variant="secondary" size="sm" onclick={() => { showAvatarModal = true; }}>Generate avatar</Button>
+                {/snippet}
+              </AvatarField>
+            </div>
             <div class="mt-4 flex flex-wrap gap-2">
               <Button onclick={saveProject} disabled={savingProject || !projectForm.name.trim()}>{savingProject ? 'Saving…' : 'Save project'}</Button>
-              <label class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-control-border bg-surface px-4 py-2 text-sm font-medium text-foreground transition hover:border-border-strong hover:bg-raised md:min-h-[36px] md:py-1.5">
-                <input class="hidden" type="file" accept="image/*" onchange={handleAvatarUpload} disabled={uploadingAvatar} />
-                {uploadingAvatar ? 'Uploading…' : 'Upload avatar'}
-              </label>
-              <Button variant="secondary" onclick={() => { showAvatarModal = true; }}>Generate avatar</Button>
-              {#if project.avatar_image_id || project.avatar_url}<Button variant="secondary" onclick={removeAvatar}>Remove avatar</Button>{/if}
             </div>
           {/if}
           <ProjectIconPicker bind:value={projectForm.icon} color={projectForm.color} disabled={readonly} />
@@ -963,11 +1010,14 @@
           <p class="mt-1 text-sm text-muted">Viewers read project work. Members also chat with project agents. Managers edit settings, sources, workflows, and assign their own agents. Only the owner shares the project.</p>
           <div class="mt-4 space-y-2" data-testid="project-members">
             <div class="flex items-center justify-between gap-2 rounded-lg bg-canvas/60 px-3 py-2 text-sm text-secondary">
-              <span>{authorLabel(project.owner_email)}</span><span class="text-xs text-quiet">Owner</span>
+              <span class="flex min-w-0 items-center gap-2"><AgentAvatar name={authorLabel(project.owner_email)} avatarUrl={userAvatarUrl(project.owner_email)} draggable={false} class="h-6 w-6 rounded-full text-xs" /><UserIdentity class="truncate" label={authorLabel(project.owner_email)} disabled={project.owner_disabled} /></span><span class="text-xs text-quiet">Owner</span>
             </div>
             {#each activeGrants as grant (grant.grant_id)}
               <div class="flex items-center justify-between gap-2 rounded-lg bg-canvas/60 px-3 py-2 text-sm text-secondary">
-                <span>{authorLabel(grant.grantee_user_email ?? grant.grantee_group_id ?? '')}</span>
+                <span class="flex min-w-0 items-center gap-2">
+                  {#if grant.grantee_user_email}<AgentAvatar name={authorLabel(grant.grantee_user_email)} avatarUrl={userAvatarUrl(grant.grantee_user_email)} draggable={false} class="h-6 w-6 rounded-full text-xs" />{/if}
+                  <UserIdentity class="truncate" label={authorLabel(grant.grantee_user_email ?? grant.grantee_group_id ?? '')} disabled={grant.grantee_disabled} />
+                </span>
                 {#if isOwner}
                   <div class="flex items-center gap-2">
                     <select class="rounded-lg border border-control-border bg-canvas/80 px-2 py-1 text-xs text-foreground" value={grant.permission} onchange={(event) => void changeGrantRole(grant, (event.currentTarget as HTMLSelectElement).value as ProjectGrantRole)} aria-label="Role">

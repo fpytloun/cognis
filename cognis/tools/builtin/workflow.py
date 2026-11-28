@@ -14,18 +14,47 @@ from cognis.core.usage.query_models import UsageToolArguments
 from cognis.models.credential import SUPPORTED_CREDENTIAL_KINDS
 from cognis.models.deliverable import (
     CANONICAL_CHART_BLOCK_SCHEMA,
+    CHART_COLORS_SCHEMA,
     DASHBOARD_PRESENTATION_DESCRIPTOR,
     DASHBOARD_SKELETON,
+    PRODUCT_COMPARISON_BLOCK_SCHEMA,
     PULSE_DAILY_SKELETON,
     PULSE_PRESENTATION_DESCRIPTOR,
     PULSE_WRITE_DELIVERABLE_SCHEMA,
+    RICH_BLOCK_MAX_DEPTH,
+    RICH_DECIMALS_SCHEMA,
+    RICH_DELIVERABLE_MAX_BLOCKS,
+    RICH_DELIVERABLE_MAX_BYTES,
+    RICH_DELIVERABLE_MAX_QUERIES,
+    RICH_MEDIA_INPUT_SCHEMA,
+    RICH_NUMBER_FORMAT_SCHEMA,
+    RICH_PAGE_MAX_BLOCKS,
+    RICH_PAGE_MAX_QUERIES,
     SUPPORTED_RICH_BLOCK_TYPES,
+    VIEWER_ACCENT_SCHEMA,
+    VIEWER_HEADER_SCHEMA,
+    rich_pages_input_schema,
+)
+from cognis.models.document_chat import (
+    ChatDeclaration,
+    DocumentActionRunArguments,
+    DocumentReadArguments,
+    DocumentReviseArguments,
 )
 from cognis.models.feedback import FeedbackPacketReference
 from cognis.models.feedback_tools import (
     CommentReplyArguments,
     FeedbackReadArguments,
     FeedbackRecordArguments,
+)
+from cognis.models.rich_actions import ACTION_ADAPTER, ROW_ACTIONS_ADAPTER, RowAction
+from cognis.models.rich_custom import CustomBlock
+from cognis.models.rich_data import (
+    PARAMETER_ADAPTER,
+    Binding,
+    DataSource,
+    Query,
+    inline_schema,
 )
 from cognis.models.tool import (
     NativeToolDefinition,
@@ -37,6 +66,7 @@ from cognis.models.tool import (
 from cognis.models.tool import (
     ToolDefinition as BaseToolDefinition,
 )
+from cognis.rendering.value_format import UNIT_CATEGORIES
 
 ToolDefinition = NativeToolDefinition
 
@@ -45,10 +75,12 @@ QUERY_USAGE_TOOL = ToolDefinition(
     name="query_usage",
     description=(
         "Read content-free observed usage, costs, performance, provider quota history "
-        "or retained sessions/requests/attempts within the trusted execution scope. "
-        "Best-effort capture is not a complete billing ledger. Unsupported and expired "
-        "data is explicit. Arguments cannot expand the authenticated consumer, "
-        "fixed project or current agent grant."
+        "or retained sessions/requests/attempts with the current user's Usage UI "
+        "visibility. Personal scope covers all of the user's usage across agents; "
+        "project scope needs a project the user can view; admin scope needs a "
+        "usage-admin user. Provider quota history needs provider ownership or admin "
+        "scope. Best-effort capture is not a complete billing ledger. Unsupported and "
+        "expired data is explicit."
     ),
     parameters=UsageToolArguments.model_json_schema(),
     source=_SOURCE,
@@ -103,9 +135,12 @@ COMMENT_REPLY_TOOL = ToolDefinition(
     name="comment_reply",
     description=(
         "Answer a comment the user sent with this request. Every sent comment must be "
-        "answered before you finish: reply to its author (what you changed, or why not), "
-        "resolve it, or both. Use the comment id from the comments context; no read call is "
-        "needed. Replies are shown to the comment author in the document's discussion."
+        "answered before you finish: reply to its author (what you changed, or why not). "
+        "Answering resolves the comment; pass resolve=false only when your reply asks the "
+        "author a question. Use the comment id from the comments context; no read call is "
+        "needed. Replies are shown to the comment author in the document's discussion. "
+        "In later turns of the same conversation you can also follow up on a comment you "
+        "kept open with resolve=false, for example after the author answered in chat."
     ),
     parameters=CommentReplyArguments.model_json_schema(),
     source=_SOURCE,
@@ -121,6 +156,120 @@ FEEDBACK_TOOL_NAMES = frozenset(
         FEEDBACK_SUBMISSION_RECORD_TOOL.name,
         COMMENT_REPLY_TOOL.name,
     }
+)
+
+# Document chat tools are controller-handled for embedded document chats only. They act
+# on the one document the chat is bound to, in the document owner's context.
+DOCUMENT_READ_TOOL = ToolDefinition(
+    name="document_read",
+    description=(
+        "Read the current revision of the document this chat is about, as JSON text in pages "
+        "of 24,000 characters: part=payload for the Rich document, part=data for its evaluated "
+        "data with the reader's current params, part=source for the head of one declared data "
+        "source (its artifact ID, format and text, or the tables and columns of a binary "
+        "source). Use next_offset to continue. The chat context already includes the start of "
+        "payload and data; read only what you need."
+    ),
+    parameters=DocumentReadArguments.model_json_schema(),
+    source=_SOURCE,
+    category="deliverable",
+    read_only=True,
+)
+DOCUMENT_ACTION_RUN_TOOL = ToolDefinition(
+    name="document_action_run",
+    description=(
+        "Run one action declared by this document for its chat, on behalf of the reader, with "
+        "the same admission, permissions and rate limits as the reader pressing the button. "
+        "Run an action only when the reader asked for its effect. Returns the run status; the "
+        "document updates when the run finishes."
+    ),
+    parameters=DocumentActionRunArguments.model_json_schema(),
+    source=_SOURCE,
+    category="deliverable",
+    read_only=False,
+)
+DOCUMENT_REVISE_TOOL = ToolDefinition(
+    name="document_revise",
+    description=(
+        "Revise this document: the result becomes its next revision, which every reader sees. "
+        "Use literal edits for prose or an RFC 6902 JSON Patch for structure. Actions, chat "
+        "and data_sources cannot change. Fails when the document changed meanwhile; read it "
+        "again and retry once."
+    ),
+    parameters=DocumentReviseArguments.model_json_schema(),
+    source=_SOURCE,
+    category="deliverable",
+    read_only=False,
+)
+_SQL_SOURCE_MAP = {
+    "type": "object",
+    "propertyNames": {"pattern": r"^(?!__cognis_)[A-Za-z_][A-Za-z0-9_]{0,63}$"},
+    "additionalProperties": {"type": "string", "minLength": 1},
+}
+_SQL_SCALAR = {"type": ["string", "number", "boolean", "null"]}
+DATA_SQL_TOOL = ToolDefinition(
+    name="data_sql",
+    description=(
+        "Query tabular sources using DuckDB. Map aliases to any artifact revision or lineage "
+        "ID (resolved to its current head), or to local paths. Bind $name "
+        "parameters as values. INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE ADD COLUMN "
+        "and DROP of working tables run as one transaction. Supply commit to publish changed "
+        "artifact revisions; expected pins the base for read-modify-write. Rebase tries once. "
+        "save_as publishes a SELECT result or a session table. open starts an executor "
+        "session; session selects it; close discards it. Call with only session and checkpoint=true "
+        "to get a read-only DuckDB db_path for python_execute. CSV loads as text and quoting/dialect "
+        "may normalize. JSON must be an array of objects; key order and formatting may "
+        "normalize. Use DuckDB or Parquet for data written often."
+    ),
+    parameters={
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "sql": {
+                "anyOf": [
+                    {"type": "string", "minLength": 1},
+                    {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                ]
+            },
+            "sources": _SQL_SOURCE_MAP,
+            "params": {
+                "type": "object",
+                "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+                "additionalProperties": {
+                    "anyOf": [_SQL_SCALAR, {"type": "array", "items": _SQL_SCALAR}]
+                },
+            },
+            "commit": {"type": "string", "pattern": r"\S"},
+            "expected": {
+                "type": "object",
+                "additionalProperties": {"type": "string", "pattern": "^art_[0-9a-f]{32}$"},
+            },
+            "rebase": {"type": "boolean"},
+            "save_as": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["format"],
+                "properties": {
+                    "format": {"enum": ["parquet", "duckdb"]},
+                    "table": {"type": "string", "minLength": 1},
+                },
+            },
+            "session": {"type": "string", "minLength": 1},
+            "checkpoint": {"type": "boolean"},
+            "open": _SQL_SOURCE_MAP,
+            "close": {"type": "boolean"},
+        },
+    },
+    source=_SOURCE,
+    category="artifact",
+    read_only=False,
+    max_result_size=50_000,
+    timeout_seconds=120,
+)
+DOCUMENT_CHAT_TOOLS = (
+    DOCUMENT_READ_TOOL,
+    DOCUMENT_ACTION_RUN_TOOL,
+    DOCUMENT_REVISE_TOOL,
 )
 
 STEP_COMPLETE_TOOL = ToolDefinition(
@@ -178,10 +327,12 @@ STEP_COMPLETE_TOOL = ToolDefinition(
             "notification": {
                 "type": "object",
                 "description": (
-                    "Optional completion delivery choice. Use 'silent' only when silent completion "
+                    "Completion delivery choice. Use 'silent' only when silent completion "
                     "is explicitly allowed and nothing user-actionable happened. Use 'direct' for "
                     "ready-to-read outputs like daily briefs or summaries when the result should be "
-                    "sent directly to the resolved target channel."
+                    "sent directly to the resolved target channel. When silent completion is "
+                    "allowed, omitting this completes silently: set mode 'direct' whenever there "
+                    "is something to report."
                 ),
                 "properties": {
                     "mode": {
@@ -207,47 +358,6 @@ STEP_COMPLETE_TOOL = ToolDefinition(
     read_only=False,
 )
 
-_RICH_MEDIA_INPUT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "ref": {
-            "type": "string",
-            "minLength": 1,
-            "description": (
-                "Authorized saved Cognis artifact-compatible image ref. artifact_id and "
-                "content_ref are accepted aliases."
-            ),
-        },
-        "artifact_id": {"type": "string", "minLength": 1},
-        "content_ref": {"type": "string", "minLength": 1},
-        "alt": {"type": "string"},
-        "credit": {"type": "string"},
-        "source_url": {"type": "string"},
-        "role": {"type": "string"},
-        "aspect_ratio": {"type": "string"},
-        "focal_point": {
-            "oneOf": [
-                {"type": "string"},
-                {
-                    "type": "object",
-                    "properties": {
-                        "x": {"type": "number", "minimum": 0, "maximum": 1},
-                        "y": {"type": "number", "minimum": 0, "maximum": 1},
-                    },
-                    "required": ["x", "y"],
-                    "additionalProperties": False,
-                },
-            ]
-        },
-    },
-    "anyOf": [
-        {"required": ["ref"]},
-        {"required": ["artifact_id"]},
-        {"required": ["content_ref"]},
-    ],
-    "additionalProperties": False,
-}
-
 _KEY_VALUE_ITEMS_SCHEMA = {
     "oneOf": [
         {
@@ -270,6 +380,13 @@ _KEY_VALUE_ITEMS_SCHEMA = {
     ]
 }
 
+_BIND_SCHEMA = Binding.model_json_schema()
+_QUERY_SCHEMA = Query.model_json_schema()
+_LIVE_CHART_SCHEMA = copy.deepcopy(CANONICAL_CHART_BLOCK_SCHEMA)
+_LIVE_CHART_SCHEMA["properties"]["series"] = {
+    "oneOf": [_LIVE_CHART_SCHEMA["properties"]["series"], _BIND_SCHEMA, _QUERY_SCHEMA]
+}
+
 _GENERIC_RICH_BLOCK_SCHEMA = {
     "type": "object",
     "properties": {
@@ -278,7 +395,10 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
         "dek": {"type": "string"},
         "summary": {"type": "string"},
         "href": {"type": "string"},
-        "content": {"type": "string"},
+        "run": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"},
+        "row_action": RowAction.model_json_schema(),
+        "row_actions": inline_schema(ROW_ACTIONS_ADAPTER.json_schema()),
+        "content": {"oneOf": [{"type": "string"}, _BIND_SCHEMA]},
         "sources": {
             "oneOf": [
                 {"type": "string", "minLength": 1},
@@ -310,8 +430,26 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
             ]
         },
         "icon": {"type": ["string", "number", "integer", "boolean", "null"]},
-        "tone": {"type": "string"},
-        "media": _RICH_MEDIA_INPUT_SCHEMA,
+        "tone": {
+            "type": "string",
+            "description": (
+                "Semantic tone. On metric: positive, warning, critical, info or neutral; "
+                "a bound/query metric value row may also carry a tone column."
+            ),
+        },
+        "unit": {
+            "type": "string",
+            "description": (
+                "metric: unit ID or custom notation (see rich_value_format) used to format a "
+                "numeric value; other text is shown as a suffix label."
+            ),
+        },
+        "decimals": RICH_DECIMALS_SCHEMA,
+        "number_format": {
+            **RICH_NUMBER_FORMAT_SCHEMA,
+            "description": "chart, metric, table and data_table override of the document number_format.",
+        },
+        "media": RICH_MEDIA_INPUT_SCHEMA,
         "blocks": {
             "type": "array",
             "items": {"$ref": "#/definitions/genericRichBlock"},
@@ -323,8 +461,16 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
     },
     "required": ["type"],
     "if": {"properties": {"type": {"const": "chart"}}, "required": ["type"]},
-    "then": CANONICAL_CHART_BLOCK_SCHEMA,
+    "then": _LIVE_CHART_SCHEMA,
     "allOf": [
+        {
+            "if": {"properties": {"type": {"const": "product_comparison"}}, "required": ["type"]},
+            "then": PRODUCT_COMPARISON_BLOCK_SCHEMA,
+        },
+        {
+            "if": {"properties": {"type": {"const": "custom"}}, "required": ["type"]},
+            "then": inline_schema(CustomBlock.model_json_schema()),
+        },
         {
             "if": {"properties": {"type": {"const": "hero"}}, "required": ["type"]},
             "then": {
@@ -414,7 +560,13 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
             "then": {
                 "properties": {
                     "variant": {"type": "string", "enum": ["summary"]},
-                    "items": copy.deepcopy(_KEY_VALUE_ITEMS_SCHEMA),
+                    "items": {
+                        "oneOf": [
+                            copy.deepcopy(_KEY_VALUE_ITEMS_SCHEMA),
+                            _BIND_SCHEMA,
+                            _QUERY_SCHEMA,
+                        ]
+                    },
                     "data": copy.deepcopy(_KEY_VALUE_ITEMS_SCHEMA),
                     "steps": copy.deepcopy(_KEY_VALUE_ITEMS_SCHEMA),
                 },
@@ -433,7 +585,14 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
         {
             "if": {"properties": {"type": {"const": "markdown"}}, "required": ["type"]},
             "then": {
-                "properties": {"content": {"type": "string", "minLength": 1, "pattern": "\\S"}},
+                "properties": {
+                    "content": {
+                        "oneOf": [
+                            {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            _BIND_SCHEMA,
+                        ]
+                    }
+                },
                 "required": ["content"],
             },
         },
@@ -566,20 +725,50 @@ _GENERIC_RICH_PAYLOAD_SCHEMA = {
     "type": "object",
     "definitions": {"genericRichBlock": _GENERIC_RICH_BLOCK_SCHEMA},
     "properties": {
+        "type": {"type": "string", "enum": ["report", "dashboard", "pulse"]},
         "title": {"type": "string", "minLength": 1, "pattern": "\\S"},
         "blocks": {
             "type": "array",
             "items": _GENERIC_RICH_BLOCK_SCHEMA,
         },
+        "pages": rich_pages_input_schema(_GENERIC_RICH_BLOCK_SCHEMA),
         "assets": {"type": "array", "items": {"type": "object"}},
         "sources": {"type": "array", "items": {"type": "object"}},
+        "actions": inline_schema(ACTION_ADAPTER.json_schema()),
+        "chat": inline_schema(ChatDeclaration.model_json_schema()),
+        "data_sources": {
+            "type": "object",
+            "maxProperties": 16,
+            "propertyNames": {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"},
+            "additionalProperties": DataSource.model_json_schema(),
+        },
+        "params": {
+            "type": "object",
+            "maxProperties": 24,
+            "propertyNames": {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"},
+            "additionalProperties": inline_schema(PARAMETER_ADAPTER.json_schema()),
+        },
+        "timezone": {"type": "string", "maxLength": 64},
+        "chart_colors": {
+            **CHART_COLORS_SCHEMA,
+            "description": "Document-wide chart colours by series or donut category name; "
+            "a chart's own series_colors overrides them. Unpinned series get a consistent "
+            "theme colour across every chart automatically. " + CHART_COLORS_SCHEMA["description"],
+        },
+        "number_format": {
+            **RICH_NUMBER_FORMAT_SCHEMA,
+            "description": (
+                "Document number locale and optional grouping override, for example "
+                '{"locale": "cs-CZ", "grouping": "."}.'
+            ),
+        },
         "datasets": {"type": "array", "items": {"type": "object"}},
         "exports": {"type": "array", "items": {"type": "object"}},
         "outputs": {"type": "object"},
         "metadata": {
             "type": "object",
             "properties": {
-                "presentation": False,
+                "presentation": {"type": "string", "enum": ["dashboard", "pulse"]},
                 "viewer_identity": {
                     "oneOf": [
                         {"type": "null"},
@@ -592,9 +781,27 @@ _GENERIC_RICH_PAYLOAD_SCHEMA = {
                                     "maxLength": 64,
                                     "pattern": "\\S",
                                 },
+                                "accent": VIEWER_ACCENT_SCHEMA,
+                                "header": VIEWER_HEADER_SCHEMA,
                                 "icon": {
                                     "type": "object",
+                                    "description": (
+                                        "Document icon shown in the Library, chat, viewer and "
+                                        "browser tab: an icon-set name, or ref to an image "
+                                        "artifact (PNG, JPEG, WebP or SVG) with alt. A revision "
+                                        "may reuse the previous icon by its media key."
+                                    ),
                                     "properties": {
+                                        "ref": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 128,
+                                            "description": "Image ref: art_... or a generated img_...",
+                                        },
+                                        "key": {
+                                            "type": "string",
+                                            "pattern": "^media_[0-9a-f]{24}$",
+                                        },
                                         "name": {
                                             "type": "string",
                                             "enum": [
@@ -617,15 +824,48 @@ _GENERIC_RICH_PAYLOAD_SCHEMA = {
                                             "pattern": "\\S",
                                         },
                                     },
-                                    "required": ["name"],
+                                    # Exactly one source; an image always needs alt.
+                                    "oneOf": [
+                                        {
+                                            "required": ["name"],
+                                            "not": {
+                                                "anyOf": [
+                                                    {"required": ["ref"]},
+                                                    {"required": ["key"]},
+                                                ]
+                                            },
+                                        },
+                                        {
+                                            "required": ["ref", "alt"],
+                                            "not": {
+                                                "anyOf": [
+                                                    {"required": ["name"]},
+                                                    {"required": ["key"]},
+                                                ]
+                                            },
+                                        },
+                                        {
+                                            "required": ["key", "alt"],
+                                            "not": {
+                                                "anyOf": [
+                                                    {"required": ["name"]},
+                                                    {"required": ["ref"]},
+                                                ]
+                                            },
+                                        },
+                                    ],
                                     "additionalProperties": False,
                                 },
                             },
-                            "anyOf": [{"required": ["label"]}, {"required": ["icon"]}],
+                            "anyOf": [
+                                {"required": ["label"]},
+                                {"required": ["icon"]},
+                                {"required": ["accent"]},
+                            ],
                             "allOf": [
                                 {
                                     "if": {"not": {"required": ["label"]}},
-                                    "then": {"properties": {"icon": {"required": ["name", "alt"]}}},
+                                    "then": {"properties": {"icon": {"required": ["alt"]}}},
                                 }
                             ],
                             "additionalProperties": False,
@@ -635,7 +875,16 @@ _GENERIC_RICH_PAYLOAD_SCHEMA = {
             },
         },
     },
-    "required": ["title", "blocks"],
+    "required": ["title"],
+    "oneOf": [{"required": ["blocks"]}, {"required": ["pages"]}],
+    "allOf": [
+        {
+            "if": {"required": ["type"], "properties": {"type": {"const": "pulse"}}},
+            "else": {
+                "properties": {"metadata": {"properties": {"presentation": {"const": "dashboard"}}}}
+            },
+        }
+    ],
     "additionalProperties": True,
 }
 
@@ -670,7 +919,8 @@ _PULSE_PAYLOAD_SCHEMA["required"] = [
     *[field for field in _PULSE_PAYLOAD_SCHEMA.get("required", []) if field != "title"],
 ]
 _PULSE_METADATA_SCHEMA = _PULSE_PAYLOAD_SCHEMA["properties"]["metadata"]
-_PULSE_METADATA_SCHEMA["properties"]["presentation"] = False
+_PULSE_METADATA_SCHEMA["properties"]["presentation"] = {"type": "string", "const": "pulse"}
+_PULSE_PAYLOAD_SCHEMA["properties"]["type"] = {"type": "string", "const": "pulse"}
 _PULSE_METADATA_SCHEMA["required"] = [
     field for field in _PULSE_METADATA_SCHEMA.get("required", []) if field != "presentation"
 ]
@@ -689,7 +939,82 @@ _PULSE_AUTHORING_SCHEMA = {
     "additionalProperties": False,
 }
 
+_RICH_TABLE_LAYOUT_CONTRACT: dict[str, object] = {
+    "summary": (
+        "table and data_table size columns to their content: short values and headers "
+        "stay on one line at full width and the table scrolls sideways instead of "
+        "truncating. Only free text (40+ characters with spaces) may narrow: data_table "
+        "clips it with the full text on hover and in the expanded row (unless "
+        "detail_columns leaves the column out), table wraps it."
+    ),
+    "fields": {
+        "columns[].wrap": (
+            "true wraps the column over lines (up to max_width, default 40 characters); "
+            "false keeps it on one line at full width and wins over max_width. Omit to "
+            "decide from the content."
+        ),
+        "columns[].max_width": (
+            "widest the column grows, in characters (8-120); numbers keep their full width."
+        ),
+        "freeze_first_column": (
+            "default true: the first column stays in view while the table scrolls "
+            "sideways, unless it is wider than half the width the pinned row actions "
+            "leave. false disables it."
+        ),
+        "sticky_header": (
+            "data_table default true (header stays visible in its scroll area); table "
+            "default false, true gives the table its own scroll area with a sticky header."
+        ),
+        "row actions": "the row-actions column stays pinned to the right edge.",
+    },
+}
+
+_RICH_VALUE_FORMAT_CONTRACT: dict[str, object] = {
+    "summary": (
+        "Send raw numbers and declare a unit; the renderer formats them everywhere: "
+        "chart axes (compact, e.g. 9,3 mil. Kč), chart tooltips, chart data table and "
+        "donut legend (full value, donut/pie with percentage share), metric values and "
+        "table/data_table numeric cells and footers. Text values are shown unchanged."
+    ),
+    "fields": {
+        "number_format": (
+            "Payload level and per chart/metric/table/data_table block: {locale?: BCP 47, "
+            "grouping?: separator}. Separators come from the locale (viewer locale when "
+            "omitted); grouping overrides the thousands separator, '' disables it."
+        ),
+        "chart": (
+            "y_axis.unit and y_axis.decimals for all series (also query/bind series); "
+            "series[].unit and series[].decimals per literal series. A y_axis.unit that is "
+            "not a unit ID stays a plain suffix label."
+        ),
+        "metric": (
+            "unit, decimals; used when the value (literal or bound) is a number. A unit "
+            "that is not a unit ID stays a plain suffix label. tone (literal, bound, or a "
+            "tone column next to value in the value query row) colours the card."
+        ),
+        "table_columns": (
+            "columns[].unit, columns[].decimals, columns[].footer (sum, avg, min, max, "
+            "count over all filtered rows, numeric cells only)."
+        ),
+    },
+    "custom_units": {
+        "prefix:<text>": "text before the number",
+        "suffix:<text>": "text after the number, e.g. suffix:Kč/m²",
+        "si:<prefix><unit>": "SI scaling, e.g. si:kW for values in kW",
+        "count:<unit>": "count with compact axis form",
+        "currency:<ISO code or symbol>": "ISO codes use locale currency formatting",
+        "currency:financial:<symbol>[:suffix]": "symbol never abbreviated",
+        "time:<format>": "epoch milliseconds as YYYY-MM-DD HH:mm:ss style pattern",
+        "bool:<true>/<false>": "text for true/non-zero and false/zero",
+    },
+    "units": {
+        category: [unit_id for unit_id, _spec in units] for category, units in UNIT_CATEGORIES
+    },
+    "currency_codes": "currency<ISO 4217 code> accepts any ISO code, e.g. currencyHUF.",
+}
+
 _WRITE_DELIVERABLE_DESCRIPTION = (
+    "For Rich or complex content, draft first, then publish. "
     "Write a durable deliverable after the work is complete. In a workflow step the "
     "deliverable is the step's durable output (evaluator input, downstream input, "
     "handoff, or final delivery): write it after validation or review and before "
@@ -697,15 +1022,43 @@ _WRITE_DELIVERABLE_DESCRIPTION = (
     "owning agent; other agents need explicit sharing, knowledgebase access, or a "
     "delegated-work entitlement. Each direct-chat call creates an independent output, "
     "presented at turn completion. To revise an existing deliverable, pass its latest "
-    "dlv_ ID as supersedes; older revisions stay in its history. Rich authoring uses "
+    "dlv_ ID as supersedes; older revisions stay in its history. For data-backed "
+    "dashboards and analytics, update the bound artifact for routine data changes, "
+    "not the deliverable; follow its latest revision without pinned. Revise the "
+    "document for deliberate design changes only. See the Rich skill's Live data "
+    "dashboard recipe; one-off reports and frozen snapshots remain whole documents. "
+    "Rich authoring uses "
     "exactly one payload or payload_artifact source, and Cognis derives the Markdown "
-    "fallback. For a large Rich payload, write a local JSON file, publish it as "
-    "application/json with artifact_publish, and pass payload_artifact. Call "
-    "validate_tool_call with the complete write_deliverable arguments, then call "
-    "write_deliverable with those exact unchanged arguments. Compose for a reader: one "
+    "fallback. For a large Rich payload, create a local JSON file and publish it "
+    "as application/json with artifact_publish, then use payload_artifact. "
+    "Optionally preflight with validate_tool_call; if preflighted, write the "
+    "exact unchanged arguments. Create private drafts with artifact_write or artifact_publish, "
+    "draft=true and application/vnd.cognis.rich+json. Edit the drf_ ID, read errors "
+    "and hints, inspect artifact_read(rendered=true), then publish=true once. "
+    "Never publish just to preview. Attach only the returned real document ID. "
+    "Set payload.type to report, dashboard or pulse. "
+    "Use composition_hints as advisory feedback. Compose for a reader: one "
     "clear focal point, prose in markdown or section blocks, charts only for multi-point "
     "quantitative series, and no nested cards or walls of same-weight tiles."
 )
+
+_RICH_SIZE_LIMITS: dict[str, object] = {
+    "blocks_per_page": RICH_PAGE_MAX_BLOCKS,
+    "blocks_per_document": RICH_DELIVERABLE_MAX_BLOCKS,
+    "sql_queries_per_page": RICH_PAGE_MAX_QUERIES,
+    "sql_queries_per_document": RICH_DELIVERABLE_MAX_QUERIES,
+    "block_nesting_depth": RICH_BLOCK_MAX_DEPTH,
+    "payload_bytes": RICH_DELIVERABLE_MAX_BYTES,
+    "pages": "2-8",
+    "notes": (
+        "Block and query counts include nested blocks; a document without pages is one "
+        "page. payload_bytes is compact UTF-8 JSON for inline payloads and the file as "
+        "given for payload_artifact and drafts. One tool call carries at most 256,000 "
+        "characters of arguments: publish a larger payload as a JSON file for "
+        "payload_artifact or build it in a draft. Viewers evaluate only the shown page; "
+        "exports, previews and document chat evaluate the whole document."
+    ),
+}
 
 _GENERIC_RICH_COMPOSITION_GUIDE: dict[str, object] = {
     "principle": (
@@ -899,7 +1252,7 @@ WRITE_DELIVERABLE_TOOL = BaseToolDefinition(
             "rich:pulse": PULSE_PRESENTATION_DESCRIPTOR,
         },
         "rich_media_contract": {
-            "input": _RICH_MEDIA_INPUT_SCHEMA,
+            "input": RICH_MEDIA_INPUT_SCHEMA,
             "persisted_reference": {"type": "object", "required": ["key"]},
             "serving": (
                 "Media is authorized and validated before persistence, stored by "
@@ -908,6 +1261,9 @@ WRITE_DELIVERABLE_TOOL = BaseToolDefinition(
             ),
         },
         "composition_guide": _GENERIC_RICH_COMPOSITION_GUIDE,
+        "rich_value_format": _RICH_VALUE_FORMAT_CONTRACT,
+        "rich_table_layout": _RICH_TABLE_LAYOUT_CONTRACT,
+        "rich_size_limits": _RICH_SIZE_LIMITS,
     },
     native_operations=[
         NativeToolOperation(
@@ -1454,6 +1810,82 @@ SWITCH_AGENT_PROFILE_TOOL = ToolDefinition(
 )
 
 
+LOOP_NEXT_MIN_DELAY_SECONDS = 60
+LOOP_NEXT_MAX_DELAY_SECONDS = 3600
+_LOOP_NEXT_DESCRIPTION = (
+    "Schedule the next iteration of the self-paced loop that started this turn. Pick a "
+    "short delay while something is changing (CI running, a review in progress) and a "
+    "longer one when nothing happens. Call it once before you finish; an iteration that "
+    "calls neither loop_next nor loop_stop ends the loop."
+)
+
+LOOP_NEXT_TOOL = ToolDefinition(
+    name="loop_next",
+    description=_LOOP_NEXT_DESCRIPTION,
+    parameters={
+        "type": "object",
+        "properties": {
+            "delay_seconds": {
+                "type": "integer",
+                "minimum": LOOP_NEXT_MIN_DELAY_SECONDS,
+                "maximum": LOOP_NEXT_MAX_DELAY_SECONDS,
+                "description": "Seconds after this iteration ends before the next one starts.",
+            },
+            "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240,
+                "description": "Short reason for the chosen delay, shown in the loop status.",
+            },
+            "notify": {
+                "type": "boolean",
+                "description": (
+                    "Present the next iteration's result as a separate update for the user. "
+                    "Default false: the next iteration may stay quiet when nothing changed."
+                ),
+            },
+        },
+        "required": ["delay_seconds", "reason"],
+    },
+    source=_SOURCE,
+    category="workflow",
+    read_only=False,
+)
+
+LOOP_STOP_TOOL = ToolDefinition(
+    name="loop_stop",
+    description=(
+        "Stop the loop that started this turn because its work is done or cannot continue. "
+        "No further iterations start; this turn finishes normally."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240,
+                "description": "Short reason for stopping, shown to the user.",
+            },
+        },
+        "required": ["reason"],
+    },
+    source=_SOURCE,
+    category="workflow",
+    read_only=False,
+)
+
+
+def loop_next_description(cache_ttl_seconds: int) -> str:
+    """Return the loop_next description with the conversation's effective cache lifetime."""
+    minutes = max(1, cache_ttl_seconds // 60)
+    return (
+        f"{_LOOP_NEXT_DESCRIPTION} The prompt cache of this conversation lasts {minutes} min: "
+        f"a delay just above {minutes} min costs a full prompt rewrite, so prefer "
+        f"{max(1, minutes - 1)} min or less, or a much longer wait."
+    )
+
+
 def workflow_tools() -> list[BaseToolDefinition]:
     """Return built-in workflow tool definitions.
 
@@ -1474,4 +1906,6 @@ def workflow_tools() -> list[BaseToolDefinition]:
         STEP_TODO_LIST_TOOL,
         SWITCH_EXECUTOR_TOOL,
         SWITCH_AGENT_PROFILE_TOOL,
+        LOOP_NEXT_TOOL,
+        LOOP_STOP_TOOL,
     ]

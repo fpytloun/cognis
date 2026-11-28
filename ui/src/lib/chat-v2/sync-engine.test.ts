@@ -257,6 +257,18 @@ describe('user admission handover', () => {
     expect(visibleTimelineItems(state).find((i) => i.id === input.id)?.status).toBe('complete');
   });
 
+  it('shows a queued message as failed with the attachment failure recorded in the outbox', () => {
+    const big = { artifact_id: 'local:big', local_id: 'big', kind: 'file' as const, mime_type: 'application/zip',
+      filename: 'big.zip', size_bytes: 80 * 1024 * 1024 };
+    let state = addOptimisticUserMessage(applySnapshot(snapshot()), {
+      clientMessageId: 'queued', content: 'archive', attachments: [big],
+    });
+    state = markOptimisticUserMessageFailed(state, 'queued', [{ ...big, upload_state: 'failed', upload_error: 'Attach again' }]);
+    const shown = visibleTimelineItems(state).find((i) => i.kind === 'message' && i.client_message_id === 'queued');
+    expect(shown).toMatchObject({ status: 'failed', content: 'archive',
+      attachments: [expect.objectContaining({ upload_state: 'failed', upload_error: 'Attach again' })] });
+  });
+
   it('never overlays canonical user content with stale admitted input', () => {
     const canonical = message({
       id: 'user:client-admitted', role: 'user', client_message_id: 'client-admitted',
@@ -2013,7 +2025,14 @@ describe('Chat v2 sync engine', () => {
         percentage: 32.8,
         model: 'test-model',
         reasoning_effort: null,
-        projection_policy: { phase: 'within_turn', pressure_mode: 'normal' }
+        context_projection_policy: {
+          available_prompt_tokens: 117_000,
+          trigger_tokens: 100_000,
+          cross_turn_target_tokens: 30_000,
+          within_turn_target_tokens: 40_000,
+          cross_turn_exhaustion_tokens: 82_500,
+          within_turn_exhaustion_tokens: 85_000
+        }
       }
     });
 

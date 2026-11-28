@@ -95,8 +95,8 @@ refuse them at load time.
 ### 2. Skill-load context protection
 
 - Mark `skill_load` tool results as protected context in the event stream.
-- Skip protected skill-load entries in `cognis/core/pruning.py` token-budget
-  pruning.
+- Skip protected skill-load entries in token-budget pruning (superseded: the
+  context projection rule in `docs/guide/context-management.md` replaced pruning).
 - Cap cumulative protected skill-load content at a shared token budget (e.g.
   12k tokens) so repeated loads cannot balloon prompt size.
 - On budget overflow, evict oldest protected skill-load with a user-visible

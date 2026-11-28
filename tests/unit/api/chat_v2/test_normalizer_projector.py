@@ -2500,6 +2500,32 @@ def test_assistant_deliverable_event_projects_reference_only_item() -> None:
     assert not hasattr(item, "rich_payload")
 
 
+def test_resent_deliverable_revision_projects_one_card_per_app_delivery() -> None:
+    raw_events = [
+        RawSessionEvent(
+            store_id="intaris",
+            session_id="sess_1",
+            seq=seq,
+            event_id=f"evt-{delivery}",
+            type="lifecycle",
+            data={
+                "event": "assistant_deliverable",
+                "deliverable_id": "dlv_sent",
+                "format": "rich",
+                "app_delivery_id": delivery,
+            },
+        )
+        for seq, delivery in ((1, "cdel_first"), (2, "cdel_second"))
+    ]
+
+    projection = project_timeline(normalize_session_events(raw_events).events)
+
+    assert [item.id for item in projection.timeline.items] == [
+        "assistant-deliverable:cdel_first:dlv_sent",
+        "assistant-deliverable:cdel_second:dlv_sent",
+    ]
+
+
 def test_deferred_assistant_deliverable_projects_after_final_assistant_message() -> None:
     raw_events = [
         RawSessionEvent(

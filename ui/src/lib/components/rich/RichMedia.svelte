@@ -1,22 +1,33 @@
 <script lang="ts">
   import { renderInlineMarkdown } from '$lib/markdown';
-  import { safeImageUrl, safeUrl, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { richMediaDisplayUrl, safeImageUrl, safeUrl, type RichMediaUrlFor, type RichMediaWidth } from '$lib/rich-deliverable';
+  import { LIGHTBOX_LOAD_ERROR, lightboxOwner } from './lightbox';
+  const openLightbox = lightboxOwner();
 
   export let media: unknown;
   export let fallbackAlt = '';
   export let mediaUrlFor: RichMediaUrlFor = () => '';
-  export let loading: 'eager' | 'lazy' = 'eager';
-  export let decoding: 'sync' | 'async' = 'sync';
+  export let loading: 'eager' | 'lazy' = 'lazy';
+  export let decoding: 'sync' | 'async' = 'async';
   // Callers that always want a specific placement regardless of what the
   // author set on the media object (e.g. HeroBlock always wants a
   // full-bleed background banner) can force it here; omit to defer to
   // `record.placement` as before.
-  export let placementOverride: 'top' | 'background' | 'leading' | '' = '';
+  // `cover` is the visual-card frame: the image sits above the text at its
+  // intrinsic size, capped to the card width.
+  export let placementOverride: 'top' | 'background' | 'leading' | 'cover' | '' = '';
+  // Opens the shared lightbox on activation instead of following the media link.
+  export let zoomable = false;
+  export let caption = '';
+  // Pixel width to request for the slot; the default fits the document column at 2x.
+  export let displayWidth: RichMediaWidth = 1280;
+  let previewError = '';
 
   $: record = media && typeof media === 'object' && !Array.isArray(media) ? media as Record<string, unknown> : {};
   $: mediaKey = typeof record.key === 'string' ? record.key : '';
   $: mediaSource = mediaKey ? mediaUrlFor(mediaKey) : record.src ?? record.url ?? record.href;
   $: src = typeof mediaSource === 'string' && mediaSource ? safeImageUrl(mediaSource) : '';
+  $: displaySrc = richMediaDisplayUrl(src, displayWidth);
   $: href = safeUrl(record.link ?? record.source_url ?? record.href);
   $: alt = typeof record.alt === 'string' ? record.alt : fallbackAlt;
   $: credit = typeof record.credit === 'string' ? record.credit : '';
@@ -28,8 +39,19 @@
     ? String(record.focal_point ?? record.focalPoint) : 'center';
   $: width = Number.isInteger(Number(record.width)) && Number(record.width) > 0 ? Number(record.width) : undefined;
   $: height = Number.isInteger(Number(record.height)) && Number(record.height) > 0 ? Number(record.height) : undefined;
-  // Hero and visual-card owners supply the overlay frame's dimensions.
+  // Hero owners supply the overlay frame's dimensions.
   $: frameRatio = placement === 'background' && !placementOverride ? aspectRatio : undefined;
+  async function enlarge(event: Event) {
+    previewError = '';
+    try {
+      await openLightbox([{ src, alt, caption: caption || undefined, credit: credit || undefined, sourceUrl: href || undefined }], 0, {
+        label: caption || alt || 'Image preview',
+        returnFocus: event.currentTarget as HTMLElement,
+      });
+    } catch {
+      previewError = LIGHTBOX_LOAD_ERROR;
+    }
+  }
   // Bindable so callers that build a media-driven layout (e.g. CardBlock's
   // `visual` variant overlay) can detect a broken image after the fact and
   // fall back to their normal non-media layout instead of leaving an
@@ -48,21 +70,28 @@
   <figure
     class:leading={placement === 'leading'}
     class:background={placement === 'background'}
+    class:cover={placement === 'cover'}
     class="rich-media"
     style:aspect-ratio={frameRatio}
     style:--rich-image-max-width={width ? `${width}px` : undefined}
     style:--rich-image-max-height={height ? `${height}px` : undefined}
     data-rich-media-placement={placement}
   >
-    {#if href}
+    {#if zoomable}
+      <!-- A link to the full image, enhanced into the shared viewer. -->
+      <a class="rich-media-zoom" href={src} aria-label={`Enlarge image: ${alt || caption || 'Image'}`} on:click|preventDefault={enlarge}>
+        <img src={displaySrc} {alt} {width} {height} {loading} {decoding} style:object-position={focalPoint} on:error={() => failed = true} />
+      </a>
+    {:else if href}
       <a href={href} target="_blank" rel="noreferrer" aria-label={alt || 'Open image source'}>
-        <img src={src} {alt} {width} {height} {loading} {decoding} style:object-position={focalPoint} on:error={() => failed = true} />
+        <img src={displaySrc} {alt} {width} {height} {loading} {decoding} style:object-position={focalPoint} on:error={() => failed = true} />
       </a>
     {:else}
-      <img src={src} {alt} {width} {height} {loading} {decoding} style:object-position={focalPoint} on:error={() => failed = true} />
+      <img src={displaySrc} {alt} {width} {height} {loading} {decoding} style:object-position={focalPoint} on:error={() => failed = true} />
     {/if}
     {#if credit}<figcaption>{@html renderInlineMarkdown(credit)}</figcaption>{/if}
   </figure>
+  {#if previewError}<p role="status">{previewError}</p>{/if}
 {/if}
 
 <style>
@@ -108,6 +137,12 @@
     margin: auto;
     max-height: min(100%, var(--rich-image-max-height, 100%));
   }
+  .rich-media-zoom { display: block; width: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
+  .rich-media-zoom:focus-visible { outline: 2px solid var(--rich-accent); outline-offset: -2px; }
+  /* Never upscaled or cropped: the image keeps its intrinsic size up to the
+     card width, centred on a quiet band above the text. */
+  .rich-media.cover { margin: 0; border-radius: 0; background: var(--rich-surface-wash); }
+  .rich-media.cover img { margin-inline: auto; }
   .rich-media figcaption {
     position: absolute;
     right: .55rem;

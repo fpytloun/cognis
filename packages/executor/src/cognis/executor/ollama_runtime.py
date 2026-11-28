@@ -236,9 +236,11 @@ class OllamaRuntimeHandler:
             return
         if config == self.config:
             return
+        # Client construction loads the TLS CA bundle; keep it off the event loop.
+        adapter = await asyncio.to_thread(OllamaAdapter, config)
         await self.adapter.close()
         self.config = config
-        self.adapter = OllamaAdapter(config)
+        self.adapter = adapter
         self._pull_semaphore = asyncio.Semaphore(config.max_concurrent_pulls)
         self._model_store_path = self._resolve_model_store_path(config)
 

@@ -15,6 +15,7 @@ interface Channel {
 export class ConversationComposer {
   readonly drafts = new DocumentDrafts();
   private channels = new Map<string, Channel>();
+  private latestSave?: Promise<void>;
   private readonly stopStorage: () => void;
   constructor(private readonly lease: DocumentLease) {
     const changed = (event: StorageEvent) => {
@@ -71,10 +72,32 @@ export class ConversationComposer {
     channel.hydration = { input: snapshotPersistedMetadata(input), legacy: [] };
     channel.dirty = true;
     this.notify(channel);
-    void this.drafts.writeComposite(`cognis-chat-draft:${id}`, input).then((saved) => {
+    void this.save(id, channel);
+  }
+  private save(id: string, channel: Channel): Promise<void> {
+    const input = channel.hydration.input;
+    return this.latestSave = (async () => {
       this.lease.assertCurrent();
-      if (saved && channel.hydration.input.input_revision === input.input_revision) channel.dirty = false;
-    }).catch(() => { /* Submission reports persistence failures without discarding input. */ });
+      const saved = await this.drafts.writeComposite(`cognis-chat-draft:${id}`, input);
+      this.lease.assertCurrent();
+      if (saved && channel.hydration.input === input) channel.dirty = false;
+    })().catch(() => { /* Keep dirty input in memory so recovery can retry. */ });
+  }
+  private async drain(): Promise<void> {
+    let save: Promise<void> | undefined;
+    do {
+      save = this.latestSave;
+      await save;
+    } while (save !== this.latestSave);
+  }
+  async flush(): Promise<boolean> {
+    await this.drain();
+    if (this.lease.signal.aborted) return false;
+    for (const [id, channel] of this.channels) {
+      if (channel.dirty) void this.save(id, channel);
+    }
+    await this.drain();
+    return !this.lease.signal.aborted && [...this.channels.values()].every(channel => !channel.dirty);
   }
   consumed(id: string, revision: string): void {
     const channel = this.channel(id);
@@ -91,6 +114,8 @@ export function conversationComposer(): ConversationComposer {
   if (!current || current.lease.signal.aborted || current.lease.owner !== lease.owner
     || current.lease.epoch !== lease.epoch) {
     current = { lease, composer: new ConversationComposer(lease) };
+    (window as Window & { __cognisFlushComposerDrafts?: () => Promise<boolean> })
+      .__cognisFlushComposerDrafts = () => current!.composer.flush();
   }
   return current.composer;
 }

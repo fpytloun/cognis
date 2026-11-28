@@ -103,7 +103,9 @@ compact long conversation histories.
 ### 4. Compaction
 
 - `cognis/core/compaction.py`
-  - Trigger: when context exceeds `compaction_threshold` (default 85%)
+  - Trigger: when context exceeds 85% (superseded: compaction is now the
+    emergency brake of the context projection rule, see
+    `docs/guide/context-management.md`)
   - LLM-based compaction: summarize older turns via cheap model
   - Mechanical fallback: if LLM fails, drop oldest turns keeping metadata
   - Write compaction_summary event to Intaris

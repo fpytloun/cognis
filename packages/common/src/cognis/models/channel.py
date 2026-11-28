@@ -50,6 +50,9 @@ class ChannelCapabilities(BaseModel):
     supports_unicode: bool = True
     supports_sanitized_html: bool = False
     supports_inline_media: bool = False
+    # The adapter sends ``MediaAttachment.content_b64`` as part of the message, so a
+    # rejected file fails the send instead of being dropped silently.
+    supports_media_bytes: bool = False
     supports_buttons: bool = False
     supports_idempotent_send: bool = False
     inbound_ordering: Literal["provider", "observed"] = "observed"

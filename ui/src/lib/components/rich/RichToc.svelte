@@ -15,7 +15,7 @@
   export let visible = true;
   export let dismissibleSidebar = false;
   export let side: 'left' | 'right' = 'left';
-  export let onClose: (() => void) | undefined = undefined;
+  export let onClose: ((info?: { navigated?: boolean }) => void) | undefined = undefined;
   export let layout: 'auto' | 'sidebar' | 'drawer' = 'auto';
   export let theme: 'light' | 'dark' | undefined = undefined;
   export let family: string | null = null;
@@ -48,6 +48,36 @@
 
   function schedulePosition() {
     if (!scrollFrame) scrollFrame = requestAnimationFrame(updateReadingPosition);
+    if (open && popover) placePopover();
+  }
+
+  // The toggle lives in the viewer's floating toolbar, which can sit outside the document root.
+  function tocTrigger(): HTMLElement | null {
+    const selector = '[aria-label="Open table of contents"]';
+    const scope = documentRoot?.();
+    return scope?.querySelector<HTMLElement>(selector) ?? scope?.closest('[data-doc-scope]')?.querySelector<HTMLElement>(selector) ?? null;
+  }
+  // Windows wide enough for a desktop layout open the drawer as a popover
+  // anchored at the document's contents button; phones keep the sheet.
+  let popoverStyle = '';
+  function placePopover() {
+    const scope = documentRoot?.();
+    const trigger = tocTrigger();
+    if (!scope || !trigger) { popoverStyle = ''; return; }
+    const bounds = scope.getBoundingClientRect();
+    const rect = trigger.getBoundingClientRect();
+    const margin = 8;
+    const width = Math.min(352, bounds.width - 2 * margin);
+    // The panel opens from the left, anchored at the toggle's left edge.
+    const left = Math.max(bounds.left + margin, Math.min(side === 'right' ? rect.right - width : rect.left, bounds.right - margin - width));
+    const below = window.innerHeight - rect.bottom - 2 * margin;
+    const above = rect.top - 2 * margin;
+    // Flip above the trigger when the space below cannot hold a usable list.
+    const flip = below < 240 && above > below;
+    const vertical = flip
+      ? `bottom:${window.innerHeight - rect.top + margin}px;top:auto;max-height:${above}px`
+      : `top:${rect.bottom + margin}px;max-height:${Math.max(below, 0)}px`;
+    popoverStyle = `left:${left}px;width:${width}px;${vertical}`;
   }
   // "Narrow" covers everything up to a very large/wide screen, not just
   // phones -- tablets (including iPad Pro landscape) and typical laptop/
@@ -60,11 +90,15 @@
   let narrowQuery: MediaQueryList | null = null;
   let narrowChangeHandler: ((event: MediaQueryListEvent) => void) | null = null;
   let isNarrow = false;
+  let phone = false;
+  $: popover = isNarrow && !phone;
+  $: if (open && popover) void tick().then(placePopover);
   let wasOpen = false;
   let wasNarrowLayout = false;
   let closeInProgress = false;
 
   function applyLayout(mediaNarrow: boolean, requestedLayout: typeof layout = layout): void {
+    phone = mediaNarrow;
     isNarrow = requestedLayout === 'drawer' || (requestedLayout === 'auto' && mediaNarrow);
   }
 
@@ -80,14 +114,14 @@
     }, 200);
   }
 
-  async function closeDrawer(options: { restoreTrigger?: boolean } = {}) {
+  async function closeDrawer(options: { restoreTrigger?: boolean; navigated?: boolean } = {}) {
     if (closeInProgress || !open) return;
     closeInProgress = true;
     open = false;
-    onClose?.();
+    onClose?.({ navigated: options.navigated });
     await tick();
     const scope = documentRoot?.();
-    const target = scope?.querySelector<HTMLElement>('[aria-label="Open table of contents"]')
+    const target = tocTrigger()
       ?? (scope ? (scope.contains(restoreFocus) ? restoreFocus : null) : restoreFocus);
     restoreFocus = null;
     if (options.restoreTrigger !== false && target?.isConnected) {
@@ -103,7 +137,7 @@
     onClose?.();
     await tick();
     const scope = documentRoot?.();
-    const target = scope?.querySelector<HTMLElement>('[aria-label="Open table of contents"]')
+    const target = tocTrigger()
       ?? (scope?.contains(restoreFocus) ? restoreFocus : null);
     restoreFocus = null;
     if (target?.isConnected) target.focus({ preventScroll: true });
@@ -112,7 +146,7 @@
 
   function navigate(item: TocItem) {
     activeAnchor = item.anchor;
-    if (isNarrow) void closeDrawer({ restoreTrigger: false });
+    if (isNarrow) void closeDrawer({ restoreTrigger: false, navigated: true });
     onNavigate(item);
   }
 
@@ -236,7 +270,7 @@
    {#if visible && open}
     <div class="rich-toc-drawer-root" class:theme-palette={Boolean(family)} data-theme-family={family} data-resolved-theme={family ? theme : undefined} data-viewer-theme={theme} data-testid="rich-deliverable-toc" use:portal>
       <button
-        class="rich-toc-backdrop"
+        class="rich-toc-backdrop" class:popover
         type="button"
         aria-label="Close table of contents"
         data-testid="rich-toc-backdrop"
@@ -245,9 +279,10 @@
       <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
       <nav
         bind:this={panel}
-        class="rich-toc-drawer open"
+        class="rich-toc-drawer open" class:popover class:right={side === 'right'}
+        style={popover ? popoverStyle || undefined : undefined}
         aria-label="Table of contents"
-        aria-modal="true"
+        aria-modal={popover ? undefined : 'true'}
         role="dialog"
         tabindex="-1"
         on:keydown={handleKeydown}
@@ -263,7 +298,7 @@
     </div>
    {:else if visible}
     <div class="rich-toc-drawer-root" data-testid="rich-deliverable-toc">
-      <nav class="rich-toc-drawer" aria-label="Table of contents">
+      <nav class="rich-toc-drawer" class:right={side === 'right'} aria-label="Table of contents">
         <header><strong>Contents</strong></header>
         <RichTocList {nodes} {activeAnchor} onNavigate={navigate} />
       </nav>
@@ -274,7 +309,7 @@
 {/if}
 
 <style>
-  .rich-toc { position: sticky; top: 5rem; align-self: start; z-index: 2; min-width: 0; }
+  .rich-toc { position: sticky; top: calc(var(--doc-toolbar-clearance, 4rem) + 1rem); align-self: start; z-index: 2; min-width: 0; }
   .rich-toc > header { display: flex; align-items: center; justify-content: space-between; color: var(--rich-muted); font-family: var(--rich-font-mono); font-size: .8rem; letter-spacing: .1em; }
   .rich-toc > header button { display: inline-grid; width: 44px; height: 44px; place-items: center; border: 0; border-radius: .45rem; background: transparent; color: var(--rich-muted); }
   progress { display: block; width: 100%; height: 3px; margin: .5rem 0 1rem; accent-color: var(--rich-accent); }
@@ -303,7 +338,7 @@
   .rich-toc-drawer {
     position: fixed;
     top: 0;
-    right: 0;
+    left: 0;
     bottom: 0;
     z-index: 2147483020;
     display: flex;
@@ -312,16 +347,21 @@
     max-height: none;
     overflow: auto;
     visibility: hidden;
-    transform: translateX(102%);
+    transform: translateX(-102%);
     border: 0;
-    border-left: 1px solid var(--rich-line);
+    border-right: 1px solid var(--rich-line);
     background: var(--rich-surface-solid);
     backdrop-filter: blur(20px);
     padding: .7rem 1rem 1rem;
-    box-shadow: -24px 0 60px rgb(0 0 0 / .45);
+    box-shadow: 24px 0 60px color-mix(in srgb, black 45%, transparent);
     transition: transform 180ms ease, visibility 180ms;
   }
 
+  /* The chat card keeps its contents rail, and its drawer, on the right. */
+  .rich-toc-drawer.right {
+    left: auto; right: 0; transform: translateX(102%); border-right: 0;
+    border-left: 1px solid var(--rich-line); box-shadow: -24px 0 60px color-mix(in srgb, black 45%, transparent);
+  }
   .rich-toc-drawer.open {
     visibility: visible;
     transform: translateX(0);
@@ -356,9 +396,22 @@
     color: var(--rich-text-secondary);
   }
 
+  .rich-toc-backdrop.popover { background: transparent; }
+  .rich-toc-drawer.popover {
+    left: auto; right: auto; bottom: auto; transform: none; transition: none; transform-origin: top left;
+    animation: toc-popover-in 160ms ease-out;
+    border: 1px solid var(--rich-line); border-radius: .75rem; padding: 0 .75rem .75rem;
+    box-shadow: 0 12px 30px color-mix(in srgb, black 35%, transparent);
+  }
+  .rich-toc-drawer.popover:not([style]) { visibility: hidden; }
+  .rich-toc-drawer.popover header { top: 0; min-height: 2.75rem; }
+  .rich-toc-drawer.popover header button { width: 2rem; height: 2rem; }
+
+  @keyframes toc-popover-in { from { opacity: 0; transform: translateX(-.75rem); } }
   @media (prefers-reduced-motion: reduce) {
     .rich-toc-drawer {
       transition: none;
+      animation: none;
     }
   }
 </style>

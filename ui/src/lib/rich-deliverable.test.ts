@@ -3,12 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
+import { neutralChartConfig } from './rich-data';
 import {
-  neutralChartConfig,
   normalizeRichDeliverable,
   privateDeliverableMediaUrl,
   resolveRichMedia,
   richBlockRenderPlan,
+  richMediaDisplayUrl,
   safeImageUrl,
   safeUrl,
 } from './rich-deliverable';
@@ -27,7 +28,31 @@ function fixtureChartBlocks(value: unknown): Record<string, unknown>[] {
   ];
 }
 
+describe('rich media display URL', () => {
+  const path = '/api/v1/deliverables/dlv_1/media/media_0123456789abcdef01234567';
+
+  it('asks deliverable media for a slot-sized copy, keeping the reader scope', () => {
+    expect(richMediaDisplayUrl(`${path}?accessor_conversation_id=conv_1`, 960))
+      .toBe(`${path}?accessor_conversation_id=conv_1&w=960`);
+    const share = `${window.location.origin}/api/v1/deliverables/share/tok/media/media_0123456789abcdef01234567`;
+    expect(richMediaDisplayUrl(share, 160)).toBe(`${share}?w=160`);
+  });
+
+  it('leaves external and other images alone', () => {
+    const lookalike = `https://images.example${path}?signature=abc`;
+    expect(richMediaDisplayUrl(lookalike, 960)).toBe(lookalike);
+    expect(richMediaDisplayUrl('https://images.example/photo.jpg', 960)).toBe('https://images.example/photo.jpg');
+    expect(richMediaDisplayUrl('/api/v1/images/img_1', 960)).toBe('/api/v1/images/img_1');
+    expect(richMediaDisplayUrl('', 960)).toBe('');
+  });
+});
+
 describe('rich deliverables', () => {
+  it('uses explicit type before legacy presentation and preserves old payloads', () => {
+    expect(normalizeRichDeliverable({ type: 'dashboard', metadata: { presentation: 'pulse' } }).metadata.presentation).toBe('dashboard');
+    expect(normalizeRichDeliverable({ type: 'report', metadata: { presentation: 'pulse' } }).metadata.presentation).toBeUndefined();
+    expect(normalizeRichDeliverable({ metadata: { presentation: 'pulse' } }).metadata.presentation).toBe('pulse');
+  });
   it('normalizes invalid blocks for graceful fallback', () => {
     const payload = normalizeRichDeliverable({ blocks: [{ type: 'markdown', content: 'Hi' }, 'bad'], sources: 'bad' });
     expect(payload.blocks[0].type).toBe('markdown');
@@ -220,7 +245,8 @@ describe('rich deliverables', () => {
 
   it('keeps every visual fixture chart on the complete canonical chart contract', () => {
     const charts = fixtureChartBlocks(richGalleryScenarios.filter(
-      (scenario) => !['daily-pulse-v2', 'interactive-data-dashboard'].includes(scenario.id),
+      // chart-colors exercises document-wide colours on deliberately minimal charts.
+      (scenario) => !['daily-pulse-v2', 'interactive-data-dashboard', 'chart-colors'].includes(scenario.id),
     ));
 
     expect(charts.slice(0, 5)).toEqual([

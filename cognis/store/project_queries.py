@@ -32,36 +32,117 @@ from cognis.store.models import (
 PROJECT_ROLE_VALUES = ("viewer", "member", "manager")
 
 
-async def latest_visible_project_activity(
-    session: AsyncSession, project_id: str, *, viewer_email: str
-) -> datetime | None:
-    """Return activity from readable resources, using canonical history queries."""
-    conversations = await list_project_conversations(
-        session, project_id, viewer_email=viewer_email, limit=1
-    )
-    tasks = await list_project_tasks(session, project_id, viewer_email=viewer_email, limit=1)
-    deliverables = await list_project_deliverables(
-        session, project_id, viewer_email=viewer_email, limit=1
-    )
-    artifacts = await list_project_artifacts(
-        session, project_id, viewer_email=viewer_email, limit=1
-    )
-    timestamps = [
-        *(row.last_message_at or row.created_at for row in conversations),
-        *(row.updated_at for row in tasks),
-        *(row.created_at for row, _ in deliverables),
-        *(row.created_at for row in artifacts),
-    ]
-    from datetime import UTC
+async def latest_visible_projects_activity(
+    session: AsyncSession, project_ids: list[str], *, viewer_email: str
+) -> dict[str, datetime]:
+    """Latest readable activity per project, in one grouped read per resource.
 
-    return max(
-        (
-            value.replace(tzinfo=UTC) if value.tzinfo is None else value
-            for value in timestamps
-            if value
-        ),
-        default=None,
+    Each branch applies the same visibility as the project listing that owns
+    it (``list_project_conversations``, ``list_project_tasks``,
+    ``list_project_deliverables``, ``list_project_artifacts``), so the result
+    is the newest item those listings would show first.
+    """
+    if not project_ids:
+        return {}
+    now = _utcnow()
+    readable_conversations = (
+        select(Conversation.conversation_id, Conversation.project_id)
+        .where(
+            Conversation.project_id.in_(project_ids),
+            Conversation.status != "deleted",
+            _visible_to(Conversation, Conversation.user_email, viewer_email),
+        )
+        .subquery()
     )
+    visible_tasks = (
+        select(Task.task_id, Task.project_id)
+        .where(
+            Task.project_id.in_(project_ids),
+            _visible_to(Task, Task.created_by, viewer_email),
+        )
+        .subquery()
+    )
+    artifact_successor = aliased(ArtifactRecordRow)
+    artifact_is_latest = ~sa.exists().where(
+        artifact_successor.supersedes_artifact_id == ArtifactRecordRow.artifact_id,
+        artifact_successor.status != "deleted",
+        artifact_successor.deleted_at.is_(None),
+    )
+    artifact_is_live = sa.and_(
+        ArtifactRecordRow.status != "deleted",
+        ArtifactRecordRow.deleted_at.is_(None),
+        sa.or_(ArtifactRecordRow.expires_at.is_(None), ArtifactRecordRow.expires_at > now),
+        artifact_is_latest,
+    )
+    deliverable_successor = aliased(DeliverableRow)
+    deliverable_is_latest = ~sa.exists().where(
+        deliverable_successor.supersedes_deliverable_id == DeliverableRow.deliverable_id,
+        deliverable_successor.status.in_(DELIVERABLE_LIVE_STATUSES),
+    )
+    branches: list[Any] = [
+        select(
+            Conversation.project_id,
+            sa.func.max(sa.func.coalesce(Conversation.last_message_at, Conversation.created_at)),
+        )
+        .where(
+            Conversation.project_id.in_(project_ids),
+            _visible_to(Conversation, Conversation.user_email, viewer_email),
+            Conversation.status != "deleted",
+            _exclude_task_control(),
+            Conversation.context_type.not_in(_MANAGED_CONTEXT_TYPES),
+        )
+        .group_by(Conversation.project_id),
+        select(Task.project_id, sa.func.max(Task.updated_at))
+        .where(
+            Task.project_id.in_(project_ids),
+            Task.queue_name != "actions",
+            _visible_to(Task, Task.created_by, viewer_email),
+        )
+        .group_by(Task.project_id),
+        select(readable_conversations.c.project_id, sa.func.max(DeliverableRow.created_at))
+        .join(
+            readable_conversations,
+            readable_conversations.c.conversation_id == DeliverableRow.conversation_id,
+        )
+        .where(DeliverableRow.status.in_(_LISTED_DELIVERABLE_STATUSES), deliverable_is_latest)
+        .group_by(readable_conversations.c.project_id),
+        select(visible_tasks.c.project_id, sa.func.max(DeliverableRow.created_at))
+        .join(StepRun, StepRun.step_run_id == DeliverableRow.step_run_id)
+        .join(visible_tasks, visible_tasks.c.task_id == StepRun.task_id)
+        .where(DeliverableRow.status.in_(_LISTED_DELIVERABLE_STATUSES), deliverable_is_latest)
+        .group_by(visible_tasks.c.project_id),
+        select(DeliverableRow.project_id, sa.func.max(DeliverableRow.created_at))
+        .where(
+            DeliverableRow.project_id.in_(project_ids),
+            DeliverableRow.status.in_(DELIVERABLE_LIVE_STATUSES),
+            deliverable_is_latest,
+        )
+        .group_by(DeliverableRow.project_id),
+        select(readable_conversations.c.project_id, sa.func.max(ArtifactRecordRow.created_at))
+        .join(
+            readable_conversations,
+            readable_conversations.c.conversation_id == ArtifactRecordRow.conversation_id,
+        )
+        .where(ArtifactRecordRow.purpose.in_(_LISTED_ARTIFACT_PURPOSES), artifact_is_live)
+        .group_by(readable_conversations.c.project_id),
+        select(ArtifactRecordRow.project_id, sa.func.max(ArtifactRecordRow.created_at))
+        .where(
+            ArtifactRecordRow.project_id.in_(project_ids),
+            ArtifactRecordRow.purpose != "conversation_deliverable",
+            artifact_is_live,
+        )
+        .group_by(ArtifactRecordRow.project_id),
+    ]
+    latest: dict[str, datetime] = {}
+    for branch in branches:
+        for project_id, value in (await session.execute(branch)).all():
+            if value is None:
+                continue
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=UTC)
+            if project_id not in latest or value > latest[project_id]:
+                latest[project_id] = value
+    return latest
 
 
 # Roles whose holders may use project agents and create project work.
@@ -478,6 +559,7 @@ async def list_project_tasks(
 
     stmt = select(Task).where(
         Task.project_id == project_id,
+        Task.queue_name != "actions",
         _visible_to(Task, Task.created_by, viewer_email),
     )
     if before:

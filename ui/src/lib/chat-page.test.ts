@@ -4,7 +4,6 @@ import {
   buildConversationUrl,
   CHAT_LIVE_TAIL_BOTTOM_THRESHOLD_PX,
   cloneSidebarProjection,
-  mergeSidebarBackgroundWork,
   canShowConversationLifecycleActions,
   conversationInspectorFits,
   conversationActivityValue,
@@ -155,6 +154,8 @@ import {
   deriveChatV2ViewProjection,
   applyCachedQueueToProjection,
   resolveOlderMessagesCursorAfterSnapshot,
+  channelDisplayLabel,
+  initialSelectedChannels,
 } from '$lib/chat-page';
 import { conversationTimelineScope, type TimelineScope } from '$lib/chat-v2/types';
 import { emptyChatV2State } from '$lib/chat-v2/sync-engine';
@@ -1995,6 +1996,9 @@ describe('chat page helpers', () => {
     expect(cloned.conversations.has_more).toBe(true);
     expect(cloned.sidebar_revision).toBe('42');
     expect(cloned.sync_timestamp).toBe('2026-09-08T08:51:44Z');
+    // A copy of a read that did not list background commands must say so.
+    expect(cloneSidebarProjection({ ...projection, background_work_changed: false }).background_work_changed)
+      .toBe(false);
   });
 
   it('stores sidebar projection cache snapshots with LRU eviction', () => {
@@ -2013,34 +2017,6 @@ describe('chat page helpers', () => {
     expect([...cache.keys()]).toEqual(['b', 'c']);
     projection.context_types.push('web');
     expect(cache.get('c')?.context_types).toEqual([]);
-  });
-
-  it('preserves cached background work when a sidebar delta omits it', () => {
-    const cached = {
-      items: [{
-        kind: 'delegated_session' as const,
-        work_id: 'session-1',
-        controller_conversation_id: 'conversation-1',
-        session_id: 'session-1',
-        title: 'Background task',
-        agent_id: 'agent-1',
-        status: 'active',
-        todos: [],
-      }],
-      active_count: 1,
-      truncated: false,
-      generated_at: '2026-01-01T00:00:00Z',
-    };
-    const delta = {
-      agents: [],
-      agent_direct_chats: [],
-      conversations: { items: [], cursor: null, has_more: false },
-      context_types: [],
-      background_work: null,
-      background_work_changed: false,
-    } as SidebarProjection;
-
-    expect(mergeSidebarBackgroundWork(cached, delta)).toBe(cached);
   });
 
   it('matches conversations against active sidebar projection filters', () => {
@@ -2116,84 +2092,50 @@ describe('chat page helpers', () => {
     expect(conversationMatchesSidebarProjectionFilter(inHome, { ...base, selectedProjectId: '' })).toBe(true);
   });
 
-  it('isolates task-control socket upserts and sidebar resync rows by status filter', () => {
-    const normal = {
-      conversation_id: 'conv-normal',
-      agent_id: 'agent-a',
-      status: 'active',
-      starred_at: '2026-01-01T00:00:00Z',
-      context: { type: 'web', ref: null, platform_data: {}, memory_labels: {} },
-    } as unknown as SidebarProjection['conversations']['items'][number];
-    const task = {
-      ...normal,
-      conversation_id: 'conv-task',
-      context: {
-        type: 'web',
-        ref: 'web:task_control:task-1',
-        platform_data: { kind: 'task_control', task_id: 'task-1' },
-        memory_labels: {},
-      },
-    } as unknown as SidebarProjection['conversations']['items'][number];
-    const filter = (status: 'active' | 'all' | 'starred' | 'archived' | 'task') => ({
-      selectedChannels: [],
-      selectedAgentIds: [],
-      selectedConversationStatus: status,
-    });
-
-    expect(isTaskControlConversationSummary(task)).toBe(true);
-    expect(isTaskControlConversationSummary(normal)).toBe(false);
-    expect(conversationMatchesSidebarProjectionFilter(task, filter('task'))).toBe(true);
-    expect(conversationMatchesSidebarProjectionFilter(normal, filter('task'))).toBe(false);
-    for (const status of ['active', 'all', 'starred', 'archived'] as const) {
-      expect(conversationMatchesSidebarProjectionFilter(task, filter(status))).toBe(false);
-    }
-    expect(conversationMatchesSidebarProjectionFilter(normal, filter('active'))).toBe(true);
-    expect(conversationMatchesSidebarProjectionFilter(normal, filter('all'))).toBe(true);
-    expect(conversationMatchesSidebarProjectionFilter(normal, filter('starred'))).toBe(true);
-  });
-
-  it('does not reinsert a directly loaded task conversation into Active after reload', () => {
-    const task = {
-      conversation_id: 'conv-task',
+  it('lists task runs and task chats under Tasks and document chats apart, not under Web', () => {
+    const row = (id: string, type: string, platform_data: Record<string, unknown>) => ({
+      conversation_id: id,
       agent_id: 'agent-a',
       status: 'active',
       starred_at: null,
-      context: {
-        type: 'web',
-        ref: 'web:task_control:task-1',
-        platform_data: { kind: 'task_control', task_id: 'task-1' },
-        memory_labels: {},
-      },
-    } as unknown as SidebarProjection['conversations']['items'][number];
-    const active = {
-      selectedChannels: [],
+      context: { type, ref: null, platform_data, memory_labels: {} },
+    }) as unknown as SidebarProjection['conversations']['items'][number];
+    const normal = row('conv-normal', 'web', {});
+    const taskChat = row('conv-task-chat', 'web', { kind: 'task_control', task_id: 'task-1' });
+    const taskRun = row('conv-task-run', 'task', {});
+    const documentChat = row('conv-doc', 'web', { kind: 'document_chat' });
+    const filter = (selectedChannels: string[]) => ({
+      selectedChannels,
       selectedAgentIds: [],
       selectedConversationStatus: 'active' as const,
-    };
-    const taskFilter = {
-      ...active,
-      selectedConversationStatus: 'task' as const,
-    };
+    });
 
-    expect(shouldInsertDirectlyLoadedConversation(task, active)).toBe(false);
-    expect(shouldInsertDirectlyLoadedConversation(task, taskFilter)).toBe(true);
-    expect(shouldInsertDirectlyLoadedConversation({
-      ...task,
-      conversation_id: 'conv-normal',
-      context: { type: 'web', ref: null, platform_data: {}, memory_labels: {} },
-    }, taskFilter)).toBe(false);
-    expect(conversationStatusFilterForConversation(task, 'active')).toBe('active');
-    expect(conversationStatusFilterForConversation(task, 'task')).toBe('task');
-    expect(conversationStatusFilterForConversation({
-      status: 'active',
-      starred_at: null,
-      context: { platform_data: {} },
-    }, 'task')).toBe('active');
-    expect(conversationStatusFilterForConversation({
-      status: 'active',
-      starred_at: null,
-      context: { platform_data: {} },
-    }, 'all')).toBe('all');
+    expect(conversationMatchesSidebarProjectionFilter(normal, filter(['web']))).toBe(true);
+    expect(conversationMatchesSidebarProjectionFilter(taskChat, filter(['web']))).toBe(false);
+    expect(conversationMatchesSidebarProjectionFilter(documentChat, filter(['web']))).toBe(false);
+    expect(conversationMatchesSidebarProjectionFilter(taskChat, filter(['task']))).toBe(true);
+    expect(conversationMatchesSidebarProjectionFilter(taskRun, filter(['task']))).toBe(true);
+    expect(conversationMatchesSidebarProjectionFilter(normal, filter(['task']))).toBe(false);
+    expect(conversationMatchesSidebarProjectionFilter(documentChat, filter(['task']))).toBe(false);
+    expect(conversationMatchesSidebarProjectionFilter(documentChat, filter(['document_chat']))).toBe(true);
+    // All channels: everything but task chats, which only Tasks lists.
+    expect(conversationMatchesSidebarProjectionFilter(normal, filter([]))).toBe(true);
+    expect(conversationMatchesSidebarProjectionFilter(documentChat, filter([]))).toBe(true);
+    expect(conversationMatchesSidebarProjectionFilter(taskRun, filter([]))).toBe(true);
+    expect(conversationMatchesSidebarProjectionFilter(taskChat, filter([]))).toBe(false);
+    expect(shouldInsertDirectlyLoadedConversation(taskChat, filter(['web']))).toBe(false);
+    expect(shouldInsertDirectlyLoadedConversation(taskChat, filter(['task']))).toBe(true);
+    expect(channelDisplayLabel('document_chat')).toBe('Document chat');
+    expect(channelDisplayLabel('task')).toBe('Tasks');
+  });
+
+  it('defaults the channel filter to Web and moves old task selections to Tasks', () => {
+    expect(initialSelectedChannels(null, null)).toEqual(['web']);
+    expect(initialSelectedChannels('[]', null)).toEqual([]);
+    expect(initialSelectedChannels('["signal"]', 'task')).toEqual(['task']);
+    expect(initialSelectedChannels('["web","task_chat"]', null)).toEqual(['web', 'task']);
+    expect(initialSelectedChannels('["task_chat","task"]', null)).toEqual(['task']);
+    expect(parseConversationStatusFilter('task')).toBe('active');
   });
 
   it('increments and validates conversation load ids', () => {
@@ -2314,7 +2256,6 @@ describe('chat page helpers', () => {
     expect(parseConversationStatusFilter('archived')).toBe('archived');
     expect(parseConversationStatusFilter('active')).toBe('active');
     expect(parseConversationStatusFilter('all')).toBe('all');
-    expect(parseConversationStatusFilter('task')).toBe('task');
     expect(parseConversationStatusFilter('unknown')).toBe('active');
     expect(parseConversationStatusFilter(null)).toBe('active');
   });

@@ -18,7 +18,12 @@ from cognis.store.coordination import (
     Lease,
     database_now_expression,
 )
-from cognis.store.models import CoordinationLeaseRow, ExecutorRow, executor_observed_tools_deferred
+from cognis.store.models import (
+    CoordinationLeaseRow,
+    ExecutorRow,
+    executor_observed_tool_names,
+    executor_observed_tools_deferred,
+)
 
 EXECUTOR_CONNECTION_LEASE_TTL_SECONDS = 45.0
 EXECUTOR_HEARTBEAT_FRESHNESS_SECONDS = 30.0
@@ -222,6 +227,14 @@ class ExecutorConnectionOwnership:
         filtered_values = {key: value for key, value in values.items() if value is not None}
         if not filtered_values:
             return await session.get(ExecutorRow, owner.executor_id)
+        if "observed_tools" in filtered_values:
+            # Same UPDATE as the catalog (see queries.update_executor_runtime_state).
+            filtered_values["observed_tool_names"] = executor_observed_tool_names(
+                filtered_values["observed_tools"]
+            )
+            filtered_values["observed_tool_names_revision"] = (
+                ExecutorRow.observed_tool_names_revision + 1
+            )
         locked_executor = await session.scalar(
             select(ExecutorRow.executor_id)
             .where(ExecutorRow.executor_id == owner.executor_id)
@@ -244,7 +257,9 @@ class ExecutorConnectionOwnership:
                 ExecutorRow.executor_id == owner.executor_id,
                 current_owner,
             )
-            .values(**filtered_values)
+            # Socket-derived state must not move the configuration precondition
+            # (updated_at) that management compare-and-swap relies on.
+            .values(**filtered_values, updated_at=ExecutorRow.updated_at)
             .returning(ExecutorRow)
             .options(executor_observed_tools_deferred())
         )

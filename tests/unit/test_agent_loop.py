@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -76,12 +77,9 @@ from cognis.core.agent_loop import (
     _same_cycle_duplicate_tool_call_sources,
     _same_turn_duplicate_tool_call_indexes,
     _should_continue_after_exhausted_mid_stream_failure,
-    _should_run_post_turn_auto_compaction,
-    _should_run_pre_turn_auto_compaction,
     _step_complete_metadata,
     _strip_disabled_artifact_urls_from_messages,
     _strip_internal_message_fields,
-    _tool_visible_by_default,
     _turn_presentation_notice,
     _validate_step_completion_notification,
     _visible_allowed_tool_names,
@@ -89,12 +87,6 @@ from cognis.core.agent_loop import (
 )
 from cognis.core.agent_profiles import resolve_agent_profile
 from cognis.core.compaction import CompactionResult
-from cognis.core.context_projection import (
-    PressureMode,
-    ProjectionPolicy,
-    ProjectionResult,
-    ProjectionTurnState,
-)
 from cognis.core.daily_brief_contract import CURRENT_DAILY_BRIEF_CONTRACT_VERSION
 from cognis.core.direct_turn_runtime import (
     BackgroundDirectTurnFence,
@@ -104,7 +96,6 @@ from cognis.core.direct_turn_runtime import (
 from cognis.core.events import EventType
 from cognis.core.followups import LLM_CYCLE_CEILING_CONTINUATION_REASON, ContinuationFollowUp
 from cognis.core.harness_guards import SameTurnToolCallLedger
-from cognis.core.message_markers import TOKEN_ESTIMATE
 from cognis.core.orchestration_targets import (
     OrchestrationTarget,
     OrchestrationTargetError,
@@ -116,9 +107,12 @@ from cognis.core.runtime import ResolvedStepRuntime, build_local_executor_enviro
 from cognis.core.session_cache import SessionCache
 from cognis.core.session_event_types import INTARIS_APPENDABLE_EVENT_TYPES
 from cognis.core.step_profiles import (
+    SEED_DEFAULT_DEFERRED,
     ResolvedStepProfile,
     resolve_step_profile,
     step_profile_allows_tool,
+    step_profile_exposes_directly,
+    step_profile_selects_tool,
 )
 from cognis.core.task_execution import StaleTaskExecutionOwner, TaskExecutionFence
 from cognis.core.tool_result_settlement import (
@@ -127,6 +121,7 @@ from cognis.core.tool_result_settlement import (
 )
 from cognis.core.tool_router import ToolRouter
 from cognis.core.turn_scheduler import TurnError, TurnResult
+from cognis.core.untrusted_content import unwrap_untrusted
 from cognis.models.agent import AgentDefinition, AgentPermissions, AgentRuntimeProfile
 from cognis.models.deliverable import Deliverable
 from cognis.models.session import (
@@ -863,7 +858,7 @@ def test_write_deliverable_revalidation_preserves_exact_valid_receipt() -> None:
             current_state_fingerprint="changed",
             execution_valid=True,
         )
-        == "stale_validation"
+        is None
     )
     assert (
         agent_loop_module._write_deliverable_revalidation_reason(
@@ -872,7 +867,7 @@ def test_write_deliverable_revalidation_preserves_exact_valid_receipt() -> None:
             current_state_fingerprint="state",
             execution_valid=True,
         )
-        == "stale_validation"
+        is None
     )
 
 
@@ -889,28 +884,6 @@ def test_prior_rich_validation_does_not_require_validation_for_text_write() -> N
     )
 
 
-def test_write_deliverable_missing_validation_rejection_is_actionable() -> None:
-    payload = _write_deliverable_rejection_payload(
-        "missing_validation",
-        validation_errors=[],
-    )
-
-    assert payload["reason"] == "missing_validation"
-    assert payload["required_action"] == "validate_exact_payload_then_retry"
-    assert "validate_tool_call" in payload["message"]
-    assert "exact unchanged" in payload["message"]
-    assert payload["errors"] == [
-        {
-            "code": "missing_preflight_validation",
-            "path": "$",
-            "message": (
-                "Call validate_tool_call for write_deliverable with these exact "
-                "arguments before retrying the Rich write."
-            ),
-        }
-    ]
-
-
 def test_write_deliverable_invalid_rejection_preserves_validation_errors() -> None:
     errors = [{"code": "invalid_block", "path": "$.payload.blocks[0]"}]
 
@@ -920,7 +893,7 @@ def test_write_deliverable_invalid_rejection_preserves_validation_errors() -> No
     )
 
     assert payload["errors"] is errors
-    assert payload["required_action"] == "correct_payload_or_evidence_then_validate"
+    assert payload["required_action"] == "correct_payload_or_evidence_then_retry"
     assert "Correct every reported issue" in payload["message"]
 
 
@@ -937,9 +910,9 @@ def test_write_deliverable_stale_validation_rejection_requests_revalidation() ->
 @pytest.mark.parametrize(
     ("receipts", "payload_fingerprint", "state_fingerprint", "execution_valid", "expected"),
     [
-        ({}, "payload", "state", True, "missing_validation"),
-        ({"prior": "state"}, "payload", "state", True, "stale_validation"),
-        ({"payload": "prior-state"}, "payload", "state", True, "stale_validation"),
+        ({}, "payload", "state", True, None),
+        ({"prior": "state"}, "payload", "state", True, None),
+        ({"payload": "prior-state"}, "payload", "state", True, None),
         ({}, "payload", "state", False, "invalid_tool_call"),
     ],
 )
@@ -948,7 +921,7 @@ def test_write_deliverable_rich_rejection_reason_matrix(
     payload_fingerprint: str,
     state_fingerprint: str,
     execution_valid: bool,
-    expected: str,
+    expected: str | None,
 ) -> None:
     assert (
         agent_loop_module._write_deliverable_execution_rejection_reason(
@@ -3259,12 +3232,20 @@ def test_controller_builtin_enabled_honors_disabled_tools() -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_child_session_resolves_fresh_runtime() -> None:
+@pytest.mark.parametrize("specialist_id", [None, "system:explore", "system:research"])
+async def test_run_child_session_resolves_fresh_runtime(specialist_id: str | None) -> None:
+    from cognis.api.runtime_support import select_static_tools
+    from cognis.core.agent_registry import SYSTEM_AGENTS
+
     runtime_calls: list[tuple[str, str]] = []
     cleanup_called = False
     captured_tool_registry: list[object] = []
     captured_contexts: list[object] = []
     cancel_event = asyncio.Event()
+    child_registry = ToolRegistry()
+    if specialist_id:
+        for tool in select_static_tools(SYSTEM_AGENTS[specialist_id], knowledgebase_enabled=True):
+            child_registry.register(RegisteredTool(definition=tool))
 
     class _ExecutionFence:
         async def checkpoint(self, _name: str, **_metadata: object) -> None:
@@ -3284,7 +3265,7 @@ async def test_run_child_session_resolves_fresh_runtime() -> None:
             cleanup_called = True
 
         return ResolvedStepRuntime(
-            tool_registry="child-registry",
+            tool_registry=child_registry,
             executor_connection="child-executor",
             cleanup=_cleanup,
             executor_environment=build_local_executor_environment(),
@@ -3327,6 +3308,20 @@ async def test_run_child_session_resolves_fresh_runtime() -> None:
         assert hasattr(ctx, "tool_registry")
         captured_contexts.append(ctx)
         captured_tool_registry.append(ctx.tool_registry)
+        if specialist_id:
+            profile = resolve_step_profile(ctx.step_definition)
+            available_kb_tools = {
+                tool.name
+                for tool in ctx.tool_registry.list_tools()
+                if tool.category == "knowledgebase" and step_profile_allows_tool(tool, profile)
+            }
+            assert available_kb_tools == {
+                "knowledgebase_list",
+                "knowledgebase_get",
+                "knowledgebase_search",
+                "knowledgebase_read_source_context",
+            }
+            assert ctx.executor_agent.agent_id == "agent-a"
         await ctx.execution_fence.checkpoint("tool_in_flight")  # type: ignore[attr-defined]
         return StepOutput(
             summary="done",
@@ -3344,12 +3339,16 @@ async def test_run_child_session_resolves_fresh_runtime() -> None:
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(agent_loop, "run_step", _fake_run_step)
     monkeypatch.setattr("cognis.store.queries.set_session_status", _fake_set_session_status)
+    if specialist_id:
+        monkeypatch.setattr(
+            agent_loop, "_resolve_child_agent", AsyncMock(return_value=SYSTEM_AGENTS[specialist_id])
+        )
     try:
         output = await agent_loop._run_child_session(
             child_session=_SessionStub(
                 session_id="child",
                 user_email="user@example.com",
-                agent_id="agent-a",
+                agent_id=specialist_id or "agent-a",
                 intaris_session_id="child",
             ),
             conversation=SimpleNamespace(conversation_id="conv-1"),
@@ -3369,7 +3368,7 @@ async def test_run_child_session_resolves_fresh_runtime() -> None:
             child_session=_SessionStub(
                 session_id="child-stale",
                 user_email="user@example.com",
-                agent_id="agent-a",
+                agent_id=specialist_id or "agent-a",
                 intaris_session_id="child-stale",
             ),
             conversation=SimpleNamespace(conversation_id="conv-1"),
@@ -3389,10 +3388,10 @@ async def test_run_child_session_resolves_fresh_runtime() -> None:
     assert output is not None
     assert stale_output is None
     assert runtime_calls == [
-        ("agent-a", "user@example.com"),
-        ("agent-a", "user@example.com"),
+        (specialist_id or "agent-a", "user@example.com"),
+        (specialist_id or "agent-a", "user@example.com"),
     ]
-    assert captured_tool_registry == ["child-registry", "child-registry"]
+    assert captured_tool_registry == [child_registry, child_registry]
     assert captured_contexts[0].deliverable_step_run_id == "sr-parent"
     assert captured_contexts[0].step_definition.require_deliverable is False
     assert captured_contexts[0].cancel_event is cancel_event
@@ -3401,13 +3400,53 @@ async def test_run_child_session_resolves_fresh_runtime() -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_child_session_continues_after_tool_call_ceiling(
+async def test_run_child_session_follow_up_continues_after_tool_call_ceiling_and_rotation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cleanup_called = False
     captured_follow_ups: list[object] = []
     captured_retry_states: list[bool] = []
     captured_user_messages: list[str] = []
+    child = _SessionStub(
+        session_id="child",
+        intaris_session_id="child-intaris",
+        agent_id="agent-a",
+        delegation_metadata={"operation": "follow_up", "source_session_id": "prior-review"},
+    )
+    rotated = _SessionStub(
+        session_id="child-rotated", intaris_session_id="rotated-intaris", agent_id="agent-a"
+    )
+    child_events: dict[str, list[dict[str, object]]] = {
+        "child-intaris": [
+            {
+                "seq": 1,
+                "type": "assistant_message",
+                "data": {"turn_id": "prior-review-turn", "content": "REJECT: missing test"},
+            },
+            {
+                "seq": 2,
+                "type": "assistant_message",
+                "data": {"turn_id": "first-turn", "content": "Reviewed the new regression test."},
+            },
+        ],
+        "rotated-intaris": [
+            {
+                "seq": 1,
+                "type": "assistant_message",
+                "data": {"turn_id": "earlier-review-turn", "content": "REJECT: stale review"},
+            },
+            {
+                "seq": 2,
+                "type": "assistant_message",
+                "data": {"turn_id": "continued-turn", "content": "APPROVE: the fix is covered."},
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        agent_loop_module,
+        "get_child_session_continuation_chain",
+        AsyncMock(return_value=([child, rotated], False)),
+    )
 
     async def _runtime_factory(
         *, agent: AgentDefinition, user_email: str, executor_agent: AgentDefinition
@@ -3436,7 +3475,7 @@ async def test_run_child_session_continues_after_tool_call_ceiling(
     event_bus = _NoopEventBus()
     session_manager = _SessionManager()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(guardrails=_RecordedEventsGuardrails(child_events)),
         session_manager=session_manager,
         session_cache=_NoopSessionCache(),
         context_assembler=SimpleNamespace(),
@@ -3467,11 +3506,11 @@ async def test_run_child_session_continues_after_tool_call_ceiling(
         ),
         StepOutput(
             summary="done",
-            content="final delegated result",
+            content="",
             outputs={},
             claims=[],
-            session_id="child",
-            intaris_session_id="child",
+            session_id="child-rotated",
+            intaris_session_id="rotated-intaris",
         ),
     ]
 
@@ -3479,18 +3518,18 @@ async def test_run_child_session_continues_after_tool_call_ceiling(
         captured_follow_ups.append(ctx.follow_up)
         captured_retry_states.append(ctx.is_retry)
         captured_user_messages.append(ctx.user_message)
-        ctx.turn_id = f"turn-{len(captured_follow_ups)}"
+        if ctx.follow_up is not None:
+            assert ctx.turn_id is None
+            ctx.turn_id = "continued-turn"
+            ctx.session = rotated
+        else:
+            assert ctx.turn_id == "first-turn"
         return outputs.pop(0)
 
     monkeypatch.setattr(agent_loop, "run_step", _fake_run_step)
 
     output = await agent_loop._run_child_session(
-        child_session=_SessionStub(
-            session_id="child",
-            user_email="user@example.com",
-            agent_id="agent-a",
-            intaris_session_id="child",
-        ),
+        child_session=child,
         conversation=SimpleNamespace(conversation_id="conv-1"),
         agent=AgentDefinition(
             agent_id="agent-a",
@@ -3499,11 +3538,14 @@ async def test_run_child_session_continues_after_tool_call_ceiling(
         ),
         task_description="Do the thing",
         parent_intaris_session_id="parent-intaris",
+        child_turn_id="first-turn",
     )
 
     assert output is not None
     assert output.summary == "done"
-    assert output.content == "final delegated result"
+    assert "Reviewed the new regression test." in output.content
+    assert "APPROVE: the fix is covered." in output.content
+    assert "REJECT" not in output.content
     assert captured_follow_ups[0] is None
     follow_up = captured_follow_ups[1]
     assert isinstance(follow_up, ContinuationFollowUp)
@@ -3516,7 +3558,13 @@ async def test_run_child_session_continues_after_tool_call_ceiling(
         "Continue the delegated work from the recorded session history"
         in (captured_user_messages[1])
     )
-    assert session_manager.completed
+    assert session_manager.completed == [
+        {"session_id": "child-rotated", "result_summary": "done", "result_content": output.content}
+    ]
+    completion = next(
+        event for event in event_bus.events if event.type is EventType.DELEGATION_COMPLETED
+    )
+    assert completion.data["result_content"] == output.content
     assert cleanup_called is True
 
 
@@ -3557,10 +3605,41 @@ def test_prepare_child_context_for_llm_cycle_continuation_uses_reason_specific_m
 
 
 @pytest.mark.asyncio
-async def test_run_child_session_fails_after_repeated_tool_call_ceilings(
+@pytest.mark.parametrize("has_current_evidence", [False, True])
+async def test_run_child_session_settles_after_repeated_tool_call_ceilings(
     monkeypatch: pytest.MonkeyPatch,
+    has_current_evidence: bool,
 ) -> None:
     captured_follow_ups: list[object] = []
+    events: list[dict[str, object]] = [
+        {
+            "seq": 1,
+            "type": "tool_result",
+            "data": {
+                "turn_id": "old-turn",
+                "name": "read",
+                "call_id": "old-call",
+                "result": "Inherited evidence",
+                "has_full_output": True,
+                "recovery_call_id": "old-call",
+            },
+        }
+    ]
+    if has_current_evidence:
+        events.append(
+            {
+                "seq": 2,
+                "type": "tool_result",
+                "data": {
+                    "turn_id": "turn-1",
+                    "name": "read",
+                    "call_id": "new-call",
+                    "result": "Evidence recorded before the ceiling",
+                    "has_full_output": True,
+                    "recovery_call_id": "new-call",
+                },
+            }
+        )
 
     async def _runtime_factory(
         *, agent: AgentDefinition, user_email: str, executor_agent: AgentDefinition
@@ -3581,14 +3660,21 @@ async def test_run_child_session_fails_after_repeated_tool_call_ceilings(
         def __init__(self) -> None:
             super().__init__()
             self.failed: list[dict[str, object]] = []
+            self.completed: list[dict[str, object]] = []
 
         async def mark_failed(self, session_id: str, **kwargs: object) -> None:
             self.failed.append({"session_id": session_id, **kwargs})
 
+        async def mark_completed(self, session_id: str, **kwargs: object) -> None:
+            self.completed.append({"session_id": session_id, **kwargs})
+
     event_bus = _NoopEventBus()
     session_manager = _SessionManager()
+    guardrails = _RecordedEventsGuardrails({"child": events})
+    writes = _RecordingGuardrails()
+    monkeypatch.setattr(guardrails, "record_events", writes.record_events)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(guardrails=guardrails),
         session_manager=session_manager,
         session_cache=_NoopSessionCache(),
         context_assembler=SimpleNamespace(),
@@ -3627,6 +3713,7 @@ async def test_run_child_session_fails_after_repeated_tool_call_ceilings(
             user_email="user@example.com",
             agent_id="agent-a",
             intaris_session_id="child",
+            delegation_metadata={"operation": "follow_up", "source_session_id": "prior-review"},
         ),
         conversation=SimpleNamespace(conversation_id="conv-1"),
         agent=AgentDefinition(
@@ -3638,15 +3725,39 @@ async def test_run_child_session_fails_after_repeated_tool_call_ceilings(
         parent_intaris_session_id="parent-intaris",
     )
 
-    assert output is None
     assert [getattr(follow_up, "attempt", None) for follow_up in captured_follow_ups] == [
         None,
         1,
         2,
         3,
     ]
-    assert session_manager.failed
-    assert any(event.type is EventType.DELEGATION_FAILED for event in event_bus.events)
+    if has_current_evidence:
+        assert output is not None
+        assert "Evidence recorded before the ceiling" in output.content
+        assert "read_tool_output(call_id='new-call')" in output.content
+        assert "Inherited evidence" not in output.content
+        assert "old-call" not in output.content
+        assert "repeated automatic continuations" in output.outputs["original_error"]
+        assert not session_manager.failed
+        assert session_manager.completed == [
+            {
+                "session_id": "child",
+                "result_summary": "Partial delegated result recovered from saved tool outputs.",
+                "result_content": output.content,
+            }
+        ]
+        completion = next(
+            event
+            for event in writes.recorded_events
+            if event.type == "delegation" and event.data.get("status") == "completed"
+        )
+        assert completion.data["result_partial"] is True
+        assert completion.data["result_content"] == output.content
+    else:
+        assert output is None
+        assert not session_manager.completed
+        assert "repeated automatic continuations" in session_manager.failed[0]["result_summary"]
+        assert any(event.type is EventType.DELEGATION_FAILED for event in event_bus.events)
 
 
 @pytest.mark.asyncio
@@ -4315,9 +4426,44 @@ async def test_run_child_session_treats_step_output_error_as_failure(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_assistant_text", [False, True])
 async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_output(
     monkeypatch: pytest.MonkeyPatch,
+    has_assistant_text: bool,
+    tmp_path: Path,
 ) -> None:
+    from cognis.core.context import events_to_messages
+    from cognis.core.tool_output_store import FilesystemToolOutputBackend, ToolOutputStore
+    from cognis.tools.builtin.tool_output import handle_tool_output_tool
+
+    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path), ttl_hours=1, max_size_mb=1)
+    older_events: list[dict[str, Any]] = []
+    for i in range(85):
+        call_id = f"call_child_{i}"
+        await store.save(call_id, f"Full output for {call_id}")
+        older_events.extend(
+            [
+                {
+                    "type": "tool_call",
+                    "data": {
+                        "call_id": call_id,
+                        "name": "grep",
+                        "arguments": {"pattern": f"query-{i}"},
+                    },
+                },
+                {
+                    "type": "tool_result",
+                    "data": {
+                        "name": "grep",
+                        "call_id": call_id,
+                        "result": f"Older preview {i}\n" + "result details\n" * 150,
+                        "has_full_output": True,
+                        "recovery_call_id": call_id,
+                    },
+                },
+            ]
+        )
+    await store.save("saved_preview", "Full source for the recent preview")
     completed: list[tuple[str, str | None, str | None]] = []
     failed: list[str] = []
     published: list[object] = []
@@ -4382,31 +4528,54 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
                     missing_stream_fallback_used=False,
                 )
             assert session_id == "child-successor-intaris"
+            events = [
+                *older_events,
+                {
+                    "seq": 1,
+                    "type": "tool_call",
+                    "data": {
+                        "name": "grep",
+                        "call_id": "call_saved",
+                        "arguments": {"pattern": "retry"},
+                    },
+                },
+                {
+                    "seq": 2,
+                    "type": "tool_result",
+                    "data": {
+                        "name": "grep",
+                        "call_id": "call_saved",
+                        "is_error": False,
+                        "result": "cognis/core/agent_loop.py:3144: no step output",
+                        "has_full_output": True,
+                        "recovery_call_id": "saved_preview",
+                    },
+                },
+                {
+                    "type": "tool_result",
+                    "data": {
+                        "name": "read",
+                        "call_id": "call_unsaved",
+                        "result": "  Unsaved preview\n  Indented continuation",
+                        "has_full_output": False,
+                        "recovery_call_id": "unconfirmed",
+                    },
+                },
+                *(
+                    [
+                        {
+                            "seq": 3,
+                            "type": "assistant_message",
+                            "data": {"content": "Child progress before interruption."},
+                        }
+                    ]
+                    if has_assistant_text
+                    else []
+                ),
+            ]
             return SimpleNamespace(
-                events=[
-                    {
-                        "seq": 1,
-                        "type": "tool_call",
-                        "data": {
-                            "name": "grep",
-                            "call_id": "call_saved",
-                            "arguments": {"pattern": "retry"},
-                        },
-                    },
-                    {
-                        "seq": 2,
-                        "type": "tool_result",
-                        "data": {
-                            "name": "grep",
-                            "call_id": "call_saved",
-                            "is_error": False,
-                            "result": "cognis/core/agent_loop.py:3144: no step output",
-                            "has_full_output": True,
-                            "recovery_call_id": "call_saved",
-                        },
-                    },
-                ],
-                last_seq=2,
+                events=[{**event, "seq": i} for i, event in enumerate(events, start=1)],
+                last_seq=len(events),
                 has_more=False,
                 missing_stream_fallback_used=False,
             )
@@ -4492,18 +4661,53 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
     assert "Partial delegated result recovered from saved tool outputs" in output.content
     assert "cognis/core/agent_loop.py:3144: no step output" in output.content
     assert "Partial response before the tool result was recovered." not in output.content
-    assert "read_tool_output(call_id='call_saved')" in output.content
+    assert "  Unsaved preview\n  Indented continuation" in output.content
+    assert "Older preview 66" not in output.content
+    assert "Older preview 67" in output.content
+    assert "grep {'pattern': 'query-3'}: read_tool_output(call_id='call_child_3')" in output.content
+    assert "[3 more saved child tool outputs not listed]" in output.content
+    advertised_ids = re.findall(r"read_tool_output\(call_id='([^']+)'\)", output.content)
+    assert len(advertised_ids) == 83
+    assert set(advertised_ids) == {"saved_preview", *(f"call_child_{i}" for i in range(3, 85))}
+    for call_id in advertised_ids:
+        result = await handle_tool_output_tool("read_tool_output", {"call_id": call_id}, store)
+        assert not result.is_error
+        expected = (
+            "Full source for the recent preview"
+            if call_id == "saved_preview"
+            else f"Full output for {call_id}"
+        )
+        assert expected in result.output
     assert completed and completed[0][0] == "child-successor"
     assert completed[0][2] and "call_saved" in completed[0][2]
     assert failed == []
-    assert any(
-        getattr(event, "type", None) == "delegation"
+    completion = next(
+        event
+        for event in recorded_events
+        if getattr(event, "type", None) == "delegation"
         and getattr(event, "data", {}).get("status") == "completed"
         and getattr(event, "data", {}).get("child_session_id") == "child"
-        and getattr(event, "data", {}).get("result_source") == "saved_tool_results"
         and getattr(event, "data", {}).get("turn_cycle_index") == 2
-        for event in recorded_events
     )
+    assert completion.data["result_content"] == output.content
+    bounded_replay = events_to_messages([completion])[0]["content"]
+    assert "Delegation replay truncated" in bounded_replay
+    assert "read_tool_output(call_id='call_child_3')" in bounded_replay
+    assert "read_tool_output(call_id='call_child_66')" in bounded_replay
+    assert "read_tool_output(call_id='call-parent')" not in bounded_replay
+    replayed = events_to_messages(
+        [completion],
+        projection_decisions={
+            "call-parent": [
+                {
+                    "operation": "compact_delegation_result",
+                    "rendering_policy_version": 1,
+                    "parameters": {},
+                }
+            ]
+        },
+    )
+    assert "No verified recovery link is available" in replayed[0]["content"]
     assert any(
         getattr(event, "type", None) == EventType.DELEGATION_COMPLETED
         and getattr(event, "data", {}).get("child_session_id") == "child"
@@ -5186,10 +5390,15 @@ class _SingleTextLLM:
 class _RecordingSingleTextLLM(_SingleTextLLM):
     def __init__(self) -> None:
         self.calls: list[list[dict[str, object]]] = []
+        self.summary_requests: list[list[dict[str, object]]] = []
 
     async def stream_generate(self, messages: list[dict[str, object]], **_: object):
         self.calls.append([dict(message) for message in messages])
         yield {"choices": [{"delta": {"content": "Done."}}]}
+
+    async def generate(self, messages: list[dict[str, object]], **_: object) -> dict[str, Any]:
+        self.summary_requests.append([dict(message) for message in messages])
+        return {"choices": [{"message": {"content": "compact summary"}}]}
 
 
 class _StepCompleteValidationLLM:
@@ -6357,6 +6566,123 @@ async def _seed_managed_profile_runtime(session_factory) -> tuple[object, object
         )
         await db_session.commit()
     return controller, target
+
+
+@pytest.mark.asyncio
+async def test_task_primary_controller_keeps_its_children_after_step_compaction(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'step-rotation.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller, target = await _seed_managed_profile_runtime(session_factory)
+    async with session_factory() as db_session:
+        # The link was created by "controller-session"; compaction then replaced it.
+        await create_session(
+            db_session,
+            controller.conversation_id,
+            "user@example.com",
+            "controller-agent",
+            session_id="controller-session",
+        )
+        await create_session(
+            db_session,
+            controller.conversation_id,
+            "user@example.com",
+            "controller-agent",
+            session_id="controller-session-compacted",
+            previous_session_id="controller-session",
+        )
+        await create_session(
+            db_session,
+            controller.conversation_id,
+            "user@example.com",
+            "controller-agent",
+            session_id="controller-session-next-attempt",
+            previous_session_id="controller-session-compacted",
+        )
+        rotated = await db_session.get(SessionRow, "controller-session")
+        rotated.status = "completed"
+        rotated.completion_reason = "compacted"
+        await db_session.commit()
+    agent_loop = _background_work_agent_loop(session_factory, _ProfileScheduler())
+
+    async def call_from(session_id: str, name: str, **arguments: Any) -> tuple[bool, Any]:
+        ctx = _background_work_ctx(controller.conversation_id, session_id=session_id)
+        ctx.task_id = "task-1"
+        ctx.orchestration_mode = OrchestrationMode.TASK_PRIMARY
+        result = await agent_loop._handle_managed_conversation_tool(
+            ToolCall(call_id=f"{name}-{session_id}", name=name, arguments=arguments),
+            ctx=ctx,
+        )
+        return result.is_error, json.loads(result.output)
+
+    async def blocking_children(session_id: str) -> list[str]:
+        async with session_factory() as db_session:
+            rows = await queries.list_active_managed_conversation_links_for_controller_session(
+                db_session, user_email="user@example.com", controller_session_id=session_id
+            )
+        return [row.target_conversation_id for row in rows]
+
+    async with session_factory() as db_session:
+        link = await get_managed_conversation_link_for_target(
+            db_session, target.conversation_id, user_email="user@example.com"
+        )
+        await update_managed_conversation_link(db_session, link.link_id, turn_state="running")
+        await db_session.commit()
+
+    compacted = "controller-session-compacted"
+    is_error, payload = await call_from(
+        compacted, "agent_conversation_get", conversation_id=target.conversation_id
+    )
+    assert is_error is False, payload
+    assert payload["conversation"]["conversation_id"] == target.conversation_id
+    is_error, payload = await call_from(compacted, "agent_conversation_list")
+    assert is_error is False, payload
+    assert [row["conversation_id"] for row in payload["conversations"]] == [target.conversation_id]
+    # step_complete waits for the child the step started before compaction.
+    assert await blocking_children(compacted) == [target.conversation_id]
+    # The step run still names the pre-compaction session; task cancellation starts there
+    # and must also reach a child started after compaction.
+    async with session_factory() as db_session:
+        later = await create_conversation(
+            db_session,
+            user_email="user@example.com",
+            agent_id="target-agent",
+            context_type="agent_work",
+        )
+        await create_managed_conversation_link(
+            db_session,
+            user_email="user@example.com",
+            controller_agent_id="controller-agent",
+            controller_conversation_id=controller.conversation_id,
+            controller_session_id=compacted,
+            target_agent_id="target-agent",
+            target_conversation_id=later.conversation_id,
+            target_session_id=None,
+            turn_state="running",
+            title="Later",
+        )
+        await db_session.commit()
+    assert set(await blocking_children("controller-session")) == {
+        target.conversation_id,
+        later.conversation_id,
+    }
+
+    # A session that does not continue the creator by compaction stays out.
+    other = "controller-session-next-attempt"
+    is_error, payload = await call_from(
+        other, "agent_conversation_get", conversation_id=target.conversation_id
+    )
+    assert is_error is True
+    assert payload["message"] == (
+        "Agent work conversation not found for this controller step session."
+    )
+    is_error, payload = await call_from(other, "agent_conversation_list")
+    assert payload["conversations"] == []
+    assert await blocking_children(other) == []
+    await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -8176,6 +8502,144 @@ async def _create_managed_link_for_background_work(
     )
 
 
+class _ManagedReferenceScheduler(_ProfileScheduler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled: list[str] = []
+
+    async def cancel_turn(self, conversation_id: str) -> bool:
+        self.cancelled.append(conversation_id)
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference_form", ["conversation_id", "link_id"])
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "agent_conversation_get",
+        "agent_conversation_send",
+        "agent_conversation_wait",
+        "agent_conversation_interrupt",
+        "agent_conversation_close",
+        "agent_conversation_retry",
+    ],
+)
+async def test_managed_conversation_tools_accept_link_id_and_conversation_id(
+    tmp_path: Path,
+    tool_name: str,
+    reference_form: str,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-reference.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller = await _create_background_work_base(session_factory)
+    async with session_factory() as db_session:
+        link = await _create_managed_link_for_background_work(
+            db_session,
+            controller.conversation_id,
+            title="Target",
+            target_conversation_id="conv-target",
+        )
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="failed" if tool_name == "agent_conversation_retry" else "idle",
+            clear_active_turn_id=True,
+        )
+        await db_session.commit()
+    guardrails = _RecordedEventsGuardrails(
+        {
+            "conv-target-session": [
+                {"seq": 1, "type": "user_message", "data": {"content": "first instruction"}},
+            ]
+        }
+    )
+    scheduler = _ManagedReferenceScheduler()
+    agent_loop = _background_work_agent_loop(session_factory, scheduler, guardrails=guardrails)
+    arguments: dict[str, object] = {
+        "conversation_id": link.link_id if reference_form == "link_id" else "conv-target"
+    }
+    if tool_name == "agent_conversation_send":
+        arguments["message"] = "Continue."
+    if tool_name in {"agent_conversation_send", "agent_conversation_retry"}:
+        arguments["wait"] = False
+
+    result = await agent_loop._handle_managed_conversation_tool(
+        ToolCall(call_id="call-reference", name=tool_name, arguments=arguments),
+        ctx=_background_work_ctx(
+            controller.conversation_id,
+            context_ref="web:user:user@example.com:default",
+        ),
+    )
+
+    assert result.is_error is False, result.output
+    touched_targets = {
+        *(str(item["conversation_id"]) for item in scheduler.submissions),
+        *(str(item["conversation_id"]) for item in scheduler.waits),
+        *scheduler.cancelled,
+    }
+    expected_targets = {
+        "agent_conversation_get": set(),
+        "agent_conversation_send": {"conv-target"},
+        "agent_conversation_wait": {"conv-target"},
+        "agent_conversation_interrupt": {"conv-target"},
+        "agent_conversation_close": {"conv-target"},
+        "agent_conversation_retry": {"conv-target"},
+    }[tool_name]
+    assert touched_targets == expected_targets
+    if tool_name != "agent_conversation_wait":
+        assert json.loads(result.output)["conversation"]["conversation_id"] == "conv-target"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["mconv_000000000000000000000000", "foreign-link"])
+async def test_managed_conversation_tools_reject_unknown_or_foreign_link_id(
+    tmp_path: Path,
+    reference: str,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-foreign.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller = await _create_background_work_base(session_factory)
+    async with session_factory() as db_session:
+        other_controller = await create_conversation(
+            db_session,
+            user_email="user@example.com",
+            agent_id="controller-agent",
+            context_type="web",
+        )
+        foreign = await _create_managed_link_for_background_work(
+            db_session,
+            other_controller.conversation_id,
+            title="Other chat's target",
+            target_conversation_id="conv-foreign-target",
+        )
+        await db_session.commit()
+    scheduler = _ManagedReferenceScheduler()
+    agent_loop = _background_work_agent_loop(session_factory, scheduler)
+
+    result = await agent_loop._handle_managed_conversation_tool(
+        ToolCall(
+            call_id="call-foreign",
+            name="agent_conversation_interrupt",
+            arguments={
+                "conversation_id": foreign.link_id if reference == "foreign-link" else reference
+            },
+        ),
+        ctx=_background_work_ctx(controller.conversation_id),
+    )
+
+    assert result.is_error is True
+    assert "not found for this controller chat" in json.loads(result.output)["message"]
+    assert scheduler.cancelled == []
+    await engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_background_work_reminder_compact_preserves_old_parent_delegate(
     tmp_path: Path,
@@ -9179,6 +9643,7 @@ async def test_agent_conversation_create_sets_completion_notification_before_sub
             "filename": "private.png",
             "size_bytes": 12,
             "url": None,
+            "app_delivery_id": None,
         }
     ]
     assert progress_events
@@ -11649,6 +12114,11 @@ async def test_handle_delegate_rejects_explicit_async_from_direct_topic_conversa
 class _ContextOverflowThenTextLLM:
     def __init__(self) -> None:
         self.calls = 0
+        self.summary_requests: list[list[dict[str, object]]] = []
+
+    async def generate(self, messages: list[dict[str, object]], **_: object) -> dict[str, Any]:
+        self.summary_requests.append([dict(message) for message in messages])
+        return {"choices": [{"message": {"content": "compact summary"}}]}
 
     def count_tokens(self, text: str, model: str | None = None) -> int:
         del model
@@ -11822,24 +12292,32 @@ class _StreamFailureChunkContextOverflowThenTextLLM(_ContextOverflowThenTextLLM)
 
 
 class _SuccessfulCompactionStrategy:
-    compaction_threshold = 0.85
+    """Prepares and sends the summary request it is given, like the real strategy."""
+
     preserve_turns = 10
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.summaries: list[str] = []
+        self.summary_errors: list[Exception] = []
 
     async def compact(
         self,
         session: object,
         *,
+        prepare_summary_request: Any,
         trigger: str = "manual",
-        model_context: object | None = None,
-        long_lived_chat: bool = False,
+        compaction_id: str | None = None,
     ) -> SimpleNamespace:
-        del long_lived_chat
-        del model_context
+        del compaction_id
         del session
         self.calls.append(trigger)
+        summary_request = await prepare_summary_request()
+        try:
+            self.summaries.append(await summary_request.summarize())
+        except Exception as exc:
+            # Like the real strategy with its (default) mechanical fallback.
+            self.summary_errors.append(exc)
         return SimpleNamespace(
             compacted=True,
             method="llm",
@@ -11850,72 +12328,6 @@ class _SuccessfulCompactionStrategy:
             tokens_after=10,
             preserved_tail_events=[],
         )
-
-
-def test_retry_auto_compaction_skips_non_critical_recommendation() -> None:
-    ctx = SimpleNamespace(
-        policy=CHAT_POLICY,
-        is_retry=True,
-        runtime_info={},
-    )
-    context_result = SimpleNamespace(
-        recommend_compaction=True,
-        prompt_tokens=220_000,
-        max_context_tokens=300_000,
-        max_input_tokens=272_000,
-        available_prompt_tokens=272_000,
-        loop_pressure_threshold_prompt_tokens=258_400,
-    )
-
-    assert not _should_run_pre_turn_auto_compaction(ctx, context_result)
-
-
-def test_retry_auto_compaction_runs_when_rotated_session_still_hard_pressure() -> None:
-    ctx = SimpleNamespace(
-        policy=CHAT_POLICY,
-        is_retry=True,
-        runtime_info={},
-    )
-    context_result = SimpleNamespace(
-        recommend_compaction=True,
-        prompt_tokens=283_682,
-        max_context_tokens=300_000,
-        max_input_tokens=272_000,
-        available_prompt_tokens=272_000,
-        loop_pressure_threshold_prompt_tokens=258_400,
-    )
-
-    assert _should_run_pre_turn_auto_compaction(ctx, context_result)
-
-
-def test_post_turn_auto_compaction_skips_when_projection_made_prompt_safe() -> None:
-    ctx = SimpleNamespace(
-        policy=CHAT_POLICY,
-        last_projection_exceeded_selected_budget=False,
-    )
-    context_result = SimpleNamespace(recommend_compaction=True)
-
-    assert not _should_run_post_turn_auto_compaction(ctx, context_result)
-
-
-def test_post_turn_auto_compaction_runs_when_projection_pressure_unresolved() -> None:
-    ctx = SimpleNamespace(
-        policy=CHAT_POLICY,
-        last_projection_exceeded_selected_budget=True,
-    )
-    context_result = SimpleNamespace(recommend_compaction=True)
-
-    assert _should_run_post_turn_auto_compaction(ctx, context_result)
-
-
-def test_post_turn_auto_compaction_requires_projection_evidence() -> None:
-    ctx = SimpleNamespace(
-        policy=CHAT_POLICY,
-        last_projection_exceeded_selected_budget=None,
-    )
-    context_result = SimpleNamespace(recommend_compaction=True)
-
-    assert not _should_run_post_turn_auto_compaction(ctx, context_result)
 
 
 def test_pre_turn_compaction_history_gate_skips_empty_history() -> None:
@@ -11956,9 +12368,11 @@ def test_pre_turn_compaction_history_gate_preserves_unknown_cache_behavior() -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("projected_tokens", [10000, 200000, 300000])
+# Exhausted turn-start projection (recommend_compaction): the loop compacts only when the
+# prompt it measures is still above the exhaustion point (55% of the budget).
+@pytest.mark.parametrize("projected_tokens", [10000, 100000, 200000, 300000])
 @pytest.mark.parametrize("recovery_depth", [0, 2])
-async def test_auto_compaction_requires_actual_projected_hard_pressure(
+async def test_auto_compaction_requires_the_measured_prompt_above_the_exhaustion_point(
     monkeypatch: pytest.MonkeyPatch,
     projected_tokens: int,
     recovery_depth: int,
@@ -11977,9 +12391,7 @@ async def test_auto_compaction_requires_actual_projected_hard_pressure(
                 max_context_tokens=300_000,
                 max_input_tokens=272_000,
                 available_prompt_tokens=272_000,
-                compaction_threshold=0.85,
                 compaction_threshold_prompt_tokens=231_200,
-                loop_pressure_threshold_prompt_tokens=258_400,
                 recommend_compaction=True,
             )
 
@@ -12044,7 +12456,7 @@ async def test_auto_compaction_requires_actual_projected_hard_pressure(
     output = await agent_loop.run_step(ctx)
 
     assert output is not None
-    if projected_tokens == 300000:
+    if projected_tokens >= 200000:
         assert auto_compact_saw_model_call
         assert not any(auto_compact_saw_model_call)
         assert not fake_llm.calls
@@ -12168,209 +12580,6 @@ async def test_second_compaction_is_measured_before_recovery_limit(
         assert output.metadata["context_pressure"]["reason"] == "compaction_recursion_exhausted"
 
 
-def test_projection_exact_pressure_forces_critical_reproject_from_skip_path() -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda messages, _model: (
-                98_000 if any(message.get("content") == "new result" for message in messages) else 0
-            ),
-            count_tokens=lambda text, _model=None: len(str(text)),
-        )
-    )
-    ctx = SimpleNamespace(
-        current_model="test-model",
-        current_model_info=SimpleNamespace(max_input_tokens=100_000, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=ProjectionPolicy.from_budget(
-                max_context_tokens=100_000,
-                available_prompt_tokens=100_000,
-                phase="within_turn",
-                pressure_mode="normal",
-            ),
-            last_result=ProjectionResult(messages=[], mutable_start_index=0),
-            last_message_count=0,
-        ),
-    )
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call-old",
-                    "type": "function",
-                    "function": {"name": "bash", "arguments": "{}"},
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": "call-old",
-            # Large enough that its placeholder is a material reduction.
-            "content": "old result\n" + "." * 2_000,
-            "_tool_name": "bash",
-            "_recovery_call_id": "call-old",
-            "_output_size": 2_011,
-        },
-        {"role": "user", "content": "new turn"},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call-new",
-                    "type": "function",
-                    "function": {"name": "read", "arguments": "{}"},
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": "call-new",
-            "content": "new result",
-            "_tool_name": "read",
-            "_recovery_call_id": "call-new",
-            "_output_size": 10,
-        },
-    ]
-
-    projected = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    assert projected.mode == "critical"
-    assert ctx.projection_state.pressure_mode == "critical"
-    assert ctx.projection_state.forced_critical_count == 1
-    assert "Tool output omitted from prompt." in str(projected.messages[1]["content"])
-    assert projected.messages[4]["content"] == "new result"
-
-
-@pytest.mark.parametrize(
-    ("model", "window", "input_limit", "expected_budget", "expected_steady"),
-    [
-        ("test-model", 100000, 100000, 96000, 84480),
-        ("gpt-6-astra", 400000, 272000, 250240, 220211),
-        ("claude-opus-5", 1000000, 872000, 839232, 320000),
-    ],
-)
-def test_projection_pressure_uses_projected_candidate_not_raw_transcript(
-    model: str, window: int, input_limit: int, expected_budget: int, expected_steady: int
-) -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda _messages, _model: 10_000,
-            count_tokens=lambda text, _model=None: len(str(text)),
-        )
-    )
-    messages = [
-        {
-            "role": "tool",
-            "tool_call_id": "raw-large",
-            "content": "raw transcript evidence",
-            "_token_estimate": 98_000,
-        }
-    ]
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=100_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode="normal",
-    )
-    ctx = SimpleNamespace(
-        current_model=model,
-        current_model_info=SimpleNamespace(max_input_tokens=input_limit, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=policy,
-            last_result=ProjectionResult(messages=messages, mutable_start_index=0),
-            last_message_count=len(messages),
-            last_projected_token_estimate=10_000,
-        ),
-        last_projection_snapshot=SimpleNamespace(prompt_tokens=10_000),
-    )
-
-    projected = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model=model,
-        max_context_tokens=window,
-    )
-
-    assert projected.mode == "normal"
-    assert ctx.projection_state.pressure_mode == PressureMode.normal
-    assert ctx.projection_state.skip_count == 1
-    assert projected.policy == ctx.projection_state.policy
-    assert projected.policy.available_prompt_tokens == projected.snapshot.available_prompt_tokens
-    assert projected.policy.available_prompt_tokens == expected_budget
-    assert projected.policy.steady_target_tokens == expected_steady
-
-
-def test_projection_critical_demotes_after_projected_estimate_under_band() -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda _messages, _model: 50_000,
-            count_tokens=lambda text, _model=None: len(str(text)),
-        )
-    )
-    messages = [{"role": "assistant", "content": "stable projected prefix"}]
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=100_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode="critical",
-    )
-    ctx = SimpleNamespace(
-        current_model="test-model",
-        current_model_info=SimpleNamespace(max_input_tokens=100_000, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=policy,
-            pressure_mode=PressureMode.critical,
-            last_result=ProjectionResult(messages=messages, mutable_start_index=0),
-            last_message_count=len(messages),
-            last_projected_token_estimate=50_000,
-        ),
-        last_projection_snapshot=SimpleNamespace(prompt_tokens=50_000),
-    )
-
-    first = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-    second = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    assert first.mode == "critical"
-    assert second.mode == "pressure"
-    assert ctx.projection_state.pressure_mode == PressureMode.pressure
-
-
 def _projection_offload_fixture(
     count_hook: Callable[[], None] | None = None,
 ) -> tuple[AgentLoop, SimpleNamespace, list[dict[str, Any]]]:
@@ -12389,6 +12598,7 @@ def _projection_offload_fixture(
     )
     ctx = SimpleNamespace(
         current_model="test-model",
+        context_window_limit=None,
         current_model_info=SimpleNamespace(max_input_tokens=100_000, max_output_tokens=0),
         agent=SimpleNamespace(llm_config=None),
         turn_id="turn-1",
@@ -12396,17 +12606,6 @@ def _projection_offload_fixture(
         cancel_event=None,
         execution_fence=None,
         last_projection_snapshot=None,
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=ProjectionPolicy.from_budget(
-                max_context_tokens=100_000,
-                available_prompt_tokens=100_000,
-                phase="within_turn",
-                pressure_mode="normal",
-            ),
-            last_result=ProjectionResult(messages=[], mutable_start_index=0),
-            last_message_count=0,
-        ),
     )
     messages = [
         {
@@ -12454,40 +12653,7 @@ def _projection_offload_fixture(
 
 
 @pytest.mark.asyncio
-async def test_projection_offload_matches_inline_result_and_publishes_state() -> None:
-    inline_loop, inline_ctx, inline_messages = _projection_offload_fixture()
-    inline = inline_loop._project_model_messages_for_budget(
-        inline_ctx,
-        messages=inline_messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    loop, ctx, messages = _projection_offload_fixture()
-    original_state = ctx.projection_state
-    projected = await loop._project_model_messages_for_budget_offloaded(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    assert projected.mode == inline.mode == "critical"
-    assert projected.messages == inline.messages
-    assert ctx.projection_state is not original_state, "state must be published from the shadow"
-    assert ctx.projection_state.pressure_mode == inline_ctx.projection_state.pressure_mode
-    assert (
-        ctx.projection_state.forced_critical_count
-        == inline_ctx.projection_state.forced_critical_count
-    )
-    assert ctx.projection_state.reproject_count == inline_ctx.projection_state.reproject_count
-    assert original_state.forced_critical_count == 0, "the live state was mutated by the worker"
-
-
-@pytest.mark.asyncio
-async def test_projection_offload_cancelled_awaiter_leaves_live_state_untouched() -> None:
+async def test_projection_offload_cancelled_awaiter_leaves_live_transcript_untouched() -> None:
     import copy as _copy
     import threading
 
@@ -12499,7 +12665,6 @@ async def test_projection_offload_cancelled_awaiter_leaves_live_state_untouched(
         release.wait(5.0)
 
     loop, ctx, messages = _projection_offload_fixture(count_hook=_block)
-    state_before = _copy.deepcopy(ctx.projection_state)
     messages_before = _copy.deepcopy(messages)
 
     task = asyncio.create_task(
@@ -12518,505 +12683,7 @@ async def test_projection_offload_cancelled_awaiter_leaves_live_state_untouched(
     release.set()
     # Let the abandoned worker finish and prove it changed nothing we still use.
     await asyncio.sleep(0.2)
-    assert ctx.projection_state.__dict__ == state_before.__dict__
     assert messages == messages_before
-
-
-@pytest.mark.asyncio
-async def test_projection_offload_lost_fence_does_not_publish_state() -> None:
-    loop, ctx, messages = _projection_offload_fixture()
-    original_state = ctx.projection_state
-
-    class _LostFence:
-        async def assert_current(self) -> None:
-            raise StaleDirectTurnOwner("lost")
-
-    ctx.execution_fence = _LostFence()
-    with pytest.raises(StaleDirectTurnOwner):
-        await loop._project_model_messages_for_budget_offloaded(
-            ctx,
-            messages=messages,
-            tool_schemas=[],
-            resolved_model="test-model",
-            max_context_tokens=100_000,
-        )
-    assert ctx.projection_state is original_state
-    assert original_state.forced_critical_count == 0
-
-
-def test_projection_critical_uses_exact_calibrated_estimate_for_reproject_decision() -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda _messages, _model: 94_000,
-            count_tokens=lambda text, _model=None: len(str(text)),
-        )
-    )
-    messages = [{"role": "assistant", "content": "cached prefix"}]
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=100_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode="critical",
-    )
-    ctx = SimpleNamespace(
-        current_model="test-model",
-        current_model_info=SimpleNamespace(max_input_tokens=100_000, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=policy,
-            pressure_mode=PressureMode.critical,
-            last_result=ProjectionResult(messages=messages, mutable_start_index=0),
-            last_message_count=len(messages),
-            last_projected_token_estimate=10_000,
-        ),
-        last_projection_snapshot=SimpleNamespace(prompt_tokens=94_000),
-    )
-
-    projected = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    assert projected.mode == "critical"
-    assert ctx.projection_state.reproject_count == 1
-    assert ctx.projection_state.skip_count == 0
-
-
-def test_projection_oversized_result_under_budget_preserves_normal_mode_evidence() -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda _messages, _model: 90_000,
-            count_tokens=lambda text, _model=None: len(str(text)) // 4,
-        )
-    )
-    prior_messages = [
-        {"role": "user", "content": "inspect files"},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call-old",
-                    "type": "function",
-                    "function": {"name": "read", "arguments": "{}"},
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": "call-old",
-            "content": "old evidence\n" * 1_000,
-            "_tool_name": "read",
-            "_recovery_call_id": "call-old",
-            "_output_size": 13_000,
-            "_token_estimate": 3_250,
-        },
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call-middle",
-                    "type": "function",
-                    "function": {"name": "read", "arguments": "{}"},
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": "call-middle",
-            "content": "middle evidence\n" * 1_000,
-            "_tool_name": "read",
-            "_recovery_call_id": "call-middle",
-            "_output_size": 16_000,
-            "_token_estimate": 4_000,
-        },
-    ]
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=272_000,
-        available_prompt_tokens=250_240,
-        phase="within_turn",
-        pressure_mode="normal",
-    )
-    ctx = SimpleNamespace(
-        current_model="test-model",
-        current_model_info=SimpleNamespace(max_input_tokens=272_000, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=policy,
-            last_result=ProjectionResult(messages=prior_messages, mutable_start_index=0),
-            last_message_count=len(prior_messages),
-            last_projected_token_estimate=20_000,
-        ),
-    )
-    messages = prior_messages + [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call-new",
-                    "type": "function",
-                    "function": {"name": "read", "arguments": "{}"},
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": "call-new",
-            "content": "new oversized evidence\n" * 2_000,
-            "_tool_name": "read",
-            "_recovery_call_id": "call-new",
-            "_output_size": 46_000,
-            "_token_estimate": policy.max_historical_tool_result_tokens + 1,
-        },
-    ]
-
-    projected = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=272_000,
-    )
-
-    assert projected.mode == "normal"
-    assert ctx.projection_state.pressure_mode == PressureMode.normal
-    assert ctx.projection_state.forced_critical_count == 0
-    assert "old evidence" in str(projected.messages)
-    assert "middle evidence" in str(projected.messages)
-    assert "new oversized evidence" in str(projected.messages)
-
-
-def test_projection_skip_reprojects_when_tool_prefix_mutates() -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda _messages, _model: 0,
-            count_tokens=lambda text, _model=None: len(str(text)),
-        )
-    )
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=100_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode="normal",
-    )
-    ctx = SimpleNamespace(
-        current_model="test-model",
-        current_model_info=SimpleNamespace(max_input_tokens=100_000, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=policy,
-            last_result=ProjectionResult(
-                messages=[{"role": "assistant", "content": "saved work"}],
-                mutable_start_index=0,
-            ),
-            last_message_count=1,
-        ),
-    )
-    ctx.projection_state.last_prefix_fingerprint = "stale"
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call-mutated",
-                    "type": "function",
-                    "function": {"name": "read", "arguments": "{}"},
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": "call-mutated",
-            "content": "ok",
-            "_tool_name": "read",
-            "_recovery_call_id": "call-mutated",
-            "_output_size": 2,
-        },
-    ]
-
-    projected = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    assert projected.messages[0]["tool_calls"][0]["id"] == "call-mutated"
-    assert projected.messages[1]["tool_call_id"] == "call-mutated"
-    assert ctx.projection_state.reproject_count == 1
-    assert ctx.projection_state.skip_count == 0
-
-
-def test_projection_telemetry_does_not_reintroduce_internal_token_markers() -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda _messages, _model: 10_000,
-            count_tokens=lambda text, _model=None: len(str(text)),
-        )
-    )
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=100_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode=PressureMode.pressure,
-    )
-    ctx = SimpleNamespace(
-        current_model="test-model",
-        current_model_info=SimpleNamespace(max_input_tokens=100_000, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=policy,
-            pressure_mode=PressureMode.pressure,
-        ),
-    )
-    messages = [
-        {"role": "user", "content": "task"},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call-1",
-                    "type": "function",
-                    "function": {"name": "read", "arguments": "{}"},
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": "call-1",
-            "content": "tool result",
-            "_tool_name": "read",
-            "_recovery_call_id": "call-1",
-            "_output_size": 11,
-        },
-    ]
-
-    projected = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    assert projected.projected_token_estimate is not None
-    assert all(TOKEN_ESTIMATE not in message for message in projected.messages)
-    assert all(
-        not any(str(key).startswith("_") for key in message) for message in projected.messages
-    )
-
-
-def test_projection_skip_telemetry_does_not_mutate_cached_projection_messages() -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda _messages, _model: 10_000,
-            count_tokens=lambda text, _model=None: len(str(text)),
-        )
-    )
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=100_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode=PressureMode.normal,
-    )
-    cached_messages = [{"role": "assistant", "content": "cached answer"}]
-    ctx = SimpleNamespace(
-        current_model="test-model",
-        current_model_info=SimpleNamespace(max_input_tokens=100_000, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=policy,
-            last_result=ProjectionResult(messages=cached_messages, mutable_start_index=0),
-            last_message_count=len(cached_messages),
-            last_projected_token_estimate=10,
-            last_prefix_fingerprint="97d170e1550eee4a",
-        ),
-        last_projection_snapshot=SimpleNamespace(prompt_tokens=10_000),
-    )
-    messages = list(cached_messages)
-
-    projected = loop._project_model_messages_for_budget(
-        ctx,
-        messages=messages,
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    assert ctx.projection_state.skip_count == 1
-    assert projected.projected_token_estimate is not None
-    assert all(TOKEN_ESTIMATE not in message for message in projected.messages)
-    assert all(TOKEN_ESTIMATE not in message for message in cached_messages)
-
-
-def test_projection_attempt_state_commits_only_selected_mode() -> None:
-    loop = object.__new__(AgentLoop)
-    loop.providers = SimpleNamespace(
-        llm=SimpleNamespace(
-            count_messages_tokens=lambda messages, _model: (
-                10_000
-                if any(message.get("content") == "critical" for message in messages)
-                else 150_000
-            ),
-            count_tokens=lambda text, _model=None: len(str(text)),
-        )
-    )
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=100_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode=PressureMode.normal,
-    )
-    ctx = SimpleNamespace(
-        current_model="test-model",
-        current_model_info=SimpleNamespace(max_input_tokens=100_000, max_output_tokens=0),
-        agent=SimpleNamespace(llm_config=None),
-        turn_id="turn-1",
-        session=_SessionStub(session_id="sess-1"),
-        projection_state=ProjectionTurnState(turn_id="turn-1", policy=policy),
-    )
-
-    def _fake_project_model_messages(
-        _ctx: object,
-        *,
-        messages: list[dict[str, object]],
-        resolved_model: str,
-        max_context_tokens: int,
-        pressure_mode: PressureMode,
-        available_prompt_tokens: int | None,
-        prior_turn_state: ProjectionTurnState,
-        cache_breakpoint_index: int | None,
-        anthropic_cache_ttl: str,
-    ) -> agent_loop_module.ProjectedMessages:
-        del (
-            _ctx,
-            messages,
-            resolved_model,
-            max_context_tokens,
-            available_prompt_tokens,
-            cache_breakpoint_index,
-            anthropic_cache_ttl,
-        )
-        prior_turn_state.record_demotions({str(pressure_mode)})
-        return agent_loop_module.ProjectedMessages(
-            messages=[{"role": "assistant", "content": str(pressure_mode)}],
-            snapshot=None,
-            mode=str(pressure_mode),
-            raw_token_estimate=100,
-            projected_token_estimate=10,
-        )
-
-    loop._project_model_messages = _fake_project_model_messages  # type: ignore[method-assign]
-
-    projected = loop._project_model_messages_for_budget(
-        ctx,
-        messages=[{"role": "user", "content": "task"}],
-        tool_schemas=[],
-        resolved_model="test-model",
-        max_context_tokens=100_000,
-    )
-
-    assert projected.mode == "critical"
-    assert ctx.projection_state.demoted_anchors == {"critical"}
-
-
-@pytest.mark.asyncio
-async def test_idle_timeout_retry_reuses_original_projection() -> None:
-    fake_llm = _ProjectedRetryProbeLLM()
-    agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
-        session_manager=_NoopSessionManager(),
-        session_cache=_NoopSessionCache(),
-        context_assembler=_FakeContextAssembler(max_context_tokens=100_000),
-        compaction_strategy=SimpleNamespace(),
-        tool_router=SimpleNamespace(),
-        remember_queue=_NoopRememberQueue(),
-        event_bus=_NoopEventBus(),
-        session_lock=SessionLock(),
-        pause_waiter=PauseWaiter(),
-        default_llm_stream_idle_timeout_seconds=1,
-        default_llm_stream_max_retries=1,
-    )
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=100_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode="normal",
-    )
-    ctx = StepContext(
-        step_definition=StepDefinition(name="direct", type="run", prompt=""),
-        session=_SessionStub(
-            session_id="sess-idle-projection-retry",
-            intaris_session_id="sess-idle-projection-retry",
-            mnemory_session_id=None,
-            user_email="user@example.com",
-            agent_id="agent-1",
-        ),
-        conversation=SimpleNamespace(conversation_id="conv-idle-projection-retry"),
-        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
-        todos=[],
-        policy=CHAT_POLICY,
-        user_message="",
-        user_attachments=[],
-        attachment_notice=None,
-        prior_context=None,
-        system_initiated=True,
-        is_retry=False,
-        workflow_state=None,
-        step_run_id="sr-idle-projection-retry",
-        executor_environment=None,
-        cancel_event=None,
-        bootstrap_wait_for_intention=False,
-        tool_registry=None,
-        executor_connection=None,
-    )
-    ctx.projection_state = ProjectionTurnState(
-        turn_id="turn-projection-retry",
-        policy=policy,
-        last_result=ProjectionResult(
-            messages=[{"role": "system", "content": "projected prefix"}],
-            mutable_start_index=0,
-        ),
-        last_message_count=1,
-        last_prefix_fingerprint="stale",
-    )
-
-    output = await agent_loop.run_step(ctx)
-
-    assert output is not None
-    assert output.error is None
-    assert output.summary == "Recovered with original projection."
-    assert len(fake_llm.calls) == 2
-    assert fake_llm.calls[0] == fake_llm.calls[1]
-    assert ctx.projection_state.forced_critical_count == 0
 
 
 class _ProjectContextProbeExecutor:
@@ -14699,6 +14366,29 @@ def test_native_search_limit_fallback_projects_hidden_history_through_bridge() -
     assert projected[1]["tool_call_id"] == "call_gmail"
 
 
+def _unprofiled_step_profile() -> ResolvedStepProfile:
+    return resolve_step_profile(StepDefinition(name="work", type="run", prompt=""))
+
+
+def _inline_step_profile(
+    *,
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+    mode: StepProfileMode = StepProfileMode.SOFT,
+) -> ResolvedStepProfile:
+    return resolve_step_profile(
+        StepDefinition(
+            name="work",
+            type="run",
+            prompt="",
+            step_profile_mode=mode,
+            step_profile=StepProfileConfig(
+                tool_overrides=StepToolOverrides(include=include or [], exclude=exclude or [])
+            ),
+        )
+    )
+
+
 def test_dynamic_integration_stays_deferred_after_activation_unless_explicit() -> None:
     tool = ToolDefinition(
         name="mcp_calendar__search",
@@ -14713,20 +14403,12 @@ def test_dynamic_integration_stays_deferred_after_activation_unless_explicit() -
         category="mcp",
         read_only=True,
     )
-    broad = ResolvedStepProfile(profile_id=None, mode=StepProfileMode.SOFT, config=None)
-    explicit = ResolvedStepProfile(
-        profile_id=None,
-        mode=StepProfileMode.SOFT,
-        config=StepProfileConfig(tool_overrides=StepToolOverrides(include=["mcp:calendar:search"])),
-    )
+    broad = _unprofiled_step_profile()
+    explicit = _inline_step_profile(include=["mcp:calendar:search"])
 
-    assert not _tool_visible_by_default(tool, broad, activated_tool_ids=set())
-    assert _tool_visible_by_default(tool, explicit, activated_tool_ids=set())
-    assert not _tool_visible_by_default(
-        tool,
-        broad,
-        activated_tool_ids={"mcp:calendar:search"},
-    )
+    assert step_profile_allows_tool(tool, broad)
+    assert not step_profile_exposes_directly(tool, broad)
+    assert step_profile_exposes_directly(tool, explicit)
 
 
 def test_configured_core_groups_are_direct_visible_but_profiles_and_excludes_win() -> None:
@@ -14755,19 +14437,11 @@ def test_configured_core_groups_are_direct_visible_but_profiles_and_excludes_win
             name="direct", type="run", prompt="", step_profile_id="system:direct-default"
         )
     )
-    hard = ResolvedStepProfile(
-        profile_id=None,
-        mode=StepProfileMode.HARD,
-        config=StepProfileConfig(),
-    )
-    excluded = ResolvedStepProfile(
-        profile_id=None,
-        mode=StepProfileMode.SOFT,
-        config=StepProfileConfig(tool_overrides=StepToolOverrides(exclude=["read_file"])),
-    )
+    hard = _inline_step_profile(mode=StepProfileMode.HARD)
+    excluded = _inline_step_profile(exclude=["read_file"])
 
-    assert _tool_visible_by_default(
-        filesystem_tool, soft, activated_tool_ids=set(), configured_tool_groups={"filesystem"}
+    assert step_profile_exposes_directly(
+        filesystem_tool, soft, configured_tool_groups={"filesystem"}
     )
     for group in ("filesystem", "shell", "development", "web"):
         grouped_tool = ToolDefinition(
@@ -14779,23 +14453,21 @@ def test_configured_core_groups_are_direct_visible_but_profiles_and_excludes_win
             profile_group=group,
             classification_source="declared",
         )
-        assert _tool_visible_by_default(
+        assert step_profile_exposes_directly(
             grouped_tool,
             soft,
-            activated_tool_ids=set(),
             configured_tool_groups={group},
         )
-    assert not _tool_visible_by_default(
+    assert not step_profile_exposes_directly(
         undeclared_group_tool,
         soft,
-        activated_tool_ids=set(),
         configured_tool_groups={"filesystem"},
     )
-    assert not _tool_visible_by_default(
-        filesystem_tool, hard, activated_tool_ids=set(), configured_tool_groups={"filesystem"}
+    assert not step_profile_exposes_directly(
+        filesystem_tool, hard, configured_tool_groups={"filesystem"}
     )
-    assert not _tool_visible_by_default(
-        filesystem_tool, excluded, activated_tool_ids=set(), configured_tool_groups={"filesystem"}
+    assert not step_profile_exposes_directly(
+        filesystem_tool, excluded, configured_tool_groups={"filesystem"}
     )
     research = resolve_step_profile(
         StepDefinition(name="research", type="run", prompt="", step_profile_id="system:research")
@@ -14809,12 +14481,8 @@ def test_configured_core_groups_are_direct_visible_but_profiles_and_excludes_win
         profile_group="shell",
         classification_source="declared",
     )
-    assert not _tool_visible_by_default(
-        shell_tool, research, activated_tool_ids=set(), configured_tool_groups={"shell"}
-    )
-    assert not _tool_visible_by_default(
-        MANAGE_MCP_TOOL, soft, activated_tool_ids=set(), configured_tool_groups={"web"}
-    )
+    assert not step_profile_exposes_directly(shell_tool, research, configured_tool_groups={"shell"})
+    assert not step_profile_exposes_directly(MANAGE_MCP_TOOL, soft, configured_tool_groups={"web"})
 
 
 def test_deferred_admin_tool_requires_explicit_include() -> None:
@@ -14822,48 +14490,27 @@ def test_deferred_admin_tool_requires_explicit_include() -> None:
     from cognis.tools.builtin.mcp_management import MANAGE_MCP_TOOL
     from cognis.tools.builtin.tool_search import search_inventory
 
-    broad = ResolvedStepProfile(profile_id=None, mode=StepProfileMode.SOFT, config=None)
-    explicit = ResolvedStepProfile(
-        profile_id=None,
-        mode=StepProfileMode.SOFT,
-        config=StepProfileConfig(
-            tool_overrides=StepToolOverrides(include=["manage_agents", "manage_mcp"])
-        ),
-    )
+    broad = _unprofiled_step_profile()
+    explicit = _inline_step_profile(include=["manage_agents", "manage_mcp"])
 
-    assert not _tool_visible_by_default(MANAGE_AGENTS_TOOL, broad, activated_tool_ids=set())
-    assert _tool_visible_by_default(MANAGE_AGENTS_TOOL, explicit, activated_tool_ids=set())
-    assert not _tool_visible_by_default(MANAGE_MCP_TOOL, broad, activated_tool_ids=set())
-    assert _tool_visible_by_default(MANAGE_MCP_TOOL, explicit, activated_tool_ids=set())
-    assert not _tool_visible_by_default(
-        MANAGE_MCP_TOOL,
-        broad,
-        activated_tool_ids={stable_tool_id(MANAGE_MCP_TOOL)},
-    )
+    assert not step_profile_exposes_directly(MANAGE_AGENTS_TOOL, broad)
+    assert step_profile_exposes_directly(MANAGE_AGENTS_TOOL, explicit)
+    assert not step_profile_exposes_directly(MANAGE_MCP_TOOL, broad)
+    assert step_profile_exposes_directly(MANAGE_MCP_TOOL, explicit)
     assert search_inventory([MANAGE_MCP_TOOL], "manage MCP servers")[0]["tool_id"] == (
         stable_tool_id(MANAGE_MCP_TOOL)
     )
 
 
 def test_low_frequency_builtins_stay_deferred_after_activation_unless_explicit() -> None:
-    from cognis.core.tool_deferral import DEFAULT_DEFERRED_BUILTIN_NAMES
     from cognis.tools.builtin.memory import MEMORY_DELETE_TOOL
 
-    broad = ResolvedStepProfile(profile_id=None, mode=StepProfileMode.SOFT, config=None)
-    explicit = ResolvedStepProfile(
-        profile_id=None,
-        mode=StepProfileMode.SOFT,
-        config=StepProfileConfig(tool_overrides=StepToolOverrides(include=["memory_delete"])),
-    )
+    broad = _unprofiled_step_profile()
+    explicit = _inline_step_profile(include=["memory_delete"])
 
-    assert MEMORY_DELETE_TOOL.name in DEFAULT_DEFERRED_BUILTIN_NAMES
-    assert not _tool_visible_by_default(MEMORY_DELETE_TOOL, broad, activated_tool_ids=set())
-    assert _tool_visible_by_default(MEMORY_DELETE_TOOL, explicit, activated_tool_ids=set())
-    assert not _tool_visible_by_default(
-        MEMORY_DELETE_TOOL,
-        broad,
-        activated_tool_ids={stable_tool_id(MEMORY_DELETE_TOOL)},
-    )
+    assert MEMORY_DELETE_TOOL.name in broad.config.deferred
+    assert not step_profile_exposes_directly(MEMORY_DELETE_TOOL, broad)
+    assert step_profile_exposes_directly(MEMORY_DELETE_TOOL, explicit)
 
 
 def test_memory_delete_remains_searchable_by_delete_and_forget_terms() -> None:
@@ -14906,7 +14553,7 @@ def test_common_builtin_and_executor_tools_remain_default_visible() -> None:
     from cognis.tools.builtin.skill_management import SKILL_LOAD_TOOL
     from cognis.tools.executor.definitions import WEB_FETCH_TOOL, WEB_SEARCH_TOOL
 
-    broad = ResolvedStepProfile(profile_id=None, mode=StepProfileMode.SOFT, config=None)
+    broad = _unprofiled_step_profile()
 
     for tool in (
         ARTIFACT_READ_TOOL,
@@ -14917,39 +14564,43 @@ def test_common_builtin_and_executor_tools_remain_default_visible() -> None:
         WEB_FETCH_TOOL,
         WEB_SEARCH_TOOL,
     ):
-        assert _tool_visible_by_default(tool, broad, activated_tool_ids=set())
+        assert step_profile_exposes_directly(tool, broad)
 
 
 def test_static_surface_reduces_schemas_without_losing_managed_controls() -> None:
     from cognis.api.runtime_support import static_tool_definitions
-    from cognis.core.agent_loop import (
-        _DEFAULT_DEFERRED_ADMIN_TOOL_NAMES,
-        _DEFAULT_DEFERRED_SOURCE_TYPES,
-    )
-    from cognis.core.step_profiles import step_profile_visible_by_default
-    from cognis.core.tool_deferral import DEFAULT_DEFERRED_BUILTIN_NAMES
     from cognis.models.tool import tool_provider_exposure_schema
 
     inventory = static_tool_definitions(knowledgebase_enabled=True)
-    broad = ResolvedStepProfile(profile_id=None, mode=StepProfileMode.SOFT, config=None)
+    broad = _unprofiled_step_profile()
+    admin_names = {
+        "manage_agents",
+        "manage_mcp",
+        "skill_write",
+        "skill_patch",
+        "skill_asset_write",
+        "skill_asset_delete",
+        "skill_delete",
+        "skill_import_url",
+        "skill_restore_version",
+    }
+    deferred_builtin_names = {
+        name
+        for name in SEED_DEFAULT_DEFERRED
+        if not name.startswith("source:") and name not in admin_names
+    }
     previous_default_surface = [
         tool
         for tool in inventory
-        if tool.source.type not in _DEFAULT_DEFERRED_SOURCE_TYPES
-        and tool.name not in _DEFAULT_DEFERRED_ADMIN_TOOL_NAMES
-        and step_profile_visible_by_default(tool, broad)
+        if tool.name not in admin_names and step_profile_selects_tool(tool, broad)
     ]
-    reduced_surface = [
-        tool
-        for tool in inventory
-        if _tool_visible_by_default(tool, broad, activated_tool_ids=set())
-    ]
+    reduced_surface = [tool for tool in inventory if step_profile_exposes_directly(tool, broad)]
     previous_names = {tool.name for tool in previous_default_surface}
     reduced_names = {tool.name for tool in reduced_surface}
-    deferred_names = previous_names & DEFAULT_DEFERRED_BUILTIN_NAMES
 
-    assert deferred_names == DEFAULT_DEFERRED_BUILTIN_NAMES
-    assert len(previous_default_surface) - len(reduced_surface) == 37
+    assert len(deferred_builtin_names) == 37
+    assert previous_names & deferred_builtin_names == deferred_builtin_names
+    assert not reduced_names & deferred_builtin_names
     assert sum(
         len(json.dumps(tool_provider_exposure_schema(tool)).encode()) for tool in reduced_surface
     ) < sum(
@@ -16780,7 +16431,7 @@ async def test_step_complete_reprompt_is_system_message() -> None:
         prior_context=None,
         system_initiated=True,
         is_retry=True,
-        workflow_state=SimpleNamespace(last_evaluation_feedback="Please revise."),
+        workflow_state=WorkflowState(last_evaluation_feedback="Please revise."),
         step_run_id="sr-1",
         executor_environment=None,
         cancel_event=None,
@@ -17919,6 +17570,10 @@ async def test_direct_context_overflow_compacts_rotates_and_replays() -> None:
     assert output.summary == "Recovered after compaction."
     assert fake_llm.calls == 2
     assert compaction_strategy.calls == ["provider_context_overflow"]
+    # The conversation's request, with the compaction instruction appended, wrote it.
+    assert compaction_strategy.summaries == ["compact summary"]
+    assert len(fake_llm.summary_requests) == 1
+    assert "<context_compaction>" in str(fake_llm.summary_requests[0][-1]["content"])
     assert len(session_manager.rotations) == 1
     assert ctx.session.session_id == "sess-rotated"
     assert ctx.runtime_info["provider_overflow_recoveries"] == 1
@@ -18699,14 +18354,16 @@ def test_select_delegation_result_falls_back_to_step_output_when_no_messages() -
     assert result.source == "step_output"
 
 
+@pytest.mark.parametrize("is_follow_up", [False, True])
 def test_select_delegation_result_includes_final_report_after_child_rotation(
     monkeypatch: pytest.MonkeyPatch,
+    is_follow_up: bool,
 ) -> None:
     agent_loop = object.__new__(AgentLoop)
     original = SimpleNamespace(session_id="child-1", intaris_session_id="child-intaris-1")
     successor = SimpleNamespace(session_id="child-2", intaris_session_id="child-intaris-2")
-    stale_report = "Initial analysis before compaction."
-    final_report = "Final delegated report from the rotated successor."
+    stale_report = "REJECT: The previous implementation is not ready."
+    final_report = "APPROVE: The updated implementation resolves the finding."
 
     class _SessionContextManager:
         async def __aenter__(self) -> SimpleNamespace:
@@ -18717,13 +18374,16 @@ def test_select_delegation_result_includes_final_report_after_child_rotation(
 
     class _Guardrails:
         async def read_events(self, *, session_id: str, **_: object) -> SimpleNamespace:
-            content = stale_report if session_id == "child-intaris-1" else final_report
+            before_rotation = session_id == "child-intaris-1"
             return SimpleNamespace(
                 events=[
                     {
                         "seq": 1,
                         "type": "assistant_message",
-                        "data": {"content": content},
+                        "data": {
+                            "content": stale_report if before_rotation else final_report,
+                            "turn_id": "turn-old" if before_rotation else "turn-follow-up",
+                        },
                     }
                 ],
                 last_seq=1,
@@ -18750,14 +18410,22 @@ def test_select_delegation_result_includes_final_report_after_child_rotation(
         return await agent_loop._select_delegation_result_content(
             child_session=original,
             step_output=StepOutput(summary="done", content=final_report),
+            result_turn_ids={"turn-follow-up"} if is_follow_up else None,
         )
 
     result = asyncio.run(_run())
 
     assert result.source == "assistant_messages"
-    assert stale_report in result.content
     assert final_report in result.content
-    assert result.content.index(stale_report) < result.content.index(final_report)
+    if is_follow_up:
+        assert stale_report not in result.content
+        assert result.anchors[0]["anchor"] == "message:1"
+        lines = result.content.splitlines()
+        start = result.anchors[0]["start_line"]
+        end = result.anchors[0]["end_line"]
+        assert final_report in lines[start - 1 : end]
+    else:
+        assert result.content.index(stale_report) < result.content.index(final_report)
     assert result.content.count(final_report) == 1
 
 
@@ -19162,13 +18830,15 @@ async def test_write_deliverable_wraps_non_os_storage_failure(
     async def _storage_failure(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("backend unavailable")
 
-    monkeypatch.setattr(agent_loop_module, "create_deliverable", _storage_failure)
+    monkeypatch.setattr("cognis.core.deliverable_writes.create_deliverable", _storage_failure)
 
     async def _no_project(*_args: object, **_kwargs: object) -> None:
         return None
 
-    monkeypatch.setattr(agent_loop_module, "resolve_new_content_project_id", _no_project)
-    monkeypatch.setattr(agent_loop_module, "lock_document_scope", _no_project)
+    monkeypatch.setattr(
+        "cognis.core.deliverable_writes.resolve_new_content_project_id", _no_project
+    )
+    monkeypatch.setattr("cognis.core.deliverable_writes.lock_document_scope", _no_project)
     ctx = StepContext(
         step_definition=StepDefinition(name="write", type="run", prompt=""),
         session=_SessionStub(session_id="sess-runtime", user_email="user@example.com"),
@@ -19226,13 +18896,15 @@ async def test_write_deliverable_publication_scope_follows_runtime_context(
         captured.update(kwargs)
         raise RuntimeError("captured")
 
-    monkeypatch.setattr(agent_loop_module, "create_deliverable", _capture)
+    monkeypatch.setattr("cognis.core.deliverable_writes.create_deliverable", _capture)
 
     async def _no_project(*_args: object, **_kwargs: object) -> None:
         return None
 
-    monkeypatch.setattr(agent_loop_module, "resolve_new_content_project_id", _no_project)
-    monkeypatch.setattr(agent_loop_module, "lock_document_scope", _no_project)
+    monkeypatch.setattr(
+        "cognis.core.deliverable_writes.resolve_new_content_project_id", _no_project
+    )
+    monkeypatch.setattr("cognis.core.deliverable_writes.lock_document_scope", _no_project)
     ctx = StepContext(
         step_definition=StepDefinition(name="write", type="run", prompt=""),
         session=_SessionStub(session_id="sess-runtime", user_email="user@example.com"),
@@ -20299,6 +19971,9 @@ async def test_switch_agent_profile_reassembles_same_turn_with_new_reasoning(
     assert len(assembler.calls) == 2
     assert assembler.calls[0].get("skip_user_message") is False
     assert assembler.calls[1].get("skip_user_message") is True
+    # Only the turn's first assembly may drop earlier turns' thinking; the
+    # reassembly continues a turn whose thinking is already sealed.
+    assert [call.get("first_turn_request") for call in assembler.calls] == [True, False]
     assert [call["memory_policy"].mode_id for call in assembler.calls] == [
         "proactive",
         "proactive",
@@ -20381,7 +20056,7 @@ async def test_switch_executor_refreshes_policy_before_same_turn_tool(
         selection_source="primary",
         description=None,
         state=ExecutorAvailability.USABLE,
-        observed_tools=[{"name": "bash"}],
+        observed_tool_names=frozenset({"bash"}),
     )
     new_target = ResolvedExecutorTarget(
         executor_id="exec-mac",
@@ -20390,7 +20065,7 @@ async def test_switch_executor_refreshes_policy_before_same_turn_tool(
         selection_source="additional",
         description="MacBook",
         state=ExecutorAvailability.USABLE,
-        observed_tools=[{"name": "bash"}],
+        observed_tool_names=frozenset({"bash"}),
     )
     executor_pool = ExecutorPool(primary=[old_target], additional=[new_target])
     connection_replaced = False
@@ -21467,7 +21142,6 @@ async def test_skill_activation_canonicalizes_declared_inventory_references(
         assert f"{tool.name} ({stable_tool_id(tool)})" in notice
         ctx.agent.skills = {"_auto_loaded_skill_tool_ids": [references[reference_kind]]}
         cache.activated_skill_tool_ids.add(references[reference_kind])
-        assert loop._get_initial_promoted_tool_ids(ctx) == set()
         assert loop._get_initial_activated_tool_ids(ctx) == expected
     else:
         assert "were not enabled" in notice
@@ -21475,7 +21149,6 @@ async def test_skill_activation_canonicalizes_declared_inventory_references(
     if restriction in {"denied", "excluded", "hard_excluded"}:
         ctx.agent.skills = {"_auto_loaded_skill_tool_ids": [references[reference_kind]]}
         cache.activated_skill_tool_ids.add(references[reference_kind])
-        assert loop._get_initial_promoted_tool_ids(ctx) == set()
         assert loop._get_initial_activated_tool_ids(ctx) == set()
     assert cache.skill_tool_classifications == {}
 
@@ -21990,11 +21663,16 @@ async def test_step_complete_validation_reprompts_and_accepts_corrected_payload(
     assert "outcome.reason" in second_prompt
 
 
-def _step_complete_test_loop(fake_llm: object, *, session_factory: Any = None) -> AgentLoop:
+def _step_complete_test_loop(
+    fake_llm: object,
+    *,
+    session_factory: Any = None,
+    session_cache: object | None = None,
+) -> AgentLoop:
     return AgentLoop(
         providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(session_factory=session_factory),
-        session_cache=_NoopSessionCache(),
+        session_cache=session_cache or _NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
         compaction_strategy=SimpleNamespace(),
         tool_router=SimpleNamespace(),
@@ -22811,6 +22489,7 @@ def test_build_tool_attachment_context_uses_user_blocks_for_vision_models() -> N
         session=_SessionStub(session_id="sess-1"),
         conversation=SimpleNamespace(conversation_id="conv-1"),
         agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        context_window_limit=None,
         current_model_info=SimpleNamespace(
             supports_vision=True,
             supports_pdf_input=False,
@@ -22846,6 +22525,7 @@ def _vision_step_context(**runtime_info: object) -> StepContext:
         session=_SessionStub(session_id="sess-1"),
         conversation=SimpleNamespace(conversation_id="conv-1"),
         agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        context_window_limit=None,
         current_model_info=SimpleNamespace(
             supports_vision=True,
             supports_pdf_input=False,
@@ -22923,6 +22603,7 @@ def test_context_pressure_exceeded_counts_exposed_tool_schemas() -> None:
             name="Agent",
         ),
         current_model="test-model",
+        context_window_limit=None,
         current_model_info=SimpleNamespace(max_output_tokens=50),
     )
     tool_schemas = [
@@ -22936,14 +22617,14 @@ def test_context_pressure_exceeded_counts_exposed_tool_schemas() -> None:
         }
     ]
 
-    exceeded = loop._context_pressure_exceeded(
+    snapshot = loop._context_pressure_snapshot(
         ctx,
         messages=[{"role": "system", "content": "hello"}],
         tool_schemas=tool_schemas,
         max_context_tokens=1000,
     )
 
-    assert exceeded is True
+    assert snapshot is not None and snapshot.exceeded is True
 
 
 def test_context_pressure_snapshot_clamps_oversized_output_reserve() -> None:
@@ -22964,6 +22645,7 @@ def test_context_pressure_snapshot_clamps_oversized_output_reserve() -> None:
             name="Agent",
         ),
         current_model="gpt-5.4",
+        context_window_limit=None,
         current_model_info=SimpleNamespace(max_output_tokens=500_000),
     )
 
@@ -22979,7 +22661,8 @@ def test_context_pressure_snapshot_clamps_oversized_output_reserve() -> None:
     assert snapshot.reserve_output_tokens == 500_000
     assert snapshot.effective_reserve_output_tokens == 31_250
     assert snapshot.available_prompt_tokens == 201_250
-    assert snapshot.threshold_prompt_tokens == 191_187
+    # The projection trigger: 85% of the prompt budget.
+    assert snapshot.threshold_prompt_tokens == 171_062
     assert snapshot.exceeded is False
 
 
@@ -23012,6 +22695,7 @@ def test_context_pressure_snapshot_applies_session_prompt_calibration() -> None:
         ),
         current_provider_id="anthropic",
         current_model="claude-opus-5",
+        context_window_limit=None,
         current_model_info=SimpleNamespace(max_output_tokens=1_000),
     )
 
@@ -23298,7 +22982,6 @@ def test_initial_skill_tool_ids_include_auto_loaded_skill_tools() -> None:
         ),
     )
 
-    assert agent_loop._get_initial_promoted_tool_ids(ctx) == set()
     assert agent_loop._get_initial_activated_tool_ids(ctx) == {
         "builtin:auto",
         "builtin:existing",
@@ -23631,7 +23314,10 @@ async def test_resolve_task_pause_tool_does_not_bypass_non_retryable_gate() -> N
 
 
 @pytest.mark.asyncio
-async def test_retry_task_tool_paused_task_without_gate_returns_tool_error() -> None:
+@pytest.mark.parametrize("pending_pause_type", [None, "step_input"])
+async def test_retry_task_tool_paused_task_without_gate_returns_tool_error(
+    pending_pause_type: str | None,
+) -> None:
     class _TaskSessionManager(_NoopSessionManager):
         def session_factory(self) -> object:
             class _Dummy:
@@ -23678,7 +23364,15 @@ async def test_retry_task_tool_paused_task_without_gate_returns_tool_error() -> 
     async def _get_task(*args: object, **kwargs: object) -> SimpleNamespace:
         del args, kwargs
         return SimpleNamespace(
-            task_id="task-1", created_by="user@example.com", agent_id="agent-1", status="paused"
+            task_id="task-1",
+            created_by="user@example.com",
+            agent_id="agent-1",
+            status="paused",
+            attempt_number=3,
+            workflow_state={
+                "pending_pause_type": pending_pause_type,
+                "pending_pause_payload": {"pause_id": "question-1"} if pending_pause_type else None,
+            },
         )
 
     from unittest.mock import patch
@@ -23695,7 +23389,15 @@ async def test_retry_task_tool_paused_task_without_gate_returns_tool_error() -> 
         )
 
     assert result.is_error is True
-    assert json.loads(result.output)["error"] == "No pending gate for task"
+    payload = json.loads(result.output)
+    if pending_pause_type is None:
+        assert payload["next_tool"] == "resume_task"
+        assert payload["task_id"] == "task-1"
+        assert payload["expected_attempt"] == 3
+        assert "owner's primary chat or the task's control chat" in payload["error"]
+    else:
+        assert "No pending gate" in payload["error"]
+        assert "next_tool" not in payload
     assert task_queue.retry_calls == []
 
 
@@ -24821,6 +24523,661 @@ async def test_direct_turn_forwards_existing_workflow_deliverable(
     )
 
 
+@pytest.mark.asyncio
+async def test_turn_presentation_notice_replays_where_the_live_prompt_exposed_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next turn's replay must reproduce the notice bytes the live turn sent.
+
+    A live-only notice silently rewrites the cached prompt prefix on the next
+    turn (Anthropic then re-reads only the system prefix).
+    """
+    from cognis.core.context import events_to_messages
+    from cognis.providers.llm.message_projection import project_messages_for_provider
+
+    deliverable = Deliverable(
+        deliverable_id="dlv_f06aa3d869e24bb5b6a9a8569c331515",
+        step_run_id="source-workflow-step",
+        version=1,
+        revision=1,
+        content="# Report",
+        format="markdown",
+        title="Report",
+        target=None,
+        outputs={},
+    )
+
+    class _AttachLLM(_EmptyThenTextDirectLLM):
+        async def stream_generate(self, messages, **kwargs):
+            self.calls.append([dict(message) for message in messages])
+            if len(self.calls) == 1:
+                yield {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "attach-report",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "attach_artifact",
+                                            "arguments": json.dumps(
+                                                {"content_ref": deliverable.deliverable_id}
+                                            ),
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            else:
+                yield {"choices": [{"delta": {"content": "Attached."}, "finish_reason": "stop"}]}
+
+    llm = _AttachLLM()
+    loop = _step_complete_test_loop(llm)
+    monkeypatch.setattr(
+        loop, "_resolve_attachable_content_ref", AsyncMock(return_value=(None, deliverable))
+    )
+    recorded = AsyncMock(wraps=loop.providers.guardrails.record_events)
+    monkeypatch.setattr(loop.providers.guardrails, "record_events", recorded)
+    ctx = _step_complete_test_context(StepDefinition(name="direct", type="run", prompt=""))
+    ctx.policy = CHAT_POLICY
+    ctx.controller_tool_surface = agent_loop_module.CONTROLLER_TOOL_SURFACE_DIRECT_CHAT
+    ctx.system_initiated = True
+    ctx.orchestration_mode = OrchestrationMode.FULL
+
+    output = await loop.run_step(ctx)
+
+    assert output.error is None
+    provider = SimpleNamespace(config={"preset": "anthropic"})
+
+    def after_attach_result(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        projected = project_messages_for_provider(
+            messages, provider=provider, llm_api="chat_completions"
+        ).messages
+        start = next(
+            index
+            for index, message in enumerate(projected)
+            if message.get("tool_call_id") == "attach-report"
+        )
+        return [
+            message
+            for message in projected[start + 1 :]
+            if message.get("role") != "assistant" or message.get("content") != "Attached."
+        ]
+
+    events = [event for call in recorded.await_args_list for event in call.kwargs.get("events", [])]
+    live_tail = after_attach_result(llm.calls[1])
+    assert live_tail == after_attach_result(events_to_messages(events))
+    assert "Do not attach or write these content references again." in str(live_tail)
+
+
+class _CachingToolTurnLLM(_EmptyThenTextDirectLLM):
+    """A cached first response with a tool call, then the final answer."""
+
+    def __init__(self, deliverable_id: str) -> None:
+        super().__init__()
+        self.deliverable_id = deliverable_id
+        self.request_kwargs: list[dict[str, object]] = []
+        self.refreshed: list[str] = []
+        self.released: list[str] = []
+        self.first_call_done = asyncio.Event()
+
+    async def get_model_info(self, model: str | None, **_: object) -> SimpleNamespace:
+        del model
+        return SimpleNamespace(
+            **vars(_test_model_info()),
+            supported_cache_ttls=["5m", "1h"],
+            primary_cache_ttl="1h",
+            auxiliary_cache_ttl="5m",
+            input_cost_per_mtok=4.0,
+            cache_read_cost_per_mtok=0.2,
+            cache_write_cost_per_mtok=None,
+        )
+
+    async def stream_generate(self, messages, **kwargs):
+        self.calls.append([dict(message) for message in messages])
+        self.request_kwargs.append(dict(kwargs))
+        if len(self.calls) == 1:
+            yield {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "attach-report",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "attach_artifact",
+                                        "arguments": json.dumps(
+                                            {"content_ref": self.deliverable_id}
+                                        ),
+                                    },
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 60_000,
+                    "cache_read_input_tokens": 50_000,
+                    "cache_creation_input_tokens": 10_000,
+                },
+            }
+            self.first_call_done.set()
+        else:
+            yield {"choices": [{"delta": {"content": "Attached."}, "finish_reason": "stop"}]}
+
+    async def refresh_prompt_cache(self, llm_request_id: str) -> dict[str, int]:
+        self.refreshed.append(llm_request_id)
+        return {"cache_read_input_tokens": 60_000}
+
+    def release_prompt_cache_template(self, llm_request_id: str) -> None:
+        self.released.append(llm_request_id)
+
+
+class _PublishingSessionCache(_NoopSessionCache):
+    """Accepts every prompt-cache observation a keepalive publishes."""
+
+    async def publish_prompt_cache_observation(self, session_id: str, observation: object) -> bool:
+        del session_id, observation
+        return True
+
+
+def _keepalive_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_class: type[_CachingToolTurnLLM] = _CachingToolTurnLLM,
+    *,
+    session_cache: object | None = None,
+) -> tuple[_CachingToolTurnLLM, AgentLoop, StepContext]:
+    from cognis.core import prompt_cache_keepalive
+
+    # Refresh 0.05s after each request start instead of minutes, for both TTLs.
+    monkeypatch.setattr(
+        prompt_cache_keepalive, "REFRESH_LEAD_SECONDS", {300.0: 299.95, 3600.0: 3599.95}
+    )
+    deliverable = Deliverable(
+        deliverable_id="dlv_f06aa3d869e24bb5b6a9a8569c331515",
+        step_run_id="source-workflow-step",
+        version=1,
+        revision=1,
+        content="# Report",
+        format="markdown",
+        title="Report",
+        target=None,
+        outputs={},
+    )
+    llm = llm_class(deliverable.deliverable_id)
+    loop = _step_complete_test_loop(llm, session_cache=session_cache or _PublishingSessionCache())
+    monkeypatch.setattr(
+        loop, "_resolve_attachable_content_ref", AsyncMock(return_value=(None, deliverable))
+    )
+    ctx = _step_complete_test_context(StepDefinition(name="direct", type="run", prompt=""))
+    ctx.policy = CHAT_POLICY
+    ctx.controller_tool_surface = agent_loop_module.CONTROLLER_TOOL_SURFACE_DIRECT_CHAT
+    ctx.system_initiated = True
+    ctx.orchestration_mode = OrchestrationMode.FULL
+    return llm, loop, ctx
+
+
+@pytest.mark.asyncio
+async def test_long_tool_wait_keeps_the_prompt_cache_warm_until_the_next_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core.prompt_cache_keepalive import PROMPT_CACHE_KEEPALIVE_KWARG
+
+    llm, loop, ctx = _keepalive_turn(monkeypatch)
+
+    async def slow_tool_result(*_args: object) -> None:
+        await asyncio.sleep(0.4)
+
+    output = await loop.run_step(ctx, on_tool_result=slow_tool_result)
+
+    assert output.error is None
+    first_request_id = llm.request_kwargs[0]["cognis_llm_request_id"]
+    assert llm.request_kwargs[0][PROMPT_CACHE_KEEPALIVE_KWARG] is True
+    assert len(llm.refreshed) >= 2
+    assert set(llm.refreshed) == {first_request_id}
+    # Every retained request is freed once: the kept one before the next call,
+    # the final answer immediately because nothing follows it.
+    assert llm.released == [first_request_id, llm.request_kwargs[1]["cognis_llm_request_id"]]
+    refreshes_at_turn_end = len(llm.refreshed)
+    await asyncio.sleep(0.2)
+    assert len(llm.refreshed) == refreshes_at_turn_end
+
+
+class _SlowRefreshCleanupLLM(_CachingToolTurnLLM):
+    """Its refresh stays in flight and needs time to unwind once cancelled."""
+
+    def __init__(self, deliverable_id: str) -> None:
+        super().__init__(deliverable_id)
+        self.events: list[str] = []
+
+    async def stream_generate(self, messages, **kwargs):
+        self.events.append("model call")
+        async for chunk in super().stream_generate(messages, **kwargs):
+            yield chunk
+
+    async def refresh_prompt_cache(self, llm_request_id: str) -> dict[str, int]:
+        self.refreshed.append(llm_request_id)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # Closing the HTTP response outlives the cancellation request.
+            await asyncio.sleep(0.2)
+            self.events.append("refresh cleanup finished")
+        return {}
+
+
+@pytest.mark.asyncio
+async def test_next_model_call_waits_for_a_cancelled_refresh_to_unwind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm, loop, ctx = _keepalive_turn(monkeypatch, _SlowRefreshCleanupLLM)
+
+    async def slow_tool_result(*_args: object) -> None:
+        await asyncio.sleep(0.2)
+
+    output = await loop.run_step(ctx, on_tool_result=slow_tool_result)
+
+    assert output.error is None
+    assert llm.refreshed
+    assert llm.events == ["model call", "refresh cleanup finished", "model call"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_ends_only_after_its_refresh_has_unwound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm, loop, ctx = _keepalive_turn(monkeypatch, _SlowRefreshCleanupLLM)
+
+    async def blocked_tool_result(*_args: object) -> None:
+        await asyncio.Event().wait()
+
+    turn = asyncio.create_task(loop.run_step(ctx, on_tool_result=blocked_tool_result))
+    for _ in range(100):
+        if llm.refreshed:
+            break
+        await asyncio.sleep(0.02)
+    assert llm.refreshed
+
+    turn.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await turn
+
+    # The session lock is released after this point; nothing may still run.
+    assert llm.events == ["model call", "refresh cleanup finished"]
+
+
+class _StalledRefreshCleanupLLM(_SlowRefreshCleanupLLM):
+    """Its refresh stays in flight, and once cancelled its cleanup never ends by itself."""
+
+    def __init__(self, deliverable_id: str) -> None:
+        super().__init__(deliverable_id)
+        self.refresh_tasks: list[asyncio.Task[Any]] = []
+
+    async def refresh_prompt_cache(self, llm_request_id: str) -> dict[str, int]:
+        self.refreshed.append(llm_request_id)
+        self.refresh_tasks.append(cast(asyncio.Task[Any], asyncio.current_task()))
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # Closing the HTTP response stalls.
+            await asyncio.Event().wait()
+            self.events.append("refresh cleanup finished")
+        return {}
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_refresh_cleanup_holds_up_the_next_model_call_only_within_the_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core import prompt_cache_keepalive
+
+    monkeypatch.setattr(prompt_cache_keepalive, "SETTLE_TIMEOUT_SECONDS", 0.2)
+    llm, loop, ctx = _keepalive_turn(monkeypatch, _StalledRefreshCleanupLLM)
+
+    async def slow_tool_result(*_args: object) -> None:
+        await asyncio.sleep(0.2)
+
+    turn = asyncio.create_task(loop.run_step(ctx, on_tool_result=slow_tool_result))
+    await asyncio.wait({turn}, timeout=5)
+
+    assert turn.done()
+    assert turn.result().error is None
+    assert llm.events == ["model call", "model call"]
+    (refresh,) = llm.refresh_tasks
+    # The reaper owns the refresh after the turn moved on and ends it.
+    await asyncio.wait_for(asyncio.wait({refresh}), 5)
+    assert refresh.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_turn_releases_its_session_although_its_refresh_cleanup_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core import prompt_cache_keepalive
+
+    monkeypatch.setattr(prompt_cache_keepalive, "SETTLE_TIMEOUT_SECONDS", 0.2)
+    llm, loop, ctx = _keepalive_turn(monkeypatch, _StalledRefreshCleanupLLM)
+
+    async def blocked_tool_result(*_args: object) -> None:
+        await asyncio.Event().wait()
+
+    turn = asyncio.create_task(loop.run_step(ctx, on_tool_result=blocked_tool_result))
+    for _ in range(100):
+        if llm.refresh_tasks:
+            break
+        await asyncio.sleep(0.02)
+    (refresh,) = llm.refresh_tasks
+    assert loop.session_is_locked(ctx.session.session_id)
+
+    turn.cancel()
+    await asyncio.wait({turn}, timeout=5)
+
+    assert turn.done()
+    assert not loop.session_is_locked(ctx.session.session_id)
+    await asyncio.wait_for(asyncio.wait({refresh}), 5)
+    assert refresh.cancelled()
+
+
+class _ShutdownOnlyRefreshLLM(_StalledRefreshCleanupLLM):
+    """Its cancelled refresh survives the turn's cancellation and the reaper's first one."""
+
+    async def refresh_prompt_cache(self, llm_request_id: str) -> dict[str, int]:
+        self.refreshed.append(llm_request_id)
+        self.refresh_tasks.append(cast(asyncio.Task[Any], asyncio.current_task()))
+        cancellations = 0
+        while True:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancellations += 1
+                if cancellations == 3:
+                    raise
+
+
+@pytest.mark.asyncio
+async def test_closing_the_agent_loop_ends_a_refresh_that_outlived_its_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core import prompt_cache_keepalive
+
+    monkeypatch.setattr(prompt_cache_keepalive, "SETTLE_TIMEOUT_SECONDS", 0.2)
+    # The reaper would cancel the refresh again only long after shutdown.
+    monkeypatch.setattr(prompt_cache_keepalive, "_REAP_FIRST_RETRY_SECONDS", 60.0)
+    llm, loop, ctx = _keepalive_turn(monkeypatch, _ShutdownOnlyRefreshLLM)
+
+    async def slow_tool_result(*_args: object) -> None:
+        await asyncio.sleep(0.2)
+
+    turn = asyncio.create_task(loop.run_step(ctx, on_tool_result=slow_tool_result))
+    await asyncio.wait({turn}, timeout=5)
+    assert turn.done()
+    assert turn.result().error is None
+    (refresh,) = llm.refresh_tasks
+    await asyncio.sleep(0.05)
+    assert not refresh.done()
+
+    await asyncio.wait_for(loop.aclose(), 1)
+
+    assert refresh.cancelled()
+
+
+class _SharedRuntimeRedis:
+    """In-memory stand-in for the Redis that controller replicas share."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, bytes] = {}
+        self.counters: dict[str, int] = {}
+
+    def service(self, monkeypatch: pytest.MonkeyPatch) -> object:
+        from cognis.core.redis_service import RedisService
+
+        service = RedisService("")
+        monkeypatch.setattr(service, "get", self.get)
+        monkeypatch.setattr(service, "set", self.set)
+        monkeypatch.setattr(service, "eval", self.eval)
+        monkeypatch.setattr(service, "delete", self.delete)
+        return service
+
+    async def get(self, key: str) -> bytes | None:
+        return self.values.get(key)
+
+    async def set(self, key: str, value: bytes, *, ttl_seconds: int) -> bool:
+        del ttl_seconds
+        self.values[key] = value
+        return True
+
+    async def delete(self, key: str) -> None:
+        self.values.pop(key, None)
+
+    async def eval(self, script: str, *, keys: tuple[str, ...], args: tuple[object, ...]) -> int:
+        if "INCR" in script:
+            self.counters[keys[0]] = self.counters.get(keys[0], 0) + 1
+            return self.counters[keys[0]]
+        if "decoded.revision" not in script:
+            return 0  # session history L2 writes are not needed here
+        current = self.values.get(keys[0])
+        if current is not None and json.loads(current)["revision"] >= int(cast(int, args[0])):
+            return 0
+        self.values[keys[0]] = cast(bytes, args[1])
+        return 1
+
+
+class _EmptyHistory:
+    async def read_events(self, *args: object, **kwargs: object) -> EventReadResult:
+        del args, kwargs
+        return EventReadResult(events=[], last_seq=0, has_more=False)
+
+
+class _SharedRuntimeSessionCache(_NoopSessionCache):
+    """Turn-test cache whose prompt-cache runtime metadata is a real SessionCache."""
+
+    def __init__(self, runtime: SessionCache) -> None:
+        super().__init__()
+        self.runtime = runtime
+
+    def note_prompt_cache_observation(self, session_id: str, observation: object) -> None:
+        self.runtime.note_prompt_cache_observation(session_id, observation)
+
+    async def persist_runtime_metadata(self, session_id: str) -> None:
+        await self.runtime.persist_runtime_metadata(session_id)
+
+    async def publish_prompt_cache_observation(self, session_id: str, observation: object) -> bool:
+        return await self.runtime.publish_prompt_cache_observation(session_id, observation)
+
+
+class _SuspendingRuntimeRedis(_SharedRuntimeRedis):
+    """Suspends, until cancelled, the runtime write carrying a given cache observation."""
+
+    def __init__(self, suspend_observed_at: float | None) -> None:
+        super().__init__()
+        self.suspend_observed_at = suspend_observed_at
+        self.suspended = asyncio.Event()
+
+    async def eval(self, script: str, *, keys: tuple[str, ...], args: tuple[object, ...]) -> int:
+        if self.suspend_observed_at is not None and "decoded.revision" in script:
+            payload = json.loads(cast(bytes, args[1]))
+            observation = payload["context_metadata"].get("prompt_cache") or {}
+            if observation.get("completed_at") == self.suspend_observed_at:
+                self.suspended.set()
+                await asyncio.Event().wait()
+        return await super().eval(script, keys=keys, args=args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cancelled_during", "refresh_sent", "warm_after_one_hour"),
+    [
+        ("publication", False, False),
+        ("refresh", True, True),
+        ("tool wait", True, True),
+        # Recorded but never sent: possibly warm for one more TTL, never wrongly cold.
+        ("slow credential", False, True),
+    ],
+)
+async def test_next_worker_takes_the_cache_as_cold_only_once_it_really_expired(
+    monkeypatch: pytest.MonkeyPatch,
+    cancelled_during: str,
+    refresh_sent: bool,
+    warm_after_one_hour: bool,
+) -> None:
+    from cognis.core import prompt_cache_keepalive, prompt_cache_state
+    from cognis.core.prompt_cache_state import prompt_cache_coldness
+    from cognis.models.session import SessionModel
+
+    model_call_done = 1_000_000.0
+    # The refresh runs 3,500 s into a long tool call, before the 1h expiry.
+    refresh_at = model_call_done + 3_500
+    # Replica wall clock, shared by the provider double below.
+    clock = [model_call_done]
+    monkeypatch.setattr(prompt_cache_state, "time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(prompt_cache_keepalive, "MAX_REFRESH_SECONDS", 0.2)
+    redis = _SuspendingRuntimeRedis(refresh_at if cancelled_during == "publication" else None)
+    received: list[float] = []
+    refresh_in_flight = asyncio.Event()
+
+    class _ProviderLLM(_CachingToolTurnLLM):
+        """Records when each refresh reached the provider, by the replicas' clock."""
+
+        async def refresh_prompt_cache(self, llm_request_id: str) -> dict[str, int]:
+            if cancelled_during == "slow credential":
+                # Resolving the OAuth token waits 90 s on another holder of its lock.
+                clock[0] += 90
+                await asyncio.sleep(0.5)
+            self.refreshed.append(llm_request_id)
+            received.append(clock[0])
+            if cancelled_during == "refresh":
+                refresh_in_flight.set()
+                await asyncio.Event().wait()
+            return {"cache_read_input_tokens": 60_000}
+
+    session = SessionModel(
+        session_id="sess-step-complete-metadata",
+        conversation_id="conv-step-complete-metadata",
+        user_email="user@example.com",
+        agent_id="agent-1",
+        intaris_session_id="sess-step-complete-metadata",
+    )
+    worker_a = SessionCache(
+        _EmptyHistory(), max_entries=10, redis_service=redis.service(monkeypatch)
+    )
+    await worker_a.refresh(session)
+    llm, loop, ctx = _keepalive_turn(
+        monkeypatch, _ProviderLLM, session_cache=_SharedRuntimeSessionCache(worker_a)
+    )
+    # Refresh 0.3 s after the model call started, once the tool wait has begun.
+    monkeypatch.setattr(
+        prompt_cache_keepalive, "REFRESH_LEAD_SECONDS", {300.0: 299.7, 3600.0: 3599.7}
+    )
+    tool_waiting = asyncio.Event()
+
+    async def blocked_tool_result(*_args: object) -> None:
+        clock[0] = refresh_at
+        tool_waiting.set()
+        await asyncio.Event().wait()
+
+    turn = asyncio.create_task(loop.run_step(ctx, on_tool_result=blocked_tool_result))
+    await asyncio.wait_for(tool_waiting.wait(), 5)
+    if cancelled_during == "publication":
+        await asyncio.wait_for(redis.suspended.wait(), 5)
+    elif cancelled_during == "refresh":
+        await asyncio.wait_for(refresh_in_flight.wait(), 5)
+    elif cancelled_during == "tool wait":
+        for _ in range(100):
+            if received:
+                break
+            await asyncio.sleep(0.02)
+    else:
+        # Past the refresh deadline and the end of the credential wait.
+        await asyncio.sleep(1.0)
+    turn.cancel()
+    await asyncio.wait({turn}, timeout=5)
+    assert turn.done()
+
+    worker_b = SessionCache(
+        _EmptyHistory(), max_entries=10, redis_service=redis.service(monkeypatch)
+    )
+    await worker_b.ensure_runtime_metadata(session)
+    observation = worker_b.get_prompt_cache_observation(session.session_id)
+
+    assert bool(received) is refresh_sent
+    # The 1h cache lives from the start of the last request that reached it.
+    warm_until = max([model_call_done, *received]) + 3_600
+    for next_turn_at in (model_call_done + 3_700, refresh_at + 3_670):
+        coldness = prompt_cache_coldness(observation, now=next_turn_at)
+        assert coldness is None or next_turn_at > warm_until
+    assert (prompt_cache_coldness(observation, now=model_call_done + 3_700) is None) is (
+        warm_after_one_hour
+    )
+
+
+@pytest.mark.asyncio
+async def test_rejected_prompt_cache_refresh_does_not_affect_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core.prompt_cache_keepalive import PROMPT_CACHE_KEEPALIVE_KWARG
+    from cognis.providers.llm.anthropic.transport import AnthropicTransportError
+
+    class _RejectingRefreshLLM(_CachingToolTurnLLM):
+        async def refresh_prompt_cache(self, llm_request_id: str) -> dict[str, int]:
+            self.refreshed.append(llm_request_id)
+            raise AnthropicTransportError("max_tokens: 0 rejected", status_code=400)
+
+    llm, loop, ctx = _keepalive_turn(monkeypatch, _RejectingRefreshLLM)
+
+    async def slow_tool_result(*_args: object) -> None:
+        # Long enough for several refresh intervals.
+        await asyncio.sleep(0.4)
+
+    output = await loop.run_step(ctx, on_tool_result=slow_tool_result)
+
+    assert output.error is None
+    assert output.deliverable_id == "dlv_f06aa3d869e24bb5b6a9a8569c331515"
+    # No recovery or continuation call: the turn ran exactly as without keepalive.
+    assert len(llm.calls) == 2
+    first_request_id = llm.request_kwargs[0]["cognis_llm_request_id"]
+    # One rejected refresh disables keepalive for the rest of the turn.
+    assert llm.refreshed == [first_request_id]
+    assert llm.request_kwargs[1][PROMPT_CACHE_KEEPALIVE_KWARG] is False
+    assert first_request_id in llm.released
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_stops_prompt_cache_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm, loop, ctx = _keepalive_turn(monkeypatch)
+    tool_waiting = asyncio.Event()
+
+    async def blocked_tool_result(*_args: object) -> None:
+        tool_waiting.set()
+        await asyncio.Event().wait()
+
+    turn = asyncio.create_task(loop.run_step(ctx, on_tool_result=blocked_tool_result))
+    await asyncio.wait_for(tool_waiting.wait(), 5)
+    for _ in range(100):
+        if llm.refreshed:
+            break
+        await asyncio.sleep(0.02)
+    assert llm.refreshed
+
+    turn.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await turn
+    refreshes_at_cancel = len(llm.refreshed)
+    await asyncio.sleep(0.2)
+
+    assert len(llm.refreshed) == refreshes_at_cancel
+    assert llm.released == [llm.request_kwargs[0]["cognis_llm_request_id"]]
+
+
 def test_append_tool_events_persist_assistant_phase_from_runtime_metadata() -> None:
     """tool_call/tool_result events must carry the live overlay's phase.
 
@@ -25442,6 +25799,95 @@ async def test_finalize_regular_tool_result_does_not_claim_disabled_store_recove
 
 
 @pytest.mark.asyncio
+async def test_finalize_producer_preview_without_fuller_copy_offers_no_recovery() -> None:
+    """The store holds only the preview the producer cut, so nothing more is recoverable."""
+
+    class _Store:
+        ttl_seconds = 3600
+
+        def __init__(self) -> None:
+            self.saved: list[tuple[str, str]] = []
+
+        async def save(
+            self,
+            call_id: str,
+            output: str,
+            *,
+            anchors: list[dict[str, object]] | None = None,
+            anchor_manifest: dict[str, object] | None = None,
+        ) -> list[dict[str, object]]:
+            del anchor_manifest
+            self.saved.append((call_id, output))
+            return anchors or []
+
+        async def exists(self, call_id: str) -> bool:
+            return any(saved_call_id == call_id for saved_call_id, _output in self.saved)
+
+    recorded_events: list[SessionEvent] = []
+
+    class _SessionCache(_NoopSessionCache):
+        async def append_recorded_events(
+            self,
+            session: object,
+            events: list[SessionEvent],
+            append_result: EventAppendResult,
+        ) -> None:
+            del session, append_result
+            recorded_events.extend(events)
+
+    store = _Store()
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_SessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(artifact_store=None),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+        tool_output_store=store,
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="sess-1",
+            intaris_session_id="sess-1",
+            user_email="user@example.com",
+            agent_id="agent-1",
+        ),
+        conversation=SimpleNamespace(conversation_id="conv-1"),
+        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        policy=CHAT_POLICY,
+    )
+    preview = "[output before cursor 0 was trimmed; earliest available cursor is 50]\ndone"
+
+    await agent_loop._finalize_regular_tool_result(
+        ctx,
+        tc=ToolCall(call_id="call-cut", name="bash_output", arguments={"shell_id": "shell_1"}),
+        tool_id="builtin:bash_output",
+        result=ToolResult(
+            output=preview,
+            metadata={"_raw_output": preview, "producer_truncated": True},
+        ),
+        events_to_record=[],
+        messages=[],
+        collected_attachments=[],
+        pending_assistant_attachments=[],
+        promoted_tool_ids=set(),
+        activated_tool_ids=set(),
+        on_token=None,
+        on_tool_result=None,
+    )
+
+    event_data = recorded_events[-1].data
+    assert store.saved == [("call-cut", preview)]
+    assert event_data["producer_truncated"] is True
+    assert event_data["result"] == preview
+
+
+@pytest.mark.asyncio
 async def test_finalize_skill_load_emits_persisted_and_live_system_notice() -> None:
     recorded_events: list[SessionEvent] = []
     router = ToolRouter(guardrails=_NoopGuardrails())
@@ -25531,110 +25977,6 @@ async def test_finalize_skill_load_emits_persisted_and_live_system_notice() -> N
     ]
     assert len(live_notices) == 1
     assert live_notices[0].data["notice_id"] == notices[0].data["notice_id"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("pressure_mode", "expected_cap"),
-    [
-        (PressureMode.normal, 50_000),
-        (PressureMode.pressure, 25_000),
-        (PressureMode.critical, 12_000),
-    ],
-)
-async def test_finalize_regular_tool_result_uses_pressure_aware_ingestion_cap(
-    pressure_mode: PressureMode,
-    expected_cap: int,
-) -> None:
-    class _Store:
-        ttl_seconds = 3600
-
-        def __init__(self) -> None:
-            self.saved: list[tuple[str, str]] = []
-
-        async def save(
-            self,
-            call_id: str,
-            output: str,
-            *,
-            anchors: list[dict[str, object]] | None = None,
-            anchor_manifest: dict[str, object] | None = None,
-        ) -> list[dict[str, object]]:
-            del anchor_manifest
-            self.saved.append((call_id, output))
-            return anchors or []
-
-        async def exists(self, call_id: str) -> bool:
-            return any(saved_call_id == call_id for saved_call_id, _output in self.saved)
-
-    store = _Store()
-    agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
-        session_manager=_NoopSessionManager(),
-        session_cache=_NoopSessionCache(),
-        context_assembler=_FakeContextAssembler(),
-        compaction_strategy=SimpleNamespace(),
-        tool_router=SimpleNamespace(),
-        remember_queue=_NoopRememberQueue(),
-        event_bus=_NoopEventBus(),
-        session_lock=SessionLock(),
-        pause_waiter=PauseWaiter(),
-        tool_output_store=store,
-    )
-    ctx = StepContext(
-        step_definition=StepDefinition(name="direct", type="run", prompt=""),
-        session=_SessionStub(
-            session_id="sess-1",
-            intaris_session_id="sess-1",
-            user_email="user@example.com",
-            agent_id="agent-1",
-        ),
-        conversation=SimpleNamespace(conversation_id="conv-1"),
-        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
-        policy=CHAT_POLICY,
-        projection_state=ProjectionTurnState(
-            turn_id="turn-1",
-            policy=ProjectionPolicy.from_budget(
-                max_context_tokens=100_000,
-                available_prompt_tokens=80_000,
-                phase="within_turn",
-                pressure_mode=pressure_mode,
-            ),
-            pressure_mode=pressure_mode,
-        ),
-    )
-    raw_output = "RAW" * 30_000
-    visible_output = "VISIBLE" * 20_000
-    result = ToolResult(
-        output=visible_output,
-        metadata={"_raw_output": raw_output, "original_size": len(raw_output)},
-    )
-    messages: list[dict[str, object]] = []
-
-    await agent_loop._finalize_regular_tool_result(
-        ctx,
-        tc=ToolCall(call_id="call-pressure", name="bash", arguments={"command": "huge"}),
-        tool_id="builtin:bash",
-        result=result,
-        events_to_record=[],
-        messages=messages,
-        collected_attachments=[],
-        pending_assistant_attachments=[],
-        promoted_tool_ids=set(),
-        activated_tool_ids=set(),
-        on_token=None,
-        on_tool_result=None,
-    )
-
-    tool_message = messages[-1]
-    assert isinstance(tool_message["content"], str)
-    assert len(tool_message["content"]) <= expected_cap
-    assert tool_message["content"] != visible_output
-    assert "middle truncated" in tool_message["content"]
-    assert "read_tool_output(call_id='call-pressure')" in tool_message["content"]
-    assert tool_message["_agent_visible_truncated"] is True
-    assert tool_message["_output_size"] == len(raw_output)
-    assert store.saved == [("call-pressure", raw_output)]
 
 
 @pytest.mark.asyncio
@@ -26838,8 +27180,14 @@ async def test_parallel_managed_conversation_batches_run_independent_targets_con
 
 
 @pytest.mark.asyncio
-async def test_parallel_managed_conversation_batches_do_not_batch_same_target() -> None:
-    """Calls targeting the same managed conversation must remain sequential."""
+@pytest.mark.parametrize("first_reference", ["conv-a", "mconv_000000000000000000000000"])
+async def test_parallel_managed_conversation_batches_do_not_batch_same_target(
+    first_reference: str,
+) -> None:
+    """Calls targeting the same managed conversation must remain sequential.
+
+    A link ID may name the same target as a conversation ID in the same batch.
+    """
 
     agent_loop = _post_deliverable_loop()
     invoked: list[str] = []
@@ -26860,7 +27208,7 @@ async def test_parallel_managed_conversation_batches_do_not_batch_same_target() 
         ToolCall(
             call_id="m0",
             name="agent_conversation_send",
-            arguments={"conversation_id": "conv-a", "message": "first"},
+            arguments={"conversation_id": first_reference, "message": "first"},
         ),
         ToolCall(
             call_id="m1",
@@ -27514,6 +27862,12 @@ class _OpenCommentsAgents:
         self.loads += 1
         return await self.sent_comments(scope)
 
+    async def followup_comments(self, scope: object) -> dict[str, str]:
+        return {}
+
+    async def session_received_comments(self, scope: object) -> bool:
+        return bool(await self.sent_comments(scope))
+
 
 def _comment_turn_context() -> StepContext:
     return StepContext(
@@ -27562,6 +27916,35 @@ def _comment_turn_loop(fake_llm: object, agents: object) -> AgentLoop:
     return loop
 
 
+class _SettledSourceAgents(_OpenCommentsAgents):
+    async def scope(self, session_id: str, turn_id: str | None) -> object:
+        from cognis.core.feedback.primitives import FeedbackError
+
+        raise FeedbackError(409, "execution_changed", "The producing execution is no longer active")
+
+
+@pytest.mark.asyncio
+async def test_side_thread_turn_runs_after_its_source_step_settled() -> None:
+    fake_llm = _AnswerOnceLLM()
+    agent_loop = _comment_turn_loop(fake_llm, _SettledSourceAgents())
+    ctx = _comment_turn_context()
+    ctx.session.delegation_metadata = {
+        "fork_origin": {
+            "source_session_id": "sess-step",
+            "source_intaris_session_id": "sess-step",
+            "through_seq": 4,
+        }
+    }
+    output = await agent_loop.run_step(ctx)
+
+    # The settled source has no next turn to mirror, so the side thread gets no comment tools.
+    assert output is not None and output.error is None
+    assert len(fake_llm.calls) == 1
+    assert ctx.feedback_comment_session is False
+    names = {schema["function"]["name"] for schema in fake_llm.tools[0]}
+    assert "comment_reply" not in names
+
+
 @pytest.mark.asyncio
 async def test_unanswered_sent_comments_get_exactly_one_reminder() -> None:
     fake_llm = _AnswerOnceLLM()
@@ -27584,6 +27967,7 @@ async def test_unanswered_sent_comments_get_exactly_one_reminder() -> None:
     exposed = agent_loop._build_controller_tool_exposure(ctx).schemas
     assert "comment_reply" in {schema["function"]["name"] for schema in exposed}
     ctx.feedback_comment_turn = False
+    ctx.feedback_comment_session = False
     exposed = agent_loop._build_controller_tool_exposure(ctx).schemas
     assert "comment_reply" not in {schema["function"]["name"] for schema in exposed}
 
@@ -27673,8 +28057,10 @@ async def test_feedback_tools_are_directly_callable_through_real_turn_dispatch(
     assert agents.handled[0].arguments == arguments
     names = {tool["function"]["name"] for tool in llm.tools[0]}
     assert {"comment_reply", "feedback_submission_read", "feedback_submission_record"} <= names
+    # Feedback results reach the model framed as untrusted data.
     assert any(
-        message.get("role") == "tool" and message.get("content") == "Comment answered"
+        message.get("role") == "tool"
+        and unwrap_untrusted(str(message.get("content")), "tool_result") == "Comment answered"
         for message in llm.calls[1]
     )
     assert len(llm.calls) == 2

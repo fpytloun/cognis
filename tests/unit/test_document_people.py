@@ -14,7 +14,12 @@ from sqlalchemy import inspect, select, text
 
 from cognis.api.routes import artifact_documents, artifacts, deliverables
 from cognis.bootstrap import run_schema_bootstrap
-from cognis.core.document_people import PersonGrantRequest, people, set_person
+from cognis.core.document_people import (
+    PersonGrantRequest,
+    grant_person_on_send,
+    people,
+    set_person,
+)
 from cognis.core.feedback.primitives import Actor, FeedbackError
 from cognis.core.library import item
 from cognis.models import feedback as dto
@@ -28,7 +33,7 @@ from cognis.store.queries import (
     create_user,
     lock_artifact_revision_target,
 )
-from cognis.tools.builtin.artifact_tools import _handle_artifact_get_url
+from cognis.tools.builtin.artifact_tools import handle_artifact_tool
 from tests.unit.test_deliverable_exports import offline_bundle as offline_bundle
 from tests.unit.test_feedback_runtime import OTHER, OWNER, Harness
 from tests.unit.test_feedback_runtime import harness as harness
@@ -111,6 +116,7 @@ async def test_people_follow_future_revisions_without_context_agent_or_reshare_a
         assert source.capabilities.model_dump() == {
             "read": True,
             "comment": False,
+            "act": False,
             "moderate": False,
             "dispatch": False,
             "disclose": False,
@@ -134,14 +140,28 @@ async def test_people_follow_future_revisions_without_context_agent_or_reshare_a
         recipient_agent = "people-reviewer-" + uuid4().hex
         await create_agent(db, agent_id=recipient_agent, owner_email=OTHER, name="Reviewer")
         await db.commit()
-    result = await _handle_artifact_get_url(
+    result = await handle_artifact_tool(
+        "artifact_get_url",
         {"artifact_id": second},
+        llm=None,
         artifact_store=h.store,
         session_factory=h.factory,
         user_email=OTHER,
-        accessor_agent_id=recipient_agent,
+        runtime_metadata={"agent_id": recipient_agent},
     )
     assert result.is_error, "A human-only grant must not grant agent runtime access"
+    assert result.output == f"Artifact not found: {second}"
+    owner_result = await handle_artifact_tool(
+        "artifact_get_url",
+        {"artifact_id": second},
+        llm=None,
+        artifact_store=h.store,
+        session_factory=h.factory,
+        user_email=OWNER,
+        runtime_metadata={"agent_id": h.agent_id},
+    )
+    assert not owner_result.is_error
+    assert owner_result.metadata and owner_result.metadata.get("url")
     app = h.app()
     app.state.session_factory = h.factory
     app.state.artifact_store = h.store
@@ -480,6 +500,72 @@ async def test_people_grants_are_correlated_to_the_document_owner(harness: Harne
         await db.commit()
         assert not await person_may_read_document(db, row, OTHER)
         assert await item(db, OTHER, "artifact", ref) is None
+
+
+async def test_disabled_people_cannot_be_granted_document_or_feedback_access(
+    harness: Harness,
+) -> None:
+    h = harness
+    ref = await document(h, "artifact")
+    async with h.factory() as db:
+        await set_person(
+            db,
+            OWNER,
+            "artifact",
+            ref,
+            PersonGrantRequest(principal_email=OTHER, expected_version=0),
+        )
+    subject_id = (await resolve(h, OTHER, ref)).subject_id
+    second = await document(h, "artifact")
+    async with h.factory() as db:
+        user = await db.get(User, OTHER)
+        assert user is not None
+        user.is_active = False
+        await db.commit()
+    app = h.app()
+    app.state.artifact_store = h.store
+    app.include_router(artifact_documents.router)
+    owner = {"x-test-user": OWNER}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        shared = await client.put(
+            f"/api/v1/library/items/artifact/{second}/people",
+            json={"principal_email": OTHER, "expected_version": 0},
+            headers=owner,
+        )
+        assert shared.status_code == 422, shared.text
+        capabilities = {"read": True, "comment": True}
+        granted = await client.put(
+            f"/api/v1/feedback/subjects/{subject_id}/grants",
+            json={"principal_email": OTHER, "expected_version": 0, "capabilities": capabilities},
+            headers=owner,
+        )
+        assert granted.status_code == 404, granted.text
+        revoked = await client.put(
+            f"/api/v1/feedback/subjects/{subject_id}/grants",
+            json={"principal_email": OTHER, "expected_version": 0, "capabilities": {}},
+            headers=owner,
+        )
+        assert revoked.status_code == 200, revoked.text
+        listed = await client.get(f"/api/v1/library/items/artifact/{ref}/people", headers=owner)
+        assert [
+            (item["principal_email"], item["principal_disabled"]) for item in listed.json()["items"]
+        ] == [(OTHER, True)]
+    async with h.factory() as db:
+        with pytest.raises(LookupError):
+            await grant_person_on_send(
+                db,
+                owner_email=OWNER,
+                agent_id=h.agent_id,
+                kind="artifact",
+                ref=second,
+                principal_email=OTHER,
+                delivery_id="delivery-1",
+            )
+        await db.rollback()
+        grants = (await db.scalars(select(DocumentUserGrant))).all()
+        assert [(grant.lineage_id, grant.principal_email) for grant in grants] == [(ref, OTHER)]
 
 
 @pytest.mark.parametrize("kind", ["artifact", "deliverable"])

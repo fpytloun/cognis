@@ -5,6 +5,8 @@
   import FileText from 'lucide-svelte/icons/file-text';
 
   import { api } from '$lib/api/client';
+  import { provideAttachmentAccess, type AttachmentAccess } from '$lib/attachments/access';
+  import { signedArtifactUrl } from '$lib/attachments/signed-urls';
   import type { SignedHtmlPreview } from '$lib/attachments/html-preview';
   import { documentCoordination, type DocumentLease } from '$lib/document-coordination';
   import { onDestroy } from 'svelte';
@@ -29,6 +31,25 @@
    */
 
   let { attachments: rawAttachments } = $props<{ attachments: AttachmentRef[] }>();
+  function deliveryAttachmentHref(id: string): string | null {
+    const attachment = rawAttachments.find((attachment: AttachmentRef) => attachment.artifact_id === id);
+    return attachment?.app_delivery_id
+      ? `/api/v1/app-contacts/messages/${encodeURIComponent(attachment.app_delivery_id)}/attachments/${encodeURIComponent(id)}`
+      : null;
+  }
+  const access: AttachmentAccess = {
+    get documentAccess() { return !rawAttachments.some((attachment: AttachmentRef) => attachment.app_delivery_id); },
+    signedUrl: (id, ttl = 3600, mode = 'download', signal) => {
+      const href = deliveryAttachmentHref(id);
+      return href ? api.appContacts.attachment(href, mode, signal) : api.artifacts.signedUrl(id, ttl, mode, signal);
+    },
+    textPreview: id => {
+      const href = deliveryAttachmentHref(id);
+      return href ? api.appContacts.textPreview(href) : api.artifacts.textPreview(id);
+    },
+  };
+  provideAttachmentAccess(access);
+  const documentAccess = $derived(access.documentAccess);
 
   // A sent-but-not-yet-admitted message holds the attachment references as
   // they were at send time. Overlay the live background-upload state so the
@@ -67,11 +88,17 @@
   }
 
   function isUploading(attachment: AttachmentRef): boolean {
-    return Boolean(attachment.local_id) && attachment.upload_state === 'uploading';
+    return Boolean(attachment.local_id)
+      && (attachment.upload_state === 'uploading' || attachment.upload_state === 'queued');
   }
 
   function uploadFailed(attachment: AttachmentRef): boolean {
-    return Boolean(attachment.local_id) && attachment.upload_state === 'failed';
+    return Boolean(attachment.local_id)
+      && (attachment.upload_state === 'failed' || attachment.upload_state === 'rejected');
+  }
+
+  function uploadStatusText(attachment: AttachmentRef): string {
+    return attachment.upload_state === 'queued' ? 'Waiting to upload' : `Uploading ${uploadPercent(attachment)}%`;
   }
 
   let lightboxIndex = $state<number | null>(null);
@@ -121,9 +148,11 @@
     // Still uploading in the background: there is no server artifact yet.
     if (attachment.local_id || attachment.artifact_id.startsWith('local:')) return null;
     try {
-      const result = await api.artifacts.signedUrl(attachment.artifact_id, 3600, mode);
-      resolvedUrls = { ...resolvedUrls, [urlKey(attachment, mode)]: result.url };
-      return result.url;
+      const url = deliveryAttachmentHref(attachment.artifact_id)
+        ? (await access.signedUrl(attachment.artifact_id, 3600, mode)).url
+        : await signedArtifactUrl(attachment.artifact_id, 3600, mode);
+      resolvedUrls = { ...resolvedUrls, [urlKey(attachment, mode)]: url };
+      return url;
     } catch (error) {
       console.error('Failed to resolve artifact URL', error);
       return null;
@@ -167,7 +196,7 @@
         await lease.validate();
         lease.signal.throwIfAborted();
         controller.signal.throwIfAborted();
-        htmlSource = await resolveHtmlPreviewUrl(attachment.artifact_id, controller.signal);
+        htmlSource = await resolveHtmlPreviewUrl(attachment.artifact_id, controller.signal, access?.signedUrl);
       } catch {
         if (lease?.signal.aborted || controller.signal.aborted) return;
       }
@@ -210,9 +239,9 @@
           <span
             class="pointer-events-none absolute inset-x-0 bottom-0 bg-scrim/70 px-1 py-0.5 text-center text-[10px] font-medium tabular-nums text-white"
             role="status"
-            aria-label={`Uploading ${uploadPercent(image)}%`}
+            aria-label={uploadStatusText(image)}
           >
-            {uploadPercent(image)}%
+            {image.upload_state === 'queued' ? 'Waiting' : `${uploadPercent(image)}%`}
             <span class="mt-0.5 block h-0.5 w-full overflow-hidden rounded bg-white/25">
               <span class="block h-full bg-white transition-[width]" style={`width: ${uploadPercent(image)}%`}></span>
             </span>
@@ -222,7 +251,7 @@
             class="pointer-events-none absolute inset-x-0 bottom-0 bg-danger-subtle py-0.5 text-center text-[10px] font-medium text-danger"
             title={image.upload_error ?? 'Upload failed'}
           >
-            Upload paused
+            Not uploaded
           </span>
         {/if}
       </button>
@@ -260,12 +289,12 @@
           <p class="truncate text-xs text-secondary">
             {attachment.mime_type ?? 'file'}{sizeText ? ` · ${sizeText}` : ''}
             {#if isUploading(attachment)}
-              <span class="tabular-nums text-info" role="status"> · Uploading {uploadPercent(attachment)}%</span>
+              <span class="tabular-nums text-info" role="status"> · {uploadStatusText(attachment)}</span>
             {:else if uploadFailed(attachment)}
-              <span class="text-danger" title={attachment.upload_error ?? 'Upload failed'}> · Upload paused</span>
+              <span class="text-danger"> · {attachment.upload_error ?? 'Upload failed'}</span>
             {/if}
           </p>
-          <DocumentCommentCount id={attachment.artifact_id} />
+          {#if documentAccess}<DocumentCommentCount id={attachment.artifact_id} />{/if}
           {#if isUploading(attachment)}
             <span class="mt-1 block h-0.5 w-full overflow-hidden rounded bg-raised">
               <span class="block h-full bg-info transition-[width]" style={`width: ${uploadPercent(attachment)}%`}></span>
@@ -318,7 +347,7 @@
 
 {#if lightboxIndex !== null && imageAttachments[lightboxIndex]}
   {@const current = imageAttachments[lightboxIndex]}
-  <FeedbackHost source={current.artifact_id ? { kind: 'document', content_ref: current.artifact_id } : null}>
+  <FeedbackHost source={documentAccess && current.artifact_id ? { kind: 'document', content_ref: current.artifact_id } : null}>
   <DeferredPrivateView definition={imageLightbox} label="image preview" modal onClose={closeLightbox} viewProps={{
     src: resolvedUrl(current, 'download') ?? '', alt: current.filename, filename: current.filename,
     images: lightboxImages, index: lightboxIndex,

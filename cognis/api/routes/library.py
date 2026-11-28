@@ -82,7 +82,7 @@ async def library_browse(
 async def library_groups(
     request: Request,
     filters: Annotated[library.LibraryFilters, Depends()],
-    group_by: Literal["project", "conversation", "agent", "format"] = "project",
+    group_by: Literal["project", "conversation", "run", "agent", "format"] = "project",
     cursor: str | None = Query(default=None, max_length=4096),
     limit: int = Query(default=40, ge=1, le=100),
 ) -> library.LibraryGroupsPage:

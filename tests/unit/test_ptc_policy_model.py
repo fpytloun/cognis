@@ -2,7 +2,15 @@ from __future__ import annotations
 
 import json
 
-from cognis.testing.mock_llm.policy import PTC_POLICY_MODEL, build_ptc_policy_assessment
+import pytest
+from starlette.testclient import TestClient
+
+from cognis.testing.mock_llm.policy import (
+    COFFEE_POLICY_MODEL,
+    PTC_POLICY_MODEL,
+    build_fixture_policy_assessment,
+)
+from cognis.testing.mock_llm.server import create_app
 
 ASSESSMENT_SCHEMA = {
     "type": "json_schema",
@@ -69,7 +77,7 @@ def test_named_ptc_policy_model_classifies_the_read_and_write_fixture_cells() ->
         }
     ]
 
-    content, trace = build_ptc_policy_assessment(messages, ASSESSMENT_SCHEMA)
+    content, trace = build_fixture_policy_assessment(PTC_POLICY_MODEL, messages, ASSESSMENT_SCHEMA)
     assessment = json.loads(content)
 
     assert trace["test_model"] == PTC_POLICY_MODEL
@@ -82,7 +90,8 @@ def test_named_ptc_policy_model_classifies_the_read_and_write_fixture_cells() ->
 
 
 def test_named_ptc_policy_model_qualifies_only_the_scoped_mutation_marker() -> None:
-    content, trace = build_ptc_policy_assessment(
+    content, trace = build_fixture_policy_assessment(
+        PTC_POLICY_MODEL,
         [
             {
                 "role": "user",
@@ -104,7 +113,8 @@ def test_named_ptc_policy_model_qualifies_only_the_scoped_mutation_marker() -> N
 
 
 def test_ptc_policy_model_returns_unknown_for_unrecognized_actions() -> None:
-    content, trace = build_ptc_policy_assessment(
+    content, trace = build_fixture_policy_assessment(
+        PTC_POLICY_MODEL,
         [
             {
                 "role": "user",
@@ -121,3 +131,55 @@ def test_ptc_policy_model_returns_unknown_for_unrecognized_actions() -> None:
     assert assessment["authorization"] == "unclear"
     assert assessment["authorization_scope"] == "unclear"
     assert assessment["effects"] == ["unknown"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "assignment", "expected"),
+    [
+        ("artifact_get_content", "Author the Coffee Lab demo.", "read_only"),
+        ("artifact_write", "Author the Coffee Lab demo.", "mutating"),
+        ("artifact_write", "An unrelated project.", "unclear"),
+        ("send_email", "Author the Coffee Lab demo.", "unclear"),
+        # Document actions run in the shared session of one user's actions on one deliverable.
+        (
+            "artifact_write",
+            "Run the deterministic workflow steps of published deliverable actions "
+            "triggered by one user on one deliverable",
+            "mutating",
+        ),
+    ],
+)
+def test_coffee_policy_model_responds_to_selective_hybrid_schemas(
+    tool: str, assignment: str, expected: str
+) -> None:
+    schema = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "policy_assessment",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {"mutation": {"enum": ["read_only", "mutating", "unclear"]}},
+                "required": ["mutation"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    with TestClient(create_app()) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": COFFEE_POLICY_MODEL,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {"action": {"tool": tool}, "intention": {"summary": assignment}}
+                        ),
+                    }
+                ],
+                "response_format": schema,
+            },
+        )
+    assert response.status_code == 200
+    assert json.loads(response.json()["choices"][0]["message"]["content"]) == {"mutation": expected}

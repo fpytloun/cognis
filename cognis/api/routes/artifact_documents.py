@@ -17,6 +17,7 @@ from cognis.core import document_people
 from cognis.core import document_sharing as sharing
 from cognis.core.deliverable_links import DeliverableShareUnavailable
 from cognis.core.feedback.primitives import FeedbackError
+from cognis.core.image_variants import avatar_image_url
 from cognis.core.library import LibraryItem, item
 from cognis.models.deliverable import ArtifactRevisionError
 
@@ -81,7 +82,7 @@ async def agent_choices(request: Request) -> list[sharing.AgentAccess]:
                 name=a.display_name or a.name,
                 explicit=False,
                 inherited=False,
-                avatar_url=f"/api/v1/images/{a.avatar_image_id}"
+                avatar_url=avatar_image_url(a.avatar_image_id)
                 if a.avatar_image_id
                 else a.avatar_url,
             )
@@ -136,14 +137,17 @@ async def upload(
     file: Annotated[UploadFile, File(...)],
     filename: Annotated[str | None, Form(max_length=240)] = None,
     project_id: Annotated[str | None, Form()] = None,
-    agent_ids: Annotated[str, Form()] = "[]",
+    agent_ids: Annotated[str | None, Form()] = None,
+    supersedes: Annotated[str | None, Form(max_length=128)] = None,
 ) -> LibraryItem:
     """Bound multipart reads before handing bytes to the canonical writer."""
     _author(request)
     content = await file.read(authoring.UPLOAD_MAX_BYTES + 1)
     name = filename or file.filename or "upload"
     try:
-        recipients = sharing.AgentSharesRequest.model_validate({"agent_ids": json.loads(agent_ids)})
+        recipients = sharing.AgentSharesRequest.model_validate(
+            {"agent_ids": json.loads(agent_ids) if agent_ids is not None else []}
+        )
     except (ValueError, ValidationError) as exc:
         raise api_exception(400, "validation_error", "Invalid agent selection.") from exc
     mime = mimetypes.guess_type(name)[0] or file.content_type or "application/octet-stream"
@@ -153,7 +157,9 @@ async def upload(
         mime_type=mime,
         content=content,
         project_id=project_id,
-        agent_ids=recipients.agent_ids,
+        agent_ids=recipients.agent_ids if agent_ids is not None else None,
+        supersedes=supersedes,
+        is_upload=True,
     )
 
 

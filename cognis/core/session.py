@@ -38,12 +38,13 @@ from cognis.core.initial_profile_selection import (
     initial_profile_metadata,
     initial_profile_pending,
 )
-from cognis.core.session_cache import CachedEvent
+from cognis.core.session_cache import CachedEvent, drop_prompt_token_calibration_if_oversized
 from cognis.core.session_event_types import INTARIS_APPENDABLE_EVENT_TYPES
 from cognis.core.session_fork import fork_session_events
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import (
+    INTERNAL_CHILD_DELEGATION_MODES,
     TERMINAL_STATES,
     ConversationContext,
     ConversationLineage,
@@ -1589,8 +1590,17 @@ class SessionManager:
         session_id: str | None = None,
         creation_participant: SessionCreationParticipant | None = None,
         parent_agent: AgentDefinition | None = None,
+        model_override: str | None = None,
+        model_override_provider_id: str | None = None,
+        reasoning_effort_override: str | None = None,
+        fast_mode_override: bool | None = None,
     ) -> SessionModel:
-        """Create a delegated child session and corresponding Intaris session."""
+        """Create a delegated child session and corresponding Intaris session.
+
+        The runtime overrides seed a new child's own inference selection, for
+        example a forked child's pinned source target; a resumed reservation
+        keeps the selection it was created with.
+        """
 
         inherited_evaluation = None
         if parent_session:
@@ -1683,6 +1693,10 @@ class SessionManager:
                         user_email=parent_session.user_email,
                         agent_id=agent_id,
                         agent_profile_id=agent_profile_id,
+                        model_override=model_override,
+                        model_override_provider_id=model_override_provider_id,
+                        reasoning_effort_override=reasoning_effort_override,
+                        fast_mode_override=fast_mode_override,
                         parent_session_id=parent_session.session_id,
                         activity_scope_id=parent_session.activity_scope_id,
                         delegation_mode=mode,
@@ -2554,6 +2568,7 @@ class SessionManager:
 
         from cognis.core.compaction.projection import (
             carried_event_sequence_map,
+            rebased_decision_groups,
             remap_projection_event_decisions,
         )
         from cognis.core.context_projection import projection_decision_batches
@@ -2589,6 +2604,7 @@ class SessionManager:
             source_seq = getattr(event, "seq", None)
             if isinstance(source_seq, int):
                 cloned_data.setdefault("source_seq", source_seq)
+            drop_prompt_token_calibration_if_oversized(cloned_data)
             cloned_events.append(SessionEvent(type=event_type, data=cloned_data))
             cloned_source_seqs.append(source_seq if isinstance(source_seq, int) else None)
         if skipped_event_types:
@@ -2651,26 +2667,7 @@ class SessionManager:
 
                 # Intaris assigns destination sequences. Publish these rules only
                 # after every copied target has a confirmed destination identity.
-                remapped: dict[str, list[dict[str, Any]]] = {}
-                for decision in remap_projection_event_decisions(
-                    projection_decisions, sequence_map
-                ):
-                    event_seq = decision.get("event_seq")
-                    call_id = (
-                        f"event:{event_seq}"
-                        if decision.get("operation") == "omit_event"
-                        else decision.get("call_id")
-                    )
-                    if not isinstance(call_id, str) or not call_id:
-                        continue
-                    value = {
-                        key: decision[key]
-                        for key in ("operation", "rendering_policy_version", "parameters")
-                        if key in decision
-                    }
-                    values = remapped.setdefault(call_id, [])
-                    if value not in values:
-                        values.append(value)
+                remapped = rebased_decision_groups(projection_decisions, sequence_map)
                 for batch_index, projection_data in enumerate(
                     projection_decision_batches(remapped)
                 ):
@@ -3017,8 +3014,8 @@ class SessionManager:
         recovered_ids: list[str] = []
         child_sessions = await queries.list_child_sessions(db_session, parent_session_id)
         for child_session in child_sessions:
-            if child_session.delegation_mode == "hook":
-                # HookRuntime owns fenced interruption and outcome publication.
+            if child_session.delegation_mode in INTERNAL_CHILD_DELEGATION_MODES:
+                # HookRuntime and SideThreadService own fenced interruption.
                 continue
             if child_session.status == "active":
                 await queries.set_session_status(
@@ -3048,6 +3045,7 @@ def _to_conversation_model(row: Any) -> ConversationModel:
         user_email=row.user_email,
         agent_id=row.agent_id,
         agent_profile_id=getattr(row, "agent_profile_id", None),
+        step_profile_id=getattr(row, "step_profile_id", None),
         title=row.title,
         title_source=getattr(row, "title_source", "unset") or "unset",
         context=ConversationContext(

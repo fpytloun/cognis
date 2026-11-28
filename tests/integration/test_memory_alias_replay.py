@@ -88,7 +88,6 @@ async def test_context_tool_settlement_and_fresh_cache_replay_preserve_aliases()
         session_cache=context_cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     ).assemble(
         session=_session(),
         conversation=_conversation(),

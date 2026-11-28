@@ -11,6 +11,7 @@ from cognis.providers.llm.hosted import is_chat_model
 from cognis.providers.llm.routing import COMPANION_ROUTES, EMBEDDING_ROUTES
 from cognis.store.queries import (
     AgentReadinessSnapshot,
+    executor_ids_with_observed_tools,
     get_user_ui_state_value,
     list_agent_readiness_snapshots,
     list_executors,
@@ -35,7 +36,12 @@ async def configuration_readiness(
         raise ValueError("Readiness snapshot owner does not match the request")
     policy = await load_executor_policy(session_factory)
     async with session_factory() as session:
-        executors = await list_executors(session, owner_email=owner_email, include_shared=True)
+        executors = await list_executors(
+            session, owner_email=owner_email, include_shared=True, defer_observed_tools=True
+        )
+        with_tools = await executor_ids_with_observed_tools(
+            session, [executor.executor_id for executor in executors]
+        )
         if agents is None:
             agents = await list_agent_readiness_snapshots(session, owner_email)
         state = await get_user_ui_state_value(session, owner_email, ONBOARDING_STATE_KEY)
@@ -45,7 +51,7 @@ async def configuration_readiness(
             is_executor_row_usable(executor, policy, owner_email=owner_email)
             and executor.runtime_state in {"active", "degraded"}
             and executor.applied_config_version == executor.desired_config_version
-            and executor.observed_tools
+            and executor.executor_id in with_tools
         )
 
     async def model_ready(

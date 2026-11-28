@@ -20,6 +20,28 @@ from urllib.parse import urlparse
 from cognis import json_codec as json
 from cognis.logging import get_logger
 from cognis.models.tool import ToolResult
+from cognis.text_patches import (
+    PatchFormatError,
+    parse_patch_operations,
+)
+from cognis.text_patches import (
+    PatchHunk as _PatchHunk,
+)
+from cognis.text_patches import (
+    PatchOperation as _PatchOperation,
+)
+from cognis.text_patches import (
+    is_no_newline_marker as _is_no_newline_marker,
+)
+from cognis.text_patches import (
+    line_stripped as _line_stripped,
+)
+from cognis.text_patches import (
+    parse_patch_envelope_hunk as _parse_patch_envelope_hunk,
+)
+from cognis.text_patches import (
+    strip_last_part_newline as _strip_last_part_newline,
+)
 from cognis.tools.executor.file_freshness import get_file_freshness_tracker
 from cognis.tools.executor.paths import resolve_path
 from cognis.tools.registry import ToolExecutionContext
@@ -92,24 +114,6 @@ async def _with_file_locks(context: ToolExecutionContext, paths: list[Path]) -> 
 
 
 @dataclass(slots=True)
-class _PatchHunk:
-    old_text: str
-    new_text: str
-    old_start: int | None = None
-    change_context: str | None = None
-    is_end_of_file: bool = False
-
-
-@dataclass(slots=True)
-class _PatchOperation:
-    kind: str
-    source_path: Path | None = None
-    destination_path: Path | None = None
-    hunks: list[_PatchHunk] = field(default_factory=list)
-    add_content: str = ""
-
-
-@dataclass(slots=True)
 class _StagedPatchOperation:
     kind: str
     source_path: Path | None = None
@@ -123,10 +127,6 @@ class _PatchOverlayEntry:
     exists: bool
     content: str = ""
     on_disk: bool = False
-
-
-class PatchFormatError(ValueError):
-    """Raised when patch input is syntactically invalid."""
 
 
 class PatchConflictError(ValueError):
@@ -2031,20 +2031,6 @@ def _canonicalize_path(path: Path) -> Path:
     return path.expanduser().resolve(strict=False)
 
 
-def _line_stripped(line: str) -> str:
-    return line.rstrip("\r\n")
-
-
-def _is_patch_envelope_header(stripped: str) -> bool:
-    return stripped in {"*** End Patch", "*** End of File"} or stripped.startswith(
-        ("*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: ")
-    )
-
-
-def _is_no_newline_marker(stripped: str) -> bool:
-    return stripped == "\\ No newline at end of file"
-
-
 def _detect_newline(text: str) -> str:
     return "\r\n" if "\r\n" in text else "\n"
 
@@ -2059,31 +2045,6 @@ def _normalize_patch_text_for_newline(text: str, newline: str) -> str:
     if newline == "\n":
         return text
     return text.replace("\n", newline)
-
-
-def _strip_one_trailing_newline(text: str) -> str:
-    if text.endswith("\r\n"):
-        return text[:-2]
-    if text.endswith("\n"):
-        return text[:-1]
-    return text
-
-
-def _strip_last_part_newline(parts: list[str]) -> None:
-    if parts:
-        parts[-1] = _strip_one_trailing_newline(parts[-1])
-
-
-def _apply_no_newline_marker(
-    old_parts: list[str], new_parts: list[str], last_line_kind: str | None
-) -> None:
-    if last_line_kind == "-":
-        _strip_last_part_newline(old_parts)
-    elif last_line_kind == "+":
-        _strip_last_part_newline(new_parts)
-    elif last_line_kind == " ":
-        _strip_last_part_newline(old_parts)
-        _strip_last_part_newline(new_parts)
 
 
 def _read_text_preserving_newlines(path: Path) -> str:
@@ -2183,292 +2144,9 @@ def _native_apply_patch_create_content(diff: str) -> str:
 def _parse_patch_operations(
     patch_text: str, context: ToolExecutionContext
 ) -> list[_PatchOperation]:
-    stripped = patch_text.lstrip()
-    if stripped.startswith("*** Begin Patch"):
-        return _parse_patch_envelope(patch_text, context)
-    return _parse_unified_diff(patch_text, context)
-
-
-def _parse_patch_envelope(patch_text: str, context: ToolExecutionContext) -> list[_PatchOperation]:
-    lines = patch_text.splitlines(keepends=True)
-    if not lines or _line_stripped(lines[0]) != "*** Begin Patch":
-        raise PatchFormatError("apply_patch must start with `*** Begin Patch`.")
-
-    operations: list[_PatchOperation] = []
-    index = 1
-    while index < len(lines):
-        stripped = _line_stripped(lines[index])
-        if stripped == "*** End Patch":
-            trailing = [line for line in lines[index + 1 :] if line.strip()]
-            if trailing:
-                raise PatchFormatError("Unexpected content after `*** End Patch`.")
-            return operations
-        if stripped == "*** End of File":
-            index += 1
-            continue
-        if stripped.startswith("*** Update File: "):
-            raw_path = stripped[len("*** Update File: ") :].strip()
-            if not raw_path:
-                raise PatchFormatError("`*** Update File:` requires a path.")
-            operation = _PatchOperation(
-                kind="update",
-                source_path=_canonicalize_path(_resolve_path(raw_path, context)),
-                destination_path=_canonicalize_path(_resolve_path(raw_path, context)),
-            )
-            index += 1
-            if index < len(lines):
-                move_line = _line_stripped(lines[index])
-                if move_line.startswith("*** Move to: "):
-                    move_path = move_line[len("*** Move to: ") :].strip()
-                    if not move_path:
-                        raise PatchFormatError("`*** Move to:` requires a path.")
-                    operation.kind = "move"
-                    operation.destination_path = _canonicalize_path(
-                        _resolve_path(move_path, context)
-                    )
-                    index += 1
-
-            while index < len(lines):
-                stripped = _line_stripped(lines[index])
-                if stripped == "*** End of File":
-                    index += 1
-                    continue
-                if _is_patch_envelope_header(stripped) and not stripped.startswith("@@"):
-                    break
-                if not lines[index].startswith(("@@", "-", "+", " ")):
-                    raise PatchFormatError(
-                        f"Unexpected line in update patch: {stripped or '<blank>'}"
-                    )
-                hunk, index = _parse_patch_envelope_hunk(lines, index)
-                operation.hunks.append(hunk)
-
-            if not operation.hunks and operation.kind != "move":
-                raise PatchFormatError("`*** Update File:` requires at least one hunk.")
-            operations.append(operation)
-            continue
-
-        if stripped.startswith("*** Add File: "):
-            raw_path = stripped[len("*** Add File: ") :].strip()
-            if not raw_path:
-                raise PatchFormatError("`*** Add File:` requires a path.")
-            operation = _PatchOperation(
-                kind="add",
-                destination_path=_canonicalize_path(_resolve_path(raw_path, context)),
-            )
-            index += 1
-            content_parts: list[str] = []
-            while index < len(lines):
-                stripped = _line_stripped(lines[index])
-                if stripped == "*** End of File":
-                    index += 1
-                    continue
-                if _is_patch_envelope_header(stripped):
-                    break
-                if _is_no_newline_marker(stripped):
-                    _strip_last_part_newline(content_parts)
-                    index += 1
-                    continue
-                if not lines[index].startswith("+"):
-                    raise PatchFormatError("`*** Add File:` only accepts `+` lines.")
-                content_parts.append(lines[index][1:])
-                index += 1
-            operation.add_content = "".join(content_parts)
-            operations.append(operation)
-            continue
-
-        if stripped.startswith("*** Delete File: "):
-            raw_path = stripped[len("*** Delete File: ") :].strip()
-            if not raw_path:
-                raise PatchFormatError("`*** Delete File:` requires a path.")
-            operation = _PatchOperation(
-                kind="delete",
-                source_path=_canonicalize_path(_resolve_path(raw_path, context)),
-            )
-            index += 1
-            while index < len(lines):
-                stripped = _line_stripped(lines[index])
-                if stripped == "*** End of File":
-                    index += 1
-                    continue
-                if _is_patch_envelope_header(stripped):
-                    break
-                raise PatchFormatError("`*** Delete File:` does not accept body content.")
-            operations.append(operation)
-            continue
-
-        raise PatchFormatError(f"Unknown patch header: {stripped or '<blank>'}")
-
-    raise PatchFormatError("apply_patch is missing `*** End Patch`.")
-
-
-def _parse_patch_envelope_hunk(lines: list[str], start_index: int) -> tuple[_PatchHunk, int]:
-    header = _line_stripped(lines[start_index])
-    change_context = None
-    if lines[start_index].startswith("@@"):
-        if header.startswith("@@ "):
-            change_context = header[3:]
-        index = start_index + 1
-    else:
-        # Codex accepts the first update chunk directly after
-        # `*** Update File:` without an explicit `@@` marker.
-        index = start_index
-    old_parts: list[str] = []
-    new_parts: list[str] = []
-    last_line_kind: str | None = None
-    is_end_of_file = False
-    while index < len(lines):
-        stripped = _line_stripped(lines[index])
-        if lines[index].startswith("@@") or _is_patch_envelope_header(stripped):
-            if stripped == "*** End of File":
-                is_end_of_file = True
-                index += 1
-            break
-        if _is_no_newline_marker(stripped):
-            _apply_no_newline_marker(old_parts, new_parts, last_line_kind)
-            index += 1
-            continue
-        line = lines[index]
-        if line.startswith("-"):
-            old_parts.append(line[1:])
-            last_line_kind = "-"
-        elif line.startswith("+"):
-            new_parts.append(line[1:])
-            last_line_kind = "+"
-        elif line.startswith(" "):
-            content = line[1:]
-            old_parts.append(content)
-            new_parts.append(content)
-            last_line_kind = " "
-        else:
-            raise PatchFormatError(f"Invalid hunk line: {_line_stripped(line) or '<blank>'}")
-        index += 1
-    return (
-        _PatchHunk(
-            old_text="".join(old_parts),
-            new_text="".join(new_parts),
-            change_context=change_context,
-            is_end_of_file=is_end_of_file,
-        ),
-        index,
+    return parse_patch_operations(
+        patch_text, lambda raw: _canonicalize_path(_resolve_path(raw, context))
     )
-
-
-def _parse_unified_diff(patch_text: str, context: ToolExecutionContext) -> list[_PatchOperation]:
-    operations: list[_PatchOperation] = []
-    current_path: Path | None = None
-    expected_old_path: Path | None = None
-    current_hunks: list[_PatchHunk] = []
-    old_parts: list[str] = []
-    new_parts: list[str] = []
-    hunk_start: int | None = None
-    last_line_kind: str | None = None
-
-    for line in patch_text.splitlines(keepends=True):
-        stripped = _line_stripped(line)
-        if _is_no_newline_marker(stripped):
-            _apply_no_newline_marker(old_parts, new_parts, last_line_kind)
-            continue
-        if line.startswith("diff ") or line.startswith("index "):
-            continue
-        if line.startswith("--- "):
-            old_path = line[4:].strip()
-            if old_path == "/dev/null":
-                raise PatchFormatError(
-                    "Unified diff add/delete/rename operations are not supported."
-                )
-            if old_path.startswith("a/"):
-                old_path = old_path[2:]
-            expected_old_path = _canonicalize_path(_resolve_path(old_path, context))
-            continue
-        if line.startswith("+++ "):
-            if current_path is not None:
-                if old_parts or new_parts:
-                    current_hunks.append(
-                        _PatchHunk("".join(old_parts), "".join(new_parts), old_start=hunk_start)
-                    )
-                if current_hunks:
-                    operations.append(
-                        _PatchOperation(
-                            kind="update",
-                            source_path=current_path,
-                            destination_path=current_path,
-                            hunks=current_hunks,
-                        )
-                    )
-            path = line[4:].strip()
-            if path == "/dev/null":
-                raise PatchFormatError(
-                    "Unified diff add/delete/rename operations are not supported."
-                )
-            if path.startswith("b/"):
-                path = path[2:]
-            current_path = _canonicalize_path(_resolve_path(path, context))
-            if expected_old_path is not None and expected_old_path != current_path:
-                raise PatchFormatError(
-                    "Unified diff rename/add/delete operations are not supported."
-                )
-            current_hunks = []
-            old_parts = []
-            new_parts = []
-            hunk_start = None
-            last_line_kind = None
-            expected_old_path = None
-            continue
-        if (
-            line.startswith("rename ")
-            or line.startswith("new file mode")
-            or line.startswith("deleted file mode")
-        ):
-            raise PatchFormatError("Unified diff rename/add/delete metadata is not supported.")
-        if line.startswith("@@"):
-            if current_path is None:
-                raise PatchFormatError("Unified diff hunk is missing a target file.")
-            if old_parts or new_parts:
-                current_hunks.append(
-                    _PatchHunk("".join(old_parts), "".join(new_parts), old_start=hunk_start)
-                )
-            match = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
-            if match is None:
-                raise PatchFormatError("Unsupported unified diff hunk header.")
-            hunk_start = int(match.group(1))
-            old_parts = []
-            new_parts = []
-            last_line_kind = None
-            continue
-        if current_path is None:
-            continue
-        if line.startswith("-"):
-            old_parts.append(line[1:])
-            last_line_kind = "-"
-        elif line.startswith("+"):
-            new_parts.append(line[1:])
-            last_line_kind = "+"
-        elif line.startswith(" "):
-            content = line[1:]
-            old_parts.append(content)
-            new_parts.append(content)
-            last_line_kind = " "
-        else:
-            raise PatchFormatError(f"Unsupported unified diff line: {stripped or '<blank>'}")
-
-    if current_path is not None:
-        if old_parts or new_parts:
-            current_hunks.append(
-                _PatchHunk("".join(old_parts), "".join(new_parts), old_start=hunk_start)
-            )
-        if current_hunks:
-            operations.append(
-                _PatchOperation(
-                    kind="update",
-                    source_path=current_path,
-                    destination_path=current_path,
-                    hunks=current_hunks,
-                )
-            )
-
-    if not operations:
-        raise PatchFormatError("Patch did not contain any supported file operations.")
-    return operations
 
 
 def _operation_lock_paths(operations: list[_PatchOperation]) -> list[Path]:

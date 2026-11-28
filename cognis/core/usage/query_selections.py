@@ -32,7 +32,7 @@ class UsageSelection(UsageModel):
 
 
 def selection_fingerprint(cursors: Any, scope: Any) -> str:
-    """Bind refs to actor, mode, project and immutable trusted invocation."""
+    """Bind refs to actor, mode and project."""
     return str(cursors.fingerprint(UsageScope(), scope, "selection-v2"))
 
 

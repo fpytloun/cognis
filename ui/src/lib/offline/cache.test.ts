@@ -46,6 +46,9 @@ class FakeTransaction {
         getAll: ([owner, kind]: [string, string]) => track(
           () => [...rows.values()].filter((row) => row.owner === owner && row.kind === kind),
         ),
+        count: ([owner, kind]: [string, string]) => track(
+          () => [...rows.values()].filter((row) => row.owner === owner && row.kind === kind).length,
+        ),
       }),
     };
   }

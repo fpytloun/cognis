@@ -1,0 +1,21 @@
+{
+  "type": "dashboard",
+  "title": "Queue health · illustrative snapshot",
+  "metadata": {"viewer_identity": {"icon": {"name": "activity", "alt": "Queue health"}}},
+  "actions": {"inspect": {"label": "Inspect the queue", "chat": "Inspect completion rate and storage latency in the same window. Report evidence before proposing a capacity change."}},
+  "blocks": [
+    {"type": "hero", "eyebrow": "Illustrative operations dashboard", "title": "Latency is rising; errors remain low.", "subtitle": "Inspect the queue before adding capacity. Values are a worked scenario, not live telemetry."},
+    {"type": "dashboard", "blocks": [
+      {"type": "metric", "label": "p95 latency", "value": "470 ms", "icon": "activity"},
+      {"type": "metric", "label": "Error rate", "value": "0.2%", "icon": "check"},
+      {"type": "metric", "label": "Queue depth", "value": "18", "icon": "layers"}
+    ]},
+    {"type": "chart", "title": "Queue depth across the last four sample windows", "spec_version": "cognis.chart.v1", "chart_type": "line", "series": [{"label": "Waiting requests", "points": [{"x": "Window 1", "y": 4}, {"x": "Window 2", "y": 7}, {"x": "Window 3", "y": 12}, {"x": "Window 4", "y": 18}]}], "source": "Synthetic sample windows for this example, not operational telemetry."},
+    {"type": "table", "title": "Where to look", "columns": [{"key": "signal", "label": "Signal"}, {"key": "interpretation", "label": "Interpretation"}], "rows": [
+      {"signal": "Queue growth", "interpretation": "Demand is exceeding the current completion rate"},
+      {"signal": "Low error rate", "interpretation": "No evidence here of a widespread failure"},
+      {"signal": "Missing storage data", "interpretation": "Do not infer the bottleneck yet"}
+    ]},
+    {"type": "action", "title": "Next action", "content": "Compare completion rate and storage latency in the same window before changing worker count.", "run": "inspect"}
+  ]
+}

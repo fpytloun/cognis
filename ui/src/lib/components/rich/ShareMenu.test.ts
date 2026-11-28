@@ -66,7 +66,7 @@ describe('share expiration controls', () => {
     await fireEvent.input(screen.getByLabelText('Expiration date and time', { exact: false }), { target: { value: local } });
     await fireEvent.click(screen.getByRole('button', { name: 'Create public link' }));
     await waitFor(() => expect(createLink).toHaveBeenCalledWith({ expires_at: new Date(local).toISOString() }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Done' })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Done' })).not.toHaveAttribute('aria-disabled', 'true'));
     await fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => expect(trigger).toHaveFocus());
   });

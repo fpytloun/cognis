@@ -11,10 +11,12 @@
 
   let {
     query = $bindable(''), inputElement = $bindable<HTMLInputElement | null>(null),
-    label, count = '', error = '', disabled = false, navigationDisabled = false,
+    label, count = '', error = '', attention = '', disabled = false, navigationDisabled = false,
     onInput, onSubmit, onNext, onPrevious, onClose,
   }: {
     query: string; inputElement?: HTMLInputElement | null; label: string; count?: string; error?: string;
+    /** A short note for an empty or failed search; a host that moves the count out of the row shows it instead. */
+    attention?: string;
     disabled?: boolean; navigationDisabled?: boolean;
     onInput?: () => void; onSubmit: () => void; onNext: () => void;
     onPrevious: () => void; onClose: () => void;
@@ -33,7 +35,7 @@
   }
 </script>
 
-<form role="search" aria-label={label} class="find-bar" data-find-bar
+<form role="search" aria-label={label} class="find-bar" data-find-bar data-attention={error ? 'Search failed' : attention || undefined}
   use:mountFindBar use:keys onsubmit={event => { event.preventDefault(); onSubmit(); }}>
   <div class="find-field">
     <Search size={16} class="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-quiet" />

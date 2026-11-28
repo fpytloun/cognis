@@ -13,6 +13,7 @@ from cognis.models.tool import (
     ToolMutationKind,
     tool_capabilities,
 )
+from cognis.tools.introspection import selected_native_operation
 
 type ChatMode = Literal["default", "plan", "build"]
 type ChatModeSource = Literal[
@@ -237,3 +238,20 @@ def is_plan_mutating_tool_call(tool: ToolDefinition, arguments: dict[str, object
         # An unknown operation must not bypass the plan-mode mutation boundary.
         return True
     return is_plan_hidden_tool(tool)
+
+
+def violates_read_only_restriction(tool: ToolDefinition, arguments: dict[str, object]) -> bool:
+    """Return whether an explicit read-only restriction forbids this concrete call.
+
+    Unlike the plan-mode heuristic, the decision rests only on declarations:
+    the canonically selected native operation must be a read, and a tool
+    without native operations must be marked read-only. Bash is judged per
+    command by guardrail evaluation. A call whose operation cannot be resolved
+    is denied.
+    """
+    if is_plan_command_tool(tool):
+        return False
+    if tool.native_operations:
+        operation = selected_native_operation(tool, dict(arguments))
+        return operation is None or operation.mutation_kind is not ToolMutationKind.READ
+    return tool.read_only is not True

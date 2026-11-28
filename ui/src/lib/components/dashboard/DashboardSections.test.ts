@@ -412,7 +412,7 @@ describe('Control Center sections', () => {
 
     const activeRow = screen.getByTestId('dashboard-conversation-row-conversation-1');
     expect(activeRow.querySelector('[data-testid="activity-avatar-orbit"]')).not.toBeNull();
-    expect(activeRow.querySelector('[data-testid="activity-avatar-unread"]')).toBeNull();
+    expect(activeRow.querySelector('[data-testid="activity-avatar-unread"]')).not.toBeNull();
     const openRecent = screen.getByTestId('dashboard-conversation-row-recent-unread');
     expect(openRecent.querySelector('[data-testid="activity-avatar-unread"]')).toBeNull();
     const waiting = screen.getByTestId('dashboard-conversation-row-waiting-attention');

@@ -17,7 +17,7 @@ const source: ResolvedFeedbackSource = {
   context: { kind: 'chat', conversation_id: 'loader-conversation' },
   availability: 'available', permitted_locator_kinds: ['whole'], lineage_id: null, revision: 1,
   latest_content_ref: null, title: 'Comment count source', format: 'text', canonical_text: null,
-  capabilities: { read: true, comment: true, dispatch: false, moderate: false, disclose: false },
+  capabilities: { read: true, comment: true, act: false, dispatch: false, moderate: false, disclose: false },
 };
 function thread(state: 'open' | 'resolved' = 'open', hidden = false): FeedbackThread {
   return { thread_id: crypto.randomUUID(), subject_id: source.subject_id, version: 1, state, hidden,

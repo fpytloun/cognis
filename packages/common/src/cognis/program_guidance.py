@@ -28,10 +28,13 @@ wrappers retained from earlier cells use the current execution context when
 invoked; do not supply or override caller context in tool arguments.
 
 Use the shown signatures. Discover deferred tools with the runtime's documented
-search/describe/load API, and do not guess names or fields. Use `.data` only for
-declared validated structured output; otherwise inspect `.text`. Check
-truncation and preserve call/recovery/source references. Stay within displayed
-concurrency, retry, time, and output limits.
+search/describe/load API, and do not guess names or fields. `.data` holds parsed
+JSON or declared structured output; it is `None` for other or truncated output,
+so inspect `.text`. Check truncation and preserve call/recovery/source references.
+Nested results stay in the kernel and count against `input_bytes` for the whole
+run; only the emitted value and printed output count against `output_bytes` and
+return to the model. Stay within the displayed concurrency, retry, time, input,
+and output limits.
 
 Finish with `await cognis.emit(json_value)`. Printing is diagnostic, not completion.
 An approval suspends the affected await and resumes normally; do not repeat it.
@@ -41,8 +44,9 @@ state loss, reconcile recorded calls and reconstruct variables. Never replay an
 interrupted cell blindly.
 
 The runtime plan below is authoritative for this execution: it supplies the
-generation, executor policy, imports, limits, eligible tool descriptors,
-discovery availability, and exception types. The plan does not promise a
+generation, executor policy, imports, limits, discovery availability, and
+exception types. Tool descriptors come from discovery, which resolves them from
+the agent's effective tool plan on demand. The plan does not promise a
 broader Cognis tool catalog, agent invocations, or direct MCP clients. Python is
 not a sandbox; ordinary standard-library, filesystem, network, and process
 capabilities depend on executor policy. Do not use them to bypass tool policy."""
@@ -54,7 +58,6 @@ def render_runtime_guide(
     executor_policy: Mapping[str, Any],
     imports: Sequence[str],
     limits: Mapping[str, Any],
-    eligible_tools: Sequence[Mapping[str, Any]],
     discovery: Mapping[str, Any],
     exception_types: Sequence[str],
 ) -> str:
@@ -65,7 +68,6 @@ def render_runtime_guide(
         "executor_policy": dict(executor_policy),
         "imports": list(imports),
         "limits": dict(limits),
-        "eligible_tools": [dict(tool) for tool in eligible_tools],
         "discovery": dict(discovery),
         "exception_types": list(exception_types),
     }

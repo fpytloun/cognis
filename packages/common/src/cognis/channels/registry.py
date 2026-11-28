@@ -49,6 +49,7 @@ SIGNAL_META = ChannelMeta(
         supports_reactions=True,
         supports_read_receipts=True,
         supports_media=True,
+        supports_media_bytes=True,
         supports_markdown=True,
         inbound_ordering="provider",
         max_message_length=10000,

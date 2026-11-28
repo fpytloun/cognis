@@ -1,0 +1,57 @@
+/* The document accent (`--doc-accent`, set on the viewer root from viewer_identity.accent). It replaces the
+   theme accent inside the document: eyebrows, KPI labels, links, buttons, focus rings and the active page. */
+:is(.rich-deliverable, .rich-full)[data-doc-accent] {
+  --rich-accent: var(--doc-accent) !important;
+  --rich-accent-soft: var(--doc-accent) !important;
+}
+
+/* The active page marks itself in the accent, and the tab row's divider is a hairline, not a bright rule. */
+:is(.rich-deliverable, .rich-full)[data-doc-accent] .rich-page-navigation [role='tab'][aria-selected='true'] {
+  border-color: var(--doc-accent);
+  color: var(--doc-accent);
+  background: color-mix(in srgb, var(--doc-accent) 14%, transparent);
+}
+:is(.rich-deliverable, .rich-full)[data-doc-accent] .rich-page-navigation > div { border-color: var(--rich-line); }
+
+/* The header tint: a soft accent wash across the top of the reader, edge to edge, fading into the page. It is one
+   background layer on the reader itself, never on the content column: the fullscreen reader (chat fullscreen, Library
+   on a phone) paints it on its own scroll container so it spans the whole width and starts at the very top, behind
+   the toolbar; an inline reader (standalone, Library) paints it from the top of the viewer root. */
+.rich-full.rich-full[data-doc-accent='tint'] {
+  background-image: linear-gradient(to bottom,
+    color-mix(in srgb, var(--doc-accent) 24%, transparent),
+    color-mix(in srgb, var(--doc-accent) 9%, transparent) 55%,
+    transparent);
+  background-repeat: no-repeat;
+  background-size: 100% 22rem;
+  background-attachment: local;
+}
+.rich-deliverable[data-doc-accent='tint']:has(> .document-toolbar-host),
+.rich-deliverable[data-doc-accent='tint'] :where(div, main, section):has(> .document-toolbar-host) {
+  position: relative;
+  isolation: isolate;
+}
+.rich-deliverable[data-doc-accent='tint']:has(> .document-toolbar-host)::before,
+.rich-deliverable[data-doc-accent='tint'] :where(div, main, section):has(> .document-toolbar-host)::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  z-index: -1;
+  height: min(100%, 22rem);
+  pointer-events: none;
+  background: linear-gradient(to bottom,
+    color-mix(in srgb, var(--doc-accent) 24%, transparent),
+    color-mix(in srgb, var(--doc-accent) 9%, transparent) 55%,
+    transparent);
+}
+
+/* The chat card keeps its layout; the accent is a thin stripe on its leading edge. */
+.rich-deliverable.conversational[data-doc-accent]:not(:has(> .document-toolbar-host)) {
+  box-shadow: inset 3px 0 0 var(--doc-accent);
+}
+
+@media print {
+  .rich-deliverable[data-doc-accent='tint']::before,
+  .rich-deliverable[data-doc-accent='tint'] :where(div, main, section)::before { display: none; }
+  .rich-full[data-doc-accent='tint'] { background-image: none; }
+}

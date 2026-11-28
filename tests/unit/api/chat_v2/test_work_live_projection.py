@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import event, select
 
 from cognis.api.chat_v2 import routes
-from cognis.api.chat_v2.schemas import TimelineScope, ToolCallTimelineItem
+from cognis.api.chat_v2.schemas import SourceRef, TimelineScope, ToolCallTimelineItem
 from cognis.api.chat_v2.work_graph import AuthorizedWorkGraphResolver
 from cognis.api.chat_v2.work_materializer import WORK_MATERIALIZER_VERSION
 from cognis.api.common import AuthenticatedUser
@@ -20,6 +20,7 @@ from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
     Agent,
     ConversationTodo,
+    DirectTurnRequestRow,
     NotificationRow,
     Session,
     SessionTodo,
@@ -256,6 +257,56 @@ async def test_sidebar_visible_attention_and_todos_advance_owner_revision(
 
 
 @pytest.mark.asyncio
+async def test_direct_turn_checkpoints_do_not_advance_owner_revision(tmp_path: Path) -> None:
+    engine, factory, request, _context = await _database(tmp_path)
+    try:
+        async with factory() as db:
+            db.add(
+                DirectTurnRequestRow(
+                    request_id="request",
+                    turn_id="turn",
+                    conversation_id="conversation",
+                    session_id="session",
+                    agent_id="agent",
+                    user_id="owner@example.com",
+                    idempotency_scope="live-work",
+                    idempotency_key="request",
+                    admission_hash="admission",
+                    payload_hash="payload",
+                    payload={},
+                    status="running",
+                )
+            )
+            await db.commit()
+        async with factory() as db:
+            admitted = await read_live_work_revision(db, "owner@example.com")
+            row = await db.scalar(
+                select(DirectTurnRequestRow).where(DirectTurnRequestRow.request_id == "request")
+            )
+            assert row is not None
+            row.outcome = {"phase": "tool_in_flight", "tool_dispatch_groups": []}
+            row.updated_at = datetime.now(UTC)
+            await db.commit()
+        async with factory() as db:
+            after_checkpoint = await read_live_work_revision(db, "owner@example.com")
+            row = await db.scalar(
+                select(DirectTurnRequestRow).where(DirectTurnRequestRow.request_id == "request")
+            )
+            assert row is not None
+            row.status = "completed"
+            row.updated_at = datetime.now(UTC)
+            await db.commit()
+        async with factory() as db:
+            after_completion = await read_live_work_revision(db, "owner@example.com")
+    finally:
+        await request.app.state.work_graph_resolver.stop()
+        await engine.dispose()
+
+    assert after_checkpoint == admitted
+    assert after_completion == admitted + 1
+
+
+@pytest.mark.asyncio
 async def test_live_revision_bump_rolls_back_with_owning_transaction(tmp_path: Path) -> None:
     engine, factory, request, _context = await _database(tmp_path)
     try:
@@ -384,6 +435,86 @@ async def test_new_session_is_live_and_first_projected_command_is_immediate(
             live_work.model_dump()
         )
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rotated_work_keeps_source_workstream_in_work_and_recent_activity(
+    tmp_path: Path,
+) -> None:
+    engine, factory, request, context = await _database(tmp_path)
+    try:
+        occurred_at = datetime.now(UTC)
+        async with factory() as db:
+            root = await queries.get_session_row(db, "session")
+            assert root is not None
+            root.activity_scope_id = "activity"
+            await queries.create_session(
+                db,
+                session_id="successor",
+                conversation_id="conversation",
+                user_email="owner@example.com",
+                agent_id="agent",
+                intaris_session_id="successor-source",
+                previous_session_id="session",
+                activity_scope_id="activity",
+            )
+            await queries.update_conversation_active_session(db, "conversation", "successor")
+            tool = ToolCallTimelineItem(
+                id="tool:old-call",
+                sort_key="0001:000000000001:tool",
+                source_refs=[
+                    SourceRef(store="intaris", session_id="source", seq=1, event_type="tool_call")
+                ],
+                created_at=occurred_at.isoformat(),
+                call_id="old-call",
+                tool_name="bash",
+                arguments={"command": "pwd"},
+                status="complete",
+            )
+            db.add(
+                WorkRecordRow(
+                    work_record_id="old-record",
+                    owner_email="owner@example.com",
+                    session_id="session",
+                    materializer_version=WORK_MATERIALIZER_VERSION,
+                    source_store="intaris",
+                    source_session_id="source",
+                    source_seq=1,
+                    source_item_id=tool.id,
+                    item_ordinal=0,
+                    occurred_at=occurred_at,
+                    record_type="tool_pair",
+                    category="commands",
+                    entity_id="old-call",
+                    call_id="old-call",
+                    pairing_key="old-call",
+                    timeline_item=tool.model_dump(mode="json"),
+                )
+            )
+            await db.commit()
+        work = await routes._build_work_graph_projection(
+            request,
+            context,
+            before=None,
+            limit=50,
+            category="commands",
+            from_time=None,
+            to_time=None,
+            exact_session_id=None,
+        )
+        overview = await routes._build_activity_overview(request, context)
+        assert len(work.workstreams) == 1
+        assert work.workstreams[0].session_id == "successor"
+        assert work.workstreams[0].backing_session_ids == ["session", "successor"]
+        for commands in (work.commands, overview.recent_work.commands):
+            assert [command.call_id for command in commands] == ["old-call"]
+            source = commands[0].source_workstream
+            assert source is not None
+            assert source.key == "activity"
+            assert source.session_id == "successor"
+    finally:
+        await request.app.state.work_graph_resolver.stop()
         await engine.dispose()
 
 

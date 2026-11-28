@@ -81,7 +81,7 @@ describe('embedded docs registry', () => {
     const usingChat = await getEmbeddedDoc('using-chat');
     expect(usingChat?.content).toContain('](/docs/context-management)');
     expect(usingChat?.content).not.toContain('](../assets/screenshots/chat-desktop.webp)');
-    expect((await getEmbeddedDoc('context-management'))?.content).toContain('## What the numbers mean');
+    expect((await getEmbeddedDoc('context-management'))?.content).toContain('## The projection rule');
 
     const providers = await getEmbeddedDoc('configuring-providers');
     expect(providers?.content).toContain(

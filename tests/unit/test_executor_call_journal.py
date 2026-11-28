@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,7 +13,8 @@ import pytest
 from cognis.executor.call_journal import CallJournal, JournalCapacityError
 from cognis.executor.runner import ExecutorRunner
 from cognis.executor_transport import JSONMessageReceiver
-from cognis.models.tool import ExecutorConfig
+from cognis.models.tool import ExecutorConfig, ToolCall
+from cognis.tools.executor.definitions import BASH_TOOL
 
 
 def _call() -> dict:
@@ -31,6 +33,106 @@ class _WireSocket:
 
     async def send(self, message):
         self.messages.append(message)
+
+
+@pytest.mark.asyncio
+async def test_settling_replayed_call_reclaims_both_terminal_receipts(tmp_path):
+    from cognis.core.task_tool_recovery import acknowledge_task_receipts
+
+    journal = CallJournal(tmp_path / "calls.sqlite3", max_calls=2)
+    original = _call()
+    retry = {
+        **original,
+        "call_id": ToolCall(
+            call_id=original["call_id"],
+            name="bash",
+            runtime_metadata={"executor_retry_attempt": 1},
+        ).executor_call_id,
+    }
+    instance = uuid4().hex
+    for call in (original, retry):
+        await journal.accept(call, instance)
+        await journal.complete(call["call_id"], {"output": "terminal", "is_error": False})
+
+    async def rpc(method, params, **_kwargs):
+        assert method == "tool.result_ack"
+        return await journal.acknowledge(
+            params["call_id"], scope=params["scope"], require_scope=True
+        )
+
+    connection = SimpleNamespace(
+        capabilities=SimpleNamespace(durable_tool_receipts=True), rpc_call=rpc
+    )
+    await acknowledge_task_receipts(
+        SimpleNamespace(_resolve_target_connection=lambda **_: connection),
+        [
+            {
+                "call_id": original["call_id"],
+                "executor_id": uuid4().hex,
+                "executor_retry_attempt": 1,
+                **original["runtime_metadata"],
+            }
+        ],
+    )
+    assert await journal.accept(_call(), instance)
+    assert await journal.accept(_call(), instance)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_cancellation_receipt_distinguishes_shutdown_from_requested_stop(
+    tmp_path, monkeypatch, shutdown
+):
+    runner = ExecutorRunner(
+        ExecutorConfig(executor_id=uuid4().hex, controller_token=uuid4().hex),
+        call_journal=CallJournal(tmp_path / "calls.sqlite3"),
+    )
+    started = asyncio.Event()
+
+    async def command(_arguments, _ctx):
+        started.set()
+        await asyncio.Event().wait()
+
+    runner._configured = True
+    runner._runtime_state = "active"
+    runner._configured_tool_definitions = [BASH_TOOL]
+    runner._tool_handlers["bash"] = command
+    params = _call()
+    if BASH_TOOL.descriptor is not None:
+        params["runtime_metadata"]["tool_contract_hash"] = BASH_TOOL.descriptor.schema_hash
+    socket, receiver = _WireSocket(), JSONMessageReceiver()
+
+    async def incoming(_socket, _receiver):
+        yield json.dumps(
+            {"jsonrpc": "2.0", "method": "tool.execute", "id": uuid4().hex, "params": params}
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if shutdown:
+            runner._durable_tool_tasks[params["call_id"]].cancel("executor_shutdown")
+        else:
+            yield json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "tool.cancel",
+                    "id": uuid4().hex,
+                    "params": {"call_id": params["call_id"]},
+                }
+            )
+        await asyncio.gather(*runner._durable_tool_tasks.values())
+
+    monkeypatch.setattr(runner, "_transport_messages", incoming)
+    try:
+        await runner._receive_messages(socket, receiver)
+    finally:
+        await receiver.close()
+    report = await runner._call_journal.fetch(params["call_id"], uuid4().hex)
+    assert report["state"] == "terminal"
+    result = report["result"]
+    assert result["is_error"] is True
+    assert result["metadata"]["code"] == (
+        "executor_shutdown" if shutdown else "tool_execution_cancelled"
+    )
+    assert result["metadata"].get("execution_interrupted", False) is shutdown
 
 
 @pytest.mark.asyncio

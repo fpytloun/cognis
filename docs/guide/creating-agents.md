@@ -432,6 +432,11 @@ Knowledgebase assignment is separate from tool assignment: `allowed_knowledgebas
 controls which KBs the agent can access, while knowledgebase tools control what
 the agent can do with those KBs.
 
+Explore and Research delegates include knowledgebase discovery and retrieval tools.
+They discover, search, and cite KBs using the caller's effective agent and project
+access. Assignments and grants are checked on each read; delegation does not grant
+access to unassigned KBs or enable KB management tools.
+
 Delegation is split into two domains:
 
 - **Primary agents** receive managed conversations or cross-agent task
@@ -547,8 +552,22 @@ MCP tool categories provided by that executor.
 - model override
 - temperature
 - max tokens
+- context window limit
 
 Use overrides only when the agent really needs different behavior from the default routing policy.
+
+**Context window limit** makes Cognis budget as if the model window were
+smaller. Drag the logarithmic slider (64k to **Model max**, ticks at rounded
+values such as 128k, 200k, and 300k) or type an exact value in thousands of
+tokens; the resulting **Prompt budget** is shown above it, with the projection trigger
+and projection targets below. A hatched part of the
+track marks limits that change nothing because the model's input limit already
+caps the budget. Each runtime profile has the same control: **Use agent
+setting** inherits the agent value, and a profile can also select a lower limit
+or the model maximum. The
+limit lowers cost per request and long-context quality loss; prompt budget,
+projection trigger, projection targets and compaction all derive from it. See
+[Context management](context-management.md#context-window-limit).
 
 ### Workflow execution
 

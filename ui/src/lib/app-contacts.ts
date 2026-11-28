@@ -1,5 +1,5 @@
 /** Recipient-visible transport messages, never the sender's execution session. */
-import type { Conversation } from '$lib/types/api';
+import type { AttachmentRef, Conversation } from '$lib/types/api';
 
 export function appContactBindingId(conversation: Pick<Conversation, 'context'> | null): string | null {
   const value = conversation?.context?.platform_data?.app_contact_binding_id;
@@ -18,10 +18,17 @@ export function shouldReplaceAgentSidebarConversation(existing: Conversation, in
   return activity(incoming) > activity(existing);
 }
 
-export interface AppContactAttachment {
-  artifact_id: string;
-  filename: string;
+export interface AppContactAttachment extends AttachmentRef {
   href: string;
+}
+
+/** A sent deliverable revision; opening it uses normal document access. */
+export interface AppContactDeliverable {
+  deliverable_id: string;
+  lineage_id: string;
+  revision: number;
+  title: string | null;
+  format: string;
 }
 
 export interface AppContactMessage {
@@ -30,13 +37,16 @@ export interface AppContactMessage {
   content: string;
   occurred_at: string;
   attachments: AppContactAttachment[];
+  deliverables: AppContactDeliverable[];
 }
 
 export interface AppContactView {
   id: string;
   conversation_id?: string | null;
   agent_name: string;
+  agent_avatar_url: string | null;
   sender_email: string;
+  sender_disabled?: boolean;
   title: string;
   state: string;
   expires_at: string | null;

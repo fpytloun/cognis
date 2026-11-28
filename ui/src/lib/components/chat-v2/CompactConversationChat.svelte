@@ -11,13 +11,14 @@
   import ScopedChatV2Timeline from '$lib/components/chat-v2/ScopedChatV2Timeline.svelte';
   import TimelineOngoingWorkDrawer from '$lib/components/timeline/TimelineOngoingWorkDrawer.svelte';
   import { api } from '$lib/api/client';
-  import { RefreshCooldown, SidebarRefreshController } from '$lib/sidebar-refresh';
+  import { backgroundWork } from '$lib/stores/backgroundWork';
   import { DocumentDrafts } from '$lib/offline/document-drafts';
   import { conversationComposer } from '$lib/chat-v2/conversation-composer';
   import { sameSubmissionInput } from '$lib/chat-v2/submission-input';
   import { COMPOSER_FEEDBACK_EVENT, type ComposerFeedbackDetail } from '$lib/feedback/staging';
   import { StaleDocumentError, documentCoordination } from '$lib/document-coordination';
-  import { ComposerSubmission } from '$lib/chat-v2/composer-submission';
+  import { AttachmentPreparationError, ComposerSubmission, hasSendableInput, partitionExcluded, unsendableAttachments } from '$lib/chat-v2/composer-submission';
+  import { confirmAction } from '$lib/stores/confirm';
   import { hydrateComposer, selectLegacyInput, canSelectRecovery, type RecoveryScope, type LegacyComposerInput } from '$lib/chat-v2/composer-hydration';
   import LegacyComposerRecovery from './LegacyComposerRecovery.svelte';
   import { chatV2Api } from '$lib/chat-v2/api';
@@ -31,7 +32,6 @@
   import {
     drainConversationOutbox,
     isOutboxEntryDurable,
-    pendingOutboxEntries,
   } from '$lib/chat-v2/outbox-send';
   import { wsClient } from '$lib/ws/client';
   import {
@@ -40,7 +40,7 @@
      readDraftAttachments,
      writeDraftAttachments,
    } from '$lib/chat-v2/unsent-recovery';
-  import { conversationTimelineScope, type CommandV2Response, type QueueMessage, type QueueMutationResponse, type TimelineScope, type WorkstreamRef } from '$lib/chat-v2/types';
+  import { conversationTimelineScope, type CommandV2Response, type QueueMessage, type QueueMutationResponse, type RuntimeOverlaySnapshot, type TimelineScope, type WorkstreamRef } from '$lib/chat-v2/types';
   import { handleClipboardFilePaste } from '$lib/clipboard';
   import type { Agent, AttachmentRef, BackgroundWorkItem, TaskDeliverableFreshness } from '$lib/types/api';
   import type { SendMessageV2Response } from '$lib/chat-v2/types';
@@ -76,6 +76,7 @@
     markMessageAdmissionFailed(input: {
       scopeKey: string;
       clientMessageId: string;
+      attachments?: AttachmentRef[];
     }): boolean;
     hasClientMessage(input: { scopeKey: string; clientMessageId: string }): boolean;
     applyQueuedMessageUpdate(response: QueueMutationResponse, message: QueueMessage, content: string): void;
@@ -93,6 +94,7 @@
     onSent,
     onCommandResponse,
     onRuntimeActiveChange,
+    onRuntimeChange,
     onInitialLoaded,
     composerFocusRequest = null,
     timelineScope,
@@ -116,6 +118,7 @@
     onSent?: () => void | Promise<void>;
     onCommandResponse?: (response: CommandV2Response) => void | Promise<void>;
     onRuntimeActiveChange?: (active: boolean) => void;
+    onRuntimeChange?: (runtime: RuntimeOverlaySnapshot | null) => void;
     onInitialLoaded?: () => void | Promise<void>;
     composerFocusRequest?: string | null;
     timelineScope?: TimelineScope;
@@ -169,9 +172,12 @@
   let commandResult = $state<CommandV2Response | null>(null);
   let todos = $state<TodoSnapshotItem[]>([]);
   let currentCycleWork = $state<BackgroundWorkItem[]>([]);
-  let projectedWork = $state<BackgroundWorkItem[]>([]);
-  let workTruncated = $state(false);
-  let workGeneration = 0;
+  // The window-wide background work read, narrowed to this chat's direct children.
+  const projectedWork = $derived(directChildBackgroundWork(
+    $backgroundWork.items.filter((item) => item.controller_conversation_id === conversationId),
+    new Set(controllerSessionIds),
+  ));
+  const workTruncated = $derived($backgroundWork.truncated);
   let ongoingWorkOpen = $state(false);
   let composerElement = $state<HTMLElement | null>(null);
   let composerHeight = $state(0);
@@ -182,9 +188,25 @@
   // Outbox entry the drain is sending right now (see onDestroy).
   let drainingTxnId: string | null = null;
   let drainAgain = false;
+  // No drain has confirmed the outbox yet (or the last one could not read it),
+  // so queued sends may remain.
+  let drainUnconfirmed = true;
+  let composer = $state<ChatV2Composer | undefined>();
   let scopeGeneration = 0;
   const outboxRetry = new OutboxRetryScheduler();
    const outbox: ChatV2Outbox = typeof indexedDB === 'undefined' ? createMemoryChatV2Outbox() : createIndexedDbChatV2Outbox();
+
+  /**
+   * True when unmounting this view loses no in-flight send or unsaved draft.
+   * The drain and its retry timer live in this view, so a queued message keeps
+   * it mounted.
+   */
+  export function canPark(): boolean {
+    if (!editableScope) return true;
+    return outbox.isDurable() && !legacyRecovery && !sending && !profileBusy && !drainRunning
+      && !drainUnconfirmed && !outboxRetry.pending(conversationId)
+      && (composer?.canPark() ?? true);
+  }
   const scope = $derived(timelineScope ?? conversationTimelineScope(conversationId));
   const editableScope = $derived(!readOnly && scope.kind === 'conversation');
   const liveComposer = $derived(editableScope && typeof window !== 'undefined' ? conversationComposer() : null);
@@ -201,6 +223,8 @@
   const profileRuntime = $derived(profileSessionId ? profilesRuntime[profileSessionId] ?? null : null);
   const profileId = $derived(profileRuntime?.profile_id
     ?? (profileSelection?.conversationId === conversationId ? profileSelection?.profileId : conversation?.agent_profile_id));
+  // Load the advertised upload limits before the first pick needs them.
+  void attachmentUploads.limits();
   $effect(() => {
     const sid = profileSessionId;
     const id = conversationId;
@@ -291,7 +315,14 @@
     // Draft attachments are kept per conversation like draft text (see
     // unsent-recovery.ts): the previous conversation's files stay in its
     // stored draft, and this conversation's (incl. recovered ones) come back.
-    attachments = hydrated.input.attachments;
+    // Drafts do not store upload status; uploads this page still tracks (for
+    // example ones that settled while the view was unmounted) report their own.
+    attachments = hydrated.input.attachments.map((item) => {
+      const state = item.local_id ? attachmentUploads.uploadState(item.local_id) : null;
+      return state ? { ...item, ...state } : item;
+    });
+    // Restored chips may belong to an upload this page no longer holds.
+    void attachmentUploads.recover(hydrated.input.attachments).catch(() => undefined);
     inputRevision = hydrated.input.input_revision;
     inputMode = hydrated.input.chat_mode;
     includedFeedback = hydrated.input.feedback ?? null;
@@ -341,47 +372,13 @@
     if (id && editableScope && !legacyRecovery) untrack(() => liveComposer?.update(id, captured));
   });
 
-  async function loadProjectedWork(
-    currentId = conversationId,
-    sessionIds = controllerSessionIds,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const generation = ++workGeneration;
-    try {
-      const projection = await api.conversations.backgroundWork({ signal });
-      if (generation !== workGeneration || currentId !== conversationId) return;
-      if (!projection.background_work_changed) return;
-      projectedWork = directChildBackgroundWork(
-        (projection.background_work?.items ?? []).filter(
-          (item) => item.controller_conversation_id === currentId,
-        ),
-        new Set(sessionIds),
-      );
-      workTruncated = projection.background_work?.truncated ?? false;
-    } catch (error) {
-      // The serial controller handles failures without clearing useful work.
-      throw error;
-    }
-  }
-
   $effect(() => {
-    const currentId = conversationId;
-    const sessionIds = controllerSessionIds;
-    projectedWork = [];
-    workTruncated = false;
-    if (typeof window === 'undefined') return;
-    const controller = new SidebarRefreshController(
-      ({ signal }) => loadProjectedWork(currentId, sessionIds, signal), new RefreshCooldown(),
-    );
-    const refresh = () => { void controller.request(currentId); };
-    refresh();
-    window.addEventListener('cognis:work-invalidated', refresh);
-    return () => {
-      workGeneration++;
-      controller.dispose();
-      window.removeEventListener('cognis:work-invalidated', refresh);
-    };
+    if (!editableScope || !legacyRecovery) return;
+    const blockReload = (event: Event) => event.preventDefault();
+    window.addEventListener('cognis:before-chunk-reload', blockReload);
+    return () => window.removeEventListener('cognis:before-chunk-reload', blockReload);
   });
+
 
   $effect(() => {
     layoutObserver?.disconnect();
@@ -404,6 +401,43 @@
   });
 
   async function send(): Promise<void> {
+    if (sending || profileBusy || uploading) return;
+    const currentId = conversationId;
+    // Attachments the user agreed to send without. They stay in the draft
+    // and composer; only the outgoing message leaves them out.
+    let exclude = new Set<string>();
+    let candidates = unsendableAttachments(attachments);
+    while (true) {
+      if (candidates.length > 0) {
+        const next = new Set([...exclude, ...candidates.map((ref) => ref.artifact_id)]);
+        if (!hasSendableInput({ text: message, attachments, feedback: includedFeedback }, next)) {
+          error = 'Retry or remove the attachments that cannot be sent.';
+          return;
+        }
+        const count = candidates.length;
+        const confirmed = await confirmAction({
+          title: `Send without ${count} attachment${count === 1 ? '' : 's'}?`,
+          message: `${candidates.map((ref) => ref.filename).join(', ')} cannot be sent. `
+            + 'They stay in the composer so you can retry or remove them.',
+          confirmLabel: 'Send without them',
+          variant: 'primary',
+        });
+        if (!confirmed || destroyed || currentId !== conversationId) return;
+        exclude = next;
+      }
+      const failed = await sendComposer(exclude);
+      if (!failed || destroyed || currentId !== conversationId) return;
+      candidates = failed.filter((ref) => !exclude.has(ref.artifact_id));
+      if (candidates.length === 0) return;
+    }
+  }
+
+  /**
+   * Send the composer, leaving out `exclude` (artifact ids). Returns the
+   * attachments that could not be prepared, keeping the input, so `send`
+   * can offer to send without them.
+   */
+  async function sendComposer(exclude: ReadonlySet<string> = new Set()): Promise<AttachmentRef[] | void> {
     const submittedDraft = message;
     const content = message.trim();
     if ((!content && attachments.length === 0 && !includedFeedback) || sending || profileBusy || uploading) return;
@@ -421,7 +455,7 @@
       feedback: includedFeedback,
     });
     const submittedView = composerView();
-    const sentAttachments = submittedView.attachments;
+    const { outgoing: sentAttachments, held: heldAttachments } = partitionExcluded(submittedView.attachments, exclude);
     commandResult = null;
     const normalized = normalizeChatComposerInput({ content });
     if (normalized.kind === 'command') {
@@ -461,7 +495,8 @@
       client_message_id: clientMessageId,
       conversation_id: currentId,
       content: normalized.content,
-      attachments: sentAttachments,
+      // Every candidate; `exclude` applies only when this send activates it.
+      attachments: submittedView.attachments,
       chat_mode: normalized.chatMode ?? submittedView.chat_mode,
       feedback: submittedView.feedback,
       status: 'pending',
@@ -470,25 +505,29 @@
     };
     const submission = new ComposerSubmission(submittedView, entry, documentCoordination().capture());
     try {
-      entry = await submission.prepare(composerDrafts, outbox);
+      entry = await submission.prepare(composerDrafts, outbox, undefined, exclude);
       clientMessageId = entry.client_message_id;
     } catch (caught) {
       // Preparation never takes input away, including on close/replacement.
       if (submission.isCurrentView(composerView())) {
-        error = caught instanceof Error ? caught.message : 'Could not queue the message.';
         sending = false;
+        if (caught instanceof AttachmentPreparationError) return caught.failed.map((item) => item.ref);
+        error = caught instanceof Error ? caught.message : 'Could not queue the message.';
       }
       return;
     }
     try {
-      await submission.consume(composerDrafts, composerView, () => {
+      const consumed = await submission.consume(composerDrafts, composerView, () => {
         liveComposer?.consumed(currentId, submittedView.input_revision);
         message = '';
-        attachments = [];
+        attachments = heldAttachments;
         inputMode = null;
         includedFeedback = null;
         composerRevision += 1;
+        // Held chips are new input: the consumed revision cannot carry them.
+        if (heldAttachments.length > 0) inputRevision = crypto.randomUUID();
       });
+      if (consumed && heldAttachments.length > 0) updateDraft();
     } catch (caught) {
       // The original entry now owns admission; never manufacture a replacement.
       if (submission.isCurrentView(composerView())) {
@@ -537,7 +576,9 @@
     const visible = () => !destroyed && entry.conversation_id === conversationId;
     if (visible()) {
       const scopeKey = conversationTimelineScope(entry.conversation_id).key;
-      timeline?.markMessageAdmissionFailed({ scopeKey, clientMessageId: entry.client_message_id });
+      const latest = await outbox.get(entry.client_txn_id).catch(() => null);
+      timeline?.markMessageAdmissionFailed({ scopeKey, clientMessageId: entry.client_message_id,
+        attachments: latest?.attachments });
     }
     if (retryable) {
       if (visible()) {
@@ -560,10 +601,13 @@
   }
 
   // Show picked files immediately and upload them in the background.
-  async function uploadFiles(files: File[]): Promise<void> {
+  function uploadFiles(files: File[]): void {
     if (files.length === 0) return;
     error = '';
-    attachments = [...attachments, ...files.map((file) => attachmentUploads.stage(file))];
+    const { staged, overCap, maxAttachments } = attachmentUploads.stageFiles(files, attachments.length);
+    if (overCap > 0) error = `A message can carry up to ${maxAttachments} attachments; ${overCap} not added.`;
+    if (staged.length === 0) return;
+    attachments = [...attachments, ...staged];
     editInput();
   }
 
@@ -634,8 +678,10 @@
       } else {
         outboxRetry.reset(currentId);
       }
+      drainUnconfirmed = false;
     } catch {
       // Outbox unreadable; the next trigger (online, reconnect, reopen) retries.
+      drainUnconfirmed = true;
     }
   }
 
@@ -647,21 +693,25 @@
     const scopeKey = scope.key;
     let entries: OutboxEntry[] = [];
     try {
-      entries = await pendingOutboxEntries(outbox, currentId);
+      // A preparing reservation was never confirmed; its input is still in the composer.
+      entries = (await outbox.list(currentId))
+        .filter(entry => entry.status !== 'acked' && entry.status !== 'preparing')
+        .sort((a, b) => a.created_at.localeCompare(b.created_at));
     } catch {
       return;
     }
     if (controller !== timeline || currentId !== conversationId) return;
     for (const entry of entries) {
-      if (controller.hasClientMessage({ scopeKey, clientMessageId: entry.client_message_id })) continue;
-      controller.stageOptimisticMessage({
-        scopeKey,
-        content: entry.content,
-        attachments: entry.attachments ?? [],
-        clientMessageId: entry.client_message_id,
-        chatMode: entry.chat_mode ?? undefined,
-      });
-      if (entry.retryable === false) {
+      if (!controller.hasClientMessage({ scopeKey, clientMessageId: entry.client_message_id })) {
+        controller.stageOptimisticMessage({
+          scopeKey,
+          content: entry.content,
+          attachments: entry.attachments ?? [],
+          clientMessageId: entry.client_message_id,
+          chatMode: entry.chat_mode ?? undefined,
+        });
+      }
+      if (entry.status === 'failed' || entry.retryable === false) {
         controller.markMessageAdmissionFailed({ scopeKey, clientMessageId: entry.client_message_id });
       }
     }
@@ -784,11 +834,14 @@
     {deliverableFreshness}
     activityStatus={stepRun?.status ?? ''}
     hasEditableComposer={editableScope}
+    {outbox}
+    retryFailedMessage={requestDrain}
     {showLiveIndicator}
     showQueuedMessages={false}
     showTodoDrawer={false}
     emptyLabel={emptyLabel}
     onRuntimeActiveChange={setRuntimeActive}
+    {onRuntimeChange}
     onInitialLoaded={handleInitialLoaded}
     {onViewSession}
     {onOpenWork}
@@ -849,6 +902,8 @@
         legacyCandidates = []; legacyRecovery = false; updateDraft();
       }} />
       <ChatV2Composer
+        bind:this={composer}
+        draftPersisted={Boolean(liveComposer) && !legacyRecovery}
         focusRequest={composerFocusRequest}
         feedback={includedFeedback}
         bind:value={() => message, (value) => { editInput(); message = value; }}

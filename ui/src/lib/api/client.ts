@@ -2,8 +2,9 @@ import { apiUrl } from '$lib/config';
 import type { SpeechCapabilities, SpeechStreamEvent } from '$lib/speech';
 import type { EntityKind, PalettePage } from '$lib/palette/model';
 import type { VideoJob, VideoPolicy } from '$lib/video';
+import type { UserDataDeleteResult } from '$lib/user-data-deletion';
 import type { AudioJob } from '$lib/types/api';
-import { libraryQuery, type LibraryFilters, type LibraryKind, type LibraryItem, type LibraryPage, type LibraryGroupsPage } from '$lib/library';
+import { libraryQuery, type LibraryFilters, type LibraryKind, type LibraryItem, type LibraryPage, type LibraryGroupsPage, type LibraryGroupBy } from '$lib/library';
 import type { AgentHook, HookAssignment, HookDefinition, HookRun } from '$lib/hooks';
 import { documentCoordination, StaleDocumentError } from '$lib/document-coordination';
 import { hostAllowsObservation } from '$lib/native/host';
@@ -13,6 +14,7 @@ import { fetchWithTimeout, withRequestDeadline, readJsonWithSignal, cancelRespon
 import { auth } from '$lib/stores/auth';
 import { MetadataReadInvalidatedError, metadataReadFlights, type MetadataInvalidationOwner } from '$lib/api/read-flights';
 import { loadCompleteWaiting, type WaitingActivity } from '$lib/complete-waiting';
+import type { MCPOAuthStatus } from '$lib/mcp-oauth-status';
 import type {
   InboxPage,
   ApiKeyCreateResponse,
@@ -24,7 +26,10 @@ import type {
   DashboardIssuesResponse,
   ProviderMonitor,
   MemoryBackendDescriptor,
+  ContextWindowPreview,
+  ContextWindowPreviewRequest,
   AttachmentRef,
+  AttachmentUploadLimits,
   ChannelAccount,
   ChannelAccountStatus,
     ChannelContact,
@@ -151,6 +156,7 @@ import type {
   SystemDiagnostics,
   StepRun,
   StepProfileDefinition,
+  StepProfileReferences,
   SttTranscribeResponse,
   Task,
   TaskBoard,
@@ -199,6 +205,8 @@ type RequestOptions = RequestInit & {
   timeoutMs?: number;
   coalesceMetadata?: boolean;
   invalidationOwner?: MetadataInvalidationOwner;
+  /** A POST that only reads (queries, counts) leaves in-flight metadata reads alone. */
+  readOnly?: boolean;
 };
 
 const UI_LOAD_REQUEST_TIMEOUT_MS = 30_000;
@@ -238,7 +246,7 @@ async function readError(response: Response, signal?: AbortSignal | null): Promi
 }
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { coalesceMetadata, invalidationOwner = 'transport', ...requestOptions } = options;
+  const { coalesceMetadata, invalidationOwner = 'transport', readOnly, ...requestOptions } = options;
   if (coalesceMetadata) {
     const lease = documentCoordination().capture();
     const signal = options.signal ? AbortSignal.any([options.signal, lease.signal]) : lease.signal;
@@ -269,7 +277,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       throw error;
     }
   }
-  const mutates = !['GET', 'HEAD'].includes(options.method ?? 'GET');
+  const mutates = !readOnly && !['GET', 'HEAD'].includes(options.method ?? 'GET');
   if (mutates) metadataReadFlights.invalidate();
   const requiresAuth = options.auth !== false;
   const lease = requiresAuth ? documentCoordination().capture() : null;
@@ -416,6 +424,20 @@ async function collectCursorPages<T>(fetchPage: (cursor: string | null) => Promi
   }
 }
 
+/**
+ * Controllers predating Ongoing work controls omit `actions`; during a rolling
+ * update such an item simply has no controls. Remove once every supported
+ * controller sends the field.
+ */
+function withBackgroundWorkActions(
+  projection: import('$lib/types/api').BackgroundWorkProjection,
+): import('$lib/types/api').BackgroundWorkProjection {
+  return {
+    ...projection,
+    items: projection.items.map((item) => (Array.isArray(item.actions) ? item : { ...item, actions: [] })),
+  };
+}
+
 function encodeQuery(params: Record<string, string | number | boolean | string[] | null | undefined>): string {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -457,8 +479,11 @@ export const api = {
         method: 'POST', body: JSON.stringify({ block_sender: blockSender }),
       });
     },
-    attachment(href: string): Promise<{ url: string }> {
-      return request(href);
+    attachment(href: string, mode: 'download' | 'view' = 'download', signal?: AbortSignal): Promise<{ url: string }> {
+      return request(`${href}${mode === 'view' ? '?mode=view' : ''}`, { signal });
+    },
+    textPreview(href: string): Promise<import('$lib/types/api').ArtifactTextPreview> {
+      return request(`${href}/text-preview`);
     },
   },
   audioJobs: {
@@ -480,6 +505,26 @@ export const api = {
     cancel(jobId: string): Promise<AudioJob> {
       return request(`/api/v1/audio/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
     }
+  },
+  recordings: {
+    get(id: string, options: { signal?: AbortSignal } = {}): Promise<import('$lib/types/api').RecordingView> {
+      return request(`/api/v1/recordings/${encodeURIComponent(id)}`, options);
+    },
+    transcript(id: string, options: { signal?: AbortSignal } = {}): Promise<import('$lib/types/api').RecordingTranscript> {
+      return request(`/api/v1/recordings/${encodeURIComponent(id)}/transcript`, options);
+    },
+    patch(id: string, body: import('$lib/types/api').RecordingPatch): Promise<import('$lib/types/api').RecordingView> {
+      return request(`/api/v1/recordings/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) });
+    },
+    transcribe(id: string, body: import('$lib/types/api').RecordingTranscriptionCreate): Promise<import('$lib/types/api').RecordingView> {
+      return request(`/api/v1/recordings/${encodeURIComponent(id)}/transcriptions`, { method: 'POST', body: JSON.stringify(body) });
+    },
+    cancel(id: string): Promise<import('$lib/types/api').RecordingView> {
+      return request(`/api/v1/recordings/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+    },
+    delete(id: string): Promise<void> {
+      return request(`/api/v1/recordings/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
   },
   artifactDocuments: {
     source(ref: string): Promise<import('$lib/artifact-authoring').EditableArtifact> {
@@ -516,16 +561,16 @@ export const api = {
   },
   library: {
     commentCounts(refs: string[]): Promise<{ counts: Record<string, number> }> {
-      return request('/api/v1/library/comment-counts', { method: 'POST', body: JSON.stringify({ refs }) });
+      return request('/api/v1/library/comment-counts', { method: 'POST', readOnly: true, body: JSON.stringify({ refs }) });
     },
     favorite(kind: LibraryKind, id: string, favorite: boolean): Promise<LibraryItem> {
       return request(`/api/v1/library/items/${kind}/${encodeURIComponent(id)}/favorite`, { method: 'PUT', body: JSON.stringify({ favorite }) });
     },
-    list(filters: LibraryFilters, cursor?: string): Promise<LibraryPage> {
-      return request(`/api/v1/library/items?${libraryQuery({ ...filters, cursor })}`);
+    list(filters: LibraryFilters, cursor?: string, limit?: number): Promise<LibraryPage> {
+      return request(`/api/v1/library/items?${libraryQuery({ ...filters, cursor, limit })}`);
     },
-    groups(filters: LibraryFilters, group_by: 'project' | 'conversation' | 'agent' | 'format', cursor?: string): Promise<LibraryGroupsPage> {
-      return request(`/api/v1/library/groups?${libraryQuery({ ...filters, group_by, cursor })}`);
+    groups(filters: LibraryFilters, group_by: LibraryGroupBy, cursor?: string, limit?: number): Promise<LibraryGroupsPage> {
+      return request(`/api/v1/library/groups?${libraryQuery({ ...filters, group_by, cursor, limit })}`);
     },
     item(kind: LibraryKind, id: string): Promise<LibraryItem> {
       return request(`/api/v1/library/items/${kind}/${encodeURIComponent(id)}`);
@@ -571,7 +616,8 @@ export const api = {
       });
     },
 
-    updateProfile(payload: { name?: string | null }): Promise<UserSummary> {
+    /** `avatar_image_id: null` removes the avatar; omit it to keep the current one. */
+    updateProfile(payload: { name?: string | null; avatar_image_id?: string | null }): Promise<UserSummary> {
       return request<UserSummary>('/api/auth/me', {
         method: 'PATCH',
         body: JSON.stringify(payload)
@@ -614,8 +660,9 @@ export const api = {
       });
     },
 
-    remove(email: string): Promise<{ ok: boolean }> {
-      return request<{ ok: boolean }>(`/api/v1/admin/users/${encodeURIComponent(email)}${encodeQuery({ confirm: true })}`, {
+    /** Permanently delete a disabled user's data; 409 `user_data_shared` lists what blocks it. */
+    deleteData(email: string): Promise<UserDataDeleteResult> {
+      return request<UserDataDeleteResult>(`/api/v1/admin/users/${encodeURIComponent(email)}${encodeQuery({ confirm: true })}`, {
         method: 'DELETE'
       });
     }
@@ -641,14 +688,16 @@ export const api = {
     },
 
     diagnostics(): Promise<SystemDiagnostics> {
-      return request<SystemDiagnostics>('/api/v1/system/diagnostics');
+      return request<SystemDiagnostics>('/api/v1/system/diagnostics', { coalesceMetadata: true });
     }
   },
 
   dashboard: {
     navigationSummary(): Promise<import('$lib/types/api').NavigationSummary> {
+      // Its only caller queues a trailing read on every change it reflects;
+      // restarting the request on each push would only repeat it.
       return request<import('$lib/types/api').NavigationSummary>('/api/v1/dashboard/navigation-summary', {
-        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, coalesceMetadata: true
+        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, coalesceMetadata: true, invalidationOwner: 'refresh',
       });
     },
     issues(): Promise<DashboardIssuesResponse> {
@@ -724,10 +773,25 @@ export const api = {
         method: 'POST', body: JSON.stringify(payload),
       });
     },
-    backgroundCommand(conversationId: string, shellId: string): Promise<import('$lib/types/api').BackgroundCommandDetail> {
+    backgroundCommand(
+      conversationId: string,
+      shellId: string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<import('$lib/types/api').BackgroundCommandDetail> {
       return request(`/api/v1/conversations/${encodeURIComponent(conversationId)}/background-commands/${encodeURIComponent(shellId)}`, {
-        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS
+        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, signal: options.signal
       });
+    },
+    backgroundWorkAction(
+      conversationId: string,
+      kind: import('$lib/types/api').BackgroundWorkKind,
+      workId: string,
+      action: import('$lib/types/api').BackgroundWorkAction,
+    ): Promise<import('$lib/types/api').BackgroundWorkActionResult> {
+      return request(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/background-work/${encodeURIComponent(kind)}/${encodeURIComponent(workId)}/${encodeURIComponent(action)}`,
+        { method: 'POST' },
+      );
     },
     getQueue(conversationId: string): Promise<QueuedMessagesResponse> {
       return request<QueuedMessagesResponse>(`/api/v1/conversations/${conversationId}/queue`, {
@@ -791,7 +855,7 @@ export const api = {
         invalidationOwner?: MetadataInvalidationOwner;
       } = {}
     ): Promise<SidebarProjection> {
-      return request<SidebarProjection>(
+      const projection = await request<SidebarProjection>(
         `/api/v1/conversations/sidebar${encodeQuery({
           cursor,
           limit: 50,
@@ -810,15 +874,21 @@ export const api = {
           invalidationOwner: options.invalidationOwner,
         }
       );
+      return projection.background_work
+        ? { ...projection, background_work: withBackgroundWorkActions(projection.background_work) }
+        : projection;
     },
 
-    backgroundWork(options: { includeAgentDirect?: boolean; signal?: AbortSignal } = {}): Promise<import('$lib/types/api').BackgroundWorkRead> {
-      return request<import('$lib/types/api').BackgroundWorkRead>(
+    async backgroundWork(options: { includeAgentDirect?: boolean; signal?: AbortSignal } = {}): Promise<import('$lib/types/api').BackgroundWorkRead> {
+      const read = await request<import('$lib/types/api').BackgroundWorkRead>(
         `/api/v1/conversations/background-work${encodeQuery({
           include_agent_direct: options.includeAgentDirect ?? false,
         })}`,
-        { timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, signal: options.signal, coalesceMetadata: true },
+        // Callers queue a trailing read on Work invalidations, which arrive
+        // several times per second; restarting each request would repeat it.
+        { timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, signal: options.signal, coalesceMetadata: true, invalidationOwner: 'refresh' },
       );
+      return { ...read, background_work: withBackgroundWorkActions(read.background_work) };
     },
 
     contextTypes(params: { status?: string | null } = {}): Promise<string[]> {
@@ -864,7 +934,9 @@ export const api = {
         include_state: options.includeState,
         include_attention_actions: options.includeAttentionActions
       })}`, {
-        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS
+        // Every open surface that shows a conversation reads it on the same
+        // realtime hint; concurrent reads share one request.
+        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, coalesceMetadata: true
       });
     },
 
@@ -979,7 +1051,7 @@ export const api = {
     ): Promise<CursorPage<Agent>> {
       return request<CursorPage<Agent>>(
         `/api/v1/agents${encodeQuery({ cursor, limit: 100, ...params })}`,
-        { timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS }
+        { timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, coalesceMetadata: true }
       );
     },
 
@@ -1118,6 +1190,13 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ field, current_value: currentValue, context })
       });
+    },
+
+    contextWindowPreview(payload: ContextWindowPreviewRequest): Promise<ContextWindowPreview> {
+      return request<ContextWindowPreview>('/api/v1/agents/context-window-preview', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
     }
   },
 
@@ -1175,6 +1254,10 @@ export const api = {
       });
     },
 
+    uploadLimits(): Promise<AttachmentUploadLimits> {
+      return request<AttachmentUploadLimits>('/api/v1/artifacts/upload/limits');
+    },
+
     signedUrl(artifactId: string, ttlSeconds = 3600, mode: 'download' | 'view' = 'download', signal?: AbortSignal): Promise<{ artifact_id: string; url: string; mode?: string; expires_at: string | null }> {
       return request<{ artifact_id: string; url: string; mode?: string; expires_at: string | null }>(`/api/v1/artifacts/${encodeURIComponent(artifactId)}/signed-url${encodeQuery({ ttl_seconds: ttlSeconds, mode: mode === 'download' ? undefined : mode })}`, { signal });
     },
@@ -1185,17 +1268,7 @@ export const api = {
       );
     },
 
-    textPreview(artifactId: string): Promise<{
-      artifact_id: string;
-      filename: string;
-      mime_type: string;
-      size_bytes: number;
-      content: string;
-      truncated: boolean;
-      preview_kind: 'csv' | 'markdown' | 'mermaid' | 'text';
-      table?: { headers: string[]; rows: string[][] };
-      rich_payload: unknown;
-    }> {
+    textPreview(artifactId: string): Promise<import('$lib/types/api').ArtifactTextPreview> {
       return request(`/api/v1/artifacts/${artifactId}/text-preview`);
     }
   },
@@ -1482,6 +1555,11 @@ export const api = {
       return request<ToolDefinitionSummary[]>('/api/v1/tools/executor');
     },
 
+    /** Builtin, executor, MCP and skill tools, unique by stable tool ID. */
+    catalog(): Promise<ToolDefinitionSummary[]> {
+      return request<ToolDefinitionSummary[]>('/api/v1/tools/catalog');
+    },
+
     mcpServers(): Promise<MCPServer[]> {
       return request<MCPServer[]>('/api/v1/mcp/servers');
     },
@@ -1575,18 +1653,15 @@ export const api = {
       });
     },
 
-    mcpOAuthStatus(serverId: string): Promise<{
-      connected: boolean;
-      issuer?: string | null;
-      resource?: string | null;
-      scopes?: string[];
-      expires_at?: string | null;
-      access_token_expires_at?: string | null;
-      authorization_expires_at?: string | null;
-      refreshable?: boolean;
-      status?: string;
-    }> {
+    mcpOAuthStatus(serverId: string): Promise<MCPOAuthStatus> {
       return request(`/api/v1/mcp-servers/${serverId}/oauth/status`);
+    },
+
+    completeMcpOAuth(serverId: string, callbackUrl: string): Promise<MCPOAuthStatus> {
+      return request(`/api/v1/mcp-servers/${serverId}/oauth/complete`, {
+        method: 'POST',
+        body: JSON.stringify({ callback_url: callbackUrl })
+      });
     },
 
     disconnectMcpOAuth(serverId: string): Promise<{ status: string }> {
@@ -2001,9 +2076,13 @@ export const api = {
       });
     },
 
-    retry(taskId: string): Promise<{ ok: boolean; task_id: string; status: string }> {
+    retry(
+      taskId: string,
+      resume?: { instruction: string; from_step?: string }
+    ): Promise<{ ok: boolean; task_id: string; status: string }> {
       return request<{ ok: boolean; task_id: string; status: string }>(
-        `/api/v1/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST' }
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/retry`,
+        resume ? { method: 'POST', body: JSON.stringify(resume) } : { method: 'POST' }
       );
     },
 
@@ -2128,7 +2207,7 @@ export const api = {
   projects: {
     list(params: { status?: string; q?: string; order_by_activity?: boolean } = {}): Promise<Project[]> {
       return request<Project[]>(`/api/v1/projects${encodeQuery(params)}`, {
-        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS
+        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, coalesceMetadata: true
       });
     },
 
@@ -2347,7 +2426,7 @@ export const api = {
 
   schedules: {
     list(params: Record<string, string | boolean | null | undefined> = {}): Promise<Schedule[]> {
-      return request<Schedule[]>(`/api/v1/schedules${encodeQuery(params)}`);
+      return request<Schedule[]>(`/api/v1/schedules${encodeQuery(params)}`, { coalesceMetadata: true });
     },
 
     detail(scheduleId: string): Promise<Schedule> {
@@ -2429,10 +2508,25 @@ export const api = {
       });
     },
 
-    resetStepProfile(profileId: string): Promise<StepProfileDefinition> {
-      return request<StepProfileDefinition>(`/api/v1/settings/step-profiles/${profileId}`, {
+    /** Reset a system profile, or delete a custom one (moving its uses to the replacement). */
+    resetStepProfile(profileId: string, replacementProfileId?: string): Promise<StepProfileDefinition> {
+      const query = replacementProfileId
+        ? `?replacement_profile_id=${encodeURIComponent(replacementProfileId)}`
+        : '';
+      return request<StepProfileDefinition>(`/api/v1/settings/step-profiles/${encodeURIComponent(profileId)}${query}`, {
         method: 'DELETE'
       });
+    },
+
+    duplicateStepProfile(profileId: string, payload: { profile_id: string; name?: string }): Promise<StepProfileDefinition> {
+      return request<StepProfileDefinition>(`/api/v1/settings/step-profiles/${encodeURIComponent(profileId)}/duplicate`, {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+    },
+
+    stepProfileReferences(profileId: string): Promise<StepProfileReferences> {
+      return request<StepProfileReferences>(`/api/v1/settings/step-profiles/${encodeURIComponent(profileId)}/references`);
     }
   },
 

@@ -426,14 +426,17 @@ class UsageMaintenanceService:
                 state.generation += 1
                 state.current_revision_id = definition.revision_id
                 state.updated_at = now
+            # A backfill also binds attempts that had no price when captured.
+            # The job ID prefix differs from the former reprice jobs so an
+            # upgrade fills existing unpriced history once per current price.
             job = await self._enqueue(
                 session,
-                "reprice",
+                "backfill",
                 UsageMaintenanceScope(
                     provider_id=definition.provider_id, model=definition.model
                 ).payload(),
                 now,
-                job_id=f"uprice_{definition.observation_digest()[:40]}_{state.generation}",
+                job_id=f"ufill_{definition.observation_digest()[:40]}_{state.generation}",
                 pricing_generation=state.generation,
             )
             result = self._status(job)
@@ -762,8 +765,27 @@ class UsageMaintenanceService:
         job_id: str,
         now: datetime,
     ) -> None:
-        """Persist the explicit effective-at decision, not a disposable receipt override."""
-        candidate = (
+        """Persist the explicit effective-at decision, not a disposable receipt override.
+
+        An attempt that started before its model had any price binds to the
+        model's first price: configuring a price later fills that history.
+        """
+        first = (
+            select(UsagePriceRevisionRow.revision_id)
+            .where(
+                UsagePriceRevisionRow.provider_id == UsageAttemptRow.provider_id,
+                UsagePriceRevisionRow.model == UsageAttemptRow.effective_model,
+            )
+            .order_by(
+                UsagePriceRevisionRow.effective_at,
+                UsagePriceRevisionRow.recorded_at,
+                UsagePriceRevisionRow.revision_id,
+            )
+            .limit(1)
+            .correlate(UsageAttemptRow)
+            .scalar_subquery()
+        )
+        effective = (
             select(UsagePriceRevisionRow.revision_id)
             .where(
                 UsagePriceRevisionRow.provider_id == UsageAttemptRow.provider_id,
@@ -779,6 +801,7 @@ class UsageMaintenanceService:
             .correlate(UsageAttemptRow)
             .scalar_subquery()
         )
+        candidate = func.coalesce(effective, first)
         selected = (
             await session.execute(
                 select(UsageAttemptRow.attempt_id, candidate.label("revision_id"))

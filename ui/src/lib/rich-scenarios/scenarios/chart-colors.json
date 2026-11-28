@@ -1,0 +1,376 @@
+{
+  "schema_version": 1,
+  "id": "chart-colors",
+  "title": "Chart colours",
+  "description": "Document-wide series colours: a colliding pair in different charts, a hue-pinned and an exact-pinned series, and a chart of hue tokens.",
+  "group": "dashboard",
+  "sort_key": 1710,
+  "content": "Chart colours fixture.",
+  "visibility": [
+    "gallery"
+  ],
+  "payload": {
+    "title": "Chart colours",
+    "chart_colors": {
+      "Jídlo a potraviny": "cyan",
+      "Hypotéka": "#b91c1c"
+    },
+    "blocks": [
+      {
+        "type": "chart",
+        "title": "Bydlení a elektronika",
+        "spec_version": "cognis.chart.v1",
+        "chart_type": "bar",
+        "legend_position": "bottom",
+        "x_axis": {
+          "type": "category",
+          "label": "Měsíc"
+        },
+        "series": [
+          {
+            "id": "s0",
+            "label": "Bydlení",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 2.0
+              },
+              {
+                "x": "2026-08",
+                "y": 2.4
+              },
+              {
+                "x": "2026-09",
+                "y": 2.8
+              },
+              {
+                "x": "2026-10",
+                "y": 3.2
+              }
+            ]
+          },
+          {
+            "id": "s1",
+            "label": "Elektronika",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 2.7
+              },
+              {
+                "x": "2026-08",
+                "y": 3.1
+              },
+              {
+                "x": "2026-09",
+                "y": 3.5
+              },
+              {
+                "x": "2026-10",
+                "y": 3.9
+              }
+            ]
+          },
+          {
+            "id": "s2",
+            "label": "Jídlo a potraviny",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 3.4
+              },
+              {
+                "x": "2026-08",
+                "y": 3.8
+              },
+              {
+                "x": "2026-09",
+                "y": 4.2
+              },
+              {
+                "x": "2026-10",
+                "y": 4.6
+              }
+            ]
+          },
+          {
+            "id": "s3",
+            "label": "Hypotéka",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 4.1
+              },
+              {
+                "x": "2026-08",
+                "y": 4.5
+              },
+              {
+                "x": "2026-09",
+                "y": 4.9
+              },
+              {
+                "x": "2026-10",
+                "y": 5.3
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "chart",
+        "title": "Elektronika a doprava",
+        "spec_version": "cognis.chart.v1",
+        "chart_type": "line",
+        "legend_position": "bottom",
+        "x_axis": {
+          "type": "category",
+          "label": "Měsíc"
+        },
+        "series": [
+          {
+            "id": "s0",
+            "label": "Elektronika",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 2.0
+              },
+              {
+                "x": "2026-08",
+                "y": 2.4
+              },
+              {
+                "x": "2026-09",
+                "y": 2.8
+              },
+              {
+                "x": "2026-10",
+                "y": 3.2
+              }
+            ]
+          },
+          {
+            "id": "s1",
+            "label": "Doprava",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 2.7
+              },
+              {
+                "x": "2026-08",
+                "y": 3.1
+              },
+              {
+                "x": "2026-09",
+                "y": 3.5
+              },
+              {
+                "x": "2026-10",
+                "y": 3.9
+              }
+            ]
+          },
+          {
+            "id": "s2",
+            "label": "Jídlo a potraviny",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 3.4
+              },
+              {
+                "x": "2026-08",
+                "y": 3.8
+              },
+              {
+                "x": "2026-09",
+                "y": 4.2
+              },
+              {
+                "x": "2026-10",
+                "y": 4.6
+              }
+            ]
+          },
+          {
+            "id": "s3",
+            "label": "Hypotéka",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 4.1
+              },
+              {
+                "x": "2026-08",
+                "y": 4.5
+              },
+              {
+                "x": "2026-09",
+                "y": 4.9
+              },
+              {
+                "x": "2026-10",
+                "y": 5.3
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "chart",
+        "title": "Barvy podle motivu",
+        "spec_version": "cognis.chart.v1",
+        "chart_type": "bar",
+        "legend_position": "bottom",
+        "x_axis": {
+          "type": "category",
+          "label": "Měsíc"
+        },
+        "series": [
+          {
+            "id": "s0",
+            "label": "Cyan",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 2.0
+              },
+              {
+                "x": "2026-08",
+                "y": 2.4
+              },
+              {
+                "x": "2026-09",
+                "y": 2.8
+              },
+              {
+                "x": "2026-10",
+                "y": 3.2
+              }
+            ]
+          },
+          {
+            "id": "s1",
+            "label": "Rose",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 2.7
+              },
+              {
+                "x": "2026-08",
+                "y": 3.1
+              },
+              {
+                "x": "2026-09",
+                "y": 3.5
+              },
+              {
+                "x": "2026-10",
+                "y": 3.9
+              }
+            ]
+          },
+          {
+            "id": "s2",
+            "label": "Amber",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 3.4
+              },
+              {
+                "x": "2026-08",
+                "y": 3.8
+              },
+              {
+                "x": "2026-09",
+                "y": 4.2
+              },
+              {
+                "x": "2026-10",
+                "y": 4.6
+              }
+            ]
+          },
+          {
+            "id": "s3",
+            "label": "Black",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 4.1
+              },
+              {
+                "x": "2026-08",
+                "y": 4.5
+              },
+              {
+                "x": "2026-09",
+                "y": 4.9
+              },
+              {
+                "x": "2026-10",
+                "y": 5.3
+              }
+            ]
+          },
+          {
+            "id": "s4",
+            "label": "Gray",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 4.8
+              },
+              {
+                "x": "2026-08",
+                "y": 5.2
+              },
+              {
+                "x": "2026-09",
+                "y": 5.6
+              },
+              {
+                "x": "2026-10",
+                "y": 6.0
+              }
+            ]
+          },
+          {
+            "id": "s5",
+            "label": "Violet",
+            "points": [
+              {
+                "x": "2026-07",
+                "y": 5.5
+              },
+              {
+                "x": "2026-08",
+                "y": 5.9
+              },
+              {
+                "x": "2026-09",
+                "y": 6.3
+              },
+              {
+                "x": "2026-10",
+                "y": 6.7
+              }
+            ]
+          }
+        ],
+        "series_colors": {
+          "Cyan": "cyan",
+          "Rose": "rose",
+          "Amber": "amber",
+          "Black": "black",
+          "Gray": "gray",
+          "Violet": "violet"
+        }
+      }
+    ]
+  }
+}

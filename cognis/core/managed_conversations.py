@@ -5,10 +5,12 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from cognis import json_codec as json
 from cognis.core.chat_modes import CHAT_MODES, ChatMode
+from cognis.core.untrusted_content import strip_tool_result_framing
 from cognis.logging import get_logger
 from cognis.models.session import next_event_page_after_seq
 from cognis.models.workflow import normalize_session_policy
@@ -81,6 +83,82 @@ def inherited_managed_session_policy(
     # A primary target owns evaluation selection; only access clauses cross this boundary.
     policy.pop("intaris_evaluation", None)
     return policy
+
+
+def managed_control_metadata(link: Any, **updates: Any) -> dict[str, Any]:
+    """Return link control metadata with non-null updates merged in."""
+
+    metadata = getattr(link, "control_metadata", None)
+    base = dict(metadata) if isinstance(metadata, dict) else {}
+    for key, value in updates.items():
+        if value is not None:
+            base[key] = value
+    return base
+
+
+def managed_control_metadata_for_new_turn(link: Any) -> dict[str, Any]:
+    """Return control metadata with transient manual-cancel flags removed."""
+
+    metadata = managed_control_metadata(link)
+    for key in ("cancelled_by_user", "cancel_source", "cancelled_at"):
+        metadata.pop(key, None)
+    return metadata
+
+
+async def stop_managed_turn(
+    session_factory: Callable[[], Any],
+    *,
+    link: Any,
+    turn_id: str,
+    cancel_turn: Callable[[str, str], Awaitable[bool]],
+    reason: str,
+    cancel_source: str,
+) -> bool:
+    """Stop exactly one running managed turn on its owner's request.
+
+    The cancel marker and completion notification are written before the
+    cancel, conditioned on ``turn_id`` still being the link's active turn, so
+    the turn's settlement tells the supervising conversation the user stopped
+    it. A turn that already settled is not touched. When the cancel misses
+    (the turn finished in between), the previous control state is restored
+    while the turn is still active. Queued messages are never cleared.
+    """
+
+    async with session_factory() as session:
+        marked = await queries.set_managed_conversation_turn_control(
+            session,
+            link.link_id,
+            expected_active_turn_id=turn_id,
+            notify_on_completion=True,
+            last_error=reason,
+            control_metadata=managed_control_metadata(
+                link,
+                cancelled_by_user=True,
+                cancel_source=cancel_source,
+                cancelled_at=datetime.now(UTC).isoformat(),
+            ),
+        )
+        await session.commit()
+    if not marked:
+        return False
+
+    if await cancel_turn(link.target_conversation_id, turn_id):
+        return True
+
+    previous_metadata = getattr(link, "control_metadata", None)
+    async with session_factory() as session:
+        await queries.set_managed_conversation_turn_control(
+            session,
+            link.link_id,
+            expected_active_turn_id=turn_id,
+            notify_on_completion=bool(link.notify_on_completion),
+            last_error=link.last_error,
+            control_metadata=dict(previous_metadata)
+            if isinstance(previous_metadata, dict)
+            else None,
+        )
+        await session.commit()
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +248,7 @@ class ManagedConversationProgressObserver(ManagedConversationTurnObserver):
             self._tool_call_count += 1
         if tool_name in {"todo_write", "todo_list", "step_todo_write", "step_todo_list"}:
             try:
-                payload = json.loads(result)
+                payload = json.loads(strip_tool_result_framing(result))
             except (TypeError, ValueError):
                 payload = None
             todos = payload.get("todos") if isinstance(payload, dict) else None

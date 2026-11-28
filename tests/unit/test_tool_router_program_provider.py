@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -14,8 +15,9 @@ from cognis.bootstrap import bootstrap_runtime
 from cognis.config import load_config
 from cognis.core.executor_policy import ExecutorPolicy
 from cognis.core.program_config import PROGRAM_RUNTIME_TOOL_NAMES
-from cognis.core.program_plan import build_effective_program_plan
+from cognis.core.program_plan import build_effective_program_plan, describe_program_tool
 from cognis.core.tool_router import ToolRouter
+from cognis.core.untrusted_content import unwrap_untrusted_tool_output
 from cognis.models.agent import AgentDefinition, AgentPermissions
 from cognis.models.program import ProgramRuntimeBinding
 from cognis.models.session import SessionModel
@@ -24,6 +26,7 @@ from cognis.models.tool import (
     ExecutorConfig,
     Permission,
     ToolCall,
+    ToolResult,
 )
 from cognis.providers.executor.composite import CompositeExecutorProvider
 from cognis.providers.executor.in_process import InProcessExecutorProvider
@@ -177,7 +180,8 @@ async def test_program_runtime_tools_use_registered_in_process_provider_handler(
             expected_generation=generation,
         )
         assert status.is_error is False, status.output
-        assert json.loads(status.output)["kernel_generation"] == generation
+        status_payload = json.loads(unwrap_untrusted_tool_output(status.output))
+        assert status_payload["kernel_generation"] == generation
 
         reset = await dispatch(
             call_id="ptc-provider-reset",
@@ -186,7 +190,123 @@ async def test_program_runtime_tools_use_registered_in_process_provider_handler(
             expected_generation=generation,
         )
         assert reset.is_error is False, reset.output
-        assert json.loads(reset.output)["kernel_generation"] == generation + 1
+        reset_payload = json.loads(unwrap_untrusted_tool_output(reset.output))
+        assert reset_payload["kernel_generation"] == generation + 1
+    finally:
+        await provider.cleanup()
+        await engine.dispose()
+
+
+async def _pre_plan_executor_python_execute(arguments: dict[str, Any], context: Any) -> ToolResult:
+    """python_execute of an executor older than 32db15c12 (inline tool manifests).
+
+    It hashes the binding's inline ``tools`` list, which current controllers no
+    longer send, and rejects the call before running any code.
+    """
+    del arguments
+    binding = context.runtime_metadata["program_runtime"]
+    manifest_digest = hashlib.sha256(
+        json.dumps(binding.get("tools", []), sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert binding["tool_manifest_digest"] != manifest_digest
+    return ToolResult(
+        output=json.dumps({"status": "failed", "error": {"code": "tool_manifest_mismatch"}}),
+        is_error=True,
+        metadata={
+            "code": "tool_manifest_mismatch",
+            "program": {"status": "failed"},
+            "outcome_certainty": "known",
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_python_execute_on_an_executor_older_than_the_controller_fails_clearly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path / "data"))
+    _, engine, session_factory, _ = await bootstrap_runtime(load_config(), create_password_hasher())
+    provider = InProcessExecutorProvider(session_factory=session_factory)
+    scope_id = uuid4().hex
+    executor_id = f"ptc-old-executor-{uuid4().hex}"
+    session = SessionModel(
+        session_id=f"ptc-old-session-{scope_id}",
+        conversation_id=f"ptc-old-conversation-{scope_id}",
+        user_email="ptc-old@example.test",
+        agent_id="ptc-old-agent",
+    )
+    agent = AgentDefinition(
+        agent_id=session.agent_id,
+        owner_email=session.user_email,
+        name="Mixed-version PTC test",
+        permissions=AgentPermissions(tool_permissions={"python_execute": Permission.EVALUATE}),
+    )
+    python_execute = next(tool for tool in ALL_EXECUTOR_TOOLS if tool.name == "python_execute")
+    try:
+        handle = await provider.spawn(
+            ExecutorConfig(
+                executor_id=executor_id,
+                program_runtime_executor_id=executor_id,
+                tools=[],
+                metadata={
+                    "conversation_id": session.conversation_id,
+                    "session_id": session.session_id,
+                    "agent_id": agent.agent_id,
+                    "user_email": session.user_email,
+                },
+            )
+        )
+        connection = await provider.get_executor(handle)
+        old_python_execute = RegisteredTool(
+            definition=python_execute, handler=_pre_plan_executor_python_execute
+        )
+        # The executor runs the pre-plan python_execute; the controller is current.
+        connection.registry.register(old_python_execute)
+        registry = ToolRegistry()
+        registry.register(old_python_execute)
+        registry.register(RegisteredTool(definition=GET_CURRENT_DATETIME_TOOL))
+        plan = build_effective_program_plan(registry)
+        binding = ProgramRuntimeBinding(
+            program_id="ptc-old-cell",
+            execution_id="ptc-old-cell-execution",
+            scope_id=session.conversation_id,
+            description="Run a cell on an executor older than the controller.",
+            tool_manifest_digest=plan.plan_hash,
+            executor_id=handle.executor_id,
+            executor_instance_id=connection.executor_instance_id,
+        )
+
+        result = await ToolRouter(guardrails=_ApprovingGuardrails()).execute(
+            ToolCall(
+                call_id="ptc-old-cell",
+                name="python_execute",
+                arguments={"description": "Emit one value.", "code": "await cognis.emit(1)"},
+                execution_scope_id=session.session_id,
+                runtime_metadata={
+                    "program_runtime": binding.model_dump(mode="json"),
+                    "turn_id": "ptc-old-turn",
+                    "tool_call_id": "ptc-old-cell",
+                    "runtime_access": {
+                        "conversation_id": session.conversation_id,
+                        "session_id": session.session_id,
+                        "agent_id": agent.agent_id,
+                        "user_email": session.user_email,
+                    },
+                },
+            ),
+            session,
+            agent,
+            registry,
+            connection,
+            program_policy=_allow_program,
+        )
+
+        assert result.is_error is True
+        assert result.metadata["code"] == "executor_program_protocol_outdated"
+        assert result.metadata["outcome_certainty"] == "known"
+        assert result.metadata["retryable"] is False
+        assert "tool_manifest_mismatch" not in result.output
+        assert "Update the executor" in result.output
     finally:
         await provider.cleanup()
         await engine.dispose()
@@ -332,7 +452,6 @@ async def test_runtime_factory_retains_program_state_across_turn_cleanup(
             expected_generation=expected_generation,
             description="Exercise the provider-owned PTC runtime.",
             tool_manifest_digest=plan.plan_hash,
-            tools=plan.tools,
             executor_id=connection.executor_id,
             executor_instance_id=connection.executor_instance_id,
         )
@@ -420,6 +539,13 @@ async def test_runtime_factory_retains_program_state_across_turn_cleanup(
         second_rpc_calls: list[dict[str, Any]] = []
 
         async def _second_turn_rpc(params: dict[str, Any]) -> dict[str, Any]:
+            if params.get("operation") == "describe":
+                registry = second.tool_registry
+                described = describe_program_tool(
+                    registry, build_effective_program_plan(registry), params["query"]
+                )
+                assert described is not None
+                return {"data": described.model_dump(mode="json"), "format": "structured"}
             second_rpc_calls.append(params)
             if params.get("scope_id") != conversation_a or params.get("arguments") != {
                 "timezone": "UTC"

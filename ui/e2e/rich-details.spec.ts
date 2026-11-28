@@ -1,0 +1,53 @@
+import { expect, test } from '@playwright/test';
+
+test('Details explains a failed source, pinned baseline and retained action run', async ({ page, request, browserName }, info) => {
+  if (browserName === 'chromium') await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const fixture = await (await request.get('/fixture')).json();
+  const auth = { Authorization: `Bearer ${fixture.access_token}` };
+  const endpoint = `/api/v1/deliverables/${fixture.deliverable_id}`;
+  expect((await request.post('/fixture', { data: { operation: 'reset' } })).ok()).toBeTruthy();
+  const runResponse = await request.post(`${endpoint}/actions/check/runs`, {
+    headers: auth, data: { inputs: { grams: 250 }, params: {}, idempotency_key: crypto.randomUUID() },
+  });
+  expect(runResponse.ok(), await runResponse.text()).toBeTruthy();
+  const run = await runResponse.json();
+  expect((await request.post('/fixture', { data: { operation: 'finish-action' } })).ok()).toBeTruthy();
+  expect((await request.post('/fixture', { data: { operation: 'details-error' } })).ok()).toBeTruthy();
+  await page.setExtraHTTPHeaders(auth);
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(`${endpoint}/view`);
+  await page.getByRole('button', { name: 'More document actions' }).or(page.getByLabel('More document actions')).click();
+  await page.getByRole('button', { name: 'Show details' }).click();
+  const panel = page.getByRole('dialog', { name: 'Details', exact: true });
+  await expect(panel.getByText('Rich payload ·', { exact: false })).toBeVisible();
+  await expect(panel.getByText(/UndefinedError:.*delivered_g/)).toBeVisible();
+  await expect(panel.getByText('$.blocks[0]', { exact: true })).toBeVisible();
+  await expect(panel.getByText('Delivered grams', { exact: true })).toBeVisible();
+  await panel.getByText('Data (2)', { exact: true }).click();
+  await expect(panel.getByText('Following latest', { exact: true })).toBeVisible();
+  const baseline = panel.getByRole('listitem').filter({ has: page.getByText('baseline', { exact: true }) });
+  await expect(baseline.getByText(/Revision 1$/)).toBeVisible();
+  await expect(baseline.getByText('Pinned', { exact: true })).toBeVisible();
+  await panel.getByText('Actions (1)', { exact: true }).click();
+  await expect(panel.getByText('Inputs: grams', { exact: true })).toBeVisible();
+  await expect(panel.getByRole('button', { name: /Completed/ })).toBeVisible();
+  await expect(panel.getByText('Loading details…')).toHaveCount(0);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const bounds = await panel.getByTestId('sheet-content-surface').locator('..').boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
+  await page.screenshot({ path: info.outputPath('details.png') });
+  await panel.getByText('Source', { exact: true }).click();
+  await panel.getByRole('button', { name: 'View source' }).click();
+  await expect(panel.getByLabel('Rich payload JSON')).toContainText('"title": "Coffee Details"');
+  await panel.getByRole('button', { name: 'Copy JSON' }).click();
+  await expect(panel.getByRole('button', { name: 'Copied' })).toBeVisible();
+  await panel.getByRole('button', { name: /Completed/ }).click();
+  const actions = page.getByRole('dialog', { name: 'Actions', exact: true });
+  await expect(actions.getByRole('region', { name: 'Action run' })).toBeVisible();
+  await expect(actions.getByText('Check the ledger', { exact: true })).toBeVisible();
+  expect(run.run_id).toBeTruthy();
+  expect(errors).toEqual([]);
+});

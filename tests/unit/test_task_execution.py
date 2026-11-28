@@ -296,6 +296,7 @@ async def test_tool_dispatch_boundaries_persist_metadata_before_send(
             session_id="sess-task",
             turn_id="turn-task",
             dispatch_state="bound",
+            executor_retry_attempt=1,
         )
         async with factory() as db:
             task = await db.get(Task, claim.task_id)
@@ -308,6 +309,7 @@ async def test_tool_dispatch_boundaries_persist_metadata_before_send(
                 "dispatch_state": "bound",
                 "executor_id": "executor-task",
                 "executor_instance_id": "instance-task",
+                "executor_retry_attempt": 1,
             }
         await fence.complete_tool_dispatch(
             session_id="sess-task", turn_id="turn-task", call_ids=["call-1"]

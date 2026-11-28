@@ -193,32 +193,36 @@ async def test_published_conversation_json_uses_normal_validation_and_write_pipe
             conversation_id=ctx.session.conversation_id,
             conversation_agent_id=ctx.agent.agent_id,
         )
-        for denied_context in (
-            replace(
-                validation_context,
-                actor_email="other@example.com",
-                task_description="Use daily_brief_v13.",
+        # Another person cannot see the artifact at all; another agent of the
+        # same person gets the honest access denial.
+        for denied_context, expected_code in (
+            (
+                replace(
+                    validation_context,
+                    actor_email="other@example.com",
+                    task_description="Use daily_brief_v13.",
+                ),
+                "artifact_unavailable",
             ),
-            replace(
-                validation_context,
-                conversation_agent_id=f"agent_{uuid4().hex}",
-                task_description="Use daily_brief_v13.",
+            (
+                replace(
+                    validation_context,
+                    conversation_agent_id=f"agent_{uuid4().hex}",
+                    task_description="Use daily_brief_v13.",
+                ),
+                "artifact_access_denied",
             ),
         ):
             denied = await validate_available_tool_call_with_context(
                 [WRITE_DELIVERABLE_TOOL], "write_deliverable", arguments, denied_context
             )
-            assert [error["code"] for error in denied["errors"]] == ["artifact_unavailable"]
+            assert [error["code"] for error in denied["errors"]] == [expected_code]
         validated = await validate_available_tool_call_with_context(
             [WRITE_DELIVERABLE_TOOL], "write_deliverable", arguments, validation_context
         )
         assert validated["valid"] is True, validated
-        inline = {"action": "rich:pulse", "payload": payload}
         llm = ScriptedTools(
             [
-                ("write_deliverable", arguments),
-                ("validate_tool_call", {"tool": "write_deliverable", "arguments": arguments}),
-                ("write_deliverable", inline),
                 ("write_deliverable", arguments),
                 ("step_todo_write", {"todos": [{"content": "Publish", "status": "completed"}]}),
                 ("step_complete", {"summary": "Published"}),
@@ -236,8 +240,7 @@ async def test_published_conversation_json_uses_normal_validation_and_write_pipe
         results = [
             json.loads(item["content"]) for item in llm.calls[-1] if item.get("role") == "tool"
         ]
-        assert sum(item.get("reason") == "missing_validation" for item in results) == 1
-        assert sum(item.get("reason") == "stale_validation" for item in results) == 1
+        assert not any(item.get("status") == "rejected" for item in results)
         assert any(item.get("status") == "buffered" for item in results)
     finally:
         await engine.dispose()

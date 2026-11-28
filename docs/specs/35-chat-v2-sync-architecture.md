@@ -123,6 +123,13 @@ whether an execution start was recorded, durable admission order, and an optiona
 later started admission's client identity. Receipt binding never loads queued
 input payloads and never writes, retries, or resubmits a request.
 
+A local input counts as accepted once its HTTP acknowledgement arrived, or once
+the runtime admitted it into a turn (the local copy is complete and carries
+that turn) even though the acknowledgement was lost. Such an input has no
+local transaction, so it is reconciled by client-message identity; the receipt
+must match its turn. A still-sending input without a server turn is never
+looked up.
+
 For failed or cancelled execution, the read independently confirms canonical
 input persistence through `input_persisted`. It checks exact client-message and
 turn identities in Intaris user events, under the source session's authority.
@@ -998,7 +1005,18 @@ Rules:
 
 - Snapshot is authoritative for canonical state at `cursor`.
 - Snapshot may include a window, not necessarily all historical items.
-- `timeline.has_more_before` indicates older history is available.
+- `timeline.has_more_before` indicates older history is available. It is also
+  true when the window budget ends inside the root session and drops its older
+  events, even though that session's page was otherwise complete. Snapshots
+  and backfill pages built under this rule carry `history_start_exact: true`.
+  The client records `historyStartConfirmed` only when such a response itself
+  reports no older history, so the mark certifies exactly that claim; an
+  older client paging against an older controller cannot reuse it for a
+  different cutoff. When restored device state claims no older history
+  without that confirmation (state from older controllers, including during a
+  rolling upgrade), the client loads a snapshot instead of an incremental
+  sync, because sync never revises pagination. Remove the field once such
+  device state and controllers are no longer supported.
 - Runtime overlay is generated at response time and has its own revision.
 
 ### Sync

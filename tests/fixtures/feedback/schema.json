@@ -195,6 +195,23 @@
     "Attribution": {
       "additionalProperties": false,
       "properties": {
+        "avatar_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Avatar Url"
+        },
+        "disabled": {
+          "default": false,
+          "title": "Disabled",
+          "type": "boolean"
+        },
         "is_self": {
           "default": false,
           "title": "Is Self",
@@ -649,6 +666,49 @@
         "submission_id"
       ],
       "title": "ChildWorkResponse",
+      "type": "object"
+    },
+    "CommentPlacement": {
+      "additionalProperties": false,
+      "description": "Where a comment written on another revision of the document sits in the viewed one.\n\nComputed on read from the original anchor; `anchor` is absent when it is outdated.",
+      "properties": {
+        "anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FeedbackAnchor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision"
+        },
+        "status": {
+          "enum": [
+            "anchored",
+            "outdated"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "CommentPlacement",
       "type": "object"
     },
     "ConversationAdmissionLink": {
@@ -1549,6 +1609,11 @@
     "FeedbackCapabilities": {
       "additionalProperties": false,
       "properties": {
+        "act": {
+          "default": false,
+          "title": "Act",
+          "type": "boolean"
+        },
         "comment": {
           "default": false,
           "title": "Comment",
@@ -1858,6 +1923,17 @@
         "hidden": {
           "title": "Hidden",
           "type": "boolean"
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommentPlacement"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "state": {
           "enum": [
@@ -2409,6 +2485,11 @@
         "entry": {
           "$ref": "#/$defs/EntryVersion"
         },
+        "outdated": {
+          "default": false,
+          "title": "Outdated",
+          "type": "boolean"
+        },
         "role": {
           "enum": [
             "instruction",
@@ -2416,6 +2497,17 @@
           ],
           "title": "Role",
           "type": "string"
+        },
+        "written_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FeedbackAnchor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2989,6 +3081,11 @@
     "PublicExchangeResponse": {
       "additionalProperties": false,
       "properties": {
+        "allow_actions": {
+          "default": false,
+          "title": "Allow Actions",
+          "type": "boolean"
+        },
         "allow_comments": {
           "title": "Allow Comments",
           "type": "boolean"
@@ -3929,6 +4026,11 @@
     "ShareRequest": {
       "additionalProperties": false,
       "properties": {
+        "allow_actions": {
+          "default": false,
+          "title": "Allow Actions",
+          "type": "boolean"
+        },
         "allow_comments": {
           "default": false,
           "title": "Allow Comments",
@@ -3977,6 +4079,11 @@
     "ShareResponse": {
       "additionalProperties": false,
       "properties": {
+        "allow_actions": {
+          "default": false,
+          "title": "Allow Actions",
+          "type": "boolean"
+        },
         "allow_comments": {
           "title": "Allow Comments",
           "type": "boolean"
@@ -4050,6 +4157,18 @@
     "ShareUpdateRequest": {
       "additionalProperties": false,
       "properties": {
+        "allow_actions": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Allow Actions"
+        },
         "allow_comments": {
           "anyOf": [
             {
@@ -4380,6 +4499,19 @@
     "SubmissionManifest": {
       "additionalProperties": false,
       "properties": {
+        "action_context": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Action Context"
+        },
         "context": {
           "discriminator": {
             "mapping": {
@@ -5157,8 +5289,8 @@
       "type": "object"
     }
   },
-  "maxItems": 106,
-  "minItems": 106,
+  "maxItems": 107,
+  "minItems": 107,
   "prefixItems": [
     {
       "$ref": "#/$defs/FeedbackModel"
@@ -5294,6 +5426,9 @@
     },
     {
       "$ref": "#/$defs/EntryVersion"
+    },
+    {
+      "$ref": "#/$defs/CommentPlacement"
     },
     {
       "$ref": "#/$defs/FeedbackThread"

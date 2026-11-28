@@ -62,7 +62,17 @@ def normalize_message_metadata(
         )
     except (TypeError, ValueError):
         if fallback_ts is None or raw_ts == fallback_ts:
-            return None
+            # A corrupt timestamp must not drop provenance such as ``untrusted``.
+            provenance = {
+                key: value
+                for key, value in (
+                    ("channel", provenance_channel.strip().lower() if provenance_channel else None),
+                    ("sender", provenance_sender.strip() if provenance_sender else None),
+                    ("untrusted", True if provenance_untrusted else None),
+                )
+                if value
+            }
+            return provenance or None
         try:
             result = message_metadata(
                 ts=fallback_ts,
@@ -98,23 +108,30 @@ def render_user_message(
 ) -> str:
     """Render contextual messages in supplied order and the primary message last."""
     primary_metadata = normalize_message_metadata(metadata, fallback_ts=fallback_ts)
+    context_items = [
+        item
+        for item in (contextual_messages if isinstance(contextual_messages, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("content"), str)
+    ]
     if primary_metadata is None:
-        return content
+        if not context_items:
+            return content
+        # Without any timestamp the envelopes still separate admitted context
+        # (such as feedback) from the message instead of dropping it.
+        primary_metadata = {}
 
     rendered: list[str] = []
-    if isinstance(contextual_messages, list):
-        for item in contextual_messages:
-            if not isinstance(item, dict) or not isinstance(item.get("content"), str):
-                continue
-            # Context recorded without its own timestamp belongs to the primary message's
-            # time; dropping it would silently remove admitted context such as feedback.
-            item_metadata = normalize_message_metadata(
-                item.get("message_metadata"), fallback_ts=primary_metadata["ts"]
+    for item in context_items:
+        # Context recorded without its own timestamp belongs to the primary message's
+        # time; dropping it would silently remove admitted context such as feedback.
+        item_metadata = (
+            normalize_message_metadata(
+                item.get("message_metadata"), fallback_ts=primary_metadata.get("ts")
             )
-            if item_metadata is None:
-                continue
-            item_content = _truncate_content(item["content"], max_content_chars)
-            rendered.append(render_message_envelope(item_content, item_metadata))
+            or {}
+        )
+        item_content = _truncate_content(item["content"], max_content_chars)
+        rendered.append(render_message_envelope(item_content, item_metadata))
     rendered.append(
         render_message_envelope(_truncate_content(content, max_content_chars), primary_metadata)
     )
@@ -127,7 +144,12 @@ def render_user_event_content(
     content_override: str | None = None,
     max_content_chars: int | None = None,
 ) -> str:
-    """Render a cached or dictionary user event for model or compaction input."""
+    """Render a cached or dictionary user event for compaction input.
+
+    Falls back to the recorded event time for events without metadata. Model
+    prompts must not: only events loaded from Intaris carry that time, so the
+    rendering would depend on which replica built the prompt.
+    """
     if isinstance(event, dict):
         data = event.get("data", {})
         fallback_ts = event.get("ts")

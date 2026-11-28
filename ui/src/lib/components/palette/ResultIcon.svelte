@@ -12,6 +12,7 @@
   import Plus from 'lucide-svelte/icons/plus';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import ProjectAvatar from '$lib/components/projects/ProjectAvatar.svelte';
+  import DeliverableIcon from '$lib/components/DeliverableIcon.svelte';
   import { navigationItems } from '$lib/navigation';
   import type { PaletteThumbnails } from '$lib/palette/thumbnails';
   import type { PaletteItem } from '$lib/palette/model';
@@ -53,6 +54,10 @@
       icon={item.project_icon} color={item.project_color} class="h-10 w-10" />
   {:else if (item.kind === 'conversation' || item.kind === 'agent') && item.agent_name}
     <AgentAvatar name={item.agent_name} avatarUrl={item.agent_avatar_url} draggable={false} class="h-10 w-10 rounded-full text-sm" />
+  {:else if item.kind === 'deliverable' && item.icon}
+    <DeliverableIcon icon={{ ...item.icon, alt: '' }} size="fill">
+      {#snippet fallback()}<Icon size={22} strokeWidth={1.6} />{/snippet}
+    </DeliverableIcon>
   {:else if src && !failed}
     <img {src} alt="" loading="lazy" decoding="async" width="40" height="40" onerror={() => failed = true} />
   {:else}

@@ -1,3 +1,28 @@
+.rich-block-list,
+.rich-block-anchor {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.rich-value-placeholder {
+  display: inline-block;
+  min-width: 4ch;
+  min-height: 1.2em;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--rich-muted) 16%, transparent);
+}
+
+.rich-data-placeholder {
+  min-block-size: calc(3rem * var(--rich-loading-rows, 1));
+  padding: 1rem;
+  border-radius: var(--rich-radius-md);
+  background: color-mix(in srgb, var(--rich-muted) 8%, transparent);
+  color: var(--rich-muted);
+}
+
+.rich-data-placeholder[data-loading-type$="chart"] { min-block-size: 14rem; }
+.rich-data-placeholder:is([data-loading-type="data_table"], [data-loading-type="table"]) { min-block-size: 16rem; }
+
 /* Embedded readers and authenticated standalone readers use the account palette.
    Anonymous and offline publications retain the independent reader palette. */
 .theme-palette[data-theme-family][data-resolved-theme][data-viewer-theme]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
@@ -43,7 +68,7 @@
   --rich-tone-danger-accent: rgb(var(--color-danger));
 }
 
-.theme-palette[data-theme-family="paper"][data-resolved-theme] :is(.document-title, .rich-body h1, .rich-body h2, .rich-body h3, .rich-body h4) {
+.theme-palette[data-theme-family="paper"][data-resolved-theme] :is(.document-title, .rich-body h1, .rich-body h2, .rich-body h3, .rich-body h4):not(:is(.rich-card, .rich-product) h4) {
   font-family: Georgia, 'Times New Roman', serif;
 }
 
@@ -694,6 +719,14 @@
   gap: var(--rich-density-gap);
 }
 
+:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-dashboard {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+}
+
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) :is(
   .rich-panel,
   .rich-table-card,
@@ -701,7 +734,6 @@
   .rich-kv,
   .rich-timeline,
   .rich-sources,
-  .rich-dashboard,
   .rich-dashboard-card
 ) {
   border-width: 1px 0 0;
@@ -724,6 +756,21 @@
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric::before {
   display: none;
+}
+
+/* Metric tone accent: the dashboard hides the ::before dot, so the card gets a top rule. */
+.rich-metric:is(.tone-success, .tone-positive) { --rich-metric-accent: var(--rich-tone-success-accent); }
+.rich-metric.tone-warning { --rich-metric-accent: var(--rich-tone-warning-accent); }
+.rich-metric:is(.tone-danger, .tone-critical) { --rich-metric-accent: var(--rich-tone-danger-accent); }
+.rich-metric.tone-info { --rich-metric-accent: var(--rich-tone-info-fg); }
+.rich-metric:is(.tone-success, .tone-positive, .tone-warning, .tone-danger, .tone-critical, .tone-info) {
+  border-color: color-mix(in srgb, var(--rich-metric-accent) 28%, transparent);
+}
+.rich-metric:is(.tone-success, .tone-positive, .tone-warning, .tone-danger, .tone-critical, .tone-info)::before {
+  background: var(--rich-metric-accent);
+}
+:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric:is(.tone-success, .tone-positive, .tone-warning, .tone-danger, .tone-critical, .tone-info) {
+  box-shadow: inset 0 3px 0 var(--rich-metric-accent);
 }
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric strong {
@@ -1095,6 +1142,7 @@
 
 .rich-columns {
   grid-template-columns: repeat(var(--rich-columns, auto-fit), minmax(min(100%, 22rem), 1fr));
+  align-items: start;
 }
 
 .rich-card-header,
@@ -1115,41 +1163,18 @@
 .rich-card-status { background: var(--rich-tone-bg, var(--rich-surface-raised)); }
 
 /* `visual` card with a resolved image (CardBlock.svelte's `isVisualMedia`):
-   the image becomes a full-bleed background behind the card body, mirroring
-   HeroBlock's `.has-media` overlay but sized for a grid tile rather than a
-   full-width banner. `.rich-card-body` carries the card's normal padding so
-   the non-media layout (padding on `.rich-card` itself) is unaffected, and
-   the legibility gradient keeps title/summary text readable over any photo. */
+   the image above the body at its intrinsic size, capped to the card width;
+   text stays below in the normal UI font. */
 .rich-card.has-media {
-  position: relative;
   display: flex;
-  min-height: clamp(11rem, 26vw, 17rem);
+  flex-direction: column;
   overflow: hidden;
   padding: 0;
 }
 
-.rich-card.has-media .rich-media.background {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  margin: 0;
-  border-radius: inherit;
-  opacity: 1;
-}
-
-.rich-card.has-media .rich-media.background img {
-  filter: saturate(0.92) brightness(0.8);
-}
-
-.rich-card.has-media .rich-media.background figcaption {
-  display: none;
-}
-
-.rich-card.has-media .rich-media.background::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, rgb(2 6 23 / .05) 0%, rgb(2 6 23 / .35) 45%, rgb(2 6 23 / .88) 100%);
+.rich-card.has-media > .rich-media.cover {
+  flex: none;
+  width: 100%;
 }
 
 .rich-card-body {
@@ -1158,27 +1183,8 @@
 }
 
 .rich-card.has-media .rich-card-body {
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  width: 100%;
+  flex: 1;
   padding: var(--rich-density-pad);
-}
-
-.rich-card.has-media h4,
-.rich-card.has-media .rich-card-summary,
-.rich-card.has-media .rich-markdown {
-  color: rgb(248 250 252);
-}
-
-.rich-card.has-media .rich-eyebrow {
-  color: rgb(186 230 253);
-}
-
-.rich-card.has-media .rich-card-summary,
-.rich-card.has-media .rich-markdown {
-  color: rgb(226 232 240);
 }
 
 .rich-metric-heading { align-items: center; justify-content: space-between; flex-wrap: wrap; }
@@ -1202,7 +1208,6 @@
 @media (max-width: 390px) {
   .rich-grid, .rich-columns { gap: var(--rich-space-3); }
   .rich-card-summary { font-size: var(--rich-fs-sm-plus); }
-  .rich-card.has-media { min-height: clamp(9.5rem, 46vw, 12rem); }
 }
 
 @media (max-width: 320px) {
@@ -1342,18 +1347,28 @@
   font-weight: var(--rich-fw-semibold);
 }
 
-.rich-markdown a {
+/* One link style for every link inside a document (table cells, key_value, card text, lists):
+   the preflight resets a bare `a` to the text colour, so it must be set here. Title links, whole-target
+   links and source lists keep their own look. */
+:is(
+  .rich-markdown a,
+  .document-lede a,
+  .rich-block-list a:not(:where(
+    .rich-card h4 a, a:has(> img), .rich-product-photo, .rich-product-link, .rich-gallery-open, .rich-link-preview,
+    .rich-sources a, .rich-source-popover a, .rich-source-rail a, .rich-claim-sources a,
+    .rich-figure-source a, .rich-data-source a
+  ))
+) {
   color: var(--rich-accent-soft);
   text-decoration: underline;
   text-decoration-color: color-mix(in srgb, var(--rich-accent-soft) 45%, transparent);
   text-underline-offset: .16em;
   transition: text-decoration-color 150ms ease, color 150ms ease;
-}
 
-.rich-markdown a:hover,
-.rich-markdown a:focus-visible {
-  color: var(--rich-text);
-  text-decoration-color: var(--rich-accent-soft);
+  &:is(:hover, :focus-visible) {
+    color: var(--rich-text);
+    text-decoration-color: var(--rich-accent-soft);
+  }
 }
 
 .rich-markdown strong {
@@ -1705,6 +1720,16 @@
   font-weight: var(--rich-fw-semibold);
 }
 
+/* A toned value takes its tone colour, after an icon that names the tone. */
+.rich-kv div:is(.tone-positive, .tone-warning, .tone-critical, .tone-info) dd {
+  color: var(--rich-tone-fg);
+}
+
+.rich-kv dd .rich-tone-marker {
+  margin-inline-end: .35em;
+  vertical-align: -.12em;
+}
+
 .rich-timeline ol,
 .rich-sources ol {
   margin: 1rem 0 0;
@@ -1781,7 +1806,8 @@
   background: color-mix(in srgb, var(--rich-surface-wash) 96%, transparent);
   color: var(--rich-accent-soft);
   font-size: var(--rich-fs-2xs);
-  letter-spacing: var(--rich-ls-wide);
+  /* Header labels are words, not codes: wide tracking spreads accented text into single letters. */
+  letter-spacing: normal;
   text-transform: uppercase;
 }
 
@@ -1791,6 +1817,76 @@
 
 .rich-table-card tbody tr:last-child td {
   border-bottom: 0;
+}
+
+.rich-table-card tfoot td {
+  border-top: 2px solid var(--rich-line);
+  border-bottom: 0;
+  color: var(--rich-text);
+  font-weight: var(--rich-fw-bold);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Short values and their headers keep one line at full width; the table scrolls instead. */
+.rich-table-card :is(th, td).rich-fit {
+  white-space: nowrap;
+}
+
+/* Free text wraps within a readable width. */
+.rich-table-long {
+  min-width: min(16ch, var(--cell-max));
+  max-width: var(--cell-max);
+}
+
+/* `sticky_header`: the table scrolls inside its card so the header row stays in view. */
+.rich-table-wrap.rich-table-scroll {
+  max-height: 36rem;
+}
+
+.rich-table-card th {
+  z-index: 1;
+}
+
+.rich-table-scroll th {
+  background: var(--rich-surface-wash);
+}
+
+.rich-table-card :is(th, td).rich-frozen {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--rich-surface-solid);
+}
+
+.rich-table-card th.rich-frozen {
+  z-index: 3;
+  background: var(--rich-surface-wash);
+}
+
+.rich-table-wrap.overflow-left .rich-frozen {
+  box-shadow: inset -1px 0 var(--rich-line);
+}
+
+/* Row actions stay reachable at the right edge of every scrolling table. */
+.row-action-cell {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background: var(--rich-table-row-bg, var(--rich-surface-solid));
+  white-space: nowrap;
+}
+
+th.row-action-cell {
+  z-index: 2;
+}
+
+.row-action-cell:has(details[open], [aria-modal="true"]) {
+  z-index: 3;
+}
+
+.rich-table-number {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .rich-research-answer {
@@ -2101,8 +2197,13 @@
   font: inherit;
   font-weight: var(--rich-fw-bold);
   text-transform: uppercase;
-  letter-spacing: var(--rich-ls-wide);
+  letter-spacing: normal;
   cursor: pointer;
+}
+
+/* A header never clips: its column is at least as wide as its label and sort icon. */
+.rich-table-card th button {
+  min-width: max-content;
 }
 
 .rich-table-card th.align-right button {
@@ -2284,13 +2385,29 @@
 
 .rich-sources li {
   display: grid;
-  gap: .2rem;
-  border-top: 1px solid var(--rich-line);
-  padding: .75rem 0;
+  grid-template-columns: 1rem minmax(0, 1fr);
+  gap: .6rem;
+  align-items: start;
+  padding: 0;
 }
 
-.rich-sources li:first-child {
-  border-top: 0;
+/* Spacing separates short items; hairlines stay reserved for table rows. */
+.rich-sources ol {
+  display: grid;
+  gap: .85rem;
+}
+
+:is(.rich-sources) .rich-source-icon {
+  width: 1rem;
+  height: 1rem;
+  margin-top: .2rem;
+  color: var(--rich-muted);
+}
+
+.rich-source-body {
+  display: grid;
+  min-width: 0;
+  gap: .15rem;
 }
 
 .rich-sources a {
@@ -2298,11 +2415,21 @@
   font-size: var(--rich-fs-sm-plus);
   font-weight: var(--rich-fw-semibold);
   line-height: var(--rich-lh-normal);
+  overflow-wrap: anywhere;
 }
 
-.rich-sources span {
+.rich-sources .rich-source-meta {
   color: var(--rich-muted);
   font-size: var(--rich-fs-xs);
+  overflow-wrap: anywhere;
+}
+
+.rich-sources .rich-source-excerpt {
+  margin: 0;
+  color: var(--rich-text-secondary);
+  font-size: var(--rich-fs-sm);
+  line-height: var(--rich-lh-relaxed);
+  overflow-wrap: anywhere;
 }
 
 .rich-sources details {
@@ -2336,19 +2463,39 @@
   line-height: var(--rich-lh-loose);
 }
 
+/* A diagram fits the content width at its own aspect ratio; a tap opens it in the image viewer to zoom. */
 .rich-mermaid {
+  position: relative;
   margin-top: 1rem;
-  overflow: auto;
+  overflow: hidden;
   border-radius: var(--rich-radius-md);
   background: var(--rich-surface-raised);
   padding: 1rem;
   box-shadow: inset 0 0 0 1px var(--rich-line);
 }
 
+.rich-mermaid > .rich-mermaid-open {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: zoom-in;
+  transform: none;
+}
+
+.rich-mermaid > .rich-mermaid-open:focus-visible {
+  outline: 2px solid var(--rich-accent);
+  outline-offset: -2px;
+}
+
 .rich-mermaid svg {
   display: block;
   width: 100%;
-  min-width: min(38rem, 100%);
   max-width: 100%;
   height: auto;
   color: var(--rich-text-secondary);
@@ -2441,14 +2588,7 @@
    through TimelineBlock with a class name (`.rich-timeline`) and content
    identical to a plain timeline, with no numbered-sequence affordance. */
 
-.rich-gallery {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
-  gap: var(--rich-space-3);
-}
-
-.rich-gallery .rich-figure {
-  height: 100%;
-}
+/* Gallery styles live in GalleryBlock.svelte, which loads on demand. */
 
 /* TimelineBlock.svelte adds this modifier class alongside `.rich-timeline`
    when `type === 'steps'`, keeping the base timeline styling and turning
@@ -2609,15 +2749,27 @@
     padding: 1rem;
   }
 
-  .rich-table-wrap {
+  .rich-table-wrap,
+  .rich-table-wrap.rich-table-scroll {
     overflow: visible;
+    max-height: none;
     border: 0;
     border-radius: 0;
+  }
+
+  /* Stacked cards: each value has the full card width, so it wraps instead of overflowing. */
+  .rich-table-card :is(th, td).rich-fit {
+    white-space: normal;
+  }
+
+  .rich-table-long {
+    max-width: none;
   }
 
   .rich-table-card table,
   .rich-table-card thead,
   .rich-table-card tbody,
+  .rich-table-card tfoot,
   .rich-table-card tr,
   .rich-table-card td {
     display: block;
@@ -2674,12 +2826,7 @@
   }
 
   .rich-mermaid {
-    overflow-x: auto;
     padding: .65rem;
-  }
-
-  .rich-mermaid svg {
-    min-width: 32rem;
   }
 
   .rich-steps.rich-timeline li {

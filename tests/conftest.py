@@ -20,6 +20,19 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 
+@pytest.fixture(scope="session")
+def duckdb_sqlite_extension(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Prepare the signed SQLite dependency outside the locked-down evaluator."""
+    import duckdb
+
+    directory = tmp_path_factory.mktemp("duckdb-extensions")
+    with duckdb.connect(
+        config={"threads": "1", "extension_directory": str(directory)}
+    ) as connection:
+        connection.execute("INSTALL sqlite FROM 'https://extensions.duckdb.org'")
+    return directory
+
+
 @pytest.fixture(autouse=True)
 def preserve_logging_state() -> Iterator[None]:
     """Prevent Alembic fileConfig and app startup from leaking logger state."""

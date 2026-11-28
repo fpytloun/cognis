@@ -22,7 +22,11 @@ from cognis.tools.registry import RegisteredTool, ToolRegistry
 @pytest.mark.parametrize(
     ("labels", "config", "expected"),
     [
-        ({}, {}, False),
+        ({}, {}, True),
+        ({}, {"program_runtime": {}}, True),
+        ({}, {"program_runtime": {"host_enabled": False}}, False),
+        ({}, {"program_runtime": {"enabled": False}}, False),
+        ({}, {"program_runtime": "unknown"}, False),
         ({}, {"program_runtime": {"host_enabled": True}}, True),
         ({}, {"program_runtime": {"host_enabled": True, "enabled": False}}, False),
         ({"cognis_runtime_profile": "pod"}, {}, True),

@@ -20,9 +20,13 @@
   import { setContext, untrack } from 'svelte';
   import { chatArrivalContext, ChatArrivalRegistry } from '$lib/chat-v2/motion';
   import { commentReplyPresentation } from '$lib/feedback/agent-replies';
+  import DeferredView from '$lib/components/DeferredView.svelte';
+  import { getSideThreads } from '$lib/side-threads/context';
+  import type { SideThread } from '$lib/side-threads/types';
 
   let {
     items,
+    loadedItems,
     cycleStates = [],
     runtime,
     agent = null,
@@ -39,6 +43,8 @@
     deliverableFreshness,
   } = $props<{
     items: ChatV2TimelineItem[];
+    /** The full loaded history when `items` is a mounted suffix of it. */
+    loadedItems?: ChatV2TimelineItem[];
     deliverableFreshness?: Record<string, TaskDeliverableFreshness>;
     cycleStates?: TurnCycleState[];
     runtime?: RuntimeOverlaySnapshot | null;
@@ -55,15 +61,19 @@
     onProviderSwitchResponse?: (response: CommandV2Response) => Promise<void>;
   }>();
 
+  // `items` may be only the mounted suffix of the loaded history. Lookups and
+  // arrival history cover everything loaded, so a revealed older row is not
+  // a new arrival and a visible card can resolve a call above the cutoff.
+  const knownItems = $derived<ChatV2TimelineItem[]>(loadedItems ?? items);
   // Initial/restored rows are a baseline, not new-message arrivals.
-  const arrivals = new ChatArrivalRegistry(untrack(() => items.map((item: ChatV2TimelineItem) => item.id)));
+  const arrivals = new ChatArrivalRegistry(untrack(() => knownItems.map((item: ChatV2TimelineItem) => item.id)));
   setContext(chatArrivalContext, arrivals);
   const disclosures = new TimelineDisclosureState(() => scope?.key ?? '');
   setContext(timelineDisclosureContext, disclosures);
   let arrivalConversation = untrack(() => scope?.conversation_id);
   $effect.pre(() => {
     if (scope?.conversation_id !== arrivalConversation) {
-      arrivals.reset(items.map((item: ChatV2TimelineItem) => item.id));
+      arrivals.reset(knownItems.map((item: ChatV2TimelineItem) => item.id));
       arrivalConversation = scope?.conversation_id;
     }
   });
@@ -71,7 +81,7 @@
     // Folded history is already known. A genuinely new live message may mount
     // one effect later when its activity segment auto-expands; let that first
     // visible arrival claim its entry, then never replay it on subsequent folds.
-    arrivals.remember(items.filter((item: ChatV2TimelineItem) => item.stable !== false).map((item: ChatV2TimelineItem) => item.id));
+    arrivals.remember(knownItems.filter((item: ChatV2TimelineItem) => item.stable !== false).map((item: ChatV2TimelineItem) => item.id));
   });
 
   // Stable canonical tool-call lookup for tool-output-helper cards that
@@ -80,7 +90,7 @@
   // every helper card render. Later items win, matching the former reverse scan.
   const toolCallIndex = $derived.by(() => {
     const index = new Map<string, ChatV2TimelineItem>();
-    for (const item of items) {
+    for (const item of knownItems) {
       if (!item || item.kind !== 'tool_call') continue;
       if (item.call_id) index.set(item.call_id, item);
       if (item.recovery_call_id) index.set(item.recovery_call_id, item);
@@ -104,6 +114,25 @@
   });
   const rows = $derived(prepareTimelineRows(renderableItems, preferences, cycleStates));
   const activeGroupId = $derived(activeActivityGroupId(rows, runtime));
+
+  // /btw cards belong to the main conversation only, never to a child transcript.
+  const sideThreads = getSideThreads();
+  const sideCards = $derived(sideThreads?.store && scope?.kind === 'conversation'
+    && scope.conversation_id === sideThreads.currentConversationId ? sideThreads.store.btwThreads() : []);
+  const cardAnchors = $derived.by(() => {
+    const rowOfItem = new Map<string, string>();
+    for (const row of rows) for (const id of timelineRowItemIds(row)) rowOfItem.set(id, rowRenderKey(row));
+    const byRow = new Map<string, SideThread[]>();
+    const tail: SideThread[] = [];
+    for (const thread of sideCards) {
+      const key = thread.after_item_id ? rowOfItem.get(thread.after_item_id) : undefined;
+      if (key === undefined) tail.push(thread);
+      else byRow.set(key, [...(byRow.get(key) ?? []), thread]);
+    }
+    return { byRow, tail };
+  });
+  const tailCards = $derived(cardAnchors.tail);
+  const cardsAfter = (row: ReturnType<typeof prepareTimelineRows>[number]): SideThread[] => cardAnchors.byRow.get(rowRenderKey(row)) ?? [];
 
   function itemRenderKey(item: ChatV2TimelineItem): string {
     return item.kind === 'message' ? `${item.kind}:${item.role}:${item.id}` : `${item.kind}:${item.id}`;
@@ -190,4 +219,18 @@
       />
     {/if}
   </div>
+  {#each cardsAfter(row) as thread (thread.thread_id)}
+    {@render sideThreadCard(thread)}
+  {/each}
 {/each}
+{#each tailCards as thread (thread.thread_id)}
+  {@render sideThreadCard(thread)}
+{/each}
+
+{#snippet sideThreadCard(thread: SideThread)}
+  <div class="mb-8 last:mb-0" data-side-thread-card={thread.thread_id}>
+    <DeferredView load={() => import('$lib/components/side-threads/SideThreadCard.svelte')} label="">
+      {#snippet children(loaded)}<loaded.default {thread} store={sideThreads!.store!} />{/snippet}
+    </DeferredView>
+  </div>
+{/snippet}

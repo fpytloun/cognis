@@ -114,6 +114,29 @@ fenced recovery can make it claimable without changing the recovery deadline.
 Only gates, caller questions, credentials, authentication, or an explicit user
 action can put a task in `paused`.
 
+A failed task returns to `running` only through `retry_task` (REST
+`POST /tasks/{id}/retry`). A plain retry resumes the failed step. With an
+`instruction`, and optionally a `from_step` at or before the failed step, the
+retry reuses the gate `revise(...)` mechanics in place: it keeps the task
+attempt, step history and the outputs of steps before the target, stores the
+instruction as the one-shot operator instruction, and re-enters the chosen
+step. The target must be a `run` step, because deterministic steps cannot
+consume an instruction. Re-entering an earlier step applies the same reset as a
+backward deterministic route (`reset_steps_for_reentry`): outputs and routing
+skips of the re-entered range are dropped, its exhaustion skips are cleared,
+and its deterministic steps move to a new generation, so a condition or tool
+call runs with a new step run and call identity instead of reusing a settled
+decision. It uses the same
+`claim_existing` CAS and execution lease as a plain retry, so a concurrent retry
+is rejected. Re-entering an earlier step is refused while the failed step still
+has `execution_recovery` to reconcile, and when the re-entered range contains a
+`tool_call` or `program` step whose latest run in the attempt dispatched a
+non-read-only call and did not complete cleanly (any status other than
+`approved`, or `runtime_info.error`, `tool_error` or `ambiguous_side_effect`
+set, which covers `on_error: continue/skip` and `fail_on_error: false`). Such a
+run may have applied effects, and only a plain retry, through the engine's
+replay check, may run it again.
+
 Gate recovery resumes the durable pause before re-entering the originating run
 or deterministic step. Controller restarts do not repeat completed work, clear
 its output, reevaluate gate conditions, or renew the gate's original deadline.
@@ -1069,6 +1092,19 @@ Note the distinction:
   (e.g., the review step itself gets re-evaluated after each attempt)
 - `on_reject.max_loop_iterations` — how many times the LOOP between
   this step and the target can cycle (e.g., implement → review → implement → review)
+
+#### Completed outcomes and review routes
+
+A run step completes with `outcome.status` of `success`, `rejected`, or
+`failed`. A matching `outcome_routes` entry decides what happens next. Without
+one, `success` continues, and `rejected` continues only when the next step is a
+condition step whose `revision_source` is this step. That condition step owns
+the decision: it evaluates the step's metadata (for example `decision ==
+'revise'`), routes back with the review as revision context, and applies its
+own `max_loop_iterations` and `on_exhausted`. A reviewer that rejects the work
+is a completed review, not an execution failure. Every other unrouted
+non-success outcome fails the task, as before. `outcome_routes` only match their
+own status, so a `failed → gate` route does not apply to `rejected`.
 
 ### Within-step re-runs
 

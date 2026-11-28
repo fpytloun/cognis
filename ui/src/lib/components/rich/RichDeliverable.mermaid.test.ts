@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import RichDeliverable from './RichDeliverable.svelte';
@@ -119,6 +119,38 @@ describe('RichDeliverable Mermaid publication ownership', () => {
     document.documentElement.removeAttribute('data-resolved-theme');
   });
 
+  it('opens a rendered diagram in the image viewer without the inline width limits', async () => {
+    const dialog = HTMLDialogElement.prototype;
+    const original = { showModal: dialog.showModal, close: dialog.close };
+    dialog.showModal = function (this: HTMLDialogElement) { this.open = true; };
+    dialog.close = function (this: HTMLDialogElement) { this.open = false; };
+    try {
+      engine.render.mockResolvedValue({ svg: '<svg xmlns="http://www.w3.org/2000/svg" width="100%" style="max-width: 1200px" viewBox="0 0 1200 400"><text>Wide path</text></svg>' });
+      const view = mount();
+      const diagram = await waitFor(() => {
+        const found = view.container.querySelector<HTMLElement>('.rich-mermaid');
+        expect(found).not.toBeNull();
+        return found!;
+      });
+      await fireEvent.click(within(diagram).getByRole('button', { name: 'Enlarge diagram' }));
+      const viewer = await waitFor(() => {
+        const found = document.querySelector('dialog.image-viewer .svg-image');
+        expect(found).not.toBeNull();
+        return found!;
+      });
+      const shown = viewer.querySelector('svg')!;
+      expect(shown.textContent).toBe('Wide path');
+      expect(shown.getAttribute('viewBox')).toBe('0 0 1200 400');
+      expect(shown.hasAttribute('style')).toBe(false);
+      expect(shown.hasAttribute('width')).toBe(false);
+      expect(diagram.querySelector('svg')).not.toBeNull();
+    } finally {
+      cleanup();
+      dialog.showModal = original.showModal;
+      dialog.close = original.close;
+    }
+  });
+
   it('does not publish a modal render completed after the modal closes', async () => {
     const view = mount();
     await waitFor(() => expect(view.container.querySelector('.rich-mermaid')).not.toBeNull());
@@ -129,7 +161,7 @@ describe('RichDeliverable Mermaid publication ownership', () => {
     await waitFor(() => expect(engine.render).toHaveBeenCalledTimes(2));
     const modalNode = document.querySelector('[data-testid="rich-deliverable-full-view"] pre[data-mermaid-source]')!;
     const replace = vi.spyOn(modalNode, 'replaceWith');
-    await fireEvent.click(screen.getByRole('button', { name: /^Close$/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Close$/ }));
     pending.resolve({ svg: svg('Closed modal') });
     await settle();
     expect(replace).not.toHaveBeenCalled();

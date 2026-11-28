@@ -25,15 +25,50 @@ PYTHON ?= python3
 # Match Vitest: half the available CPUs, rounded down, with at least one worker.
 PYTEST_XDIST_WORKERS ?= $(shell $(PYTHON) -c 'import os; cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1; print(max(1, cpus // 2))')
 # One heavy validation command per host/user, including other worktrees.
+# Cheap static checks (lint, formatting, changelog, diff) do not need this lock.
 # The helper reports its owner PID while waiting and never expires a live lock.
 VALIDATION_LOCK_TIMEOUT ?= 3600
 VALIDATION_LOCK = $(PYTHON) "$(abspath scripts/with_validation_lock.py)" --timeout $(VALIDATION_LOCK_TIMEOUT) --
 PYTEST_ARGS ?= tests/unit/ -v
+# A focused run skips the shared lock and uses at most two workers so a few
+# tests never wait behind another worktree's full run. It must be unambiguous:
+# every option is a known flag, a known value-taking option (its value is
+# skipped), or written as --option=value; every remaining positional argument
+# is an explicit selection, and there is at least one. Anything else, including
+# any unknown option without "=", shell syntax that whitespace splitting cannot
+# interpret, or a path spelled with "."/".." components or "//", takes the lock.
+# $(call shell_unsafe,ARGS) is non-empty for quotes, escapes, globs or expansions.
+shell_unsafe = $(or $(findstring ',$(1)),$(findstring ",$(1)),$(findstring \,$(1)),$(findstring *,$(1)),$(findstring ?,$(1)),$(findstring [,$(1)),$(findstring $$,$(1)),$(findstring `,$(1)),$(findstring ~,$(1)))
+# $(call path_aliases,POSITIONALS) is non-empty when a selection is not spelled
+# canonically, so equivalent spellings of a suite root cannot look focused.
+path_aliases = $(or $(findstring /.,$(1)),$(findstring //,$(1)),$(filter . .. ../%,$(1)))
+# $(call positional_args,ARGS,VALUE_OPTIONS) pairs each word with its predecessor.
+positional_args = $(foreach pair,$(join $(addsuffix |,_ $(1)),$(1)),$(if $(filter-out -%,$(word 2,$(subst |, ,$(pair)))),$(if $(filter $(2),$(word 1,$(subst |, ,$(pair)))),,$(word 2,$(subst |, ,$(pair))))))
+# $(call unknown_options,ARGS,KNOWN_OPTIONS) lists option words that are neither
+# known nor in --option=value form.
+unknown_options = $(filter-out $(2),$(foreach word,$(filter -%,$(1)),$(if $(findstring =,$(word)),,$(word))))
+PYTEST_FLAG_OPTIONS := -q -qq -v -vv -vvv -x -s -l --lf --ff --nf --sw --last-failed --failed-first --new-first --stepwise --exitfirst --quiet --verbose --showlocals --no-header --no-summary --strict-markers --runxfail --setup-show --full-trace
+PYTEST_VALUE_OPTIONS := -k -m -p -o -c -n -r -W --deselect --ignore --ignore-glob --rootdir --confcutdir --basetemp --override-ini --junitxml --junit-xml --log-file --log-level --log-cli-level --tb --maxfail --durations --dist --import-mode --capture --cov --cov-report --cov-config
+PYTEST_SUITE_ROOTS := tests/ ./tests/ tests/unit tests/unit/ ./tests/unit ./tests/unit/
+PYTEST_POSITIONALS = $(strip $(call positional_args,$(PYTEST_ARGS),$(PYTEST_VALUE_OPTIONS)))
+# Selections are paths or test nodes below tests/, never a whole suite root.
+# Alternate configuration or extra argument sources can add selections that the
+# classifier cannot see, so they always take the lock.
+PYTEST_CONFIG_OVERRIDE = $(or $(PYTEST_ADDOPTS),$(findstring addopts,$(PYTEST_ARGS)),$(findstring --config-file,$(PYTEST_ARGS)),$(findstring --rootdir,$(PYTEST_ARGS)),$(filter -c -c=%,$(PYTEST_ARGS)))
+PYTEST_FOCUSED = $(and $(PYTEST_POSITIONALS),$(if $(PYTEST_CONFIG_OVERRIDE),,1),$(if $(call shell_unsafe,$(PYTEST_ARGS)),,1),$(if $(call path_aliases,$(PYTEST_POSITIONALS)),,1),$(if $(call unknown_options,$(PYTEST_ARGS),$(PYTEST_FLAG_OPTIONS) $(PYTEST_VALUE_OPTIONS)),,1),$(if $(filter-out tests/% ./tests/%,$(PYTEST_POSITIONALS)),,1),$(if $(filter $(PYTEST_SUITE_ROOTS),$(PYTEST_POSITIONALS)),,1))
+FOCUSED_PYTEST_WORKERS = $(if $(filter 0 1,$(PYTEST_XDIST_WORKERS)),$(PYTEST_XDIST_WORKERS),2)
 # Tests create many file-backed SQLite databases, and each DDL statement syncs to
 # disk. Keep their temporary files in RAM when the host has /dev/shm.
 PYTEST_TMPDIR ?= $(if $(wildcard /dev/shm),/dev/shm/cognis-pytest-$(shell id -u))
 PYTEST_ENV = $(if $(PYTEST_TMPDIR),env TMPDIR=$(PYTEST_TMPDIR))
 VITEST_ARGS ?=
+# Selections are test files. --maxWorkers/--minWorkers are deliberately not
+# listed: only their --option=value form runs focused.
+VITEST_FLAG_OPTIONS := --run --silent --passWithNoTests --allowOnly --no-color --hideSkippedTests --clearScreen --update -u
+VITEST_VALUE_OPTIONS := -t -c -r --testNamePattern --config --root --dir --project --reporter --outputFile --environment --pool --mode --shard --exclude --testTimeout --hookTimeout --retry --bail
+VITEST_POSITIONALS = $(strip $(call positional_args,$(VITEST_ARGS),$(VITEST_VALUE_OPTIONS)))
+VITEST_CONFIG_OVERRIDE = $(or $(findstring --config,$(VITEST_ARGS)),$(findstring --root,$(VITEST_ARGS)),$(findstring --dir,$(VITEST_ARGS)),$(filter -c -c=% -r -r=%,$(VITEST_ARGS)))
+VITEST_FOCUSED = $(and $(VITEST_POSITIONALS),$(if $(VITEST_CONFIG_OVERRIDE),,1),$(if $(call shell_unsafe,$(VITEST_ARGS)),,1),$(if $(call path_aliases,$(VITEST_POSITIONALS)),,1),$(if $(call unknown_options,$(VITEST_ARGS),$(VITEST_FLAG_OPTIONS) $(VITEST_VALUE_OPTIONS)),,1),$(if $(filter-out %.test.ts %.test.js %.spec.ts %.spec.js,$(VITEST_POSITIONALS)),,1))
 
 # ---------------------------------------------------------------------------
 # E2E stack lifecycle
@@ -169,34 +204,34 @@ e2e-promote:
 .PHONY: test test-serial
 test:
 	$(if $(PYTEST_TMPDIR),mkdir -p $(PYTEST_TMPDIR))
-	$(VALIDATION_LOCK) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n $(PYTEST_XDIST_WORKERS)
+	$(if $(PYTEST_FOCUSED),,$(VALIDATION_LOCK)) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n $(if $(PYTEST_FOCUSED),$(FOCUSED_PYTEST_WORKERS),$(PYTEST_XDIST_WORKERS))
 
 test-serial:
 	$(if $(PYTEST_TMPDIR),mkdir -p $(PYTEST_TMPDIR))
-	$(VALIDATION_LOCK) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n 0
+	$(if $(PYTEST_FOCUSED),,$(VALIDATION_LOCK)) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n 0
 
 .PHONY: test-ui
 test-ui:
-	cd ui && $(VALIDATION_LOCK) npm test -- $(VITEST_ARGS)
+	cd ui && $(if $(VITEST_FOCUSED),npm test -- $(filter-out --maxWorkers=%,$(VITEST_ARGS)) --maxWorkers=2,$(VALIDATION_LOCK) npm test -- $(VITEST_ARGS))
 
 .PHONY: check-ui build-ui build-standalone validate
 check-ui:
-	cd ui && $(VALIDATION_LOCK) npm run check
+	cd ui && NODE_OPTIONS="--max-old-space-size=6144 $$NODE_OPTIONS" $(VALIDATION_LOCK) npm run check
 
 build-ui: e2e-ui-build
 
 build-standalone:
 	cd ui && $(VALIDATION_LOCK) npm run build:standalone
 
-# Wrap custom focused checks too: make validate COMMAND='uv run pytest tests/contract/ -v'
+# Wrap custom heavy checks: make validate COMMAND='uv run mypy cognis/'
 # Use an explicit sh -c for pipelines or compound commands.
 validate:
 	$(if $(strip $(COMMAND)),$(VALIDATION_LOCK) $(COMMAND),$(error Usage: make validate COMMAND='command args'))
 
 .PHONY: lint
 lint:
-	$(VALIDATION_LOCK) uv run ruff check cognis/ tests/
-	$(VALIDATION_LOCK) uv run ruff format --check cognis/ tests/
+	uv run --no-sync ruff check cognis/ tests/
+	uv run --no-sync ruff format --check cognis/ tests/
 
 .PHONY: deployment-validate
 deployment-validate:

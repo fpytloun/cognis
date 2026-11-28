@@ -1,5 +1,6 @@
 import type { ActivityOverviewResponse, ChatSnapshot, TimelineScope, WorkMutationEvent } from '$lib/chat-v2/types';
 import { chatV2Api, type ClientPerformanceMetric } from '$lib/chat-v2/api';
+import { recordWorkMembership } from '$lib/work/workMembership';
 
 const MAX_ENTRIES = 16;
 const MAX_FOCUSED_PER_CONVERSATION = 8;
@@ -364,23 +365,15 @@ function enforceBounds(scope: TimelineScope): void {
   }
 }
 
+// Only network reads report timings: a cache lookup is a synchronous map read,
+// and reporting each one cost a request per render.
 export function getActivityOverviewEntry(scope: TimelineScope): ActivityOverviewCacheHit | null {
-  const metricStartedAt = metricNow();
   const now = Date.now();
   prune(now);
   const entry = entries.get(scope.key);
-  if (!entry || now - entry.storedAt >= STALE_MS) {
-    recordClientMetric('activity_overview_cache_miss_ms', metricStartedAt);
-    return null;
-  }
+  if (!entry || now - entry.storedAt >= STALE_MS) return null;
   touch(scope.key, entry);
   const state = !entry.invalidated && now - entry.storedAt < FRESH_MS ? 'fresh' : 'stale';
-  recordClientMetric(
-    state === 'fresh'
-      ? 'activity_overview_cache_fresh_ms'
-      : 'activity_overview_cache_stale_ms',
-    metricStartedAt,
-  );
   return {
     value: entry.value,
     state,
@@ -714,7 +707,6 @@ export function requestActivityOverview(
     }
     if (options.onExact) existing.exactCallbacks.add(options.onExact);
     if (existing.admitted) launchScopedExact(existing);
-    recordClientMetric('activity_overview_request_deduplicated_ms', metricNow());
     const targetRevision = signaledRevisions.get(scope.key);
     if (existing.rerunPromise && existing.rerunConsumers) {
       if (!existing.rerunConsumers.controller.signal.aborted) {
@@ -984,6 +976,7 @@ export function seedActivityOverviewFromSnapshot(snapshot: ChatSnapshot): Activi
     || overview.scope.conversation_id !== conversationId
     || overview.scope.key !== `conversation:${conversationId}`
   ) return null;
+  recordWorkMembership(overview.scope, overview);
   return setActivityOverview(overview.scope, overview);
 }
 

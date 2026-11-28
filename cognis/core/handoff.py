@@ -7,15 +7,14 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from cognis.core.agent_loop import AgentLoop, StepContext, direct_chat_inference_contract
+from cognis.core.agent_loop import AgentLoop
 from cognis.core.agent_profiles import resolve_conversation_agent_profile
+from cognis.core.detached_inference import prepare_detached_inference
 from cognis.core.events import Event, EventBus, EventType
-from cognis.core.external_managed_policy import restrict_external_memory_policy
 from cognis.core.json_utils import extract_visible_text_from_response
 from cognis.core.session_cache import SessionCache
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationModel, SessionEvent, SessionModel
-from cognis.providers.memory.policy import resolve_memory_policy
 from cognis.runtime_context import scoped_runtime_context
 
 HANDOFF_PROMPT = """Write a self-contained handoff for another conversation or agent that
@@ -159,43 +158,21 @@ class HandoffService:
                 data,
                 idempotency_key=f"{session.session_id}:handoff:{request_id}:running",
             )
-            runtime = None
             try:
                 snapshot = await self._session_cache.acquire_context_snapshot(session)
                 data["source_seq"] = snapshot.last_event_seq
-                runtime = await self._runtime_factory(
-                    agent,
-                    conversation.user_email,
-                    conversation_id=conversation.conversation_id,
-                    prepare_only=True,
-                )
                 profile = resolve_conversation_agent_profile(agent, session, conversation)
-                step, surface = direct_chat_inference_contract(
-                    conversation.context.platform_data or {}
-                )
-                ctx = StepContext(
-                    step_definition=step,
-                    controller_tool_surface=surface,
-                    interaction_mode="step_requests",
-                    session=session.model_copy(deep=True),
-                    conversation=conversation.model_copy(deep=True),
-                    agent=agent.model_copy(deep=True),
-                    user_message="",
-                    tool_registry=runtime.tool_registry,
-                    executor_environment=runtime.executor_environment,
-                    executor_pool=runtime.executor_pool,
-                    refresh_executor_pool=runtime.refresh_executor_pool,
-                    active_executor_id=runtime.active_executor_id,
-                    memory_policy=restrict_external_memory_policy(
-                        resolve_memory_policy(agent, profile),
-                        conversation.context,
-                    ),
-                )
                 instruction = (
                     HANDOFF_PROMPT + "\nUser's handoff focus:\n" + (focus or "Current objective.")
                 )
-                prepared = await self._agent_loop.prepare_handoff_inference(
-                    ctx, snapshot, instruction
+                prepared = await prepare_detached_inference(
+                    agent_loop=self._agent_loop,
+                    runtime_factory=self._runtime_factory,
+                    conversation=conversation,
+                    session=session,
+                    agent=agent,
+                    snapshot=snapshot,
+                    instruction=instruction,
                 )
                 response = await self._providers.llm.generate(
                     prepared.messages,
@@ -249,9 +226,6 @@ class HandoffService:
                     idempotency_key=f"{session.session_id}:handoff:{request_id}:completed",
                 )
                 return text
-            finally:
-                if runtime is not None:
-                    await asyncio.shield(runtime.cleanup())
 
     async def link_recipient(
         self,

@@ -49,6 +49,9 @@ export async function waitForRichFixture(page) {
   await page.locator('[data-testid="rich-deliverable"]').waitFor({ state: 'visible' });
   await page.evaluate(async () => document.fonts?.ready);
   await waitForImages(page, { visibleOnly: true, timeoutMs: 2_000 });
+  // Tables with units show a placeholder until the value formatter chunk has loaded.
+  await page.waitForFunction(() => !document.querySelector('[data-loading-type="table"][aria-label="Loading table"]'));
+  if (await page.locator('[data-rich-table-error]').count()) throw new Error('A Rich table failed to load its value formatter');
   await waitForChartsReady(() =>
     page.locator('.rich-chart-canvas').evaluateAll((charts) =>
       charts.map((chart) => chart.getAttribute('data-chart-ready'))

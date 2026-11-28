@@ -55,6 +55,19 @@ headers; inspect compatibility versions when a model change is found.
 Baseline schema 3 records full-catalog lifecycle labels; schema 2 remains
 readable so its first reviewed refresh can establish those labels.
 
+To synchronize the bundled Codex catalog from upstream:
+
+```sh
+uv run python scripts/check_model_support.py --sync-codex-catalog
+```
+
+This updates only preflight-tracked fields in existing entries and preserves
+their other metadata, including `description`. New entries use the existing
+reduced catalog format, including hidden entries. The JSON result contains
+the source URL, fetched-byte SHA256, scope, and added, changed, and removed
+IDs. This command does not refresh the documentation baseline or change the
+Codex client version. Review the resulting catalog changes before committing.
+
 `gpt-6-cyber` is recorded in the documentation baseline but runtime support is
 deferred: it requires Daybreak Red approval and a restricted request policy.
 Runtime support remains deferred. Its documented model-page access notice,

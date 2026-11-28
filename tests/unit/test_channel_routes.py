@@ -885,3 +885,54 @@ def test_channel_account_detail_mutations_are_owner_scoped(
             client.delete(f"/api/v1/channels/accounts/{account_id}", headers=headers).status_code
             == 404
         )
+
+
+def test_contact_mapping_is_limited_to_own_active_identity(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+
+        async def _seed() -> None:
+            async with app.state.session_factory() as session:
+                for email, role in (
+                    ("attacker@example.com", "user"),
+                    ("victim@example.com", "user"),
+                    ("admin@example.com", "admin"),
+                    ("gone@example.com", "user"),
+                ):
+                    await create_user(
+                        session, email=email, name=email, password_hash="hash", role=role
+                    )
+                from cognis.store.queries import disable_user
+
+                await disable_user(session, "gone@example.com", disabled_by="admin@example.com")
+                await session.commit()
+
+        async def _contact(sender_id: str) -> str | None:
+            async with app.state.session_factory() as session:
+                contact = await get_channel_contact(session, "telegram", sender_id)
+                return contact.user_email if contact else None
+
+        client.portal.call(_seed)
+        attacker = _auth_headers(app, email="attacker@example.com")
+        admin = _auth_headers(app, email="admin@example.com", role="admin")
+
+        def post(headers: dict[str, str], sender_id: str, user_email: str | None) -> int:
+            body = {"channel_type": "telegram", "sender_id": sender_id}
+            if user_email is not None:
+                body["user_email"] = user_email
+            return client.post("/api/v1/channels/contacts", headers=headers, json=body).status_code
+
+        # A user cannot claim another person's identity for an external sender.
+        assert post(attacker, "tg-1", "victim@example.com") == 403
+        assert client.portal.call(_contact, "tg-1") is None
+        assert post(attacker, "tg-2", None) == 200
+        assert client.portal.call(_contact, "tg-2") == "attacker@example.com"
+        assert post(admin, "tg-3", "victim@example.com") == 200
+        assert client.portal.call(_contact, "tg-3") == "victim@example.com"
+        # Disabled, unknown and system identities are never mapping targets.
+        assert post(admin, "tg-4", "gone@example.com") == 404
+        assert post(admin, "tg-5", "nobody@example.com") == 404
+        assert client.portal.call(_contact, "tg-4") is None
+        assert client.portal.call(_contact, "tg-5") is None

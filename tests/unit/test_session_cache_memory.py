@@ -92,7 +92,7 @@ async def test_unusable_chunk_is_a_cache_miss(
             "schema_version": 4,
             "session_id": "session-malformed-memory",
             "intaris_session_id": "session-malformed-memory",
-            "event_head": "cognis:session-cache:v3:session-malformed-memory:chunk:broken",
+            "event_head": "cognis:session-cache:v5:session-malformed-memory:chunk:broken",
         }
     ).encode()
     service = RedisService("")

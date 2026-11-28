@@ -37,7 +37,7 @@ test('public mobile reader scrolls, switches appearance, hides comments, and off
   await toggle.click();
   if (await reader.getAttribute('data-viewer-theme') === theme) await toggle.click();
   await expect(reader).not.toHaveAttribute('data-viewer-theme', theme);
-  const headerColor = await page.getByTestId('rich-viewer-chrome').evaluate(e => getComputedStyle(e).backgroundColor);
+  const headerColor = await page.locator('.rich-deliverable').first().evaluate(e => getComputedStyle(e).backgroundColor);
   await expect.poll(() => page.evaluate(() => document.querySelector('meta[name="theme-color"]')?.getAttribute('content')))
     .toBe(headerColor);
   await page.mouse.move(200, 600);

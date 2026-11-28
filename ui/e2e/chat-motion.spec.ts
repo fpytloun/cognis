@@ -59,7 +59,16 @@ test('group sweep, disclosure and real status handoff use the selected timings',
   const header = page.locator('[data-kind="tool_group"] > button');
   const label = header.locator('.running-label');
   await expect(label).toBeVisible();
-  expect(await label.evaluate(node => getComputedStyle(node).animationDuration)).toBe('1.6s');
+  // The sweep animates only transforms, so WebKit can run it without restyling the page.
+  const sweep = await label.evaluate(node => node.getAnimations({ subtree: true }).map(animation => ({
+    duration: animation.effect?.getTiming().duration,
+    properties: [...new Set((animation.effect as KeyframeEffect).getKeyframes().flatMap(frame =>
+      Object.keys(frame).filter(key => !['offset', 'computedOffset', 'easing', 'composite'].includes(key))))],
+  })));
+  expect(sweep).toEqual([
+    { duration: 1600, properties: ['transform'] },
+    { duration: 1600, properties: ['transform'] },
+  ]);
   expect(await header.evaluate(node => getComputedStyle(node).transitionDuration)).toBe('0.24s, 0.24s, 0.24s');
   await header.click();
   await expect.poll(() => page.evaluate(() =>
@@ -123,7 +132,7 @@ test('reduced motion keeps content immediate and disables decorative movement', 
   await expect(page.locator('.stream-reveal')).toHaveCount(0);
   expect(await page.evaluate(() => document.getAnimations().filter(a => a.effect?.getTiming().duration === 280).length)).toBe(0);
   const header = page.locator('[data-kind="tool_group"] > button');
-  expect(await header.locator('.running-label').evaluate(node => getComputedStyle(node).animationName)).toBe('none');
+  expect(await header.locator('.running-label').evaluate(node => node.getAnimations({ subtree: true }).length)).toBe(0);
   await header.click();
   await expect(page.locator('[data-kind="tool_call"]')).toBeVisible();
   expect(await page.evaluate(() => document.getAnimations().some(a => a.effect?.getTiming().duration === 180))).toBe(false);

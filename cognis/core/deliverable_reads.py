@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis.core.artifact_access import readable_deliverable_ids
 from cognis.core.content_refs import authorize_deliverable_access
 from cognis.store.document_people import person_may_read_document
-from cognis.store.document_visibility import unmanaged_deliverable_clause
+from cognis.store.document_visibility import published_lineage_clause, unmanaged_deliverable_clause
 from cognis.store.models import Conversation, DeliverableRow
 from cognis.store.queries import get_conversation
 
@@ -70,6 +70,16 @@ async def readable_deliverables(
             )
         )
     )
+    # The owner's own earlier revisions of a document a regular conversation has published.
+    owner_history = set(
+        await session.scalars(
+            select(DeliverableRow.deliverable_id).where(
+                DeliverableRow.deliverable_id.in_(directly_owned),
+                DeliverableRow.owner_email == caller_email,
+                published_lineage_clause(DeliverableRow),
+            )
+        )
+    )
     accessor_agent_id = None
     if accessor_conversation_id:
         accessor = await get_conversation(session, accessor_conversation_id)
@@ -78,7 +88,8 @@ async def readable_deliverables(
     scoped_owned = {
         id
         for id, row in rows.items()
-        if row.owner_email == caller_email and not (id in directly_owned and id in unmanaged)
+        if row.owner_email == caller_email
+        and not (id in directly_owned and (id in unmanaged or id in owner_history))
     }
     scoped_readable = (
         await readable_deliverable_ids(
@@ -96,7 +107,7 @@ async def readable_deliverables(
         row = rows.get(id)
         if row is None:
             continue
-        if id in directly_owned and id in unmanaged:
+        if id in directly_owned and (id in unmanaged or id in owner_history):
             readable[id] = AuthorizedDeliverableRead(row, "owned")
             continue
         if accessor_conversation_id or allow_unscoped_ref:

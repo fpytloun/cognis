@@ -38,7 +38,10 @@ from cognis.store.models import (
     User,
 )
 from cognis.store.models import Session as SessionRow
-from cognis.store.queries import list_pending_notification_types_by_conversation
+from cognis.store.queries import (
+    compaction_session_lineage,
+    list_pending_notification_types_by_conversation,
+)
 
 OWNER = "question-owner@example.com"
 
@@ -330,6 +333,127 @@ async def test_managed_question_routes_to_immediate_controller(question_service:
         )
         await db.commit()
     assert (await ask(service)).conversation_id == "parent"
+
+
+async def _rotate_controller_by_compaction(factory: Any) -> None:
+    """Rotate the controller chat the way compaction does, keeping the link's creator session."""
+    async with factory() as db:
+        old = await db.get(SessionRow, "parent-session")
+        old.status = "completed"
+        old.completion_reason = "compacted"
+        db.add(
+            SessionRow(
+                session_id="parent-session-2",
+                conversation_id="parent",
+                user_email=OWNER,
+                agent_id="parent-agent",
+                previous_session_id="parent-session",
+            )
+        )
+        await db.flush()
+        controller = await db.get(Conversation, "parent")
+        controller.active_session_id = "parent-session-2"
+        child = await db.get(SessionRow, "child-session")
+        child.parent_session_id = None
+        db.add(
+            ManagedConversationLink(
+                link_id="managed-question-link",
+                user_email=OWNER,
+                controller_agent_id="parent-agent",
+                controller_conversation_id="parent",
+                controller_session_id="parent-session",
+                target_agent_id="child-agent",
+                target_conversation_id="child",
+            )
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_managed_question_is_answerable_after_controller_rotation(
+    question_service: Any,
+) -> None:
+    service, _, factory = question_service
+    await _rotate_controller_by_compaction(factory)
+    question = await ask(service)
+    assert question.conversation_id == "parent"
+    waiting = asyncio.create_task(service.wait_for_resolution(question.notification_id, timeout=2))
+    assert await service.answer_question(
+        question.notification_id,
+        user_email=OWNER,
+        conversation_id="parent",
+        expected_revision=question.revision,
+        answers=[{"question_id": "direction", "selected_option_ids": ["small"]}],
+    )
+    resolution = await waiting
+    assert resolution.data["answers"][0]["selected_option_ids"] == ["small"]
+    assert resolution.data["answered_by"] == {"kind": "agent", "conversation_id": "parent"}
+
+
+@pytest.mark.asyncio
+async def test_interrupted_asker_question_explains_why_it_cannot_be_answered(
+    question_service: Any,
+) -> None:
+    """The 2026-11-27 incident: a restart cancelled the child's wait before the answer came."""
+    service, _, factory = question_service
+    await _rotate_controller_by_compaction(factory)
+    question = await ask(service)
+    assert await service.mark_orphaned(
+        question.notification_id, reason="origin_execution_interrupted"
+    )
+    answer = {
+        "user_email": OWNER,
+        "conversation_id": "parent",
+        "expected_revision": question.revision,
+    }
+    assert not await service.answer_question(
+        question.notification_id,
+        answers=[{"question_id": "direction", "selected_option_ids": ["small"]}],
+        **answer,
+    )
+    assert await service.describe_unanswerable_question(question.notification_id, **answer) == (
+        f"Question {question.notification_id} was cancelled (origin_execution_interrupted): "
+        "the turn that asked it was interrupted, for example by a controller restart. "
+        "Its asker no longer waits for this answer; if it still needs input, it asks again "
+        "with a new question."
+    )
+
+
+@pytest.mark.asyncio
+async def test_only_compaction_continues_a_controller_session(question_service: Any) -> None:
+    _, _, factory = question_service
+    await _rotate_controller_by_compaction(factory)
+    async with factory() as db:
+        db.add(
+            SessionRow(
+                session_id="parent-session-3",
+                conversation_id="parent",
+                user_email=OWNER,
+                agent_id="parent-agent",
+                previous_session_id="parent-session-2",
+            )
+        )
+        await db.commit()
+        assert await compaction_session_lineage(db, "parent-session-2") == [
+            "parent-session-2",
+            "parent-session",
+        ]
+        # parent-session-2 has not ended by compaction, so its successor does not continue it.
+        assert await compaction_session_lineage(db, "parent-session-3") == ["parent-session-3"]
+        assert await compaction_session_lineage(db, "parent-session") == ["parent-session"]
+        assert await compaction_session_lineage(db, "task-session") == ["task-session"]
+        # A second session pointing at the compacted one makes the chain ambiguous.
+        db.add(
+            SessionRow(
+                session_id="parent-session-fork",
+                conversation_id="parent",
+                user_email=OWNER,
+                agent_id="parent-agent",
+                previous_session_id="parent-session",
+            )
+        )
+        await db.commit()
+        assert await compaction_session_lineage(db, "parent-session-2") == ["parent-session-2"]
 
 
 @pytest.mark.asyncio

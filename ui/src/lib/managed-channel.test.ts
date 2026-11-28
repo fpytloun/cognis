@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { appContactBindingId, shouldReplaceAgentSidebarConversation } from './app-contacts';
 import { conversationMatchesSidebarProjectionFilter } from './chat-page';
+import { isSidebarConversationWaiting } from './conversation-sidebar';
 import { isPrivateInstruction, managedChannelIdentity, remoteMessageSender } from './managed-channel';
 import type { Conversation } from './types/api';
 import { conversationFixture } from './testing/conversation-fixture';
@@ -23,6 +24,18 @@ describe('managed channel identity and provenance', () => {
     });
     expect(managedChannelIdentity(value)).toMatchObject({ channelLabel: 'Web', participant: 'Sofia Novak' });
     expect(managedChannelIdentity(conversationFixture({ managed_agent: { channel: 'agent_work', kind: 'agent' } }))).toBeNull();
+  });
+
+  it('names a document chat reader as the participant and keeps it out of Waiting', () => {
+    const value = conversationFixture({
+      has_unread: true, is_readonly_for_caller: false,
+      context: { type: 'web', ref: null, memory_labels: {}, platform_data: {
+        kind: 'document_chat', channel_type: 'document_chat', participant: 'Petr Malý',
+      } },
+    });
+    expect(managedChannelIdentity(value)).toMatchObject({ channelLabel: 'Document chat', participant: 'Petr Malý' });
+    expect(isSidebarConversationWaiting(value, false)).toBe(false);
+    expect(isSidebarConversationWaiting({ ...value, context: { ...value.context!, platform_data: {} } }, false)).toBe(true);
   });
 
   it('separates private instructions from remote participant envelopes', () => {

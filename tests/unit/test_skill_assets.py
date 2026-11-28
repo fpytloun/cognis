@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import subprocess
@@ -32,10 +33,87 @@ from cognis.providers.circuit_breaker import CircuitBreaker
 from cognis.providers.executor.in_process import InProcessExecutorConnection
 from cognis.providers.executor.websocket import ExecutorRPCError, WebSocketExecutorConnection
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.queries import create_user, get_skill_scoped, get_skill_version
+from cognis.store.queries import create_executor, create_user, get_skill_scoped, get_skill_version
 from cognis.tools.builtin.skill_management import SKILL_LOAD_TOOL, handle_skill_management_tool
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from cognis.tools.skill_service import prepare_skill_assets as prepare_controller_assets
+
+
+@pytest.mark.asyncio
+async def test_bundled_rich_examples_load_and_write_without_workspace(tmp_path, monkeypatch):
+    from cognis.bootstrap import seed_builtin_management_skills
+    from cognis.core.rich_examples import store_rich_skill_assets
+    from cognis.store.queries import create_agent, create_conversation
+    from cognis.tools.builtin.artifact_tools import handle_artifact_tool
+
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/bundled.db")
+    await run_schema_bootstrap(engine)
+    factory = create_session_factory(engine)
+    store = ArtifactStore(ArtifactStoreConfig(path=str(tmp_path / "store")))
+    owner = "author@example.com"
+    async with factory() as db:
+        await create_user(db, email=owner, name="Author", password_hash="unused")
+        await create_agent(db, agent_id="author", owner_email=owner, name="Author", status="active")
+        await create_conversation(
+            db, conversation_id="samples", user_email=owner, agent_id="author", context_type="web"
+        )
+        await seed_builtin_management_skills(db)
+        await db.commit()
+        first = await get_skill_scoped(db, "cognis-rich-deliverable", owner_email=owner)
+        version_id = first.current_version_id
+        await seed_builtin_management_skills(db)
+        await db.commit()
+        again = await get_skill_scoped(db, "cognis-rich-deliverable", owner_email=owner)
+        assert again.current_version_id == version_id
+    await store_rich_skill_assets(store)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path / "executor"))
+    executor = InProcessExecutorConnection(
+        ExecutorHandle(executor_id="sample-executor", executor_type="in_process"),
+        ToolRegistry(),
+        CircuitBreaker(),
+    )
+    try:
+        loaded = await handle_skill_management_tool(
+            "skill_load",
+            {"skill_id": "cognis-rich-deliverable", "require_assets_ready": True},
+            factory,
+            owner,
+            artifact_store=store,
+            executor=executor,
+        )
+        assert not loaded.is_error, loaded.output
+        assets = json.loads(loaded.output)["asset_manifest"]
+        assert {asset["filename"] for asset in assets} == {
+            "report.rich.json",
+            "dashboard.rich.json",
+            "pulse.rich.json",
+            "rich-examples.md",
+            "data-dashboard.md",
+            "custom-block.md",
+        }
+        for asset in assets:
+            if not asset["filename"].endswith(".json"):
+                continue
+            content = Path(asset["local_path"]).read_text()
+            written = await handle_artifact_tool(
+                "artifact_write",
+                {
+                    "filename": asset["filename"],
+                    "content": content,
+                    "mime_type": "application/vnd.cognis.rich+json",
+                },
+                llm=None,
+                artifact_store=store,
+                session_factory=factory,
+                user_email=owner,
+                runtime_metadata={"conversation_id": "samples", "agent_id": "author"},
+            )
+            assert not written.is_error, written.output
+            assert written.metadata["composition_hints"] == []
+    finally:
+        await executor.close()
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -65,6 +143,13 @@ async def test_shared_agent_skill_read_use_assets_and_mutation_boundary(
     async with factory() as db:
         for email in (owner, guest):
             await create_user(db, email=email, name=email, password_hash="hashed")
+        await create_executor(
+            db,
+            executor_id="recipient-executor",
+            name="Recipient executor",
+            executor_type="websocket",
+            owner_email=guest,
+        )
         await db.commit()
     monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path / "recipient-executor"))
     executor = InProcessExecutorConnection(
@@ -764,7 +849,9 @@ async def test_bundle_layout_supports_neighboring_resources(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_websocket_prepare_dispatch_response_and_correlated_failure(tmp_path, monkeypatch):
+async def test_websocket_prepare_dispatch_response_and_correlated_failure(
+    tmp_path, monkeypatch, caplog
+):
     monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path / "data"))
     requests = asyncio.Queue()
     responses = asyncio.Queue()
@@ -804,6 +891,32 @@ async def test_websocket_prepare_dispatch_response_and_correlated_failure(tmp_pa
         corrupt["assets"][0]["content_hash"] = "f" * 64
         with pytest.raises(ExecutorRPCError, match="Skill asset preparation failed"):
             await connection.rpc_call("skill.assets.prepare", corrupt, timeout=5)
+        caplog.clear()
+        monkeypatch.setattr(
+            "cognis.executor.skill_assets.prepare_skill_assets",
+            AsyncMock(side_effect=OSError(errno.EBADF, "private asset content")),
+        )
+        with pytest.raises(ExecutorRPCError, match=r"OSError: \[Errno 9\]"):
+            await connection.rpc_call("skill.assets.prepare", _bundle(), timeout=5)
+        diagnostic = next(
+            record
+            for record in caplog.records
+            if record.getMessage() == "Skill asset preparation failed"
+        )
+        assert diagnostic.extra_data["executor_id"] == "authorized"
+        assert diagnostic.extra_data["rpc_id"]
+        assert diagnostic.extra_data["skill_id"] == _bundle()["skill_id"]
+        assert diagnostic.extra_data["version_id"] == _bundle()["version_id"]
+        assert diagnostic.extra_data["error_type"] == "OSError"
+        assert diagnostic.extra_data["errno"] == 9
+        assert diagnostic.extra_data["frames"]
+        assert all(
+            set(frame) == {"module", "function", "line"}
+            for frame in diagnostic.extra_data["frames"]
+        )
+        assert diagnostic.exc_info is None
+        assert "private asset content" not in caplog.text
+        assert "private asset content" not in str(diagnostic.extra_data)
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

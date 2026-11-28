@@ -29,8 +29,9 @@ from cognis.api.chat_v2.snapshot_metrics import (
 from cognis.api.chat_v2.sync import ConversationSessionRef, current_projection_version
 from cognis.core.redis_service import RedisService
 
-# Best-effort pairing projections from older workers are not history-ready.
-SNAPSHOT_CACHE_SCHEMA_VERSION = 4
+# Older workers cached best-effort pairing projections, and windows ending
+# inside the root session without a before cursor; neither is history-ready.
+SNAPSHOT_CACHE_SCHEMA_VERSION = 5
 _DEFAULT_LOCK_LEASE_SECONDS = 15
 _DEFAULT_BUILD_DEADLINE_SECONDS = 120.0
 _LOCK_POLL_MAX_SECONDS = 0.1

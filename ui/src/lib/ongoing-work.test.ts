@@ -156,7 +156,7 @@ describe('mergeCurrentCycleDelegations', () => {
   it('keeps authoritative child TODOs over an unopened child timeline snapshot', () => {
     const projected: BackgroundWorkItem[] = [{
       kind: 'delegated_session',
-      work_id: 'sess_1',
+      work_id: 'sess_1', actions: [],
       controller_conversation_id: 'conv_1',
       session_id: 'sess_1',
       title: 'Projected',
@@ -190,7 +190,7 @@ describe('direct child background work', () => {
     const items: BackgroundWorkItem[] = [
       {
         kind: 'background_command',
-        work_id: 'shell-direct',
+        work_id: 'shell-direct', actions: [],
         controller_conversation_id: 'conv',
         controller_session_id: 'controller-current',
         session_id: 'controller-current',
@@ -202,7 +202,7 @@ describe('direct child background work', () => {
       },
       {
         kind: 'managed_conversation',
-        work_id: 'managed-direct',
+        work_id: 'managed-direct', actions: [],
         controller_conversation_id: 'conv',
         controller_session_id: 'controller-old',
         target_conversation_id: 'managed-target',
@@ -213,7 +213,7 @@ describe('direct child background work', () => {
       },
       {
         kind: 'delegated_session',
-        work_id: 'delegate-direct',
+        work_id: 'delegate-direct', actions: [],
         controller_conversation_id: 'conv',
         session_id: 'delegate-direct',
         parent_session_id: 'controller-current',
@@ -224,7 +224,7 @@ describe('direct child background work', () => {
       },
       {
         kind: 'managed_conversation',
-        work_id: 'managed-self',
+        work_id: 'managed-self', actions: [],
         controller_conversation_id: 'parent-conv',
         controller_session_id: 'external-parent',
         target_conversation_id: 'conv',
@@ -235,7 +235,7 @@ describe('direct child background work', () => {
       },
       {
         kind: 'delegated_session',
-        work_id: 'delegate-sibling',
+        work_id: 'delegate-sibling', actions: [],
         controller_conversation_id: 'conv',
         session_id: 'delegate-sibling',
         parent_session_id: 'sibling-controller',
@@ -246,7 +246,7 @@ describe('direct child background work', () => {
       },
       {
         kind: 'delegated_session',
-        work_id: 'delegate-grandchild',
+        work_id: 'delegate-grandchild', actions: [],
         controller_conversation_id: 'conv',
         session_id: 'delegate-grandchild',
         parent_session_id: 'delegate-direct',
@@ -257,7 +257,7 @@ describe('direct child background work', () => {
       },
       {
         kind: 'delegated_session',
-        work_id: 'delegate-unknown-parent',
+        work_id: 'delegate-unknown-parent', actions: [],
         controller_conversation_id: 'conv',
         session_id: 'delegate-unknown-parent',
         title: 'Unknown parent',
@@ -336,14 +336,14 @@ describe('direct child background work', () => {
 describe('backgroundWorkItemIsRunning', () => {
   it('does not count a killed background command as running', () => {
     expect(backgroundWorkItemIsRunning({
-      kind: 'background_command', work_id: 'shell-stopped',
+      kind: 'background_command', work_id: 'shell-stopped', actions: [],
       controller_conversation_id: 'conv-root', title: 'Stopped preview',
       agent_id: 'laforge', status: 'killed', todos: [],
     })).toBe(false);
   });
   const managed = (status: string): BackgroundWorkItem => ({
     kind: 'managed_conversation',
-    work_id: 'mconv_1',
+    work_id: 'mconv_1', actions: [],
     controller_conversation_id: 'conv_1',
     target_conversation_id: 'conv_target',
     title: 'Managed work',
@@ -357,6 +357,16 @@ describe('backgroundWorkItemIsRunning', () => {
     expect(backgroundWorkItemIsRunning(managed('queued'))).toBe(true);
     expect(backgroundWorkItemIsRunning(managed('active'))).toBe(false);
     expect(backgroundWorkItemIsRunning(managed('error'))).toBe(false);
+  });
+
+  it('treats an active goal as running and a paused goal as not running', () => {
+    const goal = (status: string): BackgroundWorkItem => ({
+      kind: 'goal', work_id: 'conv_1', actions: ['stop'],
+      controller_conversation_id: 'conv_1', title: 'all tests pass',
+      subtitle: 'turn 3/20', agent_id: 'laforge', status, todos: [],
+    });
+    expect(backgroundWorkItemIsRunning(goal('active'))).toBe(true);
+    expect(backgroundWorkItemIsRunning(goal('paused'))).toBe(false);
   });
 
   it('treats an active delegated session as running', () => {
@@ -389,6 +399,17 @@ describe('backgroundWorkItemIsRunning', () => {
     expect(backgroundWorkItemIsRunning(task('draft'))).toBe(false);
     expect(backgroundWorkItemIsRunning(task('paused'))).toBe(false);
   });
+
+  it('keeps waiting and blocked loops and goals running', () => {
+    for (const kind of ['loop', 'goal'] as const) {
+      const item = (status: string): BackgroundWorkItem => ({ ...managed(status), kind, work_id: `${kind}_1` });
+      expect(backgroundWorkItemIsRunning(item('waiting'))).toBe(true);
+      expect(backgroundWorkItemIsRunning(item('blocked'))).toBe(true);
+      expect(backgroundWorkItemIsRunning(item('running'))).toBe(true);
+      expect(backgroundWorkItemIsRunning(item('completed'))).toBe(false);
+      expect(backgroundWorkItemIsRunning(item('cancelled'))).toBe(false);
+    }
+  });
 });
 
 describe('sortBackgroundWorkByActivity', () => {
@@ -399,7 +420,7 @@ describe('sortBackgroundWorkByActivity', () => {
     startedAt?: string,
   ): BackgroundWorkItem => ({
     kind: 'delegated_session',
-    work_id: workId,
+    work_id: workId, actions: [],
     controller_conversation_id: 'conv_1',
     session_id: workId,
     title: workId,
@@ -476,7 +497,7 @@ describe('overlayManagedConversationStatus', () => {
     };
     const work: BackgroundWorkItem[] = [{
       kind: 'managed_conversation',
-      work_id: 'mconv_1',
+      work_id: 'mconv_1', actions: [],
       controller_conversation_id: 'conv_1',
       target_conversation_id: 'conv_target',
       title: 'Managed work',

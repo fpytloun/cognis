@@ -23,6 +23,7 @@ from cognis.core.canonical_history import CanonicalHistoryUnavailable
 from cognis.core.chat_modes import ResolvedChatMode
 from cognis.core.direct_turn_runtime import DirectTurnExecutionFence, ToolRecoveryPersistenceError
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.follow_up_currency import FollowUpCurrencyRegistry
 from cognis.core.followups import (
     LLM_CYCLE_CEILING_CONTINUATION_REASON,
     TOOL_CALL_CEILING_CONTINUATION_REASON,
@@ -34,6 +35,7 @@ from cognis.core.followups import (
     FollowUpRelevanceHint,
     FollowUpRequiredAction,
     FollowUpStatus,
+    LoopFollowUp,
     TaskResultFollowUp,
     render_follow_up_turn_notice,
 )
@@ -356,6 +358,50 @@ async def test_permanent_direct_turn_failure_loads_runtime_without_user_email_ar
     scheduler._persist_turn_error_event.assert_awaited_once()
     scheduler._publish_turn_error.assert_awaited_once()
     scheduler._notify_queue_updated.assert_awaited_once_with("conv-1")
+
+
+@pytest.mark.asyncio
+async def test_permanent_direct_turn_failure_replays_identical_admitted_user_event() -> None:
+    scheduler = object.__new__(TurnScheduler)
+    session = SimpleNamespace(
+        session_id="sess-1", intaris_session_id="sess-1", conversation_id="conv-1"
+    )
+    agent = SimpleNamespace(agent_id="agent-1", owner_email="user@example.com")
+    appended: list[tuple[str | None, dict[str, Any]]] = []
+
+    async def record_events(*, events, idempotency_key, **_kwargs):
+        appended.append((idempotency_key, events[0].data))
+        return SimpleNamespace(ok=True, count=0, first_seq=None)
+
+    scheduler._providers = SimpleNamespace(guardrails=SimpleNamespace(record_events=record_events))
+    scheduler._session_cache = SimpleNamespace()
+    scheduler._load_conversation_runtime = AsyncMock(  # type: ignore[method-assign]
+        return_value=(SimpleNamespace(), session, agent, False)
+    )
+    scheduler._persist_turn_error_event = AsyncMock()  # type: ignore[method-assign]
+    scheduler._publish_turn_error = AsyncMock()  # type: ignore[method-assign]
+    scheduler._notify_queue_updated = AsyncMock()  # type: ignore[method-assign]
+    scheduler._durable_turn_observers = {}
+    admitted_metadata = {"ts": "2026-11-12T13:22:03Z", "channel": "signal"}
+    row = SimpleNamespace(
+        conversation_id="conv-1",
+        user_id="user@example.com",
+        turn_id="turn-1",
+        request_id="request-1",
+        payload={
+            "content": "hello",
+            "metadata": {"user_message_metadata": admitted_metadata},
+        },
+        outcome={},
+    )
+
+    await scheduler._handle_permanent_direct_turn_failure(row, RuntimeError("failed"))
+    await scheduler._handle_permanent_direct_turn_failure(row, RuntimeError("failed"))
+
+    assert len(appended) == 2
+    assert appended[0][0] == appended[1][0] == "sess-1:admitted_user_message:turn-1"
+    assert appended[0][1] == appended[1][1]
+    assert appended[0][1]["message_metadata"] == admitted_metadata
 
 
 @pytest.mark.asyncio
@@ -7383,6 +7429,7 @@ async def test_periodic_follow_up_recovery_retries_transient_failure_without_res
         delivery_fallback_text=None,
         client_message_id="follow-up:fup_recover",
         one_shot_chat_mode=None,
+        allow_queue=True,
     )
     assert scheduler.submit_turn.await_count == 2
     assert scheduler._follow_up_recovery_task is None
@@ -11122,6 +11169,148 @@ async def test_run_turn_merges_absorbed_delivery_metadata() -> None:
     assert result.delivery_id == "reply-2"
     assert result.delivery_fallback_text == "fallback text"
     assert result.attachments == [{"artifact_id": "art-2", "filename": "image.png"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queue_order", "goal_current", "expected_absorbed", "next_turns"),
+    [
+        (("steer", "goal"), True, ["user steer"], ["goal"]),
+        # FIFO: steering queued behind the goal turn waits for it.
+        (("goal", "steer"), True, [], ["goal", "user steer"]),
+        # A goal turn withdrawn while queued (met, /stop) never starts.
+        (("goal", "steer"), False, [], ["user steer"]),
+    ],
+)
+async def test_loop_turn_absorbs_user_input_but_never_a_goal_turn(
+    queue_order: tuple[str, ...],
+    goal_current: bool,
+    expected_absorbed: list[str],
+    next_turns: list[str],
+) -> None:
+    absorbed: list[list[dict[str, Any]]] = []
+    entry = SimpleNamespace(initialized=True, canonical_stale=False, last_event_seq=7)
+
+    async def _run_direct_turn(**kwargs: object) -> object:
+        consume_boundary_batch = kwargs["consume_boundary_batch"]
+        assert callable(consume_boundary_batch)
+        absorbed.append(await consume_boundary_batch("after_tool_cycle"))
+        return SimpleNamespace(content="loop reply", attachments=[])
+
+    async def _goal_is_current(conversation_id: str, follow_up: object) -> bool:
+        return goal_current
+
+    currency = FollowUpCurrencyRegistry()
+    currency.register(FollowUpOriginKind.CONTINUATION, _goal_is_current)
+    scheduler = TurnScheduler(
+        session_factory=SimpleNamespace(),
+        workflow_engine=SimpleNamespace(run_direct_turn=_run_direct_turn),
+        decision_engine=SimpleNamespace(
+            decide=AsyncMock(return_value=SimpleNamespace(decision="inline"))
+        ),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        session_cache=SimpleNamespace(
+            refresh=AsyncMock(return_value=entry),
+            get_context_usage=MagicMock(return_value=None),
+            get_entry=MagicMock(return_value=entry),
+        ),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=SimpleNamespace(),
+        pause_waiter=PauseWaiter(),
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(),
+        artifact_store=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+        follow_up_currency=currency,
+    )
+    scheduler._touch_conversation = AsyncMock()  # type: ignore[method-assign]
+    scheduler._mark_follow_up_handled = AsyncMock()  # type: ignore[method-assign]
+    scheduler._mark_follow_up_intent = AsyncMock()  # type: ignore[method-assign]
+    scheduler._persist_follow_up_turn_notice = AsyncMock()  # type: ignore[method-assign]
+    # The queue drains into its own next turn after the loop turn ends.
+    scheduler.submit_turn = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    published: list[TurnResult] = []
+
+    async def _capture_publish(result: TurnResult, **_: object) -> None:
+        published.append(result)
+
+    scheduler._publish_turn_completed = _capture_publish  # type: ignore[method-assign]
+    loop_fire = LoopFollowUp(
+        follow_up_id="loop:loop_0123456789:1",
+        mode=FollowUpMode.INTEGRATE,
+        origin_kind=FollowUpOriginKind.LOOP,
+        relevance_hint=FollowUpRelevanceHint.SAME_THREAD,
+        required_action=FollowUpRequiredAction.INTEGRATE_RESULT,
+        status=FollowUpStatus.COMPLETED,
+        driver_id="loop_0123456789",
+        fire_seq=1,
+        trigger="interval",
+        prompt="report CI status",
+        iteration=1,
+        interval_seconds=600,
+    )
+    goal_turn = ContinuationFollowUp(
+        follow_up_id="fup_goal",
+        mode=FollowUpMode.INTEGRATE,
+        origin_kind=FollowUpOriginKind.CONTINUATION,
+        relevance_hint=FollowUpRelevanceHint.SAME_THREAD,
+        required_action=FollowUpRequiredAction.INTEGRATE_RESULT,
+        status=FollowUpStatus.COMPLETED,
+        reason="goal_not_met",
+        attempt=1,
+        max_attempts=20,
+        condition="all tests pass",
+    )
+    control = _TurnControl()
+    scheduler._turn_controls["conv-1"] = control
+    scheduler._turn_sessions["conv-1"] = "sess-1"
+    queued = {
+        "steer": _QueuedMessage(content="user steer", user_email="user@example.com"),
+        "goal": _QueuedMessage(
+            content="",
+            user_email="user@example.com",
+            system_initiated=True,
+            follow_up=goal_turn,
+        ),
+    }
+    scheduler._queued_messages["conv-1"].extend(queued[name] for name in queue_order)
+
+    await scheduler._run_turn(
+        conversation=SimpleNamespace(
+            conversation_id="conv-1", title="", user_email="user@example.com"
+        ),
+        session=SimpleNamespace(session_id="sess-1"),
+        agent=SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
+        content="",
+        user_email="user@example.com",
+        attachments=[],
+        outbound_attachments=None,
+        attachment_notice=None,
+        attachment_context=None,
+        system_initiated=True,
+        follow_up=loop_fire,
+        channel_deliverable=False,
+        delivery_id=None,
+        delivery_fallback_text=None,
+        bootstrap_wait_for_intention=False,
+        cancel_event=AsyncMock(),
+        turn_control=control,
+        turn_observers=(),
+    )
+
+    assert [[item["content"] for item in batch] for batch in absorbed] == [expected_absorbed]
+    assert "fup_goal" not in control.absorbed_follow_up_ids
+    # The loop turn ends; the queue drains in order into the next turn.
+    assert len(published) == 1
+    submitted = [
+        "goal" if call.kwargs["follow_up"] == goal_turn else call.args[1]
+        for call in scheduler.submit_turn.await_args_list
+    ]
+    assert submitted + [item.content for item in scheduler._queued_messages["conv-1"]] == (
+        next_turns
+    )
 
 
 async def _create_managed_link_fixture(session_factory):

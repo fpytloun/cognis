@@ -24,7 +24,7 @@
   rel={internal ? undefined : 'noreferrer'}
 >
   {#if thumbnail}
-    <img class="rich-link-preview-thumbnail" src={thumbnail} alt={thumbnailAlt} loading="lazy" />
+    <img class="rich-link-preview-thumbnail" src={thumbnail} alt={thumbnailAlt} loading="lazy" decoding="async" />
   {/if}
   <span class="rich-link-preview-body">
   <!-- This whole preview is one <a>; every field below uses the "no links"

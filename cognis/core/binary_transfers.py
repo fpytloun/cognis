@@ -29,12 +29,16 @@ class TransferRejected(ValueError):
     """A scoped capability, state transition, or integrity check was rejected."""
 
 
+COPIED_TRANSFER_STATES = {"copied", "retired"}
+
+
 async def lock_transfer_publication(
     db: AsyncSession,
     staged: BinaryTransferRow,
     *,
     owner_email: str,
     session_id: str | None,
+    allow_copied: bool = False,
 ) -> BinaryTransferRow:
     """Fence cleanup and cancellation inside the artifact publication transaction."""
     if db.get_bind().dialect.name == "sqlite":
@@ -59,8 +63,12 @@ async def lock_transfer_publication(
         scope is None
         or upload is None
         or (scope.owner_email, scope.session_id) != (owner_email, session_id)
-        or upload.state not in {"uploaded", "consumed"}
-        or (scope.state not in {"active", "finished"} and upload.state != "consumed")
+        or upload.state
+        not in ({"uploaded", *COPIED_TRANSFER_STATES} if allow_copied else {"uploaded", "consumed"})
+        or (
+            scope.state not in {"active", "finished"}
+            and upload.state not in {"consumed", *COPIED_TRANSFER_STATES}
+        )
     ):
         raise TransferRejected("Transfer is no longer publishable")
     return upload
@@ -160,13 +168,16 @@ class BinaryTransferService:
                 TransferReceipt(
                     transfer_id=row.transfer_id, size_bytes=row.size_bytes, sha256=row.sha256
                 )
-                if row.sha256 is not None and row.state in {"uploaded", "consumed"}
+                if row.sha256 is not None
+                and row.state in {"uploaded", "consumed", *COPIED_TRANSFER_STATES}
                 else None
             ),
         )
 
     async def reserve(self, token: str, request: UploadRequest) -> UploadDescriptor:
         """Reserve one replay-safe immutable destination; metadata is never authority."""
+        from cognis.data_sql import INTERNAL_DATA_SQL_TOOL
+
         filename = sanitize_artifact_filename(request.filename)
         if filename == ".metadata.json" or "\r" in request.mime_type or "\n" in request.mime_type:
             raise TransferRejected("Invalid transfer filename")
@@ -179,7 +190,7 @@ class BinaryTransferService:
                 )
             )
             if row is None:
-                published = scope.tool_name == "artifact_publish"
+                published = scope.tool_name in {"artifact_publish", INTERNAL_DATA_SQL_TOOL}
                 namespace = "artifacts" if published else "attachments"
                 row = BinaryTransferRow(
                     transfer_id=uuid.uuid4().hex,
@@ -342,14 +353,17 @@ class BinaryTransferService:
             if (
                 row is None
                 or scope is None
-                or (scope.state not in {"active", "finished"} and row.state != "consumed")
+                or (
+                    scope.state not in {"active", "finished"}
+                    and row.state not in {"consumed", *COPIED_TRANSFER_STATES}
+                )
                 or (scope.owner_email, scope.session_id, scope.call_id)
                 != (owner_email, session_id, call_id)
                 or (row.size_bytes, row.sha256) != (receipt.size_bytes, receipt.sha256)
-                or row.state not in {"uploaded", "consumed"}
+                or row.state not in {"uploaded", "consumed", *COPIED_TRANSFER_STATES}
             ):
                 raise TransferRejected("Transfer receipt is not valid for this call")
-            if row.state == "consumed":
+            if row.state in {"consumed", *COPIED_TRANSFER_STATES}:
                 return row
         try:
             metadata = await self.store.async_load_metadata(
@@ -384,8 +398,40 @@ class BinaryTransferService:
         if cancelled:
             await self.cleanup(scope_id=scope_id)
 
+    async def retire_copied_upload(self, transfer_id: str) -> None:
+        """Retire staging after a copy; the durable copied state survives interruption.
+
+        Unlike consumed/adopted bytes these bytes have no published object owner.
+        Deletion is idempotent and outside DB transactions; replay and maintenance
+        retry the same cleanup without replaying the authoring mutation.
+        """
+        async with self.sessions() as db:
+            row = await db.get(BinaryTransferRow, transfer_id)
+            if row is None or row.state != "copied":
+                return
+        await self.store.async_discard_staged_object(row.namespace, row.artifact_id)
+        async with self.sessions() as db:
+            await db.execute(
+                update(BinaryTransferRow)
+                .where(
+                    BinaryTransferRow.transfer_id == transfer_id,
+                    BinaryTransferRow.state == "copied",
+                )
+                .values(state="retired")
+            )
+            await db.commit()
+
     async def cleanup(self, *, scope_id: str | None = None) -> None:
         """Reclaim abandoned bytes without racing active writes or publication."""
+        async with self.sessions() as db:
+            copied_query = select(BinaryTransferRow.transfer_id).where(
+                BinaryTransferRow.state == "copied"
+            )
+            if scope_id is not None:
+                copied_query = copied_query.where(BinaryTransferRow.scope_id == scope_id)
+            copied = list((await db.scalars(copied_query)).all())
+        for transfer_id in copied:
+            await self.retire_copied_upload(transfer_id)
         async with self.sessions() as db:
             now = await database_now(db)
             await db.execute(

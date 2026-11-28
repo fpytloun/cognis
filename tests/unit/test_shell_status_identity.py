@@ -103,6 +103,45 @@ async def test_failed_rpc_cannot_manufacture_provenance(connection):
 
 
 @pytest.mark.asyncio
+async def test_user_stop_is_sent_once_with_the_exact_target_and_never_replayed(connection):
+    connection.rpc_call.return_value = {"stopped": True}
+    result = await connection.background_shell_stop(
+        shell_id="shell_monitor", conversation_id="conversation_monitor", incarnation="inc-1"
+    )
+    assert result == {"stopped": True}
+    connection.rpc_call.assert_awaited_once()
+    assert connection.rpc_call.call_args.args == (
+        "shell.background_stop",
+        {
+            "shell_id": "shell_monitor",
+            "conversation_id": "conversation_monitor",
+            "incarnation": "inc-1",
+        },
+    )
+    assert "replay_safe" not in connection.rpc_call.call_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_stop_on_executor_without_the_method_raises_method_not_found(connection):
+    from cognis.providers.executor.forwarding import ForwardedDeliveryError
+    from cognis.providers.executor.websocket import ExecutorRPCError
+
+    if isinstance(connection, ForwardedExecutorConnection):
+        # The owning controller relays the executor's JSON-RPC error this way.
+        connection.rpc_call.side_effect = ForwardedDeliveryError(
+            "Method not found", "terminal", code="-32601"
+        )
+    else:
+        connection.rpc_call.side_effect = ExecutorRPCError(-32601, "Method not found")
+    with pytest.raises(ExecutorRPCError) as raised:
+        await connection.background_shell_stop(
+            shell_id="shell_monitor", conversation_id="conversation_monitor", incarnation="inc-1"
+        )
+    assert raised.value.code == -32601
+    connection.rpc_call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_cancellation_propagates_without_retry(connection):
     import asyncio
 

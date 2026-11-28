@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import func, select
 
-from cognis.core.hook_subsessions import internal_execution
+from cognis.core.hook_subsessions import FORK_CHILD_CONTRACT, internal_execution
 from cognis.core.session import _to_session_model
 from cognis.models.workflow import StepOutput
 from cognis.store.models import AgentHookRunRow, Conversation, Session
@@ -55,6 +55,9 @@ async def setup_runtime(factory, mode="fork", prompt="Record useful changes."):
                 )
                 db.add(child)
                 await db.commit()
+            elif child.delegation_metadata != kwargs["delegation_metadata"]:
+                # A reservation is only ever resumed with the identity it was made with.
+                raise ValueError("Child reservation identity mismatch")
             return _to_session_model(child)
 
     async def execute(**kwargs):
@@ -67,6 +70,7 @@ async def setup_runtime(factory, mode="fork", prompt="Record useful changes."):
         )
 
     service.session_manager.create_child_session = AsyncMock(side_effect=create_child)
+    service.session_manager.session_factory = factory
     service.session_manager.mark_completed = AsyncMock()
     service.agent_loop = SimpleNamespace(run_internal_child_session=AsyncMock(side_effect=execute))
     return service
@@ -126,6 +130,53 @@ async def test_detached_hook_is_internal_child_not_a_conversation(factory, mode)
     assert "not a request to summarize" in intention
     assert "Parent restrictions" in intention
     assert "<agent_hook" not in intention
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child_row", [False, True])
+async def test_fork_reserved_by_an_earlier_release_resumes_as_a_delegated_child(factory, child_row):
+    service = await setup_runtime(factory, "fork")
+    run = await queue(service, factory, "completed:legacy-reservation")
+    service._started = True
+    service._wake_run = lambda run_id: None
+    await service._dispatch(run)
+    service._started = False
+    legacy_metadata = {"hook_run_id": run.run_id, "hook_id": run.hook_id, "internal": True}
+    async with factory() as db:
+        saved = await db.get(AgentHookRunRow, run.run_id)
+        execution = dict(internal_execution(saved))
+        assert execution["phase"] == "reserved"
+        assert execution.pop("fork_contract") == FORK_CHILD_CONTRACT
+        # An earlier release reserved the run without the marker and stopped,
+        # before or after creating the child row.
+        saved.handoff = {**saved.handoff, "execution": execution}
+        child_id = execution["session_id"]
+        if child_row:
+            db.add(
+                Session(
+                    session_id=child_id,
+                    conversation_id="conv-hooks",
+                    user_email="owner@hooks.test",
+                    agent_id="agent-hooks",
+                    parent_session_id="session-hooks",
+                    delegation_mode="hook",
+                    delegation_metadata=legacy_metadata,
+                    intaris_session_id=child_id,
+                )
+            )
+        await db.commit()
+
+    await service._run(run.run_id)
+
+    async with factory() as db:
+        saved = await db.get(AgentHookRunRow, run.run_id)
+        child = await db.get(Session, child_id)
+    assert saved.status == "completed"
+    assert internal_execution(saved)["session_id"] == child_id
+    # The delegated-child contract: no fork origin, history copied the old way.
+    assert child.delegation_metadata == legacy_metadata
+    copied = service.providers.guardrails.streams[child_id]
+    assert any(event["data"].get("event") == "history_copy_completed" for event in copied)
 
 
 @pytest.mark.asyncio

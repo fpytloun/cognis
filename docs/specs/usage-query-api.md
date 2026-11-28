@@ -66,8 +66,11 @@ The application service and router implement these operations. Application
 mounting and service lifecycle remain owned by the composition root.
 
 `query_usage` consumes `UsageToolArguments` through one canonical schema; it cannot
-receive actor identity or trusted invocation authority from arguments. The
-controller handler and REST adapter must call the same service.
+receive actor identity from arguments. The controller handler and REST adapter
+call the same service with the same arguments: the handler acts as the runtime
+user from `RuntimeAccessContext` and gets that user's personal, project, admin
+and provider quota-history visibility. The calling agent, conversation or task
+does not narrow the result. Tool exposure decides which agents can read usage.
 
 ## Composition
 
@@ -91,7 +94,7 @@ Omitting it generates a process-local secret.
 
 Mount `create_usage_router(service)` from `cognis.api.routes.usage` beneath
 `/api/v1`. Pass this same service as `usage_query_service` to the runtime factory;
-tool handlers derive authority from `RuntimeAccessContext`, not call arguments.
+tool handlers take the acting user from `RuntimeAccessContext`, not call arguments.
 The read service has no background task or shutdown action and never constructs
 an inference client. The immutable dimension encoder is built in; no population
 configuration or JSON-key adapter is required.
@@ -155,8 +158,7 @@ alone does not hide genuinely retained pending/late observations. Empty expired
 selections do not imply zero lifetime usage.
 
 All cursors and refs are authenticated encrypted `v2.` tokens (AES-GCM), expire
-after 3,600 seconds, and bind to actor/scope/trusted invocation and operation or
-query. Do not decode them, derive resource IDs from them, or log them. Tokens from
+after 3,600 seconds, and bind to actor/scope and operation or query. Do not decode them, derive resource IDs from them, or log them. Tokens from
 the old signed-plaintext format are rejected; restart pagination. Refs never
 grant transcript/resource/credential access. Catalog `selections` publishes the
 typed `UsageSelectionContract`; the private payload is not a UI contract.
@@ -239,8 +241,8 @@ silently incomplete retained fraction or reconstruct archived resource rankings.
   `UsagePrivateAttemptDetail`, with safe key/client/provider correlation fields.
   Ordinary transcript/credential authorization is unchanged.
 - No response cache is introduced. `authorize_usage` reads current user,
-  role, project membership and applicable agent grant/assignment on every use.
-  Its result is request-local, not a grant to skip resource predicates.
+  role and project membership on every use. Its result is request-local, not a
+  grant to skip resource predicates.
 - Project SQL must require current project-visible canonical resource bindings,
   even for resource authors, and independently exclude private/managed child
   resources. A bare project/client header is not a resource binding.
@@ -329,7 +331,7 @@ rejects unsupported historic detail/filters/current repricing with actionable
 codes; it never initiates a raw scan. Stored booked valuations are preserved.
 New per-call pricing rules unsupported by retained units remain unavailable.
 
-Fresh personal/project/admin/agent authority precedes every result, including
+Fresh personal/project/admin authority precedes every result, including
 expired-detail and aggregate-only responses. Archive metadata is not a permission
 grant. Current private/managed-resource exclusions and project moves/revocations
 still apply to archived resource totals.

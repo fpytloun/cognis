@@ -74,6 +74,9 @@ class S3Double:
         for item in kwargs["Delete"]["Objects"]:
             self.objects.pop(item["Key"], None)
 
+    def delete_object(self, **kwargs):
+        self.objects.pop(kwargs["Key"], None)
+
 
 async def chunks(value: bytes):
     for offset in range(0, len(value), 1024 * 1024):
@@ -83,7 +86,9 @@ async def chunks(value: bytes):
 async def test_disk_backed_parts_are_parallel_bounded_and_closed() -> None:
     value = os.urandom(32 * 1024 * 1024 + 23)
     sdk = S3Double()
-    writer = S3StreamWriter(sdk, "binary-test", "payload", "metadata", len(value))
+    writer = S3StreamWriter(
+        sdk, "binary-test", "payload", "metadata", len(value), stale_key="payload~zst"
+    )
     size, digest = await write_stream(
         writer,
         chunks(value),
@@ -103,7 +108,9 @@ async def test_disk_backed_parts_are_parallel_bounded_and_closed() -> None:
 async def test_lost_multipart_completion_ack_cannot_leave_an_orphan() -> None:
     value = os.urandom(16 * 1024 * 1024)
     sdk = S3Double(lose_completion=True)
-    writer = S3StreamWriter(sdk, "binary-test", "payload", "metadata", len(value))
+    writer = S3StreamWriter(
+        sdk, "binary-test", "payload", "metadata", len(value), stale_key="payload~zst"
+    )
     with pytest.raises(OSError, match="acknowledgement"):
         await write_stream(
             writer,
@@ -120,7 +127,9 @@ async def test_lost_multipart_completion_ack_cannot_leave_an_orphan() -> None:
 
 async def test_input_failure_aborts_and_joins_multipart_workers() -> None:
     sdk = S3Double()
-    writer = S3StreamWriter(sdk, "binary-test", "payload", "metadata", 20 * 1024 * 1024)
+    writer = S3StreamWriter(
+        sdk, "binary-test", "payload", "metadata", 20 * 1024 * 1024, stale_key="payload~zst"
+    )
 
     async def interrupted():
         yield b"a" * (8 * 1024 * 1024)

@@ -12,6 +12,7 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.feedback.primitives import (
     Actor,
@@ -30,6 +31,7 @@ from cognis.core.feedback.threads import Threads
 from cognis.models import feedback as dto
 from cognis.store import feedback_models as rows
 from cognis.store.models import ArtifactRecordRow, User
+from cognis.store.queries import get_active_user
 
 
 class PublicFeedback:
@@ -39,35 +41,45 @@ class PublicFeedback:
         self.sources, self.payloads, self.tokens = sources, payloads, tokens
         self.factory = sources.factory
 
-    async def rate(self, actor: Actor, operation: str, limit: int = 30) -> None:
+    async def rate(
+        self,
+        actor: Actor,
+        operation: str,
+        limit: int = 30,
+        *,
+        db: AsyncSession | None = None,
+    ) -> None:
+        if db is None:
+            async with self.factory() as owned:
+                await self.rate(actor, operation, limit, db=owned)
+                await owned.commit()
+            return
         now = datetime.now(UTC)
         window = now.replace(second=0, microsecond=0)
         key = digest(encode([actor.identity, actor.share_id, operation, window.isoformat()]))
-        async with self.factory() as db:
-            insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-            statement = (
-                insert(rows.FeedbackRateBucketRow)
-                .values(
-                    bucket_key=key,
-                    window_start=int(window.timestamp()),
-                    count=1,
-                )
-                .on_conflict_do_update(
-                    index_elements=["bucket_key"],
-                    set_={"count": rows.FeedbackRateBucketRow.count + 1},
-                    where=rows.FeedbackRateBucketRow.count < limit,
-                )
-                .returning(rows.FeedbackRateBucketRow.count)
+        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        statement = (
+            insert(rows.FeedbackRateBucketRow)
+            .values(bucket_key=key, window_start=int(window.timestamp()), count=1)
+            .on_conflict_do_update(
+                index_elements=["bucket_key"],
+                set_={"count": rows.FeedbackRateBucketRow.count + 1},
+                where=rows.FeedbackRateBucketRow.count < limit,
             )
-            if await db.scalar(statement) is None:
-                raise FeedbackError(429, "rate_limited", "Feedback rate limit exceeded")
-            await db.execute(
-                delete(rows.FeedbackRateBucketRow).where(
-                    rows.FeedbackRateBucketRow.window_start
-                    < int((now - timedelta(days=2)).timestamp())
-                )
+            .returning(rows.FeedbackRateBucketRow.count)
+        )
+        if await db.scalar(statement) is None:
+            raise FeedbackError(
+                429,
+                "rate_limited",
+                "Feedback rate limit exceeded",
+                details={"retry_after": max(1, 60 - now.second)},
             )
-            await db.commit()
+        await db.execute(
+            delete(rows.FeedbackRateBucketRow).where(
+                rows.FeedbackRateBucketRow.window_start < int((now - timedelta(days=2)).timestamp())
+            )
+        )
 
     async def grant(
         self, actor: Actor, subject_id: str, request: dto.GrantRequest
@@ -79,10 +91,17 @@ class PublicFeedback:
                 raise FeedbackError(
                     403, "feedback_forbidden", "Only the source owner can grant feedback"
                 )
-            user = await db.get(User, request.principal_email)
-            if user is None or not await self.sources.content_access(
-                db, subject, request.principal_email
-            ):
+            # Clearing every capability is a revocation and stays possible for disabled users.
+            revoking = not any(request.capabilities.model_dump().values())
+            if revoking:
+                recipient = await db.get(User, request.principal_email)
+            else:
+                recipient = await get_active_user(db, request.principal_email)
+                if recipient is not None and not await self.sources.content_access(
+                    db, subject, request.principal_email
+                ):
+                    recipient = None
+            if recipient is None:
                 raise FeedbackError(404, "not_found", "Recipient must already have source access")
             if (
                 request.capabilities.comment
@@ -147,6 +166,7 @@ class PublicFeedback:
             version=row.version,
             share_token=token,
             allow_comments=row.allow_comments,
+            allow_actions=row.allow_actions,
             discussion=row.discussion,
             expires_at=row.expires_at,
             revoked=row.revoked,
@@ -186,8 +206,8 @@ class PublicFeedback:
         self, actor: Actor, subject_id: str, request: dto.ShareRequest
     ) -> dto.ShareResponse:
         await self.rate(actor, "share", 10)
-        if request.link_mode == "download" and request.allow_comments:
-            raise FeedbackError(422, "invalid_share", "Download links do not enable commenting")
+        if request.link_mode == "download" and (request.allow_comments or request.allow_actions):
+            raise FeedbackError(422, "invalid_share", "Download links do not enable interaction")
         async with self.factory() as db:
             subject, _ = await self.sources.authorize(db, actor, subject_id)
             if actor.share_id or actor.user_email != subject.owner_email:
@@ -223,6 +243,7 @@ class PublicFeedback:
                 content_digest=request.expected_content_digest,
                 version=1,
                 allow_comments=request.allow_comments,
+                allow_actions=request.allow_actions,
                 discussion=request.discussion,
                 expires_at=expires_at,
                 revoked=False,
@@ -241,8 +262,10 @@ class PublicFeedback:
                 raise FeedbackError(404, "not_found", "Share is unavailable")
             await self.sources.authorize(db, actor, row.subject_id)
             values = request.model_dump(exclude={"expected_version"}, exclude_none=True)
-            if row.link_mode == "download" and request.allow_comments:
-                raise FeedbackError(422, "invalid_share", "Download links do not enable commenting")
+            if row.link_mode == "download" and (request.allow_comments or request.allow_actions):
+                raise FeedbackError(
+                    422, "invalid_share", "Download links do not enable interaction"
+                )
             if request.expires_at is not None and aware(request.expires_at) <= datetime.now(UTC):
                 raise FeedbackError(422, "invalid_expiry", "Share expiry must be in the future")
             changed = await db.execute(
@@ -298,7 +321,9 @@ class PublicFeedback:
             dto.StandaloneFeedbackContext(kind="standalone"),
             subject,
             evidence,
-            dto.FeedbackCapabilities(read=True, comment=share.allow_comments),
+            dto.FeedbackCapabilities(
+                read=True, comment=share.allow_comments, act=share.allow_actions
+            ),
         )
         return dto.PublicExchangeResponse(
             link_mode=share.link_mode,
@@ -313,6 +338,7 @@ class PublicFeedback:
                 title=evidence.title,
             ),
             allow_comments=share.allow_comments,
+            allow_actions=share.allow_actions,
             discussion=share.discussion,
             permitted_locator_kinds=evidence.locator_kinds,
         )
@@ -377,7 +403,10 @@ class PublicFeedback:
             ):
                 raise FeedbackError(404, "not_found", "Share is unavailable")
             actor = Actor(
-                identity=f"share:{share.share_id}", label="Public viewer", share_id=share.share_id
+                identity=verified_email or f"share:{share.share_id}",
+                label=verified_email or "Public viewer",
+                user_email=verified_email,
+                share_id=share.share_id,
             )
             if guest_token:
                 try:
@@ -393,6 +422,7 @@ class PublicFeedback:
                     or not secrets.compare_digest(digest(secret.encode()), guest.token_hash)
                     or guest.revoked
                     or aware(guest.expires_at) <= datetime.now(UTC)
+                    or guest.principal_email != verified_email
                 ):
                     raise FeedbackError(403, "invalid_guest", "Guest session is unavailable")
                 actor = Actor(
@@ -408,12 +438,16 @@ class PublicFeedback:
         return actor, share
 
     async def guest(
-        self, capability: str, request: dto.GuestSessionRequest
+        self,
+        capability: str,
+        request: dto.GuestSessionRequest,
+        *,
+        verified_email: str | None = None,
     ) -> dto.GuestSessionResponse:
-        actor, share = await self.actor(capability)
+        actor, share = await self.actor(capability, verified_email=verified_email)
         await self.rate(actor, "guest", 10)
-        if not share.allow_comments:
-            raise FeedbackError(403, "comments_disabled", "Comments are disabled")
+        if not (share.allow_comments or share.allow_actions):
+            raise FeedbackError(403, "interaction_disabled", "Comments and actions are disabled")
         secret, guest_id = secrets.token_urlsafe(32), identifier("fbg")
         expires = min(aware(share.expires_at), datetime.now(UTC) + timedelta(days=7))
         async with self.factory() as db:
@@ -423,6 +457,7 @@ class PublicFeedback:
                     share_id=share.share_id,
                     token_hash=digest(secret.encode()),
                     display_name=request.display_name or "Guest reviewer",
+                    principal_email=verified_email,
                     expires_at=expires,
                 )
             )

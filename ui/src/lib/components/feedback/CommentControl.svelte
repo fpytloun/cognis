@@ -16,7 +16,6 @@
   {#if count}<span class="count" aria-hidden="true">{count > 99 ? '99+' : count}</span>{/if}
 </Button>
 <style>
-  :global(.comment-toggle.active) { color: var(--rich-accent, rgb(var(--color-accent))); background: var(--rich-control-active, rgb(var(--color-surface-hover))); }
   .count { position: absolute; right: -4px; top: -4px; min-width: 1rem; height: 1rem; padding: 0 .25rem; border-radius: 9999px;
     background: var(--rich-accent, rgb(var(--color-accent))); color: rgb(var(--color-on-accent)); font-size: .625rem; line-height: 1rem; font-weight: 600; text-align: center; }
 </style>

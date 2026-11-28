@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -129,6 +130,15 @@ def create_engine(database_url: str) -> AsyncEngine:
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
+            # Library folder keys (store/library_queries.py) hash like PostgreSQL's sha256().
+            cast(Any, dbapi_conn).create_function(
+                "cognis_sha256_hex",
+                1,
+                lambda value: (
+                    hashlib.sha256(value.encode()).hexdigest()[:32] if value is not None else None
+                ),
+                deterministic=True,
+            )
 
     return engine
 

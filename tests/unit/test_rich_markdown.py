@@ -43,6 +43,44 @@ def _project(
     ]
 
 
+def test_markdown_projection_formats_units_and_footer_aggregates() -> None:
+    (markdown,) = _project(
+        {
+            "number_format": {"locale": "cs-CZ", "grouping": "."},
+            "blocks": [
+                {"type": "metric", "title": "Zbývá", "value": 1234567, "unit": "currencyCZK"},
+                {"type": "metric", "title": "Legacy", "value": 12, "unit": "kusů"},
+                {"type": "metric", "title": "Precise", "value": 12, "unit": "kusů", "decimals": 2},
+                {
+                    "type": "table",
+                    "columns": [
+                        {"key": "name", "label": "Dodavatel"},
+                        {
+                            "key": "amount",
+                            "label": "Částka",
+                            "unit": "currencyCZK",
+                            "footer": "sum",
+                        },
+                    ],
+                    "rows": [
+                        {"name": "A", "amount": 9349277},
+                        {"name": "B", "amount": 350000},
+                        {"name": "C", "amount": "470.000 Kč"},
+                    ],
+                },
+            ],
+        }
+    )
+
+    assert "Zbývá: 1.234.567\u00a0Kč" in markdown
+    assert "Legacy: 12 kusů" in markdown
+    # `decimals` formats the number; free-text unit text stays as its label.
+    assert "Precise: 12,00 kusů" in markdown
+    assert "| A | 9.349.277\u00a0Kč |" in markdown
+    assert "| C | 470.000 Kč |" in markdown
+    assert "| Total | Sum: 9.699.277\u00a0Kč |" in markdown
+
+
 def test_signal_like_markdown_projection_preserves_full_document_and_links() -> None:
     chunks = _project(
         {

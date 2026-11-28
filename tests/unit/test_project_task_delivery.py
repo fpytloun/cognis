@@ -1269,6 +1269,14 @@ async def test_forwarding_rechecks_real_document_authorization(
     _output, ctx, loop = await _forward_canonical_report(
         runtime, store, deliverable, actor, monkeypatch, rotated=True, run_step=False
     )
+    if restriction == "outside_project_context":
+        # Assignment to the report's project grants its documents from any work
+        # context, so forwarding from another project's chat is allowed.
+        _attachment, resolved = await loop._resolve_attachable_content_ref(
+            ctx, deliverable.deliverable_id
+        )
+        assert resolved.deliverable_id == deliverable.deliverable_id
+        return
     with pytest.raises(ValueError, match="not found or is unavailable"):
         await loop._resolve_attachable_content_ref(ctx, deliverable.deliverable_id)
     assert ctx.turn_result_deliverable is None

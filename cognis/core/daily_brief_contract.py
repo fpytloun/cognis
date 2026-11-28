@@ -152,8 +152,6 @@ def validate_daily_brief_deliverable(
         issues.append("action must be rich:pulse")
     if format_name != "rich":
         issues.append("format must be rich")
-    if not validation_fingerprint_present:
-        issues.append("the exact write_deliverable payload must pass validate_tool_call first")
     if not isinstance(rich, dict):
         issues.append("rich payload is required")
         return issues
@@ -262,7 +260,13 @@ def _article_media_matches_materialization_evidence(
         and isinstance(item.get("id"), str)
         and isinstance(item.get("url"), str)
     }
-    articles = _article_blocks(payload.get("blocks"), inside_accordion=False)
+    from cognis.rendering.rich_pages import rich_block_roots
+
+    articles = (
+        article
+        for blocks, _path in rich_block_roots(dict(payload))
+        for article in _article_blocks(blocks, inside_accordion=False)
+    )
     seen_artifact_ids: set[str] = set()
     for article in articles:
         refs = article.get("source_ids")

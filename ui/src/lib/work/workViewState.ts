@@ -2,6 +2,16 @@ import type { TimelineScope } from '$lib/chat-v2/types';
 import type { WebSocketWorkInvalidatedEvent } from '$lib/types/api';
 import { clearWorkFileTreeStates } from './workFileTreeState';
 import {
+  clearWorkMembership,
+  handleMissedWorkSignals,
+  latestWorkSignal,
+  noteWorkSignal,
+  scopesContainingWork,
+} from './workMembership';
+
+// A graph read that reveals a dependency on a change it predates is stale.
+handleMissedWorkSignals((scopeKey, workRevision) => invalidateWorkScope(scopeKey, { workRevision }));
+import {
   invalidateActivityOverview,
   markAllActivityOverviewsStale,
 } from '$lib/activityOverviewCache';
@@ -31,9 +41,7 @@ const MAX_RESPONSES_PER_SCOPE = 3;
 const RESPONSE_TTL_MS = 30_000;
 type CachedResponse = { value: unknown; expiresAt: number; admittedRevision: number | null };
 const responseCache = new Map<string, Map<WorkViewTab, CachedResponse>>();
-const workSignalRevisions = new Map<string, number>();
 let ownerWideWorkRevision: number | null = null;
-const MAX_WORK_SIGNAL_REVISIONS = MAX_STATES;
 
 export interface WorkResponseQueryIdentity {
   from?: string | null;
@@ -66,7 +74,7 @@ export function getWorkResponseCache<T>(
   }
   const requiredRevision = Math.max(
     query.admittedRevision ?? -1,
-    workSignalRevisions.get(scope.key) ?? -1,
+    latestWorkSignal(scope.key) ?? -1,
     ownerWideWorkRevision ?? -1,
   );
   if (cached && (cached.admittedRevision ?? -1) < requiredRevision) return null;
@@ -225,17 +233,7 @@ export function invalidateWorkScope(
   revisions: Omit<WorkInvalidationDetail, 'scopeKey' | 'overviewAdvanced'> = {},
 ): void {
   const revision = Number(revisions.workRevision);
-  if (Number.isSafeInteger(revision) && revision >= 0) {
-    const previous = workSignalRevisions.get(scopeKey);
-    if (previous !== undefined && revision <= previous) return;
-    workSignalRevisions.delete(scopeKey);
-    workSignalRevisions.set(scopeKey, revision);
-    while (workSignalRevisions.size > MAX_WORK_SIGNAL_REVISIONS) {
-      const oldest = workSignalRevisions.keys().next().value;
-      if (typeof oldest !== 'string') break;
-      workSignalRevisions.delete(oldest);
-    }
-  }
+  if (Number.isSafeInteger(revision) && revision >= 0 && !noteWorkSignal(scopeKey, revision)) return;
   const overviewAdvanced = invalidateActivityOverview(scopeKey, revisions.workRevision);
   clearWorkResponseCache(scopeKey);
   clearWorkFileTreeStates(scopeKey);
@@ -253,9 +251,10 @@ export function invalidateWorkFromSocket(event: WebSocketWorkInvalidatedEvent): 
     );
     return;
   }
-  invalidateWorkScope(event.work_scope_key, {
-    workRevision: Number.isSafeInteger(revision) ? revision : undefined,
-  });
+  const workRevision = Number.isSafeInteger(revision) ? revision : undefined;
+  for (const scopeKey of [event.work_scope_key, ...scopesContainingWork(event.work_scope_key)]) {
+    invalidateWorkScope(scopeKey, { workRevision });
+  }
 }
 
 /** Clear every known Work projection after a WebSocket reconnect. */
@@ -280,8 +279,8 @@ export function invalidateAllWorkScopes(workRevision?: number): void {
 
 export function clearWorkViewStates(): void {
   states.clear();
-  workSignalRevisions.clear();
   ownerWideWorkRevision = null;
+  clearWorkMembership();
   clearWorkResponseCache();
   clearWorkFileTreeStates();
   if (typeof sessionStorage !== 'undefined') {

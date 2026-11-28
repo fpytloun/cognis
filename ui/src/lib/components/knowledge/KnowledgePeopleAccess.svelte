@@ -5,6 +5,7 @@
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Input from '$lib/components/ui/Input.svelte';
+  import UserIdentity from '$lib/components/UserIdentity.svelte';
   import { confirmAction } from '$lib/stores/confirm';
   import type {
     KnowledgebaseModel,
@@ -189,7 +190,7 @@
       <ul class="mt-2 flex flex-col gap-2">
         {#each shares as share (share.grant_id)}
           <li class="flex items-center justify-between gap-3 rounded-xl border border-separator bg-surface/60 px-4 py-3">
-            <div><p class="text-sm font-medium text-strong">{share.user_name ?? share.user_email}</p><p class="text-xs text-quiet">{share.user_email} · Read/query</p></div>
+            <div><p class="text-sm font-medium text-strong"><UserIdentity label={share.user_name ?? share.user_email} disabled={share.user_disabled} /></p><p class="text-xs text-quiet">{share.user_email} · Read/query</p></div>
             <Button
               size="sm"
               variant="ghost"

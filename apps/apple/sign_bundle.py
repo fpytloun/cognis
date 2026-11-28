@@ -61,6 +61,9 @@ def configuration(env: dict[str, str]) -> tuple[str, str, str]:
     return mode, identity, team
 
 
+RELEASE_ENTITLEMENTS = Path(__file__).with_name("release.entitlements")
+
+
 def nested_code(app: Path) -> list[Path]:
     """Sparkle's pinned layout, children before owners; never use --deep to sign."""
     framework = app / "Contents/Frameworks/Sparkle.framework"
@@ -109,6 +112,12 @@ def verify_signature(app: Path, mode: str, team: str = "") -> None:
             or "runtime" not in details
         ):
             raise ValueError(f"Missing Developer ID/hardened runtime/team: {code.name}")
+        if (
+            mode == "release"
+            and code == app
+            and code_entitlements(code) != plistlib.loads(RELEASE_ENTITLEMENTS.read_bytes())
+        ):
+            raise ValueError(f"Unexpected release entitlements: {code.name}")
     details = run("/usr/bin/codesign", "-d", "--verbose=4", str(app))
     if (
         f"Identifier={info['CFBundleIdentifier']}\n" not in details
@@ -144,6 +153,10 @@ def sign_bundle(app: Path, env: dict[str, str]) -> None:
             args += ["--options", "runtime", "--timestamp"]
             if env.get("COGNIS_SIGNING_KEYCHAIN"):
                 args += ["--keychain", env["COGNIS_SIGNING_KEYCHAIN"]]
+            if code == app:
+                # The hardened runtime denies microphone, calendar and location
+                # access to the recorder without these.
+                args += ["--entitlements", str(RELEASE_ENTITLEMENTS)]
         else:
             # Explicitly replace inherited entitlements on every nested target.
             # A valid resource seal alone does not imply AMFI launch acceptance.

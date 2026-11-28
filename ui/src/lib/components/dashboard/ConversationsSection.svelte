@@ -18,11 +18,7 @@
   } from '$lib/dashboard/dashboard';
   import { formatRelativeTime } from '$lib/time';
   import { conversationActivityState } from '$lib/conversation-activity';
-  import { api } from '$lib/api/client';
-  import { auth } from '$lib/stores/auth';
-  import { wsClient } from '$lib/ws/client';
-  import { dashboardRealtimeLoads } from '$lib/dashboard/realtime';
-  import { RefreshCooldown, SidebarRefreshController } from '$lib/sidebar-refresh';
+  import { backgroundWork as backgroundWorkStore } from '$lib/stores/backgroundWork';
   import { backgroundWorkItemIsRunning } from '$lib/ongoing-work';
   import { isSidebarConversationWaiting } from '$lib/conversation-sidebar';
   import { isDashboardConversationActive, isDashboardTopicConversation } from '$lib/dashboard/dashboard';
@@ -33,7 +29,7 @@
     loadMoreRecent,
     visibleRecentItems,
   } from '$lib/dashboard/bounded-list';
-  import type { Agent, AttentionActionSummary, BackgroundWorkItem, Conversation, Project } from '$lib/types/api';
+  import type { Agent, AttentionActionSummary, Conversation, Project } from '$lib/types/api';
 
   const EVIDENCE_LIMIT = 300;
 
@@ -96,32 +92,7 @@
     onLoadMoreRecent?: () => void;
   }>();
 
-  let backgroundWork = $state<BackgroundWorkItem[]>([]);
-  $effect(() => {
-    const owner = $auth.user?.email;
-    backgroundWork = [];
-    if (!owner) return;
-    const controller = new SidebarRefreshController(async ({ signal }) => {
-      const result = await api.conversations.backgroundWork({ signal });
-      if (!signal.aborted && result.background_work_changed) backgroundWork = result.background_work.items;
-    }, new RefreshCooldown());
-    controller.setLifecycle({ scope: owner, eligible: true });
-    const refresh = () => { void controller.request(owner); };
-    refresh();
-    const stop = wsClient.subscribe((event) => {
-      if (event.type === 'work_invalidated'
-        || dashboardRealtimeLoads(event.type, 'reason' in event ? event.reason : undefined).includes('conversations')) refresh();
-    });
-    const visible = () => { if (document.visibilityState === 'visible') refresh(); };
-    window.addEventListener('focus', visible);
-    document.addEventListener('visibilitychange', visible);
-    return () => {
-      controller.dispose();
-      stop();
-      window.removeEventListener('focus', visible);
-      document.removeEventListener('visibilitychange', visible);
-    };
-  });
+  const backgroundWork = $derived($backgroundWorkStore.items);
   const backgroundIds = $derived(new Set(backgroundWork.filter(backgroundWorkItemIsRunning)
     .map((item) => item.controller_conversation_id)));
   const lanes = $derived.by(() => {

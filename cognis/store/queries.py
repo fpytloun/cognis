@@ -7,7 +7,7 @@ import logging
 import os
 import secrets
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -35,7 +35,7 @@ from cognis.models.deliverable import (
     rich_export_metadata,
     rich_render_metadata,
 )
-from cognis.models.session import ConversationLineage
+from cognis.models.session import INTERNAL_CHILD_DELEGATION_MODES, ConversationLineage
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.store.deliverable_storage import (
     attach_deliverable_payload,
@@ -44,6 +44,7 @@ from cognis.store.deliverable_storage import (
 from cognis.store.direct_turns import NONTERMINAL_STATUSES, DirectTurnAdmissionRejected
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
+    RECORDING_CHILD_PURPOSES,
     Agent,
     AgentGrantRow,
     AgentSecondaryBinding,
@@ -104,10 +105,16 @@ from cognis.store.models import (
     User,
     UserUiState,
     WorkflowRow,
+    executor_observed_tool_names,
     executor_observed_tools_deferred,
 )
 
 logger = logging.getLogger(__name__)
+
+# Aliases are immutable and reusable; building a fresh alias of the wide session
+# table costs about a millisecond on every call of the hot read paths below.
+_ORIGIN_SESSION = aliased(Session)
+_ACTIVE_SESSION = aliased(Session)
 
 _DELIVERABLE_CLEANUP_REGISTERED = "_deliverable_cleanup_registered"
 _DELIVERABLE_DELETE_AFTER_COMMIT = "_deliverable_delete_after_commit"
@@ -205,6 +212,13 @@ def _shared_owner_clause(column: Any) -> Any:
     return sa.or_(column == SYSTEM_USER_EMAIL, column.is_(None))
 
 
+def _not_internal_child_clause() -> sa.ColumnElement[bool]:
+    return sa.or_(
+        Session.delegation_mode.is_(None),
+        Session.delegation_mode.not_in(INTERNAL_CHILD_DELEGATION_MODES),
+    )
+
+
 def _exclude_agent_direct_clause() -> sa.ColumnElement[bool]:
     return sa.or_(
         Conversation.context_type != "web",
@@ -250,6 +264,35 @@ def _exclude_task_control_clause() -> sa.ColumnElement[bool]:
     )
 
 
+# Chat list channels that include web conversations of a kind, listed apart from
+# ordinary web topics: Document chat holds only document chats; Tasks holds task
+# execution conversations (context type "task") and task chats.
+DOCUMENT_CHAT_CHANNEL = "document_chat"
+TASKS_CHANNEL = "task"
+_KIND_CHANNELS = {DOCUMENT_CHAT_CHANNEL: "document_chat", TASKS_CHANNEL: "task_control"}
+
+
+def _channel_clause(values: list[str]) -> sa.ColumnElement[bool]:
+    """Conversations in any of the selected chat list channels."""
+    kind = Conversation.context_data["kind"].as_string()
+    context_types = [value for value in values if value != DOCUMENT_CHAT_CHANNEL]
+    parts: list[sa.ColumnElement[bool]] = [
+        kind == _KIND_CHANNELS[value] for value in values if value in _KIND_CHANNELS
+    ]
+    if context_types:
+        parts.append(
+            sa.and_(
+                Conversation.context_type.in_(context_types),
+                sa.or_(
+                    Conversation.context_data.is_(None),
+                    kind.is_(None),
+                    kind.not_in(tuple(_KIND_CHANNELS.values())),
+                ),
+            )
+        )
+    return sa.or_(*parts)
+
+
 def topic_conversation_clause() -> sa.ColumnElement[bool]:
     """Ordinary web topics, matching the default Dashboard conversation scope."""
     kind = sa.func.lower(
@@ -271,6 +314,7 @@ def topic_conversation_clause() -> sa.ColumnElement[bool]:
                 "channel",
                 "external",
                 "task_control",
+                "document_chat",
                 "agent_work",
                 "managed_agent_conversation",
             )
@@ -300,7 +344,12 @@ def conversation_waiting_candidate_clause(user_email: str) -> sa.ColumnElement[b
             ),
         )
     )
-    return sa.or_(unread, pending)
+    kind = Conversation.context_data["kind"].as_string()
+    # Readers drive document chats; they are never the owner's open work.
+    not_document_chat = sa.or_(
+        Conversation.context_data.is_(None), kind.is_(None), kind != "document_chat"
+    )
+    return sa.and_(sa.or_(unread, pending), not_document_chat)
 
 
 def conversation_list_filters(
@@ -339,16 +388,16 @@ def conversation_list_filters(
         filters.append(Conversation.status != "deleted")
     elif status != "all":
         raise ValueError(f"Unsupported conversation status filter: {status}")
-    if status != "task":
+    context_values = sorted({value for value in [context_type, *(context_types or [])] if value})
+    # Task chats appear only when asked for (the Tasks channel or the legacy task
+    # status): unfiltered lists such as the dashboard never show them.
+    if status != "task" and TASKS_CHANNEL not in context_values:
         filters.append(_exclude_task_control_clause())
     if not include_task_execution:
         filters.append(Conversation.context_type != "task")
-    context_values = sorted({value for value in [context_type, *(context_types or [])] if value})
     agent_values = sorted({value for value in [agent_id, *(agent_ids or [])] if value})
-    if len(context_values) == 1:
-        filters.append(Conversation.context_type == context_values[0])
-    elif len(context_values) > 1:
-        filters.append(Conversation.context_type.in_(context_values))
+    if context_values:
+        filters.append(_channel_clause(context_values))
     if len(agent_values) == 1:
         filters.append(Conversation.agent_id == agent_values[0])
     elif len(agent_values) > 1:
@@ -377,13 +426,14 @@ def _conversation_scope_filters(
     filters: list[Any] = [Conversation.user_email == user_email]
     if not include_internal:
         filters.append(~internal_hook_conversation_clause())
-    filters.append(_task_control_clause() if status == "task" else _exclude_task_control_clause())
     context_values = sorted({value for value in [context_type, *(context_types or [])] if value})
+    if status == "task":
+        filters.append(_task_control_clause())
+    elif TASKS_CHANNEL not in context_values:
+        filters.append(_exclude_task_control_clause())
     agent_values = sorted({value for value in [agent_id, *(agent_ids or [])] if value})
-    if len(context_values) == 1:
-        filters.append(Conversation.context_type == context_values[0])
-    elif len(context_values) > 1:
-        filters.append(Conversation.context_type.in_(context_values))
+    if context_values:
+        filters.append(_channel_clause(context_values))
     if len(agent_values) == 1:
         filters.append(Conversation.agent_id == agent_values[0])
     elif len(agent_values) > 1:
@@ -430,9 +480,16 @@ async def create_user(
     name: str | None,
     password_hash: str,
     role: str = "user",
+    avatar_image_id: str | None = None,
 ) -> User:
     """Create a new user."""
-    user = User(email=email, name=name, password_hash=password_hash, role=role)
+    user = User(
+        email=email,
+        name=name,
+        password_hash=password_hash,
+        role=role,
+        avatar_image_id=avatar_image_id,
+    )
     session.add(user)
     await session.flush()
     return user
@@ -473,6 +530,28 @@ async def list_users(
     return list(result.scalars().all())
 
 
+async def get_active_user(session: AsyncSession, email: str) -> User | None:
+    """Return a user that may receive access: existing, enabled and not a system user.
+
+    Every share, grant and identity-mapping mutation targets only such users.
+    """
+    user = await get_user(session, email)
+    if user is None or not user.is_active or user.role == "system":
+        return None
+    return user
+
+
+async def disabled_user_emails(session: AsyncSession, emails: Iterable[str | None]) -> set[str]:
+    """Return which of ``emails`` belong to disabled accounts, for identity display."""
+    wanted = {email for email in emails if email}
+    if not wanted:
+        return set()
+    rows = await session.scalars(
+        select(User.email).where(User.email.in_(wanted), User.is_active.is_(False))
+    )
+    return set(rows)
+
+
 async def update_user(
     session: AsyncSession,
     email: str,
@@ -480,8 +559,12 @@ async def update_user(
     name: str | None = None,
     role: str | None = None,
     password_hash: str | None = None,
+    avatar_image_id: str | None | object = _UNSET,
 ) -> User | None:
-    """Update mutable user fields. Returns updated user or None if not found."""
+    """Update mutable user fields. Returns updated user or None if not found.
+
+    ``avatar_image_id=None`` clears the avatar; omit it to keep the current one.
+    """
     user = await get_user(session, email)
     if user is None:
         return None
@@ -491,6 +574,8 @@ async def update_user(
         user.role = role
     if password_hash is not None:
         user.password_hash = password_hash
+    if avatar_image_id is not _UNSET:
+        user.avatar_image_id = cast(str | None, avatar_image_id)
     user.updated_at = _utcnow()
     await session.flush()
     return user
@@ -514,9 +599,27 @@ async def disable_user(
     return user
 
 
+async def lock_user(session: AsyncSession, email: str) -> User | None:
+    """Read a user under a row lock that serializes account state changes."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE; take its writer lock before reading.
+        await session.execute(
+            update(User).where(User.email == email).values(is_active=User.is_active)
+        )
+    user: User | None = await session.scalar(
+        select(User)
+        .where(User.email == email)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return user
+
+
 async def enable_user(session: AsyncSession, email: str) -> User | None:
     """Re-enable a disabled user. Returns updated user or None."""
-    user = await get_user(session, email)
+    # A concurrent delete-user-data purge either finishes first (the user is
+    # gone, None) or waits for this re-enable and then refuses.
+    user = await lock_user(session, email)
     if user is None:
         return None
     user.is_active = True
@@ -534,94 +637,6 @@ async def update_user_last_login(session: AsyncSession, email: str) -> None:
     if user is not None:
         user.last_login_at = _utcnow()
         await session.flush()
-
-
-async def delete_user_cascade(session: AsyncSession, email: str) -> bool:
-    """Hard-delete a user and cascade to all owned resources in Cognis DB.
-
-    Deletes: API keys, conversations (+ sessions), agents (+ bindings),
-    tasks (+ dependencies + step runs), workflows, schedules, secrets,
-    executors, skills, settings updated_by references, audit log entries.
-    Returns True if user existed and was deleted.
-    """
-    user = await get_user(session, email)
-    if user is None:
-        return False
-
-    # Delete in dependency order (children before parents)
-    # Step runs reference tasks
-    await session.execute(
-        delete(StepRun).where(
-            StepRun.task_id.in_(select(Task.task_id).where(Task.created_by == email))
-        )
-    )
-    # Task dependencies reference tasks
-    await session.execute(
-        delete(TaskDependency).where(
-            TaskDependency.task_id.in_(select(Task.task_id).where(Task.created_by == email))
-        )
-    )
-    await session.execute(
-        delete(TaskDependency).where(
-            TaskDependency.depends_on.in_(select(Task.task_id).where(Task.created_by == email))
-        )
-    )
-    # Sessions reference conversations
-    await session.execute(
-        delete(Session).where(
-            Session.conversation_id.in_(
-                select(Conversation.conversation_id).where(Conversation.user_email == email)
-            )
-        )
-    )
-    # Agent secondary bindings reference agents
-    await session.execute(
-        delete(AgentSecondaryBinding).where(
-            AgentSecondaryBinding.primary_agent_id.in_(
-                select(Agent.agent_id).where(Agent.owner_email == email)
-            )
-        )
-    )
-    await session.execute(
-        delete(AgentSecondaryBinding).where(
-            AgentSecondaryBinding.secondary_agent_id.in_(
-                select(Agent.agent_id).where(Agent.owner_email == email)
-            )
-        )
-    )
-    await session.execute(delete(AgentGrantRow).where(AgentGrantRow.grantee_user_email == email))
-    await session.execute(delete(AgentGrantRow).where(AgentGrantRow.granted_by == email))
-    await session.execute(
-        delete(KnowledgebaseGrantRow).where(
-            sa.or_(
-                KnowledgebaseGrantRow.grantee_user_email == email,
-                KnowledgebaseGrantRow.granted_by == email,
-            )
-        )
-    )
-    # Schedules reference agents owned by user
-    await session.execute(delete(Schedule).where(Schedule.created_by == email))
-    # Tasks reference agents and users
-    await session.execute(delete(Task).where(Task.created_by == email))
-    # Now delete the main tables
-    await session.execute(delete(Conversation).where(Conversation.user_email == email))
-    await session.execute(delete(Agent).where(Agent.owner_email == email))
-    await session.execute(delete(ApiKey).where(ApiKey.user_email == email))
-    await session.execute(delete(BrowserSession).where(BrowserSession.user_email == email))
-    await session.execute(delete(Secret).where(Secret.user_email == email))
-    await session.execute(delete(WorkflowRow).where(WorkflowRow.owner_email == email))
-    await session.execute(delete(ExecutorRow).where(ExecutorRow.owner_email == email))
-    await session.execute(delete(MCPServerRow).where(MCPServerRow.owner_email == email))
-    await session.execute(delete(SkillRow).where(SkillRow.owner_email == email))
-    # Nullify settings updated_by references
-    await session.execute(
-        update(Setting).where(Setting.updated_by == email).values(updated_by=None)
-    )
-    # Delete the user
-    await session.execute(delete(User).where(User.email == email))
-    await session.flush()
-    _notify_auth_cache_invalidated("user", email)
-    return True
 
 
 async def count_admins(session: AsyncSession) -> int:
@@ -846,6 +861,43 @@ async def revoke_native_session_by_token(session: AsyncSession, refresh_token: s
             NativeSession.revoked_at.is_(None),
         )
         .values(revoked_at=_utcnow())
+    )
+    return True
+
+
+async def consume_native_session(
+    session: AsyncSession, *, refresh_token: str, user_email: str
+) -> bool:
+    """Spend a live native refresh credential of ``user_email`` and revoke its family.
+
+    The conditional update is the single-use claim: of concurrent callers exactly one
+    sees the row. A foreign, expired, revoked or stale credential claims nothing.
+    """
+
+    now = _utcnow()
+    current_auth_version = (
+        select(User.auth_version).where(User.email == NativeSession.user_email).scalar_subquery()
+    )
+    family_id = (
+        await session.execute(
+            update(NativeSession)
+            .where(
+                NativeSession.token_hash == hash_native_refresh_token(refresh_token),
+                NativeSession.user_email == user_email,
+                NativeSession.revoked_at.is_(None),
+                NativeSession.expires_at > now,
+                NativeSession.auth_version == current_auth_version,
+            )
+            .values(revoked_at=now)
+            .returning(NativeSession.family_id)
+        )
+    ).scalar_one_or_none()
+    if family_id is None:
+        return False
+    await session.execute(
+        update(NativeSession)
+        .where(NativeSession.family_id == family_id, NativeSession.revoked_at.is_(None))
+        .values(revoked_at=now)
     )
     return True
 
@@ -2254,6 +2306,25 @@ async def get_conversation_for_update(
     return result.scalar_one_or_none()
 
 
+async def list_conversations_with_goal_status(
+    session: AsyncSession, *, user_email: str, statuses: list[str]
+) -> list[Conversation]:
+    """Return the user's active conversations whose ``/goal`` record has a listed status.
+
+    Not capped: expiry is checked by the caller, and a cap applied first could
+    hide unexpired goals behind expired ones.
+    """
+
+    result = await session.execute(
+        select(Conversation)
+        .where(Conversation.user_email == user_email)
+        .where(Conversation.status == "active")
+        .where(Conversation.context_data[("goal", "status")].as_string().in_(statuses))
+        .order_by(Conversation.updated_at.desc())
+    )
+    return list(result.scalars().all())
+
+
 async def get_chat_client_transaction(
     session: AsyncSession,
     *,
@@ -2879,7 +2950,7 @@ async def sidebar_background_work_changed_since(
             Session.user_email == user_email,
             Session.parent_session_id.is_not(None),
             Session.updated_at > changed_since,
-            Session.delegation_mode.is_distinct_from("hook"),
+            _not_internal_child_clause(),
         ),
         select(sa.literal(1))
         .select_from(Conversation)
@@ -3128,6 +3199,22 @@ async def get_managed_conversation_link(
     return result.scalar_one_or_none()
 
 
+async def resolve_managed_conversation_target_id(
+    session: AsyncSession,
+    reference: str,
+    *,
+    user_email: str,
+) -> str:
+    """Return the target conversation ID for a link ID or target conversation ID.
+
+    A reference that is not a link ID of this user is returned unchanged, so the
+    caller's target-conversation lookup and ownership check decide whether it exists.
+    """
+
+    link = await get_managed_conversation_link(session, reference, user_email=user_email)
+    return link.target_conversation_id if link is not None else reference
+
+
 async def get_managed_conversation_link_for_target(
     session: AsyncSession,
     target_conversation_id: str,
@@ -3200,7 +3287,12 @@ async def list_managed_conversation_links(
             ManagedConversationLink.controller_conversation_id == controller_conversation_id
         )
     if controller_session_id is not None:
-        query = query.where(ManagedConversationLink.controller_session_id == controller_session_id)
+        # A controller step session keeps the links it created before compaction.
+        query = query.where(
+            ManagedConversationLink.controller_session_id.in_(
+                await compaction_session_lineage(session, controller_session_id)
+            )
+        )
     if kind is not None:
         query = query.where(ManagedConversationLink.kind == kind)
     if status is not None and status != "all":
@@ -3224,13 +3316,20 @@ async def list_active_managed_conversation_links_for_controller_session(
     user_email: str,
     controller_session_id: str,
 ) -> list[ManagedConversationLink]:
-    """Return managed child turns that still block one controller session."""
+    """Return managed child turns that still block one controller session.
 
+    The session may be named by a record bound before a compaction; links
+    created anywhere in its compaction lineage count.
+    """
+
+    lineage = await compaction_session_lineage(
+        session, await latest_compaction_successor(session, controller_session_id)
+    )
     result = await session.execute(
         select(ManagedConversationLink)
         .where(
             ManagedConversationLink.user_email == user_email,
-            ManagedConversationLink.controller_session_id == controller_session_id,
+            ManagedConversationLink.controller_session_id.in_(lineage),
             ManagedConversationLink.conversation_state == "open",
             sa.or_(
                 ManagedConversationLink.turn_state.in_(("queued", "running")),
@@ -3255,8 +3354,8 @@ async def list_managed_conversation_links_in_active_scope(
 ) -> list[ManagedConversationLink]:
     """List managed links whose controller origin is in the active activity scope."""
 
-    origin_session = aliased(Session)
-    active_session = aliased(Session)
+    origin_session = _ORIGIN_SESSION
+    active_session = _ACTIVE_SESSION
     query = (
         select(ManagedConversationLink)
         .join(
@@ -3962,8 +4061,8 @@ async def list_open_managed_conversation_links(
 ) -> list[ManagedConversationLink]:
     """Return bounded, currently open managed conversations for one user."""
 
-    origin_session = aliased(Session)
-    active_session = aliased(Session)
+    origin_session = _ORIGIN_SESSION
+    active_session = _ACTIVE_SESSION
     result = await session.execute(
         select(ManagedConversationLink)
         .join(
@@ -4221,6 +4320,40 @@ async def arm_managed_conversation_notification_if_active(
             ),
         )
         .values(notify_on_completion=True, updated_at=datetime.now(UTC))
+    )
+    await session.flush()
+    return bool(_rowcount(result))
+
+
+async def set_managed_conversation_turn_control(
+    session: AsyncSession,
+    link_id: str,
+    *,
+    expected_active_turn_id: str,
+    notify_on_completion: bool,
+    last_error: str | None,
+    control_metadata: dict[str, Any] | None,
+) -> bool:
+    """Write stop attribution only while ``expected_active_turn_id`` is still active.
+
+    Settlement clears ``active_turn_id`` with the same conditional pattern, so a
+    turn that already settled is never re-marked.
+    """
+
+    result = await session.execute(
+        update(ManagedConversationLink)
+        .where(
+            ManagedConversationLink.link_id == link_id,
+            ManagedConversationLink.conversation_state == "open",
+            ManagedConversationLink.active_turn_id == expected_active_turn_id,
+        )
+        .values(
+            notify_on_completion=notify_on_completion,
+            last_error=last_error,
+            control_metadata=control_metadata,
+            updated_at=datetime.now(UTC),
+        )
+        .execution_options(synchronize_session=False)
     )
     await session.flush()
     return bool(_rowcount(result))
@@ -5716,6 +5849,12 @@ async def set_conversation_status(session: AsyncSession, conversation_id: str, s
         return False
     conversation.status = status
     conversation.updated_at = datetime.now(UTC)
+    if status == "deleted":
+        from cognis.store.models import DocumentDraftRow
+
+        await session.execute(
+            delete(DocumentDraftRow).where(DocumentDraftRow.conversation_id == conversation_id)
+        )
     await session.flush()
     return True
 
@@ -5736,7 +5875,7 @@ async def list_conversation_sessions(
 
     stmt = select(Session).where(Session.conversation_id == conversation_id)
     if not include_internal:
-        stmt = stmt.where(Session.delegation_mode.is_distinct_from("hook"))
+        stmt = stmt.where(_not_internal_child_clause())
     if parent_session_id is not None:
         stmt = stmt.where(Session.parent_session_id == parent_session_id)
     elif parent_only is True:
@@ -5870,7 +6009,7 @@ async def list_active_delegation_sessions(
             Session.user_email == user_email,
             Session.parent_session_id.is_not(None),
             Session.status == "active",
-            Session.delegation_mode.is_distinct_from("hook"),
+            _not_internal_child_clause(),
             *(
                 [Session.conversation_id == controller_conversation_id]
                 if controller_conversation_id is not None
@@ -5909,7 +6048,7 @@ async def list_delegation_sessions_in_active_scope(
             Session.conversation_id == controller_conversation_id,
             Session.parent_session_id.is_not(None),
             Session.activity_scope_id == active_scope.c.activity_scope_id,
-            Session.delegation_mode.is_distinct_from("hook"),
+            _not_internal_child_clause(),
         )
         .order_by(Session.updated_at.desc(), Session.started_at.desc())
         .limit(max(1, min(limit, 100)))
@@ -6034,6 +6173,11 @@ async def get_root_session_chain_page(
 async def delete_conversation(session: AsyncSession, conversation_id: str) -> int:
     """Hard-delete a conversation row."""
 
+    from cognis.store.models import DocumentDraftRow
+
+    await session.execute(
+        delete(DocumentDraftRow).where(DocumentDraftRow.conversation_id == conversation_id)
+    )
     result = await session.execute(
         delete(Conversation).where(Conversation.conversation_id == conversation_id)
     )
@@ -6219,7 +6363,7 @@ async def origin_session_is_in_active_scope(
 
     if not origin_session_id:
         return False
-    active_session = aliased(Session)
+    active_session = _ACTIVE_SESSION
     result = await session.execute(
         select(Session.session_id)
         .join(
@@ -6237,6 +6381,76 @@ async def origin_session_is_in_active_scope(
         .limit(1)
     )
     return result.scalar_one_or_none() is not None
+
+
+_COMPACTION_LINEAGE_LIMIT = 64
+
+
+async def compaction_session_lineage(session: AsyncSession, session_id: str) -> list[str]:
+    """Return ``session_id`` and the sessions it continues by compaction, newest first.
+
+    Compaction rotation keeps the conversation and replaces the session. Each
+    step back must reach a predecessor of the same conversation, person and
+    agent that ended as ``compacted`` and whose only successor is the session
+    walked from. A reset, a new step attempt or an ambiguous chain ends it.
+    """
+    lineage = [session_id]
+    current = await session.get(Session, session_id)
+    for _ in range(_COMPACTION_LINEAGE_LIMIT):
+        if current is None or not current.previous_session_id:
+            break
+        previous = await session.get(Session, current.previous_session_id)
+        if (
+            previous is None
+            or previous.session_id in lineage
+            or previous.conversation_id != current.conversation_id
+            or previous.user_email != current.user_email
+            or previous.agent_id != current.agent_id
+            or previous.completion_reason != "compacted"
+        ):
+            break
+        successors = await session.scalars(
+            select(Session.session_id)
+            .where(Session.previous_session_id == previous.session_id)
+            .limit(2)
+        )
+        if list(successors) != [current.session_id]:
+            break
+        lineage.append(previous.session_id)
+        current = previous
+    return lineage
+
+
+async def latest_compaction_successor(session: AsyncSession, session_id: str) -> str:
+    """Return the newest session that continues ``session_id`` by compaction.
+
+    The forward counterpart of ``compaction_session_lineage``: records bound
+    to a session before a mid-turn compaction (a step run, for example) still
+    name the predecessor.
+    """
+    current = await session.get(Session, session_id)
+    seen = {session_id}
+    for _ in range(_COMPACTION_LINEAGE_LIMIT):
+        if current is None or current.completion_reason != "compacted":
+            break
+        successors = list(
+            await session.scalars(
+                select(Session).where(Session.previous_session_id == current.session_id).limit(2)
+            )
+        )
+        if len(successors) != 1:
+            break
+        successor = successors[0]
+        if (
+            successor.session_id in seen
+            or successor.conversation_id != current.conversation_id
+            or successor.user_email != current.user_email
+            or successor.agent_id != current.agent_id
+        ):
+            break
+        seen.add(successor.session_id)
+        current = successor
+    return current.session_id if current is not None else session_id
 
 
 def _normalize_session_todo_items(todos: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -6603,7 +6817,7 @@ async def list_child_sessions(session: AsyncSession, parent_session_id: str) -> 
     result = await session.execute(
         select(Session)
         .where(Session.parent_session_id == parent_session_id)
-        .where(Session.delegation_mode.is_distinct_from("hook"))
+        .where(_not_internal_child_clause())
         .order_by(Session.started_at, Session.session_id)
     )
     return list(result.scalars().all())
@@ -6735,6 +6949,7 @@ async def create_task(
     allow_silent_completion: bool = False,
     on_finish_instructions: str | None = None,
     interaction_mode_override: str | None = None,
+    step_profile_id: str | None = None,
     escalation_timeout_seconds: int | None = None,
     session_policy: dict[str, Any] | None = None,
     workflow_id: str | None = None,
@@ -6784,6 +6999,7 @@ async def create_task(
         allow_silent_completion=allow_silent_completion,
         on_finish_instructions=on_finish_instructions,
         interaction_mode_override=interaction_mode_override,
+        step_profile_id=step_profile_id,
         escalation_timeout_seconds=escalation_timeout_seconds,
         session_policy=session_policy,
         workflow_id=workflow_id,
@@ -7514,6 +7730,8 @@ async def list_tasks_for_agent(
     *,
     statuses: list[str] | None = None,
     limit: int = 50,
+    deliverable_id: str | None = None,
+    action: str | None = None,
 ) -> list[Task]:
     """List tasks owned by or created from a specific agent.
 
@@ -7525,6 +7743,19 @@ async def list_tasks_for_agent(
         .order_by(Task.priority.desc(), Task.created_at.desc())
         .limit(limit)
     )
+    if deliverable_id or action:
+        from cognis.store.models import DeliverableActionRun
+
+        query = query.join(DeliverableActionRun, DeliverableActionRun.task_id == Task.task_id)
+        if deliverable_id:
+            document = await get_deliverable(session, deliverable_id)
+            if document is None:
+                return []
+            query = query.where(DeliverableActionRun.lineage_id == document.lineage_id)
+        if action:
+            query = query.where(DeliverableActionRun.action == action)
+    else:
+        query = query.where(Task.queue_name != "actions")
     if statuses:
         query = query.where(Task.status.in_(statuses))
     result = await session.execute(query)
@@ -8044,7 +8275,7 @@ async def create_deliverable(
         rich_payload, validation_warnings = normalize_required_rich_payload(rich)
         from cognis.core.deliverable_media import authorize_rich_media, rich_payload_has_media
 
-        if rich_payload_has_media(rich_payload):
+        if rich_payload_has_media(rich_payload) or "media_manifest" in rich_payload:
             if conversation_id is not None:
                 creator = await get_conversation(session, conversation_id)
                 media_owner_email = media_owner_email or (
@@ -8071,6 +8302,7 @@ async def create_deliverable(
                 owner_email=media_owner_email,
                 accessor_conversation_id=media_accessor_conversation_id,
                 accessor_agent_id=media_accessor_agent_id,
+                base_revision_id=supersedes_deliverable_id,
             )
     else:
         rich_payload, validation_warnings = None, []
@@ -9246,6 +9478,7 @@ async def create_schedule(
     allow_silent_completion: bool = False,
     on_finish_instructions: str | None = None,
     interaction_mode_override: str | None = "none",
+    step_profile_id: str | None = None,
     next_fire_at: datetime | None = None,
     created_by: str,
     creation_origin: str | None = None,
@@ -9286,6 +9519,7 @@ async def create_schedule(
         allow_silent_completion=allow_silent_completion,
         on_finish_instructions=on_finish_instructions,
         interaction_mode_override=interaction_mode_override,
+        step_profile_id=step_profile_id,
         next_fire_at=next_fire_at,
         created_by=created_by,
         creation_origin=creation_origin,
@@ -9372,6 +9606,7 @@ async def update_schedule(
         "allow_silent_completion",
         "on_finish_instructions",
         "interaction_mode_override",
+        "step_profile_id",
         "next_fire_at",
         "disabled_reason",
         "consecutive_errors",
@@ -9916,6 +10151,83 @@ async def list_executors(
     return list(result.scalars().all())
 
 
+async def executor_ids_with_observed_tools(
+    session: AsyncSession, executor_ids: list[str]
+) -> set[str]:
+    """Return executors that report a non-empty tool catalog, without loading the catalog."""
+
+    if not executor_ids:
+        return set()
+    catalog = sa.cast(ExecutorRow.observed_tools, sa.String)
+    result = await session.execute(
+        select(ExecutorRow.executor_id).where(
+            ExecutorRow.executor_id.in_(executor_ids),
+            ExecutorRow.observed_tools.is_not(None),
+            catalog.not_in(["null", "[]"]),
+        )
+    )
+    return set(result.scalars().all())
+
+
+async def repair_executor_observed_tool_names(
+    session: AsyncSession,
+    executor_id: str,
+    *,
+    owner_email: str | None = None,
+    include_shared: bool = False,
+) -> list[str] | None:
+    """Return the executor's tool names, storing them first if they were cleared.
+
+    A release that does not maintain the names clears them by rewriting the
+    catalog (see store/executor_tool_names_schema.py). The names are stored only
+    if they are still NULL and the revision is the one read, so a catalog
+    written in between, which always bumps it, is never paired with names of
+    the catalog read here; that holds on SQLite too, which ignores the row lock
+    PostgreSQL also takes. The catalog itself is not written, so the
+    stale-names trigger does not fire. ``owner_email`` limits the read to the executors ``list_executors``
+    shows; an executor outside it yields ``None``.
+    """
+
+    stmt = (
+        select(
+            ExecutorRow.observed_tools,
+            ExecutorRow.observed_tool_names,
+            ExecutorRow.observed_tool_names_revision,
+        )
+        .where(ExecutorRow.executor_id == executor_id)
+        .with_for_update()
+    )
+    if owner_email is not None:
+        if include_shared:
+            stmt = stmt.where(
+                sa.or_(
+                    ExecutorRow.owner_email == owner_email,
+                    _shared_owner_clause(ExecutorRow.owner_email),
+                )
+            )
+        else:
+            stmt = stmt.where(ExecutorRow.owner_email == owner_email)
+    row = (await session.execute(stmt)).one_or_none()
+    if row is None:
+        return None
+    catalog, stored, revision = row
+    if stored is not None:
+        return list(stored)
+    names = executor_observed_tool_names(catalog)
+    if names is not None:
+        await session.execute(
+            update(ExecutorRow)
+            .where(
+                ExecutorRow.executor_id == executor_id,
+                ExecutorRow.observed_tool_names.is_(None),
+                ExecutorRow.observed_tool_names_revision == revision,
+            )
+            # A derived observation is not a configuration edit.
+            .values(observed_tool_names=names, updated_at=ExecutorRow.updated_at)
+        )
+    return names
+
+
 async def list_active_websocket_executors(
     session: AsyncSession,
     *,
@@ -9969,9 +10281,16 @@ async def get_executor_row(
     owner_email: str | None = None,
     include_shared: bool = False,
     defer_observed_tools: bool = False,
+    for_update: bool = False,
 ) -> ExecutorRow | None:
-    """Get an executor by ID (see ``list_executors`` for ``defer_observed_tools``)."""
+    """Get an executor by ID (see ``list_executors`` for ``defer_observed_tools``).
+
+    ``for_update`` locks the row so a precondition check and the following
+    write see no concurrent configuration change.
+    """
     stmt = select(ExecutorRow).where(ExecutorRow.executor_id == executor_id)
+    if for_update:
+        stmt = stmt.with_for_update()
     if defer_observed_tools:
         stmt = stmt.options(executor_observed_tools_deferred())
     if owner_email is not None:
@@ -10119,13 +10438,29 @@ async def update_executor_runtime_state(
         row.applied_config_version = applied_config_version
     if observed_tools is not None:
         row.observed_tools = observed_tools
+        # Same UPDATE as the catalog; the revision tells the stale-names trigger
+        # that this writer kept the names current.
+        row.observed_tool_names = executor_observed_tool_names(observed_tools)
+        row.observed_tool_names_revision = ExecutorRow.observed_tool_names_revision + 1
+        # Values equal to stale loaded ones would otherwise be left out of the
+        # UPDATE, pairing this catalog with another writer's names.
+        flag_modified(row, "observed_tools")
+        flag_modified(row, "observed_tool_names")
     if runtime_metadata is not None:
         row.runtime_metadata = runtime_metadata
     if last_observed_at is not None:
         row.last_observed_at = last_observed_at
     if runtime_state is not None:
         row.runtime_state = runtime_state
+    if not session.is_modified(row):
+        return row
+    # Runtime observations are not configuration edits. Setting updated_at to
+    # its own current database value suppresses onupdate without writing back
+    # the possibly stale loaded value, so management compare-and-swap on
+    # updated_at only conflicts with real configuration changes.
+    row.updated_at = ExecutorRow.updated_at
     await session.flush()
+    await session.refresh(row, ["updated_at", "observed_tool_names_revision"])
     return row
 
 
@@ -10143,7 +10478,7 @@ async def normalize_executor_desired_config_version(
             ExecutorRow.executor_id == executor_id,
             ExecutorRow.desired_config_version < minimum_version,
         )
-        .values(desired_config_version=minimum_version)
+        .values(desired_config_version=minimum_version, updated_at=ExecutorRow.updated_at)
         .execution_options(synchronize_session=False)
     )
     await session.flush()
@@ -10168,6 +10503,9 @@ async def bump_executor_reconfigure_generation(
             )
             + 1,
             runtime_state=runtime_state,
+            # A runtime generation is not a configuration edit; see
+            # update_executor_runtime_state.
+            updated_at=ExecutorRow.updated_at,
         )
         .execution_options(synchronize_session=False)
     )
@@ -10668,6 +11006,76 @@ async def get_mcp_oauth_transaction(
     return await session.get(MCPOAuthTransactionRow, transaction_id)
 
 
+async def claim_pending_mcp_oauth_transaction(
+    session: AsyncSession,
+    transaction_id: str,
+    *,
+    status: str,
+    from_status: str = "pending",
+) -> bool:
+    """Atomically move an OAuth transaction from ``from_status`` to ``status``.
+
+    Returns False when another callback, poll, or newer attempt already moved it.
+    """
+    result = await session.execute(
+        update(MCPOAuthTransactionRow)
+        .where(
+            MCPOAuthTransactionRow.transaction_id == transaction_id,
+            MCPOAuthTransactionRow.status == from_status,
+        )
+        .values(status=status)
+        .execution_options(synchronize_session="fetch")
+    )
+    return _rowcount(result) == 1
+
+
+async def fail_unfinished_mcp_oauth_transactions(
+    session: AsyncSession,
+    *,
+    user_email: str,
+    mcp_server_id: str,
+    error_code: str,
+    error_description: str,
+) -> list[str]:
+    """Fail every unfinished authorization attempt for one user and server.
+
+    Callers that fail old attempts and then insert a new one (or revoke the
+    token) in the same transaction are serialized per server, so the most
+    recent start always wins. PostgreSQL serializes on the server row with
+    ``FOR NO KEY UPDATE``, which does not block the foreign-key check of a
+    concurrent first token insert. SQLite ignores row locks; there the
+    unconditional UPDATE below takes the database write lock before reading.
+    """
+    await session.execute(
+        select(MCPServerRow.server_id)
+        .where(MCPServerRow.server_id == mcp_server_id)
+        .with_for_update(key_share=True)
+    )
+    failed = (
+        (
+            await session.execute(
+                update(MCPOAuthTransactionRow)
+                .where(
+                    MCPOAuthTransactionRow.user_email == user_email,
+                    MCPOAuthTransactionRow.mcp_server_id == mcp_server_id,
+                    MCPOAuthTransactionRow.status.in_(("pending", "exchanging")),
+                )
+                .values(
+                    status="failed",
+                    terminal_cleanup_required=True,
+                    error_code=error_code,
+                    error_description=error_description,
+                )
+                .returning(MCPOAuthTransactionRow.transaction_id)
+                .execution_options(synchronize_session="fetch")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return list(failed)
+
+
 async def list_pending_mcp_oauth_transactions(
     session: AsyncSession,
     *,
@@ -10694,9 +11102,10 @@ async def list_mcp_oauth_transactions_pending_terminal_cleanup(
         .where(MCPOAuthTransactionRow.status.in_(("completed", "failed")))
         .where(MCPOAuthTransactionRow.terminal_cleanup_required.is_(True))
         .where(
+            # Completion is the reconfigure terminal marker; failed attempts
+            # complete without ever applying a generation bump.
             sa.or_(
                 MCPOAuthTransactionRow.terminal_notification_resolved_at.is_(None),
-                MCPOAuthTransactionRow.terminal_reconfigure_applied_at.is_(None),
                 MCPOAuthTransactionRow.terminal_reconfigure_completed_at.is_(None),
             )
         )
@@ -11963,8 +12372,13 @@ async def mark_artifacts_attached(
         return 0
     from cognis.store.models import ArtifactGrantRow
 
-    # Reusing content must not move its ownership or erase its original provenance.
+    # Derived recording content is attached only through its recording (D21).
     rows = await get_artifact_records(session, artifact_ids)
+    artifact_ids = [r.artifact_id for r in rows if r.purpose not in RECORDING_CHILD_PURPOSES]
+    if not artifact_ids:
+        return 0
+    rows = [r for r in rows if r.artifact_id in artifact_ids]
+    # Reusing content must not move its ownership or erase its original provenance.
     for row in rows:
         if row.owner_email != creator.user_email or row.status == "deleted":
             continue
@@ -12019,41 +12433,19 @@ async def list_expired_temporary_artifacts(
 async def claim_artifact_cleanup(
     session: AsyncSession, row: ArtifactRecordRow, *, now: datetime
 ) -> bool:
-    """Tombstone an unchanged cleanup candidate before external deletion.
+    """Tombstone an expired temporary artifact before external deletion.
 
     Attachment and cleanup compete in this conditional update. The committed
     tombstone is irreversible; storage failure leaves it for a later pass.
+    Attached artifacts are never swept: they outlive their owner row and
+    conversation and are deleted only explicitly.
     """
-    if row.status == "temporary":
-        eligible = sa.and_(
-            ArtifactRecordRow.status == "temporary",
-            ArtifactRecordRow.expires_at <= now,
-        )
-    elif row.status == "attached":
-        eligible = sa.and_(
-            ArtifactRecordRow.status == "attached",
-            ArtifactRecordRow.conversation_id == row.conversation_id,
-            ArtifactRecordRow.owner_email == row.owner_email,
-            sa.or_(
-                sa.and_(
-                    ArtifactRecordRow.owner_email.is_not(None),
-                    ~sa.exists(
-                        select(User.email).where(User.email == ArtifactRecordRow.owner_email)
-                    ),
-                ),
-                sa.and_(
-                    ArtifactRecordRow.owner_agent_id.is_(None),
-                    ArtifactRecordRow.conversation_id.is_not(None),
-                    ~sa.exists(
-                        select(Conversation.conversation_id).where(
-                            Conversation.conversation_id == ArtifactRecordRow.conversation_id
-                        )
-                    ),
-                ),
-            ),
-        )
-    else:
+    if row.status != "temporary":
         return False
+    eligible = sa.and_(
+        ArtifactRecordRow.status == "temporary",
+        ArtifactRecordRow.expires_at <= now,
+    )
     result = await session.execute(
         update(ArtifactRecordRow)
         .where(ArtifactRecordRow.artifact_id == row.artifact_id, eligible)
@@ -12061,43 +12453,6 @@ async def claim_artifact_cleanup(
         .execution_options(synchronize_session=False)
     )
     return _rowcount(result) == 1
-
-
-async def list_orphaned_attached_artifacts(
-    session: AsyncSession,
-    *,
-    limit: int = 200,
-) -> list[ArtifactRecordRow]:
-    result = await session.execute(
-        select(ArtifactRecordRow)
-        .where(
-            ArtifactRecordRow.status == "attached",
-            sa.or_(
-                sa.and_(
-                    ArtifactRecordRow.owner_email.is_not(None),
-                    sa.not_(
-                        sa.exists(
-                            select(User.email).where(User.email == ArtifactRecordRow.owner_email)
-                        )
-                    ),
-                ),
-                sa.and_(
-                    ArtifactRecordRow.owner_agent_id.is_(None),
-                    ArtifactRecordRow.conversation_id.is_not(None),
-                    sa.not_(
-                        sa.exists(
-                            select(Conversation.conversation_id).where(
-                                Conversation.conversation_id == ArtifactRecordRow.conversation_id
-                            )
-                        )
-                    ),
-                ),
-            ),
-        )
-        .order_by(ArtifactRecordRow.created_at.asc())
-        .limit(limit)
-    )
-    return list(result.scalars().all())
 
 
 async def mark_artifact_deleted(session: AsyncSession, artifact_id: str) -> bool:
@@ -12757,6 +13112,8 @@ async def attach_artifact_to_knowledgebase(
         or artifact is None
         or artifact.owner_email != owner_email
         or artifact.status == "deleted"
+        # Derived recording content is resolved only through its recording (D21).
+        or artifact.purpose in RECORDING_CHILD_PURPOSES
     ):
         return None
     if not await _lock_active_knowledgebase(session, knowledgebase_id=knowledgebase_id):

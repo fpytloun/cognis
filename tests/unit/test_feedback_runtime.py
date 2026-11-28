@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
@@ -189,6 +190,10 @@ class Harness:
     def app(self) -> FastAPI:
         app = FastAPI()
         app.state.feedback = self.service
+        app.state.session_factory = self.factory
+        app.state.auth_provider = SimpleNamespace(
+            verify_jwt=Mock(side_effect=ValueError("Invalid access token"))
+        )
         app.add_exception_handler(FeedbackError, feedback_error_response)
         app.include_router(router)
         app.include_router(public_router)
@@ -233,7 +238,13 @@ async def harness(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterat
             )
             conversation = await create_conversation(db, OWNER, agent_id, "web")
             await db.commit()
-        store = ArtifactStore(ArtifactStoreConfig(path=str(tmp_path / "objects")))
+        store = ArtifactStore(
+            ArtifactStoreConfig(
+                path=str(tmp_path / "objects"),
+                base_url="https://feedback.test",
+                signing_secret=uuid4().hex,
+            )
+        )
         sources = Sources(factory, store, Tokens(uuid4().hex), AsyncMock())
         payloads = Payloads(factory, store)
         agents = FeedbackAgents(sources, payloads, AsyncMock(return_value=False))
@@ -812,8 +823,9 @@ async def _running_packet(
     mode: dto.UpdateMode | None = "answer_only",
     *,
     body: str = "Please revise",
+    thread: dto.FeedbackThread | None = None,
 ) -> tuple[dto.SubmissionReceipt, ExecutionScope, str]:
-    thread = await h.thread(source, body)
+    thread = thread or await h.thread(source, body)
     entry = thread.entries[0]
     snapshot = await h.service.threads.staging(h.actor, h.conversation_id)
     staged = next((item for item in snapshot.items if item.entry_id == entry.entry_id), None)
@@ -1140,7 +1152,9 @@ async def test_agent_source_reads_preserve_html_pdf_and_webp(
                         "_get_model_info",
                         AsyncMock(return_value=SimpleNamespace(supports_pdf_input=True)),
                     )
-                    generate = AsyncMock()
+                    generate = AsyncMock(
+                        return_value={"choices": [{"message": {"content": "Native PDF read"}}]}
+                    )
                     patch.setattr(artifact_tools, "_generate_analysis", generate)
                     value = await h.service.agents.handle(
                         call,
@@ -1150,10 +1164,11 @@ async def test_agent_source_reads_preserve_html_pdf_and_webp(
                         current_model=None if configured_route else model_id,
                         current_provider_id=None if configured_route else provider_id,
                     )
-                    assert not value.is_error and "Canonical PDF feedback" in value.output
-                    assert value.metadata["fallback"] == "pdf_text_extraction"
+                    # The PDF reaches the model inline, so no artifact URL is needed.
+                    assert not value.is_error and "Native PDF read" in value.output
+                    assert value.metadata["analysis_payload"] == "inline"
                     assert value.metadata["used_attachment_analysis_route"] == configured_route
-                    generate.assert_not_awaited()
+                    generate.assert_awaited_once()
         with pytest.raises(FeedbackError):
             await h.service.agents.read(
                 ExecutionScope(
@@ -1846,6 +1861,90 @@ async def _assert_explicit_child_admission(
 
 
 @pytest.mark.asyncio
+async def test_shared_action_session_binds_writes_to_its_running_task(harness: Harness) -> None:
+    """Document actions share one session per user and deliverable, one run at a time."""
+    from cognis.core.artifact_revisions import ContentActor, write_artifact_document
+    from cognis.core.feedback.authoring import prepare_result_write
+
+    h = harness
+    session_id = uuid4().hex
+    async with h.factory() as db:
+        earlier = await create_task(
+            db, created_by=OWNER, agent_id=h.agent_id, title="First run", status="completed"
+        )
+        current = await create_task(
+            db, created_by=OWNER, agent_id=h.agent_id, title="Second run", status="running"
+        )
+        db.add(
+            Session(
+                session_id=session_id,
+                agent_id=h.agent_id,
+                user_email=OWNER,
+                conversation_id=h.conversation_id,
+                status="active",
+            )
+        )
+        await db.flush()
+        started = datetime.now(UTC)
+        for offset, (task, status) in enumerate([(earlier, "approved"), (current, "running")]):
+            db.add(
+                StepRun(
+                    step_run_id=uuid4().hex,
+                    task_id=task.task_id,
+                    step_name="log",
+                    step_type="tool_call",
+                    agent_id=h.agent_id,
+                    session_id=session_id,
+                    attempt_number=1,
+                    status=status,
+                    started_at=started + timedelta(seconds=offset),
+                )
+            )
+        await db.commit()
+    actor = ContentActor(
+        user_email=OWNER,
+        agent_id=h.agent_id,
+        conversation_id=h.conversation_id,
+        session_id=session_id,
+    )
+
+    async def write(content: bytes) -> str:
+        scope = await h.service.agents.scope(session_id, uuid4().hex)
+        saved, _ = await write_artifact_document(
+            session_factory=h.factory,
+            artifact_store=h.store,
+            actor=actor,
+            content=content,
+            filename="brews.csv",
+            mime_type="text/csv",
+            kind="file",
+            purpose="artifact_write",
+            transaction_participant=await prepare_result_write(h.service.agents, scope),
+            source_tool_call_id=uuid4().hex,
+        )
+        return saved.artifact_id
+
+    # The second run writes in the session the first one handed over.
+    assert (await h.service.agents.scope(session_id, None)).task_id == current.task_id
+    assert (await write(b"day,grams\n2026-11-26,18\n")).startswith("art_")
+
+    # Once that run settled too, nothing in the session may write.
+    async with h.factory() as db:
+        await db.execute(
+            update(StepRun).where(StepRun.session_id == session_id).values(status="approved")
+        )
+        await db.execute(
+            update(Task).where(Task.task_id == current.task_id).values(status="completed")
+        )
+        await db.commit()
+    with pytest.raises(FeedbackError) as refused:
+        await write(b"day,grams\n")
+    assert refused.value.code == "execution_changed"
+    async with h.factory() as db:
+        assert await db.scalar(select(func.count()).select_from(ArtifactRecordRow)) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change_prompt", [False, True])
 async def test_task_revision_atomic_receipt_and_safety_generation(
     harness: Harness,
@@ -2074,12 +2173,19 @@ async def test_agent_answers_sent_comments_with_reply_and_resolve(harness: Harne
 
     # A comment that was not sent with this request is refused.
     assert (await answer({"comment_id": "fbt_unknown", "reply": "Done"}))["error"]
-    # Neither a reply nor a resolve is an argument error.
-    call = ToolCall(call_id=uuid4().hex, name="comment_reply", arguments={"comment_id": thread_id})
+    # Keeping a comment open without a reply is an argument error.
+    call = ToolCall(
+        call_id=uuid4().hex,
+        name="comment_reply",
+        arguments={"comment_id": thread_id, "resolve": False},
+    )
     assert (await h.service.agents.handle(call, scope.session_id, scope.turn_id)).is_error
 
-    replied = await answer({"comment_id": thread_id, "reply": "Changed the title."}, "call-1")
-    assert replied == {
+    # A reply that asks the author something keeps the comment open.
+    asked = await answer(
+        {"comment_id": thread_id, "reply": "Which title?", "resolve": False}, "call-1"
+    )
+    assert asked == {
         "error": False,
         "comment_id": thread_id,
         "state": "open",
@@ -2087,17 +2193,75 @@ async def test_agent_answers_sent_comments_with_reply_and_resolve(harness: Harne
         "remaining_comments": 0,
     }
     # A retried tool call does not duplicate the reply.
-    again = await answer({"comment_id": thread_id, "reply": "Changed the title."}, "call-1")
+    again = await answer(
+        {"comment_id": thread_id, "reply": "Which title?", "resolve": False}, "call-1"
+    )
     assert again["replied"] is False
     thread = await h.service.threads.thread(h.actor, thread_id)
     agent_entries = [entry for entry in thread.entries if entry.author.kind == "agent"]
-    assert len(agent_entries) == 1 and agent_entries[0].body == "Changed the title."
+    assert len(agent_entries) == 1 and agent_entries[0].body == "Which title?"
     assert thread.state == "open"
 
-    resolved = await answer({"comment_id": thread_id, "resolve": True})
-    assert resolved["state"] == "resolved" and resolved["replied"] is False
+    # A plain reply resolves the comment, so it is not offered for sending again.
+    replied = await answer({"comment_id": thread_id, "reply": "Changed the title."})
+    assert replied["state"] == "resolved" and replied["replied"] is True
     assert (await h.service.threads.thread(h.actor, thread_id)).state == "resolved"
+    staged = await h.service.threads.staging(h.actor, h.conversation_id)
+    assert all(item.entry_id not in {e.entry_id for e in thread.entries} for item in staged.items)
     assert receipt.delivery == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_comment_authors_carry_signed_current_avatars(harness: Harness) -> None:
+    """User and agent avatars load from a signed URL, so public-link guests can see them too."""
+    from urllib.parse import parse_qs, urlsplit
+
+    from cognis.store.models import Agent, User
+
+    h = harness
+    for image_id, owner in (("img_owner_face", OWNER), ("img_agent_face", OWNER)):
+        await h.store.async_save("avatars", image_id, "image", b"png", "image/png", owner)
+    source = await h.source()
+    created = await h.thread(source)
+    # Without an avatar the author keeps the initials fallback.
+    assert created.entries[0].author.avatar_url is None
+    async with h.factory() as db:
+        (await db.get(User, OWNER)).avatar_image_id = "img_owner_face"
+        (await db.get(Agent, h.agent_id)).avatar_image_id = "img_agent_face"
+        await db.commit()
+    await h.service.threads.agent_answer(
+        thread_id=created.thread_id,
+        agent_id=h.agent_id,
+        agent_label="Feedback agent",
+        reply="Done.",
+        resolve=False,
+        creation_key=uuid4().hex,
+    )
+
+    thread = await h.service.threads.thread(h.actor, created.thread_id)
+    urls = {entry.author.kind: entry.author.avatar_url for entry in thread.entries}
+    for kind, image_id in (("verified_user", "img_owner_face"), ("agent", "img_agent_face")):
+        url = urlsplit(urls[kind] or "")
+        assert url.path == f"/api/v1/artifacts/view/avatars/{image_id}/image"
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
+        assert h.store.verify_signed_request(
+            "avatars", image_id, "image", exp=int(query["exp"]), sig=query["sig"], mode="view"
+        )
+        # The URL stays valid for at least 12 hours.
+        assert int(query["exp"]) >= datetime.now(UTC).timestamp() + 12 * 3600
+    # Re-reading returns the same URL, so browsers can cache the image.
+    again = await h.service.threads.thread(h.actor, created.thread_id)
+    assert {entry.author.kind: entry.author.avatar_url for entry in again.entries} == urls
+
+    # An agent linked to someone else's image never gets it signed.
+    await h.store.async_save("avatars", "img_other_face", "image", b"png", "image/png", OTHER)
+    async with h.factory() as db:
+        (await db.get(Agent, h.agent_id)).avatar_image_id = "img_other_face"
+        await db.commit()
+    linked = await h.service.threads.thread(h.actor, created.thread_id)
+    assert [e.author.avatar_url for e in linked.entries if e.author.kind == "agent"] == [None]
+    # Entries without an avatar serialize exactly as before, keeping manifest bytes stable.
+    assert "avatar_url" not in linked.entries[-1].author.model_dump(mode="json", by_alias=True)
 
 
 @pytest.mark.asyncio

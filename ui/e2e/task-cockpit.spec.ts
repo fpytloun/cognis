@@ -307,7 +307,13 @@ test.describe('Stage 39/41 production Task Cockpit', () => {
     await expect(infoAction).toHaveAttribute('aria-controls', 'conversation-info-drawer');
     await expect(page.getByRole('button', { name: 'Release safety review', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Expand conversation filters' }).click();
-    await expect(page.getByRole('button', { name: 'Task', exact: true })).toBeVisible();
+    // Task chats are a channel now; the old Task status chip is gone.
+    await expect(page.getByRole('button', { name: 'Task', exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Channel', exact: true }).click();
+    await expect(page.getByRole('option', { name: 'Task chat', exact: true })).toBeVisible();
+    await expect(page.getByRole('option', { name: 'Document chat', exact: true })).toBeVisible();
+    await expect(page.getByRole('option', { name: 'Web', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await page.getByRole('button', { name: 'Channel', exact: true }).click();
     await page.getByRole('button', { name: 'Collapse conversation filters' }).click();
     if (await infoAction.getAttribute('aria-expanded') !== 'true') {
       await infoAction.click();
@@ -331,11 +337,6 @@ test.describe('Stage 39/41 production Task Cockpit', () => {
     await expect(page.getByText('stage39-model', { exact: true }).first()).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('conversation-info-drawer')).toHaveCount(0);
-    const contextAction = page.getByRole('button', { name: 'Open context usage details' });
-    await contextAction.click();
-    await expect(page.getByTestId('conversation-info-drawer')).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(contextAction).toBeFocused();
     await infoAction.click();
     await page.getByRole('tab', { name: 'Work' }).click();
     await expect(page.getByTestId('work-view')).toBeVisible();

@@ -207,7 +207,10 @@ async def test_cancelling_auth_value_wait_retires_notification_without_delivery(
         await router._resolve_auth_challenge_value_ref(
             "$auth_challenge:sign-in.code",
             session=SimpleNamespace(
-                user_email="owner@example.com", conversation_id="live", session_id="session-live"
+                user_email="owner@example.com",
+                conversation_id="live",
+                session_id="session-live",
+                delegation_mode=None,
             ),
             agent=SimpleNamespace(),
             tool_call=ToolCall(call_id="request-code", name="browser_fill", arguments={}),
@@ -313,6 +316,7 @@ async def test_cancelled_auth_wait_fences_a_real_inflight_resolution_factory(
                     user_email="owner@example.com",
                     conversation_id="live",
                     session_id="session-live",
+                    delegation_mode=None,
                 ),
                 agent=SimpleNamespace(),
                 tool_call=ToolCall(call_id="waiting", name="browser_fill", arguments={}),

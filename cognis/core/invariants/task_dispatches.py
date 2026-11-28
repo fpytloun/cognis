@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cognis.models.tool import executor_retry_call_id
 from cognis.store.models import StepRun, Task
 
 type _CancelledDispatchSnapshot = tuple[str, int, dict[str, Any], set[tuple[str, str]]]
@@ -126,8 +127,11 @@ async def reconcile_cancelled_dispatches(
                     )
                     if not durable and connection.executor_instance_id != accepted_instance:
                         continue
+                    physical_call_id = executor_retry_call_id(
+                        call_id, descriptor.get("executor_retry_attempt", 0)
+                    )
                     report = await connection.fetch_tool_result(
-                        call_id, timeout=5.0, **({"scope": scope} if durable else {})
+                        physical_call_id, timeout=5.0, **({"scope": scope} if durable else {})
                     )
                     origin = (
                         report.get("accepted_executor_instance_id")
@@ -140,13 +144,23 @@ async def reconcile_cancelled_dispatches(
                     done = state in {"terminal", "terminal_result_unavailable"}
                     if state == "active":
                         await connection.rpc_call(
-                            "tool.cancel", {"call_id": call_id, "scope": scope}, timeout=5.0
+                            "tool.cancel",
+                            {"call_id": physical_call_id, "scope": scope},
+                            timeout=5.0,
                         )
                     if done:
                         if durable:
-                            await connection.rpc_call(
-                                "tool.result_ack", {"call_id": call_id, "scope": scope}, timeout=5.0
-                            )
+                            for retry_attempt in range(
+                                descriptor.get("executor_retry_attempt", 0) + 1
+                            ):
+                                await connection.rpc_call(
+                                    "tool.result_ack",
+                                    {
+                                        "call_id": executor_retry_call_id(call_id, retry_attempt),
+                                        "scope": scope,
+                                    },
+                                    timeout=5.0,
+                                )
                         completed.setdefault(key, set()).add(call_id)
                 except Exception:
                     # Cancellation is idempotent; retain its durable request

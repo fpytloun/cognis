@@ -8,6 +8,7 @@ import pytest
 
 from cognis.core.skill_context import deduplicate_skill_instructions
 from cognis.core.tool_router import ToolRouter
+from cognis.core.untrusted_content import unwrap_untrusted_tool_output
 from cognis.models.tool import ToolCall, ToolResult
 from cognis.tools.builtin.skill_management import materialize_loaded_skill_context
 
@@ -122,9 +123,11 @@ def test_settled_skill_result_keeps_raw_payload_and_untrusted_presentation(large
     assert saved["instructions_loaded"] is False
     assert saved["preparation_warning"] == warning
     assert "protected_context" not in settled.metadata
-    assert settled.output.startswith('<tool_result trust="untrusted">\n')
-    body = settled.output.split("\n", 1)[1].rsplit("\n", 1)[0]
-    assert closing_tag not in body
+    # The embedded closing tag cannot end the id-bound wrapper and is flagged.
+    assert settled.output.startswith("<untrusted_content_alert for=")
+    body = unwrap_untrusted_tool_output(settled.output)
+    assert body != settled.output
+    assert settled.metadata["injection_signals"] == ["cognis_envelope"]
     assert settled.metadata["truncated"] is large
     if not large:
         assert json.loads(body)["status"] == "already_loaded"

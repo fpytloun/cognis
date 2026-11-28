@@ -15,6 +15,62 @@ import {
 describe('renderMarkdown', () => {
   const preCount = (html: string) => html.match(/<pre\b/g)?.length ?? 0;
 
+  const mount = (html: string) => {
+    const element = document.createElement('div');
+    element.innerHTML = html;
+    return element;
+  };
+
+  it('renders allowlisted inline HTML around Markdown and keeps only the abbr title', () => {
+    for (const render of [renderMarkdown, renderInlineMarkdown, renderInlineMarkdownNoLinks]) {
+      for (const tag of ['small', 'sub', 'sup', 'kbd', 'mark', 'abbr', 'ins', 'del', 's', 'u']) {
+        const html = render(
+          `<${tag} title="meaning" class="x" style="color:red" data-x="1" aria-label="a" onclick="alert(1)">**Sources:** … **Gaps:** none</${tag}>`,
+        );
+        const attributes = tag === 'abbr' ? ' title="meaning"' : '';
+        expect(html).toContain(`<${tag}${attributes}><strong>Sources:</strong> … <strong>Gaps:</strong> none</${tag}>`);
+      }
+      expect(render('a<br class="x">b')).toContain('a<br>b');
+      expect(mount(render('a</br>b')).textContent).toContain('a</br>b');
+    }
+  });
+
+  it('shows every other raw HTML tag as text instead of creating an element', () => {
+    const attacks = [
+      '<div onclick=x>div</div>',
+      '<span style="color:red">span</span>',
+      '<img src=x onerror=y>',
+      '<script>alert(1)</script>',
+      '<span title="<br><mark>">attribute</span>',
+    ];
+    for (const render of [renderMarkdown, renderInlineMarkdown, renderInlineMarkdownNoLinks]) {
+      for (const attack of [...attacks, `Text ${attacks.join(' ')} end`]) {
+        const element = mount(render(attack));
+        expect(element.querySelector('div, span, img, script, br, mark, [onclick], [onerror], [style]')).toBeNull();
+        expect(element.textContent).toContain(attack);
+      }
+    }
+  });
+
+  it('parses Markdown inside an allowlisted tag that stands on its own lines', () => {
+    const element = mount(renderMarkdown([
+      '<small>',
+      '**Sources:** [ČTK][ctk] <span>text</span>',
+      '</small>',
+      '',
+      '<br>',
+      '# Heading',
+      '',
+      '[ctk]: https://example.com/ctk',
+    ].join('\n')));
+    expect(element.querySelector('small strong')?.textContent).toBe('Sources:');
+    expect(element.querySelector('small a')?.getAttribute('href')).toBe('https://example.com/ctk');
+    expect(element.querySelector('small')?.textContent).toContain('<span>text</span>');
+    expect(element.querySelector('span')).toBeNull();
+    expect(element.textContent).not.toContain('<br>');
+    expect(element.querySelector('h1')?.textContent).toBe('Heading');
+  });
+
   it('renders inline code without markdown delimiters in the HTML output', () => {
     const html = renderMarkdown('Use `git status` before committing.');
 

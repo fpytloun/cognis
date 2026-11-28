@@ -238,6 +238,37 @@ async def test_response_waiter_expires_during_ownership_fence(
 
 
 @pytest.mark.asyncio
+async def test_unchunked_executor_request_above_message_limit_is_not_sent() -> None:
+    ws = FakeWebSocket()
+    conn = WebSocketExecutorConnection(ws, "exec-1", ExecutorCapabilities())
+    conn.start_receiver()
+    try:
+        with pytest.raises(ExecutorDeliveryError) as exc:
+            # Executors without chunked transport accept 32 MiB per message.
+            await conn.rpc_call(
+                "llm.complete",
+                {"messages": [{"role": "user", "content": "x" * (33 * 1024 * 1024)}]},
+                timeout=1,
+            )
+        assert str(exc.value) == (
+            "Executor request is 33.0 MiB; executor exec-1 accepts at most 32 MiB per message "
+            "until it is updated to a version with chunked transport"
+        )
+        assert exc.value.delivery_state == "not_sent"
+        assert exc.value.code == "executor_message_too_large"
+        assert ws.sent == []
+        # Nothing was written, so the connection stays usable for other calls.
+        assert conn.connected
+        following = asyncio.create_task(conn.rpc_call("tool.list", {}, timeout=1))
+        while not ws.sent:
+            await asyncio.sleep(0)
+        ws.inject_message({"jsonrpc": "2.0", "id": ws.sent[0]["id"], "result": {"tools": []}})
+        assert await following == {"tools": []}
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_rpc_call_binds_before_frame_and_marks_sent_after_frame() -> None:
     ws = FakeWebSocket()
     conn = WebSocketExecutorConnection(ws, "exec-1", ExecutorCapabilities())

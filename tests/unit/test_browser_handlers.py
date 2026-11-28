@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import pytest_asyncio
+from playwright.async_api import Page, async_playwright
 
 from cognis.core.tool_router import ToolRouter
 from cognis.models.agent import AgentDefinition, AgentPermissions
@@ -59,7 +64,6 @@ class _FakeLocator:
         self.typed: tuple[str, int | None] | None = None
         self.evaluated: str | None = None
         self.evaluated_args: tuple[Any, ...] = ()
-        self.selected_options: list[dict[str, Any]] | None = None
         self.input_files: list[Any] | None = None
         self.visible = visible
         self.enabled = enabled
@@ -108,10 +112,6 @@ class _FakeLocator:
     async def evaluate(self, script: str, *args: Any) -> None:
         self.evaluated = script
         self.evaluated_args = args
-
-    async def select_option(self, options: list[dict[str, Any]]) -> list[str]:
-        self.selected_options = options
-        return [str(next(iter(item.values()))) for item in options]
 
     async def set_input_files(self, files: list[Any]) -> None:
         self.input_files = files
@@ -474,6 +474,18 @@ class _FakeManager:
         return self.session.network_events[:limit]
 
 
+@pytest_asyncio.fixture
+async def chromium_page() -> AsyncIterator[Page]:
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await playwright.chromium.launch(channel="chromium")
+        try:
+            yield await browser.new_page()
+        finally:
+            await browser.close()
+
+
 def _context() -> ToolExecutionContext:
     return ToolExecutionContext(
         executor_handle=ExecutorHandle(executor_id="exec-1", executor_type="in_process"),
@@ -506,6 +518,105 @@ async def test_browser_fill_uses_ref_map_and_resolved_value(
     assert visible.filled == "secret"
     assert '"action": "fill"' in result.output
     assert '"source": "ref"' in result.output
+
+
+@pytest.mark.asyncio
+async def test_browser_fill_humanized_replaces_existing_value(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
+    manager = _FakeManager()
+    manager.session.page = chromium_page
+    manager.session.browser_settings = replace(
+        manager.session.browser_settings, humanize_input=True
+    )
+    monkeypatch.setattr(browser_handlers, "_get_manager", lambda _context: manager)
+    await chromium_page.set_content('<input id="name" value="previous value">')
+    field = chromium_page.locator("#name")
+
+    for previous, value in (("previous value", "first"), ("first", "again"), ("again", "")):
+        await field.evaluate("""(el) => {
+          delete el.dataset.valueOnFirstClick;
+          el.addEventListener('mousedown', () => {
+            el.dataset.valueOnFirstClick = el.value;
+          }, { once: true });
+        }""")
+        await handle_browser_fill(
+            {"session_id": "sess-1", "selector": "#name", "value": value, "intensity": "low"},
+            _context(),
+        )
+        assert await field.get_attribute("data-value-on-first-click") == previous
+        assert await field.input_value() == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse_focus", [False, True])
+async def test_browser_fill_humanized_does_not_clear_another_field(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page, refuse_focus: bool
+) -> None:
+    manager = _FakeManager()
+    manager.session.page = chromium_page
+    manager.session.browser_settings = replace(
+        manager.session.browser_settings, humanize_input=True
+    )
+    monkeypatch.setattr(browser_handlers, "_get_manager", lambda _context: manager)
+    await chromium_page.set_content("""
+        <div style="position: relative; width: max-content">
+            <input id="target" value="replace me">
+            <div id="overlay" style="position: absolute; inset: 0"
+                 onmousedown="event.preventDefault(); this.dataset.clicked = 'yes'"></div>
+        </div>
+        <input id="other" value="keep me" onkeydown="this.dataset.receivedKey = 'yes'">
+    """)
+    target = chromium_page.locator("#target")
+    other = chromium_page.locator("#other")
+    if refuse_focus:
+        await target.evaluate(
+            "el => el.addEventListener('focus', () => document.querySelector('#other').focus())"
+        )
+    await other.focus()
+
+    arguments = {"session_id": "sess-1", "selector": "#target", "value": "new", "intensity": "low"}
+    if refuse_focus:
+        with pytest.raises(ValueError, match="could not focus the target"):
+            await handle_browser_fill(arguments, _context())
+        assert await target.input_value() == "replace me"
+    else:
+        await handle_browser_fill(arguments, _context())
+        assert await target.input_value() == "new"
+    assert await chromium_page.locator("#overlay").get_attribute("data-clicked") == "yes"
+    assert await other.input_value() == "keep me"
+    assert await other.get_attribute("data-received-key") is None
+
+
+@pytest.mark.asyncio
+async def test_browser_fill_humanized_rejects_focus_on_nested_input(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
+    manager = _FakeManager()
+    manager.session.page = chromium_page
+    manager.session.browser_settings = replace(
+        manager.session.browser_settings, humanize_input=True
+    )
+    monkeypatch.setattr(browser_handlers, "_get_manager", lambda _context: manager)
+    await chromium_page.set_content("""
+        <div id="target" contenteditable="true" style="width: max-content"
+             onfocus="this.querySelector('input').focus()">
+            <input id="nested" value="keep me" contenteditable="false"
+                   onmousedown="this.dataset.clicked = 'yes'"
+                   onkeydown="this.dataset.receivedKey = 'yes'">
+        </div>
+    """)
+    nested = chromium_page.locator("#nested")
+
+    with pytest.raises(ValueError, match="could not focus the target"):
+        await handle_browser_fill(
+            {"session_id": "sess-1", "selector": "#target", "value": "new", "intensity": "low"},
+            _context(),
+        )
+
+    assert await nested.get_attribute("data-clicked") == "yes"
+    assert await nested.input_value() == "keep me"
+    assert await nested.get_attribute("data-received-key") is None
 
 
 @pytest.mark.asyncio
@@ -1201,17 +1312,71 @@ async def test_browser_submit_form_supports_native(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
-async def test_browser_select_selects_by_value_and_label(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_browser_select_matches_exact_values_labels_and_indexes(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
     manager = _FakeManager()
-    select = _FakeLocator(visible=True, enabled=True, editable=True)
-    manager.session.page.locator_map['[data-cognis-ref="e1"]'] = select
+    manager.session.page = chromium_page
     monkeypatch.setattr(browser_handlers, "_get_manager", lambda _context: manager)
+    await chromium_page.set_content("""
+        <select id="languages" multiple data-cognis-ref="e1">
+          <option value="decoy">cz</option>
+          <option value="cz">Czech</option>
+          <option>Text Value</option>
+          <option value="en">Another decoy</option>
+          <option value="label-match" label="en">Other text</option>
+          <option value="index-match">By index</option>
+          <option value="">Blank value</option>
+        </select>
+    """)
+    await chromium_page.evaluate("""() => {
+        document.body.dataset.events = '';
+        for (const name of ['input', 'change']) {
+            document.body.addEventListener(name, event => {
+                if (event.target.id === 'languages') document.body.dataset.events += `${name} `;
+            });
+        }
+    }""")
     result = await handle_browser_select(
-        {"session_id": "sess-1", "ref": "e1", "values": ["cz"], "labels": ["English"]},
+        {
+            "session_id": "sess-1",
+            "ref": "e1",
+            "values": ["cz", "Text Value", ""],
+            "labels": ["en"],
+            "indexes": [5],
+        },
         _context(),
     )
-    assert select.selected_options == [{"value": "cz"}, {"label": "English"}]
-    assert '"action": "select"' in result.output
+    assert json.loads(result.output)["selected_count"] == 5
+    assert await chromium_page.locator("#languages option:checked").evaluate_all(
+        "(options) => options.map(option => option.value)"
+    ) == ["cz", "Text Value", "label-match", "index-match", ""]
+    assert await chromium_page.locator("body").get_attribute("data-events") == "input change "
+
+
+@pytest.mark.asyncio
+async def test_browser_select_rejects_unmatched_and_multiple_single_select_requests(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
+    manager = _FakeManager()
+    manager.session.page = chromium_page
+    monkeypatch.setattr(browser_handlers, "_get_manager", lambda _context: manager)
+    await chromium_page.set_content("""
+        <select id="languages">
+          <option value="cz">Czech</option>
+          <option value="en">English</option>
+        </select>
+    """)
+    target = {"session_id": "sess-1", "selector": "#languages"}
+    for options, error in (
+        ({"values": ["English"]}, "value 'English' not found"),
+        ({"labels": ["en"]}, "label 'en' not found"),
+        ({"indexes": [2]}, "index 2 not found"),
+        ({"values": ["en"], "indexes": [0]}, "single-select"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            await handle_browser_select({**target, **options}, _context())
+        assert await chromium_page.locator("#languages").input_value() == "cz"
 
 
 @pytest.mark.asyncio

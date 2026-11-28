@@ -40,6 +40,50 @@ def test_publication_fonts_are_vendored_and_allowlisted(name):
         _blocked_url_fetcher(f"cognis-asset:{name}/../../secret")
 
 
+def test_czech_diacritics_use_publication_fonts_in_every_weight():
+    pangram = "Příliš žluťoučký kůň úpěl ďábelské ódy"
+    upper = pangram.upper()
+    row = SimpleNamespace(
+        title=pangram,
+        format="rich",
+        content="",
+        rich_payload={
+            "blocks": [
+                {"type": "hero", "title": pangram, "subtitle": upper},
+                {
+                    "type": "section",
+                    "title": pangram,
+                    "blocks": [
+                        {"type": "markdown", "content": f"**{pangram}** {pangram}\n\n`{upper}`"},
+                        {"type": "table", "columns": [upper, pangram], "rows": [[pangram, upper]]},
+                        {
+                            "type": "key_value",
+                            "variant": "summary",
+                            "items": [{"label": upper, "value": pangram}],
+                        },
+                        {
+                            "type": "tabs",
+                            "items": [
+                                {"type": "section", "title": upper, "blocks": []},
+                                {"type": "section", "title": pangram, "blocks": []},
+                            ],
+                        },
+                    ],
+                },
+            ]
+        },
+    )
+    reader = PdfReader(BytesIO(_render_pdf_sync(render_standalone_html(row, render_target="pdf"))))
+    fonts = {
+        str(font.get_object().get("/BaseFont"))
+        for page in reader.pages
+        for font in page["/Resources"]["/Font"].values()
+    }
+    assert pangram in "".join(page.extract_text() for page in reader.pages)
+    assert fonts
+    assert all("Archivo" in font or "JetBrains" in font for font in fonts), fonts
+
+
 def test_print_summary_grid_and_short_table_pagination():
     row = SimpleNamespace(
         title="Cost review",

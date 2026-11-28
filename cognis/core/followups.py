@@ -30,6 +30,8 @@ STEP_TIMEOUT_CONTINUATION_REASON = "step_timeout"
 MISSING_STEP_COMPLETE_CONTINUATION_REASON = "missing_step_complete"
 MID_STREAM_FAILURE_CONTINUATION_REASON = "mid_stream_failure_exhausted"
 DEFAULT_MAX_AUTOMATIC_CONTINUATION_ATTEMPTS = 3
+GOAL_NOT_MET_REASON = "goal_not_met"
+MAX_GOAL_TEXT_CHARS = _MAX_DESCRIPTION_CHARS
 
 
 class FollowUpMode(StrEnum):
@@ -46,6 +48,7 @@ class FollowUpOriginKind(StrEnum):
     GATE = "gate"
     SCHEDULE = "schedule"
     CONTINUATION = "continuation"
+    LOOP = "loop"
     OTHER = "other"
 
 
@@ -113,6 +116,8 @@ class BackgroundToolResultFollowUp(FollowUpBase):
     description: str | None = Field(default=None, max_length=_MAX_TEXT_FIELD_CHARS)
     runtime_seconds: float | None = None
     exit_code: int | None = None
+    # Who stopped the command; set only when the user stopped it from Cognis.
+    stopped_by: Literal["user"] | None = None
     output_summary: str | None = Field(default=None, max_length=_MAX_TEXT_FIELD_CHARS)
 
 
@@ -140,6 +145,61 @@ class ContinuationFollowUp(FollowUpBase):
     cycle_count: int | None = Field(default=None, ge=0)
     max_llm_cycles: int | None = Field(default=None, ge=1)
     pending_todos: list[dict[str, Any]] = Field(default_factory=list)
+    # Set only for goal_not_met continuations: the user's goal condition and the
+    # evaluator's explanation of what is still missing.
+    condition: str | None = Field(default=None, max_length=_MAX_DESCRIPTION_CHARS)
+    feedback: str | None = Field(default=None, max_length=_MAX_DESCRIPTION_CHARS)
+    # Set only on automatic successors (ceiling or recovery) of a loop fire's turn:
+    # the exact loop iteration they continue. Nothing else carries a loop identity.
+    loop_driver_id: str | None = Field(default=None, min_length=1, max_length=40)
+    loop_fire_seq: int | None = Field(default=None, ge=1)
+
+
+class LoopFollowUp(FollowUpBase):
+    """One fire of a conversation loop: its instruction starts an ordinary turn."""
+
+    origin_kind: Literal[FollowUpOriginKind.LOOP]
+    driver_id: str = Field(min_length=1, max_length=40)
+    fire_seq: int = Field(ge=1)
+    trigger: Literal["interval", "self_paced"]
+    prompt: str = Field(min_length=1, max_length=8000)
+    iteration: int = Field(ge=1)
+    max_iterations: int | None = Field(default=None, ge=1)
+    interval_seconds: int | None = Field(default=None, ge=1)
+    expires_at: str | None = Field(default=None, max_length=40)
+
+
+LOOP_FOLLOW_UP_ID_PREFIX = "loop:"
+
+
+def loop_iteration_identity(follow_up: FollowUpMetadata | None) -> tuple[str, int] | None:
+    """Return ``(driver_id, fire_seq)`` when the follow-up is a loop fire or its successor."""
+    if isinstance(follow_up, LoopFollowUp):
+        return follow_up.driver_id, follow_up.fire_seq
+    if (
+        isinstance(follow_up, ContinuationFollowUp)
+        and follow_up.loop_driver_id is not None
+        and follow_up.loop_fire_seq is not None
+    ):
+        return follow_up.loop_driver_id, follow_up.loop_fire_seq
+    return None
+
+
+def follow_up_origin_kind(follow_up: FollowUpMetadata | None) -> str | None:
+    """Origin kind a turn reports in its lifecycle events; ``None`` for user turns.
+
+    Automatic successors of a loop fire report ``loop``: they finish that iteration.
+    """
+    if follow_up is None:
+        return None
+    if loop_iteration_identity(follow_up) is not None:
+        return FollowUpOriginKind.LOOP.value
+    return follow_up.origin_kind.value
+
+
+def loop_follow_up_id(driver_id: str, fire_seq: int) -> str:
+    """Return the deduplicated follow-up identity of one loop fire."""
+    return f"{LOOP_FOLLOW_UP_ID_PREFIX}{driver_id}:{fire_seq}"
 
 
 class OtherFollowUp(FollowUpBase):
@@ -167,6 +227,7 @@ FollowUpMetadata = (
     | BackgroundToolResultFollowUp
     | GateFollowUp
     | ContinuationFollowUp
+    | LoopFollowUp
     | OtherFollowUp
     | QuestionFollowUp
 )
@@ -189,6 +250,8 @@ def parse_follow_up_metadata(payload: dict[str, Any]) -> FollowUpMetadata:
         return GateFollowUp.model_validate(payload)
     if origin is FollowUpOriginKind.CONTINUATION:
         return ContinuationFollowUp.model_validate(payload)
+    if origin is FollowUpOriginKind.LOOP:
+        return LoopFollowUp.model_validate(payload)
     if origin is FollowUpOriginKind.OTHER:
         return OtherFollowUp.model_validate(payload)
     if origin is FollowUpOriginKind.QUESTION:
@@ -261,13 +324,18 @@ def build_automatic_continuation_follow_up(
     prior_follow_up: FollowUpMetadata | None,
     max_attempts: int = DEFAULT_MAX_AUTOMATIC_CONTINUATION_ATTEMPTS,
 ) -> ContinuationFollowUp | None:
-    if isinstance(prior_follow_up, ContinuationFollowUp):
+    # Goal continuations count goal turns, not ceiling recoveries within one turn.
+    if (
+        isinstance(prior_follow_up, ContinuationFollowUp)
+        and prior_follow_up.reason != GOAL_NOT_MET_REASON
+    ):
         attempt = prior_follow_up.attempt + 1
     else:
         attempt = 1
     if attempt > max_attempts:
         return None
 
+    loop_iteration = loop_iteration_identity(prior_follow_up)
     return ContinuationFollowUp(
         follow_up_id=build_follow_up_id(
             kind=FollowUpOriginKind.CONTINUATION.value,
@@ -278,6 +346,8 @@ def build_automatic_continuation_follow_up(
                 "attempt": attempt,
             },
         ),
+        loop_driver_id=loop_iteration[0] if loop_iteration else None,
+        loop_fire_seq=loop_iteration[1] if loop_iteration else None,
         mode=FollowUpMode.INTEGRATE,
         origin_kind=FollowUpOriginKind.CONTINUATION,
         relevance_hint=FollowUpRelevanceHint.SAME_THREAD,
@@ -358,6 +428,12 @@ def render_follow_up_turn_notice(follow_up: FollowUpMetadata) -> str:
         source_id = follow_up.task_id
         summary = follow_up.gate_message
         include_status = True
+    elif isinstance(follow_up, ContinuationFollowUp) and follow_up.reason == GOAL_NOT_MET_REASON:
+        trigger = "goal"
+        title = follow_up.condition
+        summary = f"turn {follow_up.attempt}/{follow_up.max_attempts}"
+        if follow_up.feedback:
+            summary = f"Goal not met yet; {summary}"
     elif isinstance(follow_up, ContinuationFollowUp):
         trigger = "automatic continuation"
         title = follow_up.reason.replace("_", " ")
@@ -378,6 +454,15 @@ def render_follow_up_turn_notice(follow_up: FollowUpMetadata) -> str:
             summary = f"LLM cycles: {ceiling}; attempt {follow_up.attempt}/{follow_up.max_attempts}"
         else:
             summary = f"Attempt {follow_up.attempt}/{follow_up.max_attempts}"
+    elif isinstance(follow_up, LoopFollowUp):
+        cadence = (
+            f"every {format_loop_duration(follow_up.interval_seconds)}"
+            if follow_up.trigger == "interval" and follow_up.interval_seconds
+            else "self-paced"
+        )
+        limit = f"/{follow_up.max_iterations}" if follow_up.max_iterations else ""
+        prompt = truncate_follow_up_text(follow_up.prompt, max_chars=100)
+        return f"Loop {follow_up.driver_id} · {cadence} · #{follow_up.iteration}{limit}: {prompt}"
     elif isinstance(follow_up, OtherFollowUp):
         title = follow_up.title
         source_id = follow_up.topic_ref or follow_up.follow_up_id
@@ -464,6 +549,8 @@ def render_follow_up_block(follow_up: FollowUpMetadata) -> str:
                 f"status: {follow_up.status.value}",
             ]
         )
+        if follow_up.stopped_by == "user":
+            lines.append("stopped_by: user (the user stopped this command from Cognis)")
         if follow_up.executor_id:
             executor = follow_up.executor_id
             if follow_up.executor_type:
@@ -480,6 +567,31 @@ def render_follow_up_block(follow_up: FollowUpMetadata) -> str:
         if follow_up.output_summary:
             lines.append(f"output_tail: {_xml_safe(follow_up.output_summary)}")
         lines.append("Use bash_output with this shell_id to inspect full output if needed.")
+    elif isinstance(follow_up, LoopFollowUp):
+        limit = f"/{follow_up.max_iterations}" if follow_up.max_iterations else ""
+        lines.extend(
+            [
+                f"loop_id: {_xml_safe(follow_up.driver_id)}",
+                f"iteration: {follow_up.iteration}{limit}",
+            ]
+        )
+        if follow_up.trigger == "interval" and follow_up.interval_seconds:
+            lines.append(f"cadence: every {format_loop_duration(follow_up.interval_seconds)}")
+        else:
+            lines.append("cadence: self-paced")
+        if follow_up.expires_at:
+            lines.append(f"expires_at: {_xml_safe(follow_up.expires_at)}")
+        lines.append("The user started this loop; run its instruction now:")
+        lines.append(_xml_safe(follow_up.prompt))
+        if follow_up.mode is not FollowUpMode.NOTIFY:
+            lines.append("If nothing changed since the last iteration, reply in one short line.")
+        if follow_up.trigger == "self_paced":
+            lines.append(
+                "Before you finish, call loop_next to schedule the next iteration or "
+                "loop_stop when the work is done. An iteration that calls neither ends the loop."
+            )
+        else:
+            lines.append("Call loop_stop when the loop's work is done.")
     elif isinstance(follow_up, OtherFollowUp):
         lines.extend(
             [
@@ -533,6 +645,10 @@ def render_follow_up_block(follow_up: FollowUpMetadata) -> str:
                 else str(follow_up.cycle_count)
             )
             lines.append(f"llm_cycles: {ceiling}")
+        if follow_up.condition:
+            lines.append(f"goal_condition: {_xml_safe(follow_up.condition)}")
+        if follow_up.feedback:
+            lines.append(f"evaluator_feedback: {_xml_safe(follow_up.feedback)}")
         if follow_up.pending_todos:
             lines.append("pending_todos:")
             for todo in follow_up.pending_todos:
@@ -543,6 +659,19 @@ def render_follow_up_block(follow_up: FollowUpMetadata) -> str:
                     continue
                 status = str(todo.get("status") or "pending").strip() or "pending"
                 lines.append(f"- [{_xml_safe(status)}] {_xml_safe(content)}")
+        if follow_up.reason == GOAL_NOT_MET_REASON:
+            if follow_up.feedback:
+                lines.extend(
+                    [
+                        "The user set this goal with /goal. An evaluator judged it not met yet.",
+                        "Keep working toward the goal condition, addressing the evaluator feedback.",
+                    ]
+                )
+            else:
+                lines.append("The user set this goal with /goal. Work toward the goal condition.")
+            lines.append("Do not repeat completed work. If the goal cannot be reached, say why.")
+            lines.append("</follow_up_event>")
+            return "\n".join(lines)
         lines.extend(
             [
                 "Continue the same user request from recent conversation history.",
@@ -556,6 +685,19 @@ def render_follow_up_block(follow_up: FollowUpMetadata) -> str:
 
 def _xml_safe(value: str) -> str:
     return html.escape(value, quote=True)
+
+
+def format_loop_duration(seconds: int) -> str:
+    """Render a loop interval compactly, for example ``4m45s``, ``58m`` or ``1d2h``."""
+    remaining = max(0, int(seconds))
+    parts: list[str] = []
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if remaining >= size:
+            parts.append(f"{remaining // size}{unit}")
+            remaining %= size
+    if remaining or not parts:
+        parts.append(f"{remaining}s")
+    return "".join(parts)
 
 
 class FollowUpPolicy:
@@ -711,10 +853,13 @@ class FollowUpPolicy:
         description: str | None,
         runtime_seconds: float | None,
         output_tail: str | None,
+        stopped_by: str | None = None,
     ) -> BackgroundToolResultFollowUp:
-        normalized_status = (
-            FollowUpStatus.COMPLETED if status in {"completed", "killed"} else FollowUpStatus.FAILED
-        )
+        # Agent-requested kills never notify; a notified kill was stopped by the user.
+        normalized_status = {
+            "completed": FollowUpStatus.COMPLETED,
+            "killed": FollowUpStatus.CANCELLED,
+        }.get(status, FollowUpStatus.FAILED)
         follow_up = BackgroundToolResultFollowUp(
             follow_up_id=build_follow_up_id(
                 kind=FollowUpOriginKind.BACKGROUND_TOOL_RESULT.value,
@@ -744,6 +889,7 @@ class FollowUpPolicy:
             description=truncate_follow_up_text(description, max_chars=_MAX_TEXT_FIELD_CHARS),
             runtime_seconds=runtime_seconds,
             exit_code=exit_code,
+            stopped_by="user" if stopped_by == "user" else None,
             output_summary=truncate_follow_up_text(output_tail, max_chars=_MAX_TEXT_FIELD_CHARS),
         )
         FOLLOW_UP_CLASSIFICATIONS_TOTAL.labels(

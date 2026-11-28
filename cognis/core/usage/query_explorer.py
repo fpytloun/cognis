@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import and_, case, func, literal, or_, select, union_all
 
+from cognis.core.usage import query_limits
 from cognis.core.usage.query_adapters import attempt_state, logical_outcome, logical_timing
 from cognis.core.usage.query_labels import group_labels
 from cognis.core.usage.query_metadata import active_projection, source_meta, utc
@@ -349,11 +349,8 @@ async def sidebar_summaries(
             func.max(
                 case(
                     (
-                        # Invocation restrictions exclude usage, not valid descendants.
                         ~authorized_selector(
-                            literal("conversation"),
-                            direct.c.conversation_id,
-                            replace(scope, invocation=None),
+                            literal("conversation"), direct.c.conversation_id, scope
                         ),
                         1,
                     ),
@@ -486,9 +483,13 @@ async def sidebar_summaries(
         .group_by(direct.c.selector_kind, direct.c.selector_id, row.currency, row.basis)
     )
     values = list(
-        (await session.execute(statement.union_all(direct_statement).limit(1001))).mappings()
+        (
+            await session.execute(
+                statement.union_all(direct_statement).limit(query_limits.MAX_RESULT_ROWS + 1)
+            )
+        ).mappings()
     )
-    if len(values) > 1000 or any(
+    if len(values) > query_limits.MAX_RESULT_ROWS or any(
         value["member_count"] > 10000 or value["direct_member_count"] > 10000 for value in values
     ):
         raise UsageQueryError("query_budget_exceeded", "Sidebar membership/stratum budget exceeded")

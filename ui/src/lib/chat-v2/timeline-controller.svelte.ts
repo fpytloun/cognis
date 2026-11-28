@@ -4,7 +4,7 @@ import { asApiError } from '$lib/api/client';
 import { documentCoordination } from '$lib/document-coordination';
 import { chatV2Api, type ChatV2ApiClient } from './api';
 import { ChatV2Store } from './store.svelte';
-import { isConfirmedUserEcho, type ChatV2ClientState } from './sync-engine';
+import { isAcceptedUserInput, isConfirmedUserEcho, type ChatV2ClientState } from './sync-engine';
 import type { ChatSnapshot, MessageTimelineItem, TimelineBackfillResponse, TimelineScope } from './types';
 import type { WebSocketScopeInvalidatedEvent } from '$lib/types/api';
 import { invalidatesTimeline } from './invalidation';
@@ -89,6 +89,7 @@ export class TimelineController {
   private references = 0;
   private hydration: Promise<void> | null = null;
   private persistedRevision = -1;
+  private revalidateHistoryStart = false;
   private lineageGeneration = 0;
   private admissionChecks = new Map<string, string>();
   private admissionFingerprint: string | null = null;
@@ -186,6 +187,10 @@ export class TimelineController {
       this.store.restoreState(state);
       this.store.settleRuntimeOverlay();
       this.replaceLineage();
+      // Device state from older controllers can claim no older history when a
+      // window ended inside the root session. Incremental sync never revises
+      // pagination, so such an unconfirmed claim reloads one snapshot.
+      this.revalidateHistoryStart = !state.hasMoreBefore && state.historyStartConfirmed !== true;
       this.phase = 'ready';
       this.persist();
     }
@@ -257,7 +262,7 @@ export class TimelineController {
         const key = item.client_message_id;
         const receiptCheck = JSON.stringify([checkKey, txn, item.turn_id]);
         if ((placement && placement.placement !== 'timeline' && placement.placement !== 'queue')
-          || (placement?.status ?? item.status) !== 'complete'
+          || !isAcceptedUserInput(item, placement)
           || isConfirmedUserEcho(placement)
           || this.admissionChecks.get(key) === receiptCheck) continue;
         if (this.admissionFlights.has(key)) {
@@ -431,7 +436,7 @@ export class TimelineController {
     try {
       await this.hydrate();
       this.assertCurrent(signal);
-      if (!forceSnapshot && this.store.snapshot.cursor) {
+      if (!forceSnapshot && !this.revalidateHistoryStart && this.store.snapshot.cursor) {
         const seen = new Set<string>();
         for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {
           const cursor = this.store.snapshot.cursor;
@@ -466,7 +471,10 @@ export class TimelineController {
         ? this.store.replaceFromSnapshotForCanonicalBootstrap(snapshot, watermark, true)
         : this.store.replaceFromSnapshotForRecovery(snapshot, watermark, discardCachedHistory);
       if (discardCachedHistory && !applied) throw new Error('History changed during refresh');
-      if (applied) this.replaceLineage();
+      if (applied) {
+        this.replaceLineage();
+        this.revalidateHistoryStart = false;
+      }
       if (this.store.snapshot.syncStatus !== 'ready') {
         throw new Error('Timeline history changed during recovery. Try again.');
       }

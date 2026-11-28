@@ -41,6 +41,7 @@ from cognis.api.mcp_reconfigure import (
 from cognis.api.middleware import (
     AuthenticationMiddleware,
     KnowledgebaseDocumentUploadLimitMiddleware,
+    UploadBodyLimitMiddleware,
 )
 from cognis.api.routes.agents import router as agents_router
 from cognis.api.routes.app_contacts import router as app_contacts_router
@@ -55,6 +56,7 @@ from cognis.api.routes.deliverables import router as deliverables_router
 from cognis.api.routes.escalations import router as escalations_router
 from cognis.api.routes.executors import router as executors_router
 from cognis.api.routes.images import router as images_router
+from cognis.api.routes.images import users_router as user_avatars_router
 from cognis.api.routes.inbox import router as inbox_router
 from cognis.api.routes.knowledgebases import router as knowledgebases_router
 from cognis.api.routes.library import router as library_router
@@ -748,10 +750,31 @@ def create_app(
                 base_url=_build_user_facing_url(config_runtime),
                 signing_secret=artifact_signing_secret,
                 signed_url_ttl_seconds=config_runtime.artifact_signed_url_ttl_seconds,
+                compression=config_runtime.artifact_compression,
             )
         )
         context_assembler.set_artifact_store(artifact_store)
+        from cognis.core.document_watches import DocumentWatches
+        from cognis.core.evaluation_runtime import EvaluationRuntime
+        from cognis.core.lineage_events import LineageEvents
+        from cognis.core.rich_data import RichDataService
+
+        evaluation_runtime = EvaluationRuntime()
+        rich_data_service = RichDataService(session_factory, artifact_store, evaluation_runtime)
+        lineage_events = LineageEvents(event_bus, controller_runtime.owner_id)
+        session_factory.configure(
+            info={
+                "rich_data_service": rich_data_service,
+                "lineage_events": lineage_events,
+            }
+        )
+        app.state.rich_data_service = rich_data_service
+        document_watches = DocumentWatches(session_factory, event_bus, artifact_store)
+        app.state.document_watches = document_watches
         providers.llm.set_artifact_store(artifact_store)
+        from cognis.core.rich_examples import store_rich_skill_assets
+
+        await store_rich_skill_assets(artifact_store)
 
         from cognis.core.artifact_maintenance import ArtifactMaintenanceService
         from cognis.store.deliverable_chart_migration import (
@@ -764,10 +787,23 @@ def create_app(
             artifact_store=artifact_store,
         )
         await deliverable_chart_migration.start()
+        from cognis.core.recordings.service import RecordingLimits, RecordingService
+
+        recordings = RecordingService(
+            session_factory,
+            artifact_store,
+            limits=RecordingLimits(
+                segment_max_bytes=config.recording_segment_max_size_bytes,
+                max_segments=config.recording_max_segments,
+            ),
+            event_bus=event_bus,
+        )
+        app.state.recordings = recordings
         artifact_maintenance = ArtifactMaintenanceService(
             session_factory=session_factory,
             artifact_store=artifact_store,
             lease_store=maintenance_leases,
+            recordings=recordings,
         )
         await artifact_maintenance.start()
 
@@ -869,6 +905,30 @@ def create_app(
             ),
             name="deliverable-audio-jobs",
         )
+        from cognis.core.recordings.titles import RecordingTitleService
+        from cognis.core.recordings.transcription import RecordingTranscriptionService
+
+        recording_titles = RecordingTitleService(recordings, providers.llm)
+        recording_transcriptions = RecordingTranscriptionService(
+            recordings,
+            providers.llm,
+            max_duration_ms=config.recording_max_duration_hours * 3600 * 1000,
+            max_total_duration_ms=config.recording_max_total_duration_hours * 3600 * 1000,
+            scratch_max_bytes=config.recording_scratch_max_bytes,
+            on_transcribed=recording_titles.generate,
+        )
+        app.state.recording_transcriptions = recording_transcriptions
+        recording_transcription_stop = asyncio.Event()
+        recording_transcription_worker = asyncio.create_task(
+            run_periodic_maintenance(
+                recording_transcriptions.tick,
+                stop=recording_transcription_stop,
+                interval_seconds=3,
+                resource_key="recording-transcriptions",
+                lease_store=maintenance_leases,
+            ),
+            name="recording-transcriptions",
+        )
         video_stop = asyncio.Event()
         video_worker = asyncio.create_task(
             run_periodic_maintenance(
@@ -945,7 +1005,16 @@ def create_app(
             workflow_registry=workflow_registry,
         )
         app.state.project_management_service = project_management_service
+        from cognis.core.executor_catalog_cache import ExecutorCatalogCache
+
+        executor_catalog_cache = ExecutorCatalogCache(event_bus=event_bus)
+        executor_catalog_cache.start()
+        if hasattr(providers.executor, "websocket"):
+            providers.executor.websocket.register_tool_catalog_changed_callback(
+                executor_catalog_cache.executor_catalog_changed
+            )
         step_runtime_factory = build_step_runtime_factory(
+            executor_catalog_cache=executor_catalog_cache,
             providers=providers,
             shared_registry=shared_runtime.tool_registry,
             shared_connection=shared_runtime.executor_connection,
@@ -1211,10 +1280,15 @@ def create_app(
         # TurnScheduler — core-layer turn orchestration, no WebSocket dependency.
         # Must be registered BEFORE task_queue.start() so recovered tasks
         # that complete during startup have a handler for their follow-up.
+        from cognis.core.follow_up_currency import FollowUpCurrencyRegistry
         from cognis.core.initial_profile_selection import InitialProfileSelector
         from cognis.core.turn_scheduler import TurnScheduler
 
+        # Features with cancellable follow-up turns (/goal, /loop) register
+        # their admission checks here before follow-up recovery runs.
+        follow_up_currency = FollowUpCurrencyRegistry()
         turn_scheduler = TurnScheduler(
+            follow_up_currency=follow_up_currency,
             initial_profile_selector=InitialProfileSelector(
                 session_factory, providers.llm, session_cache
             ),
@@ -1292,6 +1366,68 @@ def create_app(
         )
         app.state.handoff_service = handoff_service
 
+        from cognis.api.routes.side_threads import after_item_resolver
+        from cognis.core.side_thread_deltas import SideThreadDeltaRelay
+        from cognis.core.side_threads import SideThreadService
+
+        side_thread_delta_relay = (
+            SideThreadDeltaRelay(redis_service=redis_service, event_bus=event_bus)
+            if redis_service.configured
+            else None
+        )
+        side_thread_service = SideThreadService(
+            session_factory=session_factory,
+            session_manager=session_manager,
+            providers=providers,
+            session_cache=session_cache,
+            agent_loop=agent_loop,
+            agent_registry=agent_registry,
+            lease_store=maintenance_leases,
+            event_bus=event_bus,
+            after_item_resolver=after_item_resolver(IntarisSessionEventStore(providers.guardrails)),
+            delta_relay=side_thread_delta_relay,
+        )
+        app.state.side_thread_service = side_thread_service
+
+        from cognis.core.conversation_goal import ConversationGoalService
+        from cognis.core.followups import FollowUpOriginKind
+
+        goal_service = ConversationGoalService(
+            session_factory=session_factory,
+            providers=providers,
+            scheduler=turn_scheduler,
+            session_cache=session_cache,
+            event_bus=event_bus,
+            step_evaluator=step_evaluator,
+        )
+        app.state.goal_service = goal_service
+        follow_up_currency.register(
+            FollowUpOriginKind.CONTINUATION, goal_service.is_follow_up_current
+        )
+
+        # Conversation drivers (/loop): timers that start ordinary turns. Started
+        # with the other turn-producing services once direct turns are admitted.
+        from functools import partial
+
+        from cognis.core.conversation_drivers import (
+            ConversationDriverService,
+            resolve_conversation_cache_ttl,
+        )
+
+        conversation_drivers = ConversationDriverService(
+            session_factory=session_factory,
+            turn_scheduler=turn_scheduler,
+            event_bus=event_bus,
+            providers=providers,
+            session_cache=session_cache,
+            owner_id=controller_runtime.owner_id,
+            cache_ttl_resolver=partial(resolve_conversation_cache_ttl, session_factory, providers),
+        )
+        agent_loop.set_conversation_drivers(conversation_drivers)
+        app.state.conversation_drivers = conversation_drivers
+        # A loop stopped after its fire was reserved admits no turn for that fire.
+        follow_up_currency.register(FollowUpOriginKind.LOOP, conversation_drivers.is_fire_current)
+
         command_dispatcher = CommandDispatcher(
             session_factory=session_factory,
             session_manager=session_manager,
@@ -1306,6 +1442,9 @@ def create_app(
             skill_runtime_factory=step_runtime_factory,
             artifact_store=artifact_store,
             hook_runtime=hook_runtime,
+            side_thread_service=side_thread_service,
+            goal_service=goal_service,
+            conversation_drivers=conversation_drivers,
         )
 
         from cognis.store.queries import get_setting_value
@@ -1485,6 +1624,42 @@ def create_app(
         app.state.tool_output_maintenance = tool_output_maintenance
         app.state.command_dispatcher = command_dispatcher
 
+        from cognis.core.background_work_control import (
+            BackgroundCommandWorkHandler,
+            BackgroundWorkControl,
+            GoalWorkHandler,
+            ManagedConversationWorkHandler,
+            TaskWorkHandler,
+        )
+
+        async def _managed_running_turn_id(conversation_id: str) -> str | None:
+            # Same running state the Ongoing work projection reports.
+            states = await turn_scheduler.durable_running_turn_states([conversation_id])
+            state = states.get(conversation_id)
+            return str(state.get("turn_id") or "") or None if state else None
+
+        async def _cancel_managed_turn(conversation_id: str, turn_id: str) -> bool:
+            return await turn_scheduler.cancel_active_turn(conversation_id, turn_id=turn_id)
+
+        app.state.background_work_control = BackgroundWorkControl(
+            session_factory=session_factory,
+            handlers={
+                "task": TaskWorkHandler(session_factory=session_factory, task_queue=task_queue),
+                "managed_conversation": ManagedConversationWorkHandler(
+                    session_factory=session_factory,
+                    running_turn_id=_managed_running_turn_id,
+                    cancel_turn=_cancel_managed_turn,
+                ),
+                "background_command": BackgroundCommandWorkHandler(
+                    executor_provider=providers.executor
+                ),
+                "goal": GoalWorkHandler(goal_service=goal_service),
+            },
+        )
+        from cognis.core.loop_work_control import LoopWorkHandler
+
+        app.state.background_work_control.register("loop", LoopWorkHandler(conversation_drivers))
+
         from cognis.api.routes.executors import management_dependencies
         from cognis.api.web_reconfigure import finalize_web_executor_reconfigure_for_app
         from cognis.core.settings_management import SettingsManagement
@@ -1588,8 +1763,41 @@ def create_app(
             ),
         )
         app.state.cluster_signals = cluster_signals
+        executor_catalog_cache.attach_catalog_publisher(
+            cluster_signals.publish_executor_catalog_change
+        )
+        from cognis.core.rich_actions import RichActions
+
+        rich_actions = RichActions(
+            factory=session_factory,
+            store=artifact_store,
+            feedback=feedback,
+            data=rich_data_service,
+            queue=task_queue,
+            registry=workflow_registry,
+            bus=event_bus,
+            cluster=cluster_signals,
+        )
+        app.state.rich_actions = rich_actions
+        await rich_actions.start()
+        from cognis.api.document_chat_transcript import DocumentChatTranscript
+        from cognis.core.document_chat import DocumentChat
+
+        document_chat = DocumentChat(
+            factory=session_factory,
+            store=artifact_store,
+            actions=rich_actions,
+            data=rich_data_service,
+            public=feedback.public,
+            scheduler=turn_scheduler,
+            transcript=DocumentChatTranscript(session_factory, cached_event_store),
+            step_profiles=step_profile_registry,
+        )
+        agent_loop.configure_document_chat(document_chat)
+        app.state.document_chat = document_chat
         notification_service.cluster_signals = cluster_signals
         inbox_service.cluster_signals = cluster_signals
+        side_thread_service.cluster_signals = cluster_signals
         task_queue.cluster_signals = cluster_signals
         workflow_engine.cluster_signals = cluster_signals  # type: ignore[attr-defined]
         turn_scheduler.cluster_signals = cluster_signals  # type: ignore[attr-defined]
@@ -1898,6 +2106,8 @@ def create_app(
         await provider_monitor.start()
 
         await redis_service.start()
+        if side_thread_delta_relay is not None:
+            await side_thread_delta_relay.start()
         if chat_v2_runtime_relay is not None:
             await chat_v2_runtime_relay.start()
             turn_scheduler.add_global_observer(ws_manager._observer)
@@ -1905,6 +2115,9 @@ def create_app(
         await cluster_signals.start()
         try:
             controller_runtime.mark_schema_compatible()
+            # Subscribe before recovered or newly claimed turns can run, so no
+            # settled turn is missed.
+            goal_service.start()
             await turn_scheduler.start_direct_turn_runtime()
             controller_runtime.mark_ready()
             await controller_directory.mark_ready()
@@ -1937,6 +2150,8 @@ def create_app(
             if chat_v2_runtime_relay is not None:
                 turn_scheduler.remove_global_observer(ws_manager._observer)
                 await chat_v2_runtime_relay.stop(drain_timeout_seconds=0.25)
+            if side_thread_delta_relay is not None:
+                await side_thread_delta_relay.stop()
             raise
 
         async def _begin_early_drain() -> None:
@@ -1995,13 +2210,21 @@ def create_app(
         app.state.observability_service = observability_service
         recap_service.start()
         hook_runtime.start(scheduler=turn_scheduler, task_queue=task_queue, agent_loop=agent_loop)
+        side_thread_service.start()
         feedback_reconciler.start()
+        await conversation_drivers.start()
         try:
             yield
         finally:
+            # Loop timers start turns; stop them on every exit. Shutdown only
+            # cancels and joins its own tasks, so the stops below still run.
+            await conversation_drivers.shutdown()
+            # Goal evaluations publish follow-up turns; join them on every exit.
+            await goal_service.stop()
             await feedback_reconciler.stop()
 
         await hook_runtime.stop()
+        await side_thread_service.stop()
         await recap_service.stop()
         await shutdown_coordinator.drain()
         await turn_scheduler.stop_direct_turn_runtime()
@@ -2025,6 +2248,8 @@ def create_app(
         if chat_v2_runtime_relay is not None:
             turn_scheduler.remove_global_observer(ws_manager._observer)
             await chat_v2_runtime_relay.stop(drain_timeout_seconds=1.0)
+        if side_thread_delta_relay is not None:
+            await side_thread_delta_relay.stop()
         loop_watchdog.stop()
         if session_lock_sweeper_task is not None:
             session_lock_sweeper_task.cancel()
@@ -2051,6 +2276,10 @@ def create_app(
         audio_worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await audio_worker
+        recording_transcription_stop.set()
+        recording_transcription_worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await recording_transcription_worker
         video_worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await video_worker
@@ -2061,10 +2290,19 @@ def create_app(
         await mcp_oauth_service.shutdown()
         await channel_manager.stop_all()
         await task_queue.stop()
+        # No turn runs any more; refreshes still unwinding use the LLM provider,
+        # Redis and the database closed below.
+        await agent_loop.aclose()
+        await rich_actions.close()
+        await document_watches.close()
+        await executor_catalog_cache.close()
         await shared_runtime.cleanup()
         await remember_queue.stop()
         await tool_classification_queue.stop()
         await providers.executor.cleanup()
+        await evaluation_runtime.close()
+        await rich_data_service.close()
+        await lineage_events.close()
         await providers.llm.aclose()
         if usage_runtime is not None:
             await usage_runtime.aclose()
@@ -2115,6 +2353,11 @@ def create_app(
             async with monitored_lifespan(app):
                 yield
         finally:
+            # Idempotent; also covers a startup abort after the goal service
+            # subscribed (it starts before the direct-turn runtime).
+            goal_service = getattr(app.state, "goal_service", None)
+            if goal_service is not None:
+                await goal_service.stop()
             runtime = getattr(app.state, "usage_runtime", None)
             if runtime is not None:
                 await runtime.aclose()
@@ -2136,6 +2379,17 @@ def create_app(
     app.add_middleware(BufferedGZipMiddleware)
     if config.serve_ui and ui_build_dir is not None:
         app.add_middleware(SPAMiddleware, directory=ui_build_dir)
+    from cognis.core.artifact_authoring import UPLOAD_MAX_BYTES as LIBRARY_UPLOAD_MAX_BYTES
+
+    # Inside CORS so cross-origin clients can read the 413. One extra MiB
+    # covers multipart framing and form fields; routes check file sizes.
+    app.add_middleware(
+        UploadBodyLimitMiddleware,
+        limits={
+            "/api/v1/artifacts/upload": config.attachment_upload_max_size_bytes + 1024 * 1024,
+            "/api/v1/library/artifacts/upload": LIBRARY_UPLOAD_MAX_BYTES + 1024 * 1024,
+        },
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=config.cors_origins,
@@ -2168,6 +2422,9 @@ def create_app(
     from cognis.api.routes.hooks import router as hooks_router
 
     app.include_router(hooks_router)
+    from cognis.api.routes.side_threads import router as side_threads_router
+
+    app.include_router(side_threads_router)
     from cognis.api.routes.inference import router as inference_router
     from cognis.api.routes.inference_routes import router as inference_routes_router
 
@@ -2205,6 +2462,7 @@ def create_app(
     app.include_router(deliverables_router)
     app.include_router(agents_router)
     app.include_router(images_router)
+    app.include_router(user_avatars_router)
     from cognis.api.routes.videos import router as videos_router
 
     app.include_router(videos_router)
@@ -2234,6 +2492,9 @@ def create_app(
     from cognis.api.routes.audio import router as audio_router
 
     app.include_router(audio_router)
+    from cognis.api.routes.recordings import router as recordings_router
+
+    app.include_router(recordings_router)
     app.include_router(stt_router)
     app.include_router(users_router)
 
@@ -2281,6 +2542,14 @@ def create_app(
             "direct_turn_conflict",
             "The turn request conflicts with an existing request.",
         )
+
+    from cognis.core.step_profiles import StepProfileUnavailableError
+
+    @app.exception_handler(StepProfileUnavailableError)
+    async def step_profile_unavailable_handler(
+        request: Request, exc: StepProfileUnavailableError
+    ) -> JSONResponse:
+        return error_response(409, exc.code, exc.message, details=exc.details())
 
     @app.exception_handler(ValueError)
     async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:

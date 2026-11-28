@@ -86,19 +86,23 @@ describe('canonical chart renderer parity golden', () => {
       label: dataset.label,
       stack: dataset.stack ?? null,
       values: dataset.data,
-      color: dataset.borderColor,
-    }))).toEqual(expected.series.map((series, index) => ({
+    }))).toEqual(expected.series.map((series) => ({
       id: series.id,
       label: series.label,
       stack: series.stack ?? (expected.stack ? 'default' : null),
       values: series.values,
-      color: expected.typescript_palette[index],
     })));
     expect(config?.options?.plugins?.legend?.position).toBe(expected.legend_position);
-    if (expected.typescript_point_palette) {
-      expect(config?.data.datasets.map((dataset) => dataset.backgroundColor)).toEqual(
-        expected.series.map(() => expected.typescript_point_palette),
-      );
+    // Colours come from the live theme, so only their shape is shared with the Python renderer:
+    // one distinct colour per series, and per slice for a donut.
+    const seriesColors = config?.data.datasets.map((dataset) =>
+      config.type === 'bar' ? dataset.backgroundColor : dataset.borderColor) ?? [];
+    if (expected.chart_type !== 'donut') {
+      expect(new Set(seriesColors).size).toBe(expected.series.length);
+    } else if (expected.typescript_point_palette) {
+      const slices = config?.data.datasets[0].backgroundColor as string[];
+      expect(slices).toHaveLength(expected.ordered_x.length);
+      expect(new Set(slices).size).toBe(slices.length);
     }
 
     const scales = config?.options?.scales as Record<string, Record<string, unknown>> | undefined;

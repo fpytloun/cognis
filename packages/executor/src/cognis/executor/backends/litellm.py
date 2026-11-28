@@ -15,6 +15,7 @@ from cognis.executor.inference_types import (
     image_generation_result_payload,
     json_safe_inference_payload,
 )
+from cognis.executor.providers.llm.ollama import install_ollama_chat_tool_history
 from cognis.executor.providers.llm.performance import LocalGenerationPerformanceObserver
 from cognis.executor.providers.llm.responses_bridge import (
     messages_to_responses_input,
@@ -37,6 +38,7 @@ from cognis.providers.llm.usage_binding import UsageBinding, observed_sdk
 from cognis.providers.llm.usage_http import observed_http
 
 logger = get_logger(__name__)
+install_ollama_chat_tool_history()
 
 
 def _apply_executor_responses_defaults(request_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -80,7 +82,7 @@ class LiteLLMExecutorBackend:
                 location="executor",
                 configured_context_tokens=request_kwargs.get("num_ctx"),
             )
-            if model.lower().startswith("ollama/")
+            if model.lower().startswith(("ollama/", "ollama_chat/"))
             else None
         )
         usage: dict[str, Any] = {}

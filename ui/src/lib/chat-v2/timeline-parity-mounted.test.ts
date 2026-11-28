@@ -97,6 +97,8 @@ import * as chatPage from '$lib/chat-page';
 import { ChatV2Store } from './store.svelte';
 import { acquireTimeline, clearTimelineMemory, peekTimeline, timelineResourceCounts, TimelineOwnershipError } from './timeline-controller.svelte';
 import { conversationTimelineScope, type ChatSnapshot } from './types';
+// Lazily imported by the chat page inspector; load it during collection.
+import '$lib/components/inspector/inspector-panels';
 
 const scope = conversationTimelineScope(fixture.conversationId);
 // These cases mount real full/scoped trees and complete several independently
@@ -153,7 +155,7 @@ function snapshot(): ChatSnapshot {
       id: 'mounted:message', kind: 'message', role: 'assistant', message_id: 'mounted:message',
       content: 'Canonical mounted parity row', sort_key: '0001', source_refs: [], stable: true,
       status: 'complete', attachments: [], partial: false,
-    }], has_more_before: false, before_cursor: null },
+    }], has_more_before: false, before_cursor: null, history_start_exact: true },
     state: { state_version: 1, snapshot_generated_at: '', capabilities: [], active_turn: {}, pending: {}, active_session: {} },
     queue: { messages: [], queued_count: 0 }, runtime: null,
   } as unknown as ChatSnapshot;
@@ -388,6 +390,37 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
     await screen.findByText('Canonical mounted parity row');
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toHaveValue('Newer input');
     reopened.unmount();
+  });
+
+  it('runs a slash command without asking about attachments and keeps every chip', async () => {
+    const command = vi.spyOn(chatV2Api, 'executeCommand').mockResolvedValue({
+      conversation_id: fixture.conversationId, client_txn_id: 'mounted-command-chips',
+      status: 'completed', result_type: 'text', text: 'Command completed', data: {}, server_time: '',
+    });
+    const failed = { artifact_id: 'local:mounted-failed', local_id: 'mounted-failed', filename: 'failed.zip',
+      mime_type: 'application/zip', kind: 'file' as const, size_bytes: 9, upload_state: 'failed' as const,
+      upload_error: 'Upload failed (502)' };
+    const good = { artifact_id: 'art_mounted_good', filename: 'good.png', mime_type: 'image/png',
+      kind: 'image' as const, size_bytes: 1 };
+    conversationComposer().update(fixture.conversationId, { text: '/help', attachments: [failed, good],
+      chat_mode: null, input_revision: crypto.randomUUID() });
+    const full = render(FullChat);
+    await screen.findByText('Canonical mounted parity row');
+    const composer = screen.getByRole('textbox', { name: 'Chat message' }) as HTMLTextAreaElement;
+    await waitFor(() => expect(composer.value).toBe('/help'));
+    await screen.findByText('failed.zip');
+
+    await fireEvent.submit(composer.closest('form')!);
+
+    await waitFor(() => expect(command).toHaveBeenCalledOnce());
+    expect(command.mock.calls[0][2]).toBe('/help');
+    expect(screen.queryByText(/Send without/)).toBeNull();
+    await waitFor(() => expect(composer.value).toBe(''));
+    expect(screen.getByText('failed.zip')).toBeInTheDocument();
+    expect(screen.getByText('good.png')).toBeInTheDocument();
+    await waitFor(() => expect(hydrateComposer(new DocumentDrafts(), fixture.conversationId).input.attachments
+      .map((ref) => ref.filename)).toEqual(['failed.zip', 'good.png']));
+    full.unmount();
   });
 
   it.each([false, true])('retains a paused full window through two scoped backfills and live appends (hidden=%s)', async hidden => {

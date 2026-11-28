@@ -1,0 +1,684 @@
+"""Worker-side evaluation of stored definitions against authorized staged files."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from duckdb import OutOfMemoryException
+
+from cognis.core.workflow_rendering import AnalyticsRenderer, WorkflowRenderError
+from cognis.data_sql import (
+    SQL_ERRORS,
+    export_source,
+    export_table,
+    run_statements,
+    select_cursor,
+    stage_sources,
+)
+from cognis.models.deliverable import _normalize_block, _validate_canonical_chart
+from cognis.models.rich_actions import action_datetime
+from cognis.models.rich_custom import CUSTOM_DATA_MAX_BYTES
+from cognis.models.rich_data import LAST_DAYS_PRESET, block_definitions
+
+MAX_ROWS = 20_000
+
+
+class _InvalidSelection(ValueError):
+    pass
+
+
+def _parameter_dependencies(block: dict[str, Any], connection: Any) -> set[str]:
+    from jinja2 import Environment, nodes
+
+    result: set[str] = set()
+    for _key, definition in block_definitions(block):
+        if "query" in definition:
+            for statement in connection.extract_statements(definition["query"]):
+                result.update(statement.named_parameters)
+        elif "bind" in definition:
+            tree = Environment().parse(definition["bind"])
+            for node in tree.find_all((nodes.Getattr, nodes.Getitem)):
+                assert isinstance(node, (nodes.Getattr, nodes.Getitem))
+                if isinstance(node.node, nodes.Name) and node.node.name == "params":
+                    if isinstance(node, nodes.Getattr):
+                        result.add(node.attr)
+                    elif (
+                        isinstance(node, nodes.Getitem)
+                        and isinstance(node.arg, nodes.Const)
+                        and isinstance(node.arg.value, str)
+                    ):
+                        result.add(node.arg.value)
+    return result
+
+
+def _quote(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _connection_config(directory: str) -> dict[str, str | bool | int | float | list[str]]:
+    return {
+        "threads": "1",
+        "memory_limit": "256MB",
+        "max_temp_directory_size": "64MB",
+        "temp_directory": str(Path(directory) / "spill"),
+        "autoinstall_known_extensions": "false",
+        "autoload_known_extensions": "false",
+        **(
+            {"extension_directory": os.environ["COGNIS_DUCKDB_EXTENSION_DIRECTORY"]}
+            if "COGNIS_DUCKDB_EXTENSION_DIRECTORY" in os.environ
+            else {}
+        ),
+    }
+
+
+def _sql_connection(sources: dict[str, Any], directory: str) -> Any:
+    import duckdb
+
+    connection = duckdb.connect(config=_connection_config(directory))
+    try:
+        if any(source["format"] == "sqlite" for source in sources.values()):
+            connection.execute("LOAD sqlite")
+        for name, source in sources.items():
+            target, path = _quote(name), _literal(source["path"])
+            format = source["format"]
+            readers = {
+                "csv": "read_csv_auto",
+                "json": "read_json_auto",
+                "ndjson": "read_ndjson_auto",
+                "parquet": "read_parquet",
+            }
+            if format in readers:
+                connection.execute(
+                    f"CREATE TABLE {target} AS SELECT * FROM {readers[format]}({path})"
+                )
+            elif format in {"duckdb", "sqlite"}:
+                catalog = _quote("attached_" + name)
+                options = "READ_ONLY, TYPE SQLITE" if format == "sqlite" else "READ_ONLY"
+                connection.execute(f"ATTACH {path} AS {catalog} ({options})")
+                # Views/macros are untrusted definitions, never materialized during setup.
+                tables = connection.execute(
+                    "SELECT table_schema, table_name FROM information_schema.tables "
+                    "WHERE table_catalog = ? AND table_type = 'BASE TABLE'",
+                    ["attached_" + name],
+                ).fetchall()
+                connection.execute(f"CREATE SCHEMA {target}")
+                for schema, table in tables:
+                    connection.execute(
+                        f"CREATE TABLE {target}.{_quote(table)} AS SELECT * FROM "
+                        f"{catalog}.{_quote(schema)}.{_quote(table)}"
+                    )
+                connection.execute(f"DETACH {catalog}")
+            else:
+                raise ValueError("unsupported source format")
+        connection.execute("SET enable_external_access=false")
+        connection.execute("SET lock_configuration=true")
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+SOURCE_SAMPLE_ROWS = 20
+
+
+def describe_source(job: dict[str, Any]) -> dict[str, Any]:
+    """Tables, columns, row counts and a few rows of one staged tabular source."""
+    name = job["name"]
+    connection = _sql_connection({name: job["source"]}, job["directory"])
+    try:
+        columns = connection.execute(
+            "SELECT table_schema, table_name, column_name, data_type "
+            "FROM information_schema.columns WHERE table_catalog = current_database() "
+            "ORDER BY table_schema, table_name, ordinal_position"
+        ).fetchall()
+        tables: dict[str, dict[str, Any]] = {}
+        for schema, table, column, kind in columns:
+            target = _quote(table) if schema == "main" else f"{_quote(schema)}.{_quote(table)}"
+            tables.setdefault(target, {"table": target, "columns": []})["columns"].append(
+                {"name": column, "type": kind}
+            )
+        for target, table in tables.items():
+            table["rows"] = connection.execute(f"SELECT count(*) FROM {target}").fetchone()[0]
+            table["sample"] = execute_query(
+                connection, f"SELECT * FROM {target} LIMIT {SOURCE_SAMPLE_ROWS}", {}
+            )
+        return {"tables": list(tables.values())}
+    finally:
+        connection.close()
+
+
+def execute_query(connection: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    """Gate with DuckDB's parser, bind parameters, and bound serialized results."""
+    cursor = select_cursor(connection, sql, params)
+    columns = [item[0] for item in cursor.description]
+    if len(columns) != len(set(columns)):
+        raise ValueError("duplicate result column")
+    rows = cursor.fetchmany(MAX_ROWS + 1)
+    if len(rows) > MAX_ROWS:
+        raise ValueError("query row limit exceeded")
+    return [
+        {name: _json_value(value) for name, value in zip(columns, row, strict=True)} for row in rows
+    ]
+
+
+def _json_value(value: Any) -> Any:
+    from datetime import date
+    from decimal import Decimal
+
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    return value
+
+
+def data_sql(job: dict[str, Any]) -> dict[str, Any]:
+    """Execute SQL in the existing isolated worker over staged files only."""
+    import duckdb
+
+    directory = Path(job["directory"])
+    connection = duckdb.connect(config=_connection_config(str(directory)))
+    sources = job["sources"]
+    save = job.get("save_as")
+    outputs = {name: directory / f"output-{index}" for index, name in enumerate(sources)}
+    published = directory / "dataset"
+    try:
+        if any(source["format"] == "sqlite" for source in sources.values()):
+            connection.execute("LOAD sqlite")
+        try:
+            state = stage_sources(
+                connection, sources, directory, mutable=not job.get("read_only", False)
+            )
+        except OutOfMemoryException:
+            raise
+        except (duckdb.Error, OSError) as exc:
+            raise ValueError("sql_invalid_source") from exc
+        if save and save["format"] == "duckdb":
+            connection.execute(f"ATTACH {_literal(str(published))} AS __cognis_export")
+        paths = [str(path) for path in outputs.values()]
+        if save and save["format"] == "parquet":
+            paths.append(str(published))
+        if paths:
+            connection.execute("SET allowed_paths=[" + ", ".join(map(_literal, paths)) + "]")
+        connection.execute("SET enable_external_access=false")
+        connection.execute("SET lock_configuration=true")
+        result, dirty, _ = run_statements(
+            connection,
+            job["sql"],
+            job.get("params", {}),
+            state,
+            read_only=job.get("read_only", False),
+            result_table="__cognis_result" if save else None,
+        )
+        written = {}
+        if job.get("commit"):
+            for name, path in outputs.items():
+                if name.lower() in dirty:
+                    export_source(connection, name, state[name.lower()], path)
+                    written[name] = path.name
+        if save:
+            if save["format"] == "duckdb":
+                connection.execute(
+                    "CREATE TABLE __cognis_export.data AS SELECT * FROM __cognis_result"
+                )
+                connection.execute("DETACH __cognis_export")
+            else:
+                export_table(connection, "__cognis_result", "parquet", published)
+        return {**result, "written": written, "dataset": published.name if save else None}
+    except OutOfMemoryException:
+        raise
+    except duckdb.Error as exc:
+        raise ValueError("sql_invalid_statement") from exc
+    except ValueError as exc:
+        if str(exc) in SQL_ERRORS:
+            raise
+        raise ValueError("sql_invalid_statement") from exc
+    finally:
+        connection.close()
+
+
+def _enum_options(
+    definition: dict[str, Any],
+    data: dict[str, Any],
+    params: dict[str, Any],
+    renderer: AnalyticsRenderer,
+) -> list[Any]:
+    # Options that cannot be produced are a source failure (stale/last-good),
+    # not invalid caller parameters, so these raise RuntimeError.
+    choices = definition["options"]
+    if isinstance(choices, dict):
+        try:
+            choices = renderer.render_native(choices["bind"], {"data": data, "params": params})
+        except (TypeError, ValueError, KeyError) as exc:
+            raise RuntimeError("enum options unavailable") from exc
+    if (
+        not isinstance(choices, list)
+        or len(choices) > 2000
+        or any(
+            type(item) not in (str, int, float) or (isinstance(item, str) and len(item) > 2048)
+            for item in choices
+        )
+    ):
+        raise RuntimeError("invalid enum options")
+    return choices
+
+
+def resolve_date_preset(value: str, now: datetime) -> tuple[datetime, datetime]:
+    """Resolve a preset to a half-open local-midnight range around aware `now`."""
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow = today + timedelta(days=1)
+    week = today - timedelta(days=today.weekday())
+    month = today.replace(day=1)
+    year = today.replace(month=1, day=1)
+    match = LAST_DAYS_PRESET.fullmatch(value)
+    if match:
+        return tomorrow - timedelta(days=int(match[1])), tomorrow
+    ranges = {
+        "today": (today, tomorrow),
+        "this_week": (week, tomorrow),
+        "last_week": (week - timedelta(days=7), week),
+        "this_month": (month, tomorrow),
+        "last_month": ((month - timedelta(days=1)).replace(day=1), month),
+        "this_year": (year, tomorrow),
+        "last_year": (year.replace(year=year.year - 1), year),
+    }
+    if value not in ranges:
+        raise ValueError("invalid date range preset")
+    return ranges[value]
+
+
+def bound_default(
+    definition: dict[str, Any],
+    data: dict[str, Any],
+    params: dict[str, Any],
+    renderer: AnalyticsRenderer,
+) -> Any:
+    """Evaluate a bound number/text default, or None when it cannot prefill."""
+    default = definition.get("default")
+    if not isinstance(default, dict):
+        return default
+    try:
+        value = renderer.render_native(default["bind"], {"data": data, "params": params})
+    except (WorkflowRenderError, TypeError, ValueError, KeyError):
+        # A broken binding only loses the prefill; the field opens empty.
+        return None
+    if definition["type"] == "number":
+        valid = type(value) in (int, float) and definition["min"] <= value <= definition["max"]
+        if valid and (definition.get("integer") or definition.get("display") == "stars"):
+            valid = float(value).is_integer()
+            if valid:
+                value = int(value)
+    else:
+        valid = isinstance(value, str) and len(value) <= definition["max_length"]
+    return value if valid else None
+
+
+def _parameters(
+    definitions: dict[str, Any],
+    supplied: dict[str, Any],
+    data: dict[str, Any],
+    renderer: AnalyticsRenderer,
+    now: str,
+    timezone: str,
+    params_context: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, list[Any]], list[str]]:
+    if supplied.keys() - definitions.keys():
+        raise ValueError("unknown parameter")
+    result: dict[str, Any] = {}
+    options: dict[str, list[Any]] = {}
+    invalid: list[str] = []
+    for name, definition in definitions.items():
+        kind = definition["type"]
+        value = (
+            supplied[name]
+            if name in supplied
+            else bound_default(
+                definition,
+                data,
+                result if params_context is None else params_context,
+                renderer,
+            )
+        )
+        if kind == "enum":
+            choices = _enum_options(
+                definition, data, result if params_context is None else params_context, renderer
+            )
+            options[name] = choices
+            if value is None:
+                value = [] if definition.get("multiple") else (choices[0] if choices else None)
+            selected = value if definition.get("multiple") else [value]
+            if (
+                not isinstance(selected, list)
+                or len(selected) > 2000
+                or any(type(item) not in (str, int, float) for item in selected)
+            ):
+                raise ValueError("invalid enum selection")
+            if any(item not in choices for item in selected):
+                invalid.append(name)
+        elif kind == "date_range":
+            zone = ZoneInfo(timezone)
+            if isinstance(value, str):
+                start, end = resolve_date_preset(
+                    value, datetime.fromisoformat(now).astimezone(zone)
+                )
+            elif isinstance(value, list) and len(value) == 2:
+                start, end = (datetime.fromisoformat(item) for item in value)
+                start = (
+                    start.replace(tzinfo=zone) if start.tzinfo is None else start.astimezone(zone)
+                )
+                end = end.replace(tzinfo=zone) if end.tzinfo is None else end.astimezone(zone)
+            else:
+                raise ValueError("invalid date range")
+            if end <= start or (end.date() - start.date()).days > definition["max_span_days"]:
+                raise ValueError("date range exceeds bounds")
+            value = [start.isoformat(), end.isoformat()]
+        elif kind == "number":
+            if value is None and definition.get("required", True) is False:
+                pass
+            elif (
+                type(value) not in (int, float)
+                or not definition["min"] <= value <= definition["max"]
+            ):
+                raise ValueError("number outside bounds")
+            elif definition.get("integer") or definition.get("display") == "stars":
+                if not float(value).is_integer():
+                    raise ValueError("whole number required")
+                value = int(value)
+            elif params_context is not None and (
+                definition.get("required", True)
+                and type(definition.get("default")) in (int, float)
+                and all(float(definition[key]).is_integer() for key in ("min", "max", "default"))
+                and definition["max"] - definition["min"] <= 9
+                and float(value).is_integer()
+            ):
+                value = int(value)
+        elif kind == "boolean":
+            value = False if value is None else value
+            if type(value) is not bool:
+                raise ValueError("boolean required")
+        elif kind == "text":
+            value = "" if value is None else value
+            if not isinstance(value, str) or len(value) > definition["max_length"]:
+                raise ValueError("text exceeds bounds")
+            if definition.get("required") is True and not value.strip():
+                raise ValueError("required text is empty")
+        elif kind == "datetime":
+            value = action_datetime(value)
+        elif kind == "file":
+            optional = definition.get("required", True) is False
+            if value is None and optional:
+                value = []
+            if (
+                not isinstance(value, list)
+                or not (0 if optional else 1) <= len(value) <= definition["max_files"]
+                or any(
+                    not isinstance(item, str) or re.fullmatch(r"art_[0-9a-f]{32}", item) is None
+                    for item in value
+                )
+                or len(set(value)) != len(value)
+            ):
+                raise ValueError("staged file references required")
+        result[name] = value
+    return result, options, invalid
+
+
+def _mapped(rows: list[dict[str, Any]], kind: str, key: str) -> Any:
+    if kind == "metric":
+        if not rows:
+            return None
+        if len(rows) != 1 or key not in rows[0]:
+            raise ValueError("metric query requires one row with value or delta")
+        return rows[0][key]
+    if kind == "chart":
+        series: dict[str, Any] = {}
+        for row in rows:
+            name = str(row.get("series", ""))
+            series.setdefault(name, {"label": name, "points": []})["points"].append(
+                {"x": row["x"], "y": row["y"]}
+            )
+        return list(series.values())
+    return rows
+
+
+def result_limit(job: dict[str, Any]) -> int:
+    """Bytes one job may return: one page's worth for each page it evaluates."""
+    from cognis.core.evaluation_runtime import MAX_RESULT_BYTES
+
+    pages = job.get("payload", {}).get("pages")
+    if job.get("operation") != "evaluate" or job.get("page") is not None or not pages:
+        return MAX_RESULT_BYTES
+    return MAX_RESULT_BYTES * len(pages)
+
+
+def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate one immutable vector; a fresh SQL catalog is discarded afterwards."""
+    if job.get("operation") == "describe_source":
+        return describe_source(job)
+    if job.get("operation") == "data_sql":
+        return data_sql(job)
+    renderer = AnalyticsRenderer(now=job["now"])
+    data = {}
+    for name, source in job["sources"].items():
+        path = Path(source["path"])
+        if source["format"] == "json" and path.stat().st_size <= 5_000_000:
+            data[name] = json.loads(path.read_bytes())
+        elif source["format"] == "ndjson" and path.stat().st_size <= 5_000_000:
+            data[name] = [
+                json.loads(line) for line in path.read_text().splitlines() if line.strip()
+            ]
+    payload = job["payload"]
+    connection = None
+    try:
+        # Tabular sources are made available to both engines, under the same caps.
+        if any(source["format"] != "json" for source in job["sources"].values()) or _has_query(
+            payload
+        ):
+            connection = _sql_connection(job["sources"], job["directory"])
+            for name, source in job["sources"].items():
+                if source["format"] in {"csv", "parquet", "ndjson"}:
+                    count = connection.execute(f"SELECT count(*) FROM {_quote(name)}").fetchone()[0]
+                    if count <= MAX_ROWS:
+                        data[name] = execute_query(connection, f"SELECT * FROM {_quote(name)}", {})
+        try:
+            params, options, invalid = _parameters(
+                payload.get("params", {}),
+                job.get("params", {}),
+                data,
+                renderer,
+                job["now"],
+                payload.get("timezone", "UTC"),
+            )
+            if job.get("operation") == "parameters":
+                defaults, _, _ = _parameters(
+                    payload.get("params", {}),
+                    {},
+                    data,
+                    renderer,
+                    job["now"],
+                    payload.get("timezone", "UTC"),
+                )
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ValueError("invalid_parameters") from exc
+        action_options = {
+            name: {
+                key: _enum_options(definition, data, params, renderer)
+                for key, definition in action.get("inputs", {}).items()
+                if definition["type"] == "enum"
+            }
+            for name, action in payload.get("actions", {}).items()
+        }
+        action_defaults = {
+            name: {
+                key: value
+                for key, definition in action.get("inputs", {}).items()
+                if isinstance(definition.get("default"), dict)
+                and (value := bound_default(definition, data, params, renderer)) is not None
+            }
+            for name, action in payload.get("actions", {}).items()
+        }
+        if job.get("action") is not None:
+            try:
+                inputs, _, invalid_inputs = _parameters(
+                    payload["actions"][job["action"]].get("inputs", {}),
+                    job.get("inputs", {}),
+                    data,
+                    renderer,
+                    job["now"],
+                    payload.get("timezone", "UTC"),
+                    params,
+                )
+                if invalid or invalid_inputs:
+                    raise ValueError("invalid action selection")
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ValueError("invalid_parameters") from exc
+            return {
+                "params": params,
+                "inputs": inputs,
+                "action_options": action_options,
+                "action_defaults": action_defaults,
+                "options": options,
+                "invalid_params": [],
+            }
+        if job.get("operation") == "parameters":
+            return {
+                "params": params,
+                "default_params": defaults,
+                "options": options,
+                "action_options": action_options,
+                "action_defaults": action_defaults,
+                "invalid_params": invalid,
+            }
+        blocks = {}
+
+        def visit(items: list[dict[str, Any]], path: str) -> None:
+            for index, block in enumerate(items):
+                address = f"{path}[{index}]"
+                fields = {}
+                try:
+                    if invalid and set(invalid) & _parameter_dependencies(block, connection):
+                        raise _InvalidSelection
+                    if block.get("type") == "custom":
+                        if block.get("data"):
+                            blocks[address] = _custom_data(
+                                block, data, params, renderer, connection
+                            )
+                        continue
+                    for key, definition in block_definitions(block):
+                        if "bind" in definition:
+                            fields[key] = renderer.render_native(
+                                definition["bind"],
+                                {"data": data, "params": params},
+                            )
+                        else:
+                            rows = execute_query(connection, definition["query"], params)
+                            fields[key] = _mapped(rows, block["type"], key)
+                            if block["type"] == "metric" and key == "value" and len(rows) == 1:
+                                # The value row may carry its companions, like key_value items.
+                                for companion in ("delta", "tone"):
+                                    if companion in rows[0] and companion not in block:
+                                        fields[companion] = rows[0][companion]
+                    if fields:
+                        concrete = {**block, **fields}
+                        if block.get("row_key") and "rows" in fields:
+                            keys = [row[block["row_key"]] for row in fields["rows"]]
+                            if len(set(keys)) != len(keys) or any(
+                                type(key) not in (str, int) for key in keys
+                            ):
+                                raise ValueError("row keys must be unique strings or integers")
+                        if block["type"] == "metric" and any(
+                            value is not None and type(value) not in (int, float, str)
+                            for value in fields.values()
+                        ):
+                            raise ValueError("metric fields must be scalar")
+                        if block["type"] == "chart":
+                            _validate_canonical_chart(concrete, address, allow_empty=True)
+                        else:
+                            _normalize_block(concrete, address, None)
+                        # A NULL tone (bound or queried) is neutral and resolves the
+                        # field; only content fields make a block empty.
+                        empty = any(
+                            value is None or value == []
+                            for key, value in fields.items()
+                            if not (block["type"] == "metric" and key == "tone")
+                        )
+                        blocks[address] = {
+                            "status": "empty" if empty else "fresh",
+                            "fields": fields,
+                            "error": None,
+                        }
+                except _InvalidSelection:
+                    blocks[address] = {
+                        "status": "empty",
+                        "fields": {},
+                        "error": "no_data_for_selection",
+                    }
+                except (MemoryError, OutOfMemoryException):
+                    raise
+                except Exception as exc:
+                    diagnostic = (
+                        exc.__cause__
+                        if isinstance(exc, WorkflowRenderError) and exc.__cause__ is not None
+                        else exc
+                    )
+                    blocks[address] = {
+                        "status": "failed",
+                        "fields": {},
+                        "error": "binding_failed",
+                        "diagnostic": f"{type(diagnostic).__name__}: {str(diagnostic).partition(chr(10))[0][:1000]}",
+                    }
+                for key in ("blocks", "children", "items"):
+                    if isinstance(block.get(key), list):
+                        visit(
+                            [item if isinstance(item, dict) else {} for item in block[key]],
+                            f"{address}.{key}",
+                        )
+
+        from cognis.rendering.rich_pages import rich_page_roots
+
+        for page_blocks, root_path in rich_page_roots(payload, job.get("page")):
+            visit(page_blocks, root_path)
+        return {"params": params, "options": options, "invalid_params": invalid, "blocks": blocks}
+    finally:
+        if connection:
+            connection.close()
+
+
+def _custom_data(
+    block: dict[str, Any],
+    data: dict[str, Any],
+    params: dict[str, Any],
+    renderer: AnalyticsRenderer,
+    connection: Any,
+) -> dict[str, Any]:
+    """Evaluate a custom block's named results; empty results are the frame's to show."""
+    values: dict[str, Any] = {}
+    for name, definition in block["data"].items():
+        if "bind" in definition:
+            values[name] = renderer.render_native(
+                definition["bind"], {"data": data, "params": params}
+            )
+        else:
+            values[name] = execute_query(connection, definition["query"], params)
+    if len(json.dumps(values, separators=(",", ":")).encode()) > CUSTOM_DATA_MAX_BYTES:
+        raise ValueError(f"custom block data exceeds {CUSTOM_DATA_MAX_BYTES} bytes")
+    return {"status": "fresh", "fields": {"data": values}, "error": None}
+
+
+def _has_query(value: Any) -> bool:
+    if isinstance(value, dict):
+        return "query" in value or any(_has_query(item) for item in value.values())
+    return isinstance(value, list) and any(_has_query(item) for item in value)

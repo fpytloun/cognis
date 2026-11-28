@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssistantDeliverableTimelineItem } from '$lib/chat-v2/types';
 import type { Deliverable } from '$lib/types/api';
 import AssistantDeliverableBlock from './AssistantDeliverableBlock.svelte';
+import { ApiError } from '$lib/api/client';
 import { readable } from 'svelte/store';
 import { DELIVERABLE_SHARING_CONTEXT } from '$lib/deliverable-permissions';
 
@@ -12,7 +13,8 @@ const mocks = vi.hoisted(() => ({
   revisions: vi.fn(),
 }));
 
-vi.mock('$lib/api/client', () => ({
+vi.mock('$lib/api/client', async (importOriginal) => ({
+  ApiError: (await importOriginal<typeof import('$lib/api/client')>()).ApiError,
   api: {
     deliverables: {
       get: mocks.getDeliverable,
@@ -151,8 +153,9 @@ describe('AssistantDeliverableBlock', () => {
     await fireEvent.click(within(footer).getByRole('button', { name: 'Open fullscreen' }));
     const full = screen.getByTestId('rich-deliverable-full-view');
     expect(full).not.toHaveClass('conversational');
-    expect(within(full).getByTestId('rich-viewer-chrome')).toBeTruthy();
-    await fireEvent.click(within(full).getByRole('button', { name: 'Close' }));
+    // The toolbar loads lazily after the fullscreen view opens.
+    expect(await within(full).findByTestId('document-toolbar')).toBeTruthy();
+    await fireEvent.click(await within(full).findByRole('button', { name: 'Close' }));
     expect(container.querySelector('script')).toBeNull();
   });
 
@@ -331,7 +334,7 @@ describe('AssistantDeliverableBlock', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Open fullscreen' }));
     const fullView = screen.getByTestId('rich-deliverable-full-view');
     expect(within(fullView).getByText('Validated')).toBeVisible();
-    await fireEvent.click(within(fullView).getByRole('button', { name: 'Close' }));
+    await fireEvent.click(await within(fullView).findByRole('button', { name: 'Close' }));
     expect(screen.queryByTestId('rich-deliverable-inline-document')).toBeNull();
     expect(root.querySelector('.assistant-deliverable-card')).toBeNull();
   });
@@ -379,6 +382,38 @@ describe('AssistantDeliverableBlock', () => {
     expect(screen.getByRole('heading', { name: 'Final report' })).toBeInTheDocument();
     expect(screen.queryByText('Loading deliverable…')).not.toBeInTheDocument();
     refresh.resolve(deliverable());
+  });
+
+  it('reads a referenced deliverable once while its timeline keeps updating', async () => {
+    const loader = vi.fn(async () => deliverable());
+    const { rerender } = render(AssistantDeliverableBlock, { item: item(), loadDeliverable: loader });
+    await screen.findByRole('heading', { name: 'Final report' });
+    // Live chats hand over a fresh item object on every timeline update.
+    for (let index = 0; index < 5; index++) await rerender({ item: item(), loadDeliverable: loader });
+    expect(loader).toHaveBeenCalledTimes(1);
+    await rerender({ item: item({ deliverable_id: 'dlv-2' }), loadDeliverable: loader });
+    expect(loader).toHaveBeenLastCalledWith('dlv-2');
+  });
+
+  it('retries a failed read once on the next timeline update, not in a loop', async () => {
+    const loader = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(deliverable());
+    const { rerender } = render(AssistantDeliverableBlock, { item: item(), loadDeliverable: loader });
+    await screen.findByText('offline');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(loader).toHaveBeenCalledTimes(1);
+    await rerender({ item: item(), loadDeliverable: loader });
+    await screen.findByRole('heading', { name: 'Final report' });
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not reread a missing deliverable on timeline updates', async () => {
+    const loader = vi.fn().mockRejectedValue(new ApiError('Deliverable not found', { code: 'not_found', status: 404 }));
+    const { rerender } = render(AssistantDeliverableBlock, { item: item(), loadDeliverable: loader });
+    await screen.findByText('Deliverable not found');
+    for (let index = 0; index < 3; index++) await rerender({ item: item(), loadDeliverable: loader });
+    expect(loader).toHaveBeenCalledTimes(1);
+    await rerender({ item: item({ deliverable_id: 'dlv-2' }), loadDeliverable: loader });
+    expect(loader).toHaveBeenLastCalledWith('dlv-2');
   });
 
   it('uses measured inline container width for TOC layout', async () => {

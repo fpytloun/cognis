@@ -3,7 +3,7 @@
   import { auth } from '$lib/stores/auth';
   import { statusPresentation } from '$lib/status';
   import { usageErrorMessage } from './adapter';
-  import { loadSubscriptionLimits, type LimitWindow, type ProviderLimits } from './subscription-limits';
+  import { limitOutlook, loadSubscriptionLimits, type LimitWindow, type ProviderLimits } from './subscription-limits';
   import { seriesColors } from './bars';
 
   /** Compact: one row per provider (Overview). Detailed: one panel per provider with history. */
@@ -27,6 +27,22 @@
     if (!Number.isFinite(ms) || ms <= 0) return 'resets now';
     const hours = Math.floor(ms / 3_600_000), minutes = Math.round((ms % 3_600_000) / 60_000);
     return hours >= 48 ? `resets in ${Math.round(hours / 24)}d` : hours ? `resets in ${hours}h ${minutes}m` : `resets in ${minutes}m`;
+  }
+  function until(ms: number): string {
+    const minutes = Math.max(1, Math.round(ms / 60_000)), hours = Math.floor(minutes / 60);
+    return hours >= 48 ? `${Math.round(hours / 24)}d` : hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
+  }
+  /** Where the window is heading at the recent pace; empty when unknown. */
+  function outlook(window: LimitWindow): { text: string; tone: string } | null {
+    const value = limitOutlook(window);
+    if (!value) return null;
+    if (value.exhaustsAt !== null) {
+      const left = value.exhaustsAt - Date.now();
+      return { text: left <= 0 ? 'At the limit' : `Hits limit in ${until(left)} at this pace`, tone: 'text-danger' };
+    }
+    if (value.atReset === null) return null;
+    const percent = Math.min(100, Math.round(value.atReset));
+    return { text: `~${percent}% at reset at this pace`, tone: percent >= 90 ? 'text-danger' : percent >= 70 ? 'text-warning' : 'text-secondary' };
   }
   const units = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
   const native = (window: LimitWindow) => window.used !== null && window.limit !== null ? `${units.format(window.used)} / ${units.format(window.limit)}` : '';
@@ -90,6 +106,7 @@
                   <span class={['absolute inset-y-0 left-0 rounded-full', status.fillClass]} style:width={`${Math.min(100, window.current ?? 0)}%`}></span>
                 </div>
                 <div class="mt-1 flex justify-between gap-2 text-xs text-secondary tabular-nums"><span>{native(window)}</span><span>{resets(window.resetsAt)}</span></div>
+                {#if outlook(window)}{@const next = outlook(window)!}<div class={['mt-0.5 text-xs tabular-nums', next.tone]}>{next.text}</div>{/if}
               </div>
             {/each}
           </div>
@@ -133,6 +150,7 @@
                   <span class={['absolute inset-y-0 left-0 rounded-full', status.fillClass]} style:width={`${Math.min(100, window.current ?? 0)}%`}></span>
                 </div>
                 <div class="mt-1 text-xs text-secondary tabular-nums">{resets(window.resetsAt)}</div>
+                {#if outlook(window)}{@const next = outlook(window)!}<div class={['text-xs tabular-nums', next.tone]}>{next.text}</div>{/if}
               </div>
             {/each}
           </div>

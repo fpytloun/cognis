@@ -11,9 +11,11 @@ tests or immediately fail in CI.
 from __future__ import annotations
 
 import json
+import re
 import types
 from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -41,6 +43,10 @@ from cognis.api.models import (
     AgentResponse,
     AgentSkillUsageResponse,
     BackgroundCommandDetailResponse,
+    BackgroundWorkActionResponse,
+    BackgroundWorkItemResponse,
+    ContextWindowPreviewRequest,
+    ContextWindowPreviewResponse,
     ConversationCreateRequest,
     ConversationOpenRequest,
     ConversationResolveRequest,
@@ -86,7 +92,7 @@ from cognis.api.models import (
 from cognis.api.routes.profiling import ProfilingResponse, StartProfilingRequest
 from cognis.api.routes.push import PushSubscriptionStatusResponse
 from cognis.api.serializers import llm_provider_to_response, step_run_to_response
-from cognis.channels.app_contact import AppContactView
+from cognis.channels.app_contact import AppContactAttachment, AppContactView
 from cognis.core.library import (
     LibraryFilters,
     LibraryGroup,
@@ -95,6 +101,7 @@ from cognis.core.library import (
     LibraryPage,
 )
 from cognis.core.speech_models import AudioJobView, SpeechCapabilities, SpeechPart, SpeechResponse
+from cognis.core.untrusted_content import frame_untrusted
 from cognis.core.usage.query_models import (
     UsageAttemptDetail,
     UsagePerformance,
@@ -105,6 +112,7 @@ from cognis.core.usage.query_models import (
 from cognis.models.config import ModelInfo
 from cognis.models.deliverable import TaskDeliverableFreshness, TaskOutputPresentation
 from cognis.models.feedback import PublicContentResponse
+from cognis.models.rich_data import DeliverableDataResponse
 from cognis.models.search import (
     ConversationFlatSearchMatch,
     ConversationFlatSearchResponse,
@@ -116,6 +124,170 @@ from cognis.models.search import (
 from cognis.models.task import TaskDelivery
 from cognis.models.usage import UsageServiceTierApplicability, UsageUntieredTariffDeclaration
 from cognis.store.direct_turns import DirectTurnStatus
+
+
+def test_rich_details_read_contracts() -> None:
+    from fastapi import FastAPI
+
+    from cognis.api.routes import deliverables, feedback
+    from cognis.models.rich_details import RichDetailsResponse
+
+    app = FastAPI()
+    app.include_router(deliverables.router)
+    app.include_router(feedback.public_router)
+    paths = app.openapi()["paths"]
+    for path in (
+        "/api/v1/deliverables/{deliverable_id}/details",
+        "/api/v1/deliverables/share/{token}/details",
+        "/api/v1/public/feedback/details",
+    ):
+        assert paths[path]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/RichDetailsResponse"
+        }
+    value = RichDetailsResponse.model_validate(
+        {
+            "data": [{"name": "state", "format": "application/json"}],
+            "media": [],
+            "size_bytes": 46000,
+            "can_view_source": False,
+        }
+    )
+    assert value.data[0].artifact_id is None
+    assert value.source is None
+
+
+def test_document_chat_contracts_match_ui_types() -> None:
+    from fastapi import FastAPI
+
+    from cognis.api.routes import deliverables, feedback
+    from cognis.models.document_chat import (
+        DocumentChatItem,
+        DocumentChatMessageRequest,
+        DocumentChatState,
+    )
+
+    app = FastAPI()
+    app.include_router(deliverables.router)
+    app.include_router(feedback.public_router)
+    paths = app.openapi()["paths"]
+    state_ref = {"$ref": "#/components/schemas/DocumentChatState"}
+    for path, method in (
+        ("/api/v1/deliverables/{deliverable_id}/chat", "get"),
+        ("/api/v1/deliverables/{deliverable_id}/chat/messages", "post"),
+        ("/api/v1/public/feedback/chat", "get"),
+        ("/api/v1/public/feedback/chat/messages", "post"),
+    ):
+        schema = paths[path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+        assert schema == state_ref
+    source = Path("ui/src/lib/components/rich/document-chat.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name} \{{(.*?)\n\}}", source, re.S)
+        assert body is not None, name
+        return set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M))
+
+    assert ui_fields("DocumentChatState") == set(DocumentChatState.model_fields)
+    assert ui_fields("DocumentChatItem") == set(DocumentChatItem.model_fields)
+    assert ui_fields("DocumentChatMessage") == set(DocumentChatMessageRequest.model_fields)
+
+
+def test_context_window_preview_contract_matches_producer_and_ui() -> None:
+    from cognis.core.context_window_preview import context_window_options
+    from cognis.models.agent import MIN_CONTEXT_WINDOW_LIMIT, AgentLLMConfig, AgentRuntimeProfile
+
+    info = ModelInfo(
+        model_id="claude-opus-5-5",
+        context_window=1_000_000,
+        max_input_tokens=872_000,
+        max_output_tokens=128_000,
+    )
+    options = context_window_options(info, model_id=info.model_id, agent_max_tokens=None)
+    response = ContextWindowPreviewResponse.model_validate(
+        {
+            "provider_id": "anthropic",
+            "model": info.model_id,
+            "catalog_context_window": 1_000_000,
+            "catalog_max_input_tokens": 872_000,
+            "minimum_context_window_limit": MIN_CONTEXT_WINDOW_LIMIT,
+            "slider_min_tokens": 64_000,
+            "slider_step_tokens": 8_000,
+            "anchors": [128_000, 200_000, 300_000, 400_000, 500_000, 600_000, 800_000],
+            "no_effect_from_limit": 904_768,
+            "options": [option.as_dict() for option in options],
+        }
+    )
+    dumped = response.model_dump(mode="json")
+    assert dumped["no_effect_from_limit"] == 904_768
+    assert dumped["anchors"][-1] == 800_000
+    assert (
+        ContextWindowPreviewResponse.model_validate(
+            {**dumped, "no_effect_from_limit": None}
+        ).no_effect_from_limit
+        is None
+    )
+    assert set(dumped["options"][0]) == {
+        "context_window_limit",
+        "effective_context_window",
+        "available_prompt_tokens",
+        "trigger_tokens",
+        "cross_turn_target_tokens",
+        "within_turn_target_tokens",
+    }
+    assert dumped["options"][-1]["context_window_limit"] is None
+    with pytest.raises(ValidationError):
+        ContextWindowPreviewRequest.model_validate({"include_limits": list(range(9))})
+    with pytest.raises(ValidationError):
+        AgentLLMConfig.model_validate({"context_window_limit": 1_000})
+    with pytest.raises(ValidationError):
+        AgentRuntimeProfile.model_validate({"context_window_limit": 1_000})
+    assert (
+        AgentRuntimeProfile.model_validate({"context_window_limit": 272_000}).model_dump()[
+            "context_window_limit"
+        ]
+        == 272_000
+    )
+
+
+def test_rich_data_response_contract() -> None:
+    response = DeliverableDataResponse(
+        deliverable_id="dlv_" + "a" * 32,
+        source_vector={},
+        params={"rated": True},
+        default_params={"rated": False},
+        blocks={"$.blocks[0]": {"status": "empty", "fields": {"rows": []}}},
+        evaluated_at="2026-11-14T00:00:00+00:00",
+        evaluator_version="1",
+    )
+    assert response.model_dump()["default_params"] == {"rated": False}
+    assert response.model_dump()["blocks"]["$.blocks[0]"] == {
+        "status": "empty",
+        "fields": {"rows": []},
+        "error": None,
+        "source_time": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "operation", ["content", "patch", "edits", "publish", "discard", "rebase_to"]
+)
+def test_draft_operations_use_existing_artifact_id_contract(operation):
+    from cognis.core.tool_arguments import validate_tool_arguments
+    from cognis.tools.builtin.artifact_tools import ARTIFACT_WRITE_TOOL
+
+    args = {"supersedes": "drf_" + uuid4().hex, "expected_version": 3}
+    values = {
+        "content": "{}",
+        "patch": [{"op": "replace", "path": "/title", "value": "Revised"}],
+        "edits": [{"old_string": "before", "new_string": "after"}],
+        "publish": True,
+        "discard": True,
+        "rebase_to": "art_" + uuid4().hex,
+    }
+    args[operation] = values[operation]
+    assert (
+        validate_tool_arguments("artifact_write", args, schema=ARTIFACT_WRITE_TOOL.parameters)
+        is None
+    )
 
 
 def test_task_outcome_timeline_contracts() -> None:
@@ -485,6 +657,68 @@ def test_task_tools_expose_delivery_and_finish_instruction_updates():
         assert "direct" in properties["completion_mode_family"]["enum"]
 
 
+def test_identity_payloads_mark_disabled_users() -> None:
+    from types import SimpleNamespace
+
+    from cognis.api.models import UserDataDeleteResponse
+    from cognis.api.serializers import (
+        project_grant_to_response,
+        project_to_response,
+        task_comment_to_response,
+    )
+    from cognis.models.feedback import Attribution
+
+    now = datetime.now(UTC)
+    grant = SimpleNamespace(
+        grant_id="pg-1",
+        project_id="proj-1",
+        grantee_type="user",
+        grantee_user_email="gone@example.com",
+        grantee_group_id=None,
+        permission="member",
+        granted_by="owner@example.com",
+        granted_at=now,
+        revoked_at=None,
+        note=None,
+    )
+    disabled = {"gone@example.com"}
+    assert project_grant_to_response(grant, disabled=disabled).grantee_disabled is True
+    assert project_grant_to_response(grant).grantee_disabled is False
+    project = SimpleNamespace(
+        project_id="proj-1",
+        owner_email="gone@example.com",
+        name="Home",
+        description=None,
+        instructions=None,
+        default_workflow_id=None,
+        status="active",
+    )
+    response = project_to_response(project, grants=[grant], disabled=disabled)
+    assert response.owner_disabled is True and response.grants[0].grantee_disabled is True
+    comment = SimpleNamespace(
+        comment_id="c-1",
+        task_id="t-1",
+        author_email="gone@example.com",
+        body="note",
+        intent="record_only",
+        noop=True,
+        target_step=None,
+        confidence=None,
+        applied=False,
+        attempt_number=1,
+    )
+    assert task_comment_to_response(comment, disabled=disabled).author_disabled is True
+    # Submission manifests hash Attribution bytes; the display flag must not change them.
+    author = Attribution(kind="verified_user", label="Gone")
+    assert "disabled" not in author.model_dump(mode="json")
+    assert Attribution(kind="verified_user", label="Gone", disabled=True).model_dump(mode="json")[
+        "disabled"
+    ]
+    assert UserDataDeleteResponse(email="gone@example.com", deleted={"agents": 1}).deleted == {
+        "agents": 1
+    }
+
+
 def test_video_diagnostic_contracts_are_default_off_and_bounded() -> None:
     from cognis.models.video import VideoJobView, VideoRequest
     from cognis.providers.video import native_video_capabilities
@@ -580,6 +814,25 @@ def test_speech_capabilities_explicitly_describe_native_streaming() -> None:
     assert live["streaming_tts"] is True
     assert live["streaming_stt"] is True
     assert live["stt_sample_rate"] == 16_000
+
+
+def test_attachment_upload_limits_route_publishes_both_required_limits() -> None:
+    """The composer rejects files and over-cap batches from this response alone."""
+    from cognis.api.models import AttachmentUploadLimits
+    from cognis.api.routes.artifacts import router
+
+    route = next(
+        route
+        for route in router.routes
+        if getattr(route, "path", "") == "/api/v1/artifacts/upload/limits"
+    )
+    assert getattr(route, "response_model", None) is AttachmentUploadLimits
+    schema = AttachmentUploadLimits.model_json_schema()
+    assert sorted(schema["required"]) == ["max_attachments_per_message", "max_upload_bytes"]
+    assert {name: field["type"] for name, field in schema["properties"].items()} == {
+        "max_upload_bytes": "integer",
+        "max_attachments_per_message": "integer",
+    }
 
 
 def test_speech_response_keeps_legacy_url_and_ordered_parts_contract() -> None:
@@ -819,6 +1072,56 @@ def test_background_command_detail_contract() -> None:
     assert "turn_id" not in response.model_dump()
 
 
+def test_background_work_item_controls_contract() -> None:
+    legacy = BackgroundWorkItemResponse.model_validate(
+        {
+            "kind": "task",
+            "work_id": "task-1",
+            "controller_conversation_id": "conv-1",
+            "title": "Build",
+            "agent_id": "agent-1",
+            "status": "running",
+        }
+    )
+    assert legacy.actions == []
+    assert legacy.subtitle is None and legacy.next_run_at is None and legacy.expires_at is None
+
+    for kind in ("loop", "goal"):
+        item = BackgroundWorkItemResponse.model_validate(
+            {
+                "kind": kind,
+                "work_id": f"{kind}-1",
+                "actions": ["stop", "run_now"],
+                "controller_conversation_id": "conv-1",
+                "title": "Check CI",
+                "subtitle": "Every 10 minutes",
+                "agent_id": "agent-1",
+                "status": "waiting",
+                "next_run_at": "2026-11-26T08:00:00Z",
+                "expires_at": "2026-11-29T08:00:00Z",
+            }
+        )
+        dumped = item.model_dump(mode="json")
+        assert dumped["actions"] == ["stop", "run_now"]
+        assert dumped["next_run_at"] == "2026-11-26T08:00:00Z"
+        assert dumped["subtitle"] == "Every 10 minutes"
+
+    with pytest.raises(ValidationError):
+        BackgroundWorkItemResponse.model_validate({**legacy.model_dump(), "actions": ["delete"]})
+    with pytest.raises(ValidationError):
+        BackgroundWorkItemResponse.model_validate({**legacy.model_dump(), "kind": "cron"})
+
+    result = BackgroundWorkActionResponse(
+        kind="background_command", work_id="shell-1", action="stop", status="killed"
+    )
+    assert result.model_dump() == {
+        "kind": "background_command",
+        "work_id": "shell-1",
+        "action": "stop",
+        "status": "killed",
+    }
+
+
 def test_message_provenance_contract_accepts_remote_and_private_authorship() -> None:
     for metadata in (
         {"private_controller_instruction": True},
@@ -1025,6 +1328,11 @@ class TestStepRunTodosContract:
         payload = {"executor_id": "exec-1", "environment": {"home": "/home/alice"}}
         response = step_run_to_response(_step_run_row(runtime_info=payload))
         assert response.runtime_info == payload
+
+    def test_failed_tool_error_is_shown_without_model_framing(self) -> None:
+        framed = frame_untrusted("tool_result", "permission denied: /etc/shadow").text
+        response = step_run_to_response(_step_run_row(output={"summary": "x", "error": framed}))
+        assert response.output == {"summary": "x", "error": "permission denied: /etc/shadow"}
 
     def test_response_rejects_non_list_when_constructed_directly(self) -> None:
         with pytest.raises(ValidationError):
@@ -1576,6 +1884,21 @@ def test_step_profile_response_round_trips_matrix_shape() -> None:
     assert response.config["matrix"]["filesystem"] == ["read", "write"]
 
 
+def test_step_profile_response_represents_stored_system_profiles() -> None:
+    from cognis.core.step_profile_management import response as step_profile_response
+    from cognis.core.step_profiles import SEED_STEP_PROFILES
+
+    produced = step_profile_response(SEED_STEP_PROFILES["system:default"])
+    restored = StepProfileResponse.model_validate(produced.model_dump(mode="json"))
+
+    assert restored.is_system is True
+    assert restored.is_custom is False
+    assert restored.description
+    assert restored.config["all_tools"] is True
+    assert "source:local_mcp" in restored.config["deferred"]
+    assert "agent_group_exposure" not in restored.config
+
+
 def test_tool_classification_action_models_round_trip() -> None:
     requeue = ToolClassificationRequeueRequest(
         tool_id="mcp:github:search/issues", pending_only=False
@@ -1748,13 +2071,61 @@ def test_library_contracts() -> None:
     page = LibraryPage(items=[row]).model_dump(mode="json")
     assert page["items"][0]["origin"] == "user"
     assert page["items"][0]["conversation_id"] is None
+    assert page["items"][0]["sharing"] == []
+    assert page["items"][0]["agent_avatar_url"] is None
+    assert page["items"][0]["project_icon"] is None
+    assert "project_visible" not in page["items"][0]
     assert page["next_cursor"] is None
     assert (
         LibraryGroupsPage(groups=[LibraryGroup(id="", label="No project", count=1)]).groups[0].id
         == ""
     )
+    folded = LibraryGroup(
+        id="schedule:s1", label="Watch", count=4, kind="schedule", runs=3, at="2026-11-20T08:00:00Z"
+    ).model_dump(mode="json")
+    assert (folded["kind"], folded["runs"], folded["at"]) == (
+        "schedule",
+        3,
+        "2026-11-20T08:00:00Z",
+    )
+    assert page["items"][0]["run_at"] is None
+    assert LibraryFilters.model_validate({"group_id": "schedule:s1"}).group_id == "schedule:s1"
     with pytest.raises(ValidationError):
         LibraryFilters.model_validate({"origin": "upload"})
+
+
+def test_deliverable_icon_contract_is_shared_by_listing_and_metadata() -> None:
+    """Library rows, deliverable metadata and revision summaries carry one icon shape."""
+    from cognis.api.models import DeliverableRevisionSummary
+
+    assert LibraryPage(items=[]).model_dump(mode="json") == {"items": [], "next_cursor": None}
+    image = {"kind": "image", "url": "/api/v1/deliverables/dlv-1/media/media_x?w=160", "alt": "Cup"}
+    named = {"kind": "name", "name": "activity", "alt": None}
+    row = LibraryItem.model_validate(
+        {
+            "id": "dlv-1",
+            "kind": "deliverable",
+            "format": "rich",
+            "created_at": "2026-11-26T06:00:00Z",
+            "updated_at": "2026-11-26T06:00:00Z",
+            "status": "published",
+            "origin": "agent",
+            "icon": image,
+        }
+    )
+    assert LibraryPage(items=[row]).model_dump(mode="json")["items"][0]["icon"] == {
+        **image,
+        "name": None,
+        "accent": None,
+    }
+    metadata = DeliverableResponse(
+        deliverable_id="dlv-1", version=1, content="", status="published", icon=named
+    )
+    assert DeliverableResponse.model_validate_json(metadata.model_dump_json()).icon == metadata.icon
+    revision = DeliverableRevisionSummary(deliverable_id="dlv-1", revision=1, status="published")
+    assert revision.model_dump(mode="json")["icon"] is None
+    with pytest.raises(ValidationError):
+        LibraryItem.model_validate({**row.model_dump(), "icon": {"kind": "emoji", "name": "x"}})
 
 
 @pytest.mark.parametrize(
@@ -1801,7 +2172,9 @@ def test_palette_navigation_projection_contract(kind: str) -> None:
         "updated_at",
         "href",
         "size_bytes",
+        "icon",
     }
+    assert page["items"][0]["icon"] is None
     assert "content" not in page["items"][0]
 
 
@@ -1881,6 +2254,29 @@ def test_feedback_transcript_openapi_keeps_strict_input_and_output_schemas() -> 
         assert source["discriminator"]["mapping"]["transcript"].rsplit("/", 1)[-1] in schemas
 
 
+def test_app_contact_attachment_accepts_legacy_metadata() -> None:
+    attachment = AppContactAttachment(
+        artifact_id=f"art_{uuid4().hex}", filename="notes.txt", href="/attachment"
+    )
+    assert attachment.kind == "file"
+    assert attachment.mime_type == "application/octet-stream"
+    assert attachment.size_bytes == 0
+
+
+def test_app_contact_message_exposes_sent_deliverables_without_content() -> None:
+    from cognis.channels.app_contact import AppContactMessage
+
+    assert set(
+        AppContactMessage.model_fields["deliverables"].annotation.__args__[0].model_fields
+    ) == {
+        "deliverable_id",
+        "lineage_id",
+        "revision",
+        "title",
+        "format",
+    }
+
+
 def test_app_contact_contract_has_no_sender_runtime_or_agent_permissions() -> None:
     from cognis.api.app_contact_presentation import contact_agent_response
 
@@ -1890,6 +2286,8 @@ def test_app_contact_contract_has_no_sender_runtime_or_agent_permissions() -> No
             owner_email="sender@example.com",
             name="Contact agent",
             display_name="Contact agent",
+            avatar_image_id="img_contact",
+            avatar_url=None,
             system_prompt="Private sender instructions",
             tools={"private_tool": {}},
         ),
@@ -1897,6 +2295,10 @@ def test_app_contact_contract_has_no_sender_runtime_or_agent_permissions() -> No
     )
     assert identity.is_contact_only
     assert identity.contact_conversation_id == "recipient-contact"
+    assert (
+        identity.avatar_url
+        == "/api/v1/images/img_contact?size=256&conversation_id=recipient-contact"
+    )
     assert identity.system_prompt is identity.tools is identity.permissions is None
     assert not identity.is_shared_with_me
     assert (
@@ -1908,7 +2310,9 @@ def test_app_contact_contract_has_no_sender_runtime_or_agent_permissions() -> No
     assert set(AppContactView.model_fields) == {
         "id",
         "agent_name",
+        "agent_avatar_url",
         "sender_email",
+        "sender_disabled",
         "title",
         "state",
         "expires_at",
@@ -1938,11 +2342,12 @@ def test_document_people_and_public_link_contracts() -> None:
     from cognis.models.feedback import ShareResponse
 
     request = PersonGrantRequest(principal_email="reader@cognis.test", expected_version=0)
-    assert request.allow_comments is request.revoked is False
+    assert request.allow_comments is request.allow_actions is request.revoked is False
     assert set(PersonGrantRequest.model_fields) == {
         "principal_email",
         "expected_version",
         "allow_comments",
+        "allow_actions",
         "revoked",
     }
     with pytest.raises(ValidationError):
@@ -1957,7 +2362,7 @@ def test_document_people_and_public_link_contracts() -> None:
         ],
     )
     assert PeoplePage.model_validate(page.model_dump()) == page
-    assert {"can_copy", "link_mode"} <= ShareResponse.model_fields.keys()
+    assert {"can_copy", "link_mode", "allow_actions"} <= ShareResponse.model_fields.keys()
 
 
 def test_untiered_estimate_configuration_and_public_applicability_contract() -> None:
@@ -1996,3 +2401,92 @@ def test_untiered_estimate_configuration_and_public_applicability_contract() -> 
         mode="json"
     )
     assert UsageRequestParameters().service_tier_applicability is None
+
+
+def test_live_data_contract_preserves_transient_image_manifest() -> None:
+    """The API carries row-scoped media through the canonical response model."""
+    response = DeliverableDataResponse.model_validate(
+        {
+            "deliverable_id": "dlv_bags",
+            "params": {},
+            "source_vector": {},
+            "evaluated_at": "2026-01-01T00:00:00Z",
+            "evaluator_version": "1",
+            "blocks": {},
+            "media_manifest": {"media_bag": {"artifact_ref": "art_bag", "mime_type": "image/png"}},
+        }
+    )
+    assert response.model_dump()["media_manifest"] == {
+        "media_bag": {"artifact_ref": "art_bag", "mime_type": "image/png"}
+    }
+
+
+def test_side_thread_contract_matches_producers_and_ui() -> None:
+    from cognis.api.chat_v2.schemas import (
+        CommandV2Response,
+        SideThread,
+        SideThreadCreateRequest,
+        SideThreadDeltaMessage,
+        SideThreadUpdatedMessage,
+    )
+    from cognis.api.routes.side_threads import side_thread_payload
+    from cognis.core.side_threads import SideThreadView
+
+    now = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
+    view = SideThreadView(
+        thread_id="sess_thread",
+        conversation_id="conv_a",
+        requester_email="owner@example.test",
+        kind="btw",
+        status="running",
+        anchor=None,
+        after_item_id="item_a",
+        question="what is a fork?",
+        answer_preview=None,
+        turn_count=1,
+        follow_up_allowed=False,
+        created_at=now,
+        updated_at=now,
+    )
+    thread = side_thread_payload(view)
+    # The UI's SideThread interface; the requester identity is never exposed.
+    assert set(thread) == {
+        "thread_id",
+        "conversation_id",
+        "kind",
+        "status",
+        "anchor",
+        "after_item_id",
+        "question",
+        "answer_preview",
+        "turn_count",
+        "follow_up_allowed",
+        "created_at",
+        "updated_at",
+    }
+    SideThreadUpdatedMessage.model_validate({"type": "side_thread_updated", "thread": thread})
+    # The UI's SideThreadDeltaMessage interface.
+    delta = SideThreadDeltaMessage(
+        type="side_thread_delta",
+        thread_id="sess_thread",
+        conversation_id="conv_a",
+        turn_id="turn_a",
+        cycle=0,
+        text="Partial",
+        seq=1,
+    ).model_dump()
+    assert set(delta) == {"type", "thread_id", "conversation_id", "turn_id", "cycle", "text", "seq"}
+    started = CommandV2Response.model_validate(
+        {
+            "conversation_id": "conv_a",
+            "client_txn_id": "txn",
+            "status": "completed",
+            "result_type": "side_thread_started",
+            "text": "",
+            "data": {"thread": thread},
+            "server_time": now.isoformat(),
+        }
+    )
+    assert SideThread.model_validate(started.data["thread"]).kind == "btw"
+    with pytest.raises(ValidationError):
+        SideThreadCreateRequest.model_validate({"kind": "btw", "anchor": None, "quote": "x"})

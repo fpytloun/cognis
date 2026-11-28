@@ -1,5 +1,11 @@
 import '@testing-library/jest-dom/vitest';
+import { afterAll, vi } from 'vitest';
 import { TestWebLocks } from './web-locks';
+
+// Lazy Svelte chunks must settle before their file's Vite environment is destroyed.
+afterAll(async () => {
+  await vi.dynamicImportSettled();
+});
 
 if (typeof navigator !== 'undefined') {
   Object.defineProperty(navigator, 'locks', { configurable: true, value: new TestWebLocks() });

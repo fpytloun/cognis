@@ -28,7 +28,7 @@ async function fixture(text: string) {
         text_digest: await textDigest(source), length: source.length, available_ranges: [[0, source.length]] },
       context: { kind: 'standalone' }, lineage_id: null, revision: null, latest_content_ref: null, availability: 'available',
       permitted_locator_kinds: ['text'], title: null, format: 'transcript',
-      capabilities: { read: true, comment: true, dispatch: false, moderate: false, disclose: false } },
+      capabilities: { read: true, comment: true, act: false, dispatch: false, moderate: false, disclose: false } },
     context: { kind: 'standalone' }, mode: 'comment', completeness: 'available', supported_locator_kinds: ['text'],
     highlights: [], selected_thread_id: null, onTargetChange: vi.fn(), onAnchorCandidate: vi.fn(),
     onSelectThread: vi.fn(), onInteractionChange: vi.fn(), resolveTextScope: vi.fn(),

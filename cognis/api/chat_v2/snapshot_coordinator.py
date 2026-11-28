@@ -131,6 +131,8 @@ async def load_conversation_snapshot_context(
     runtime_input = await _hydrate_runtime_input(app, conversation_id, runtime_input)
     queue = queue_state_from_messages(queued_messages)
     state = state_view_from_snapshot(state_snapshot)
+    if conversation.has_message_history and _first_turn_pending(session_rows, queue, state):
+        conversation = conversation.model_copy(update={"has_message_history": False})
     if shared_reader:
         queue, state, runtime_input = _shared_reader_mutable_state(runtime_input)
     context = ConversationSnapshotContext(
@@ -154,6 +156,21 @@ async def load_conversation_snapshot_context(
     )
     SNAPSHOT_CACHE_METRICS.request_stage("context", time.perf_counter() - started)
     return context
+
+
+def _first_turn_pending(
+    session_rows: list[Any],
+    queue: QueueState,
+    state: ConversationStateView,
+) -> bool:
+    """Whether the first user message is admitted but not yet in the event store.
+
+    Admission advances ``last_message_at`` before the turn appends the user
+    event, so a new conversation legitimately has an empty timeline until then.
+    """
+
+    pending = queue.queued_count > 0 or bool(state.active_turn.get("has_active_turn"))
+    return pending and len(session_rows) <= 1
 
 
 def _shared_reader_mutable_state(

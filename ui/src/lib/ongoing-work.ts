@@ -4,7 +4,12 @@ import type {
   TurnCycleState,
   WorkstreamRef,
 } from '$lib/chat-v2/types';
-import type { BackgroundWorkItem, BackgroundWorkTodo, Session } from '$lib/types/api';
+import type {
+  BackgroundWorkItem,
+  BackgroundWorkKind,
+  BackgroundWorkTodo,
+  Session,
+} from '$lib/types/api';
 
 const inactiveBackgroundStatuses = new Set([
   'complete',
@@ -24,7 +29,39 @@ export function backgroundWorkItemIsRunning(item: BackgroundWorkItem): boolean {
   if (item.kind === 'managed_conversation') {
     return item.status === 'running' || item.status === 'queued';
   }
+  if (item.kind === 'goal' && item.status === 'paused') {
+    // A paused goal waits for /goal resume; an active goal keeps working.
+    return false;
+  }
+  if (item.kind === 'loop') {
+    // A loop is ongoing while it waits between iterations too. A failed loop no
+    // longer fires: the drawer shows it, but the conversation is not working.
+    return ['waiting', 'running', 'blocked'].includes(item.status);
+  }
   return !inactiveBackgroundStatuses.has(item.status);
+}
+
+export type BackgroundWorkGroupId = 'scheduled' | 'tasks' | 'sessions' | 'commands';
+
+export interface BackgroundWorkGroup {
+  id: BackgroundWorkGroupId;
+  label: string;
+  items: BackgroundWorkItem[];
+}
+
+const groupOrder: ReadonlyArray<{ id: BackgroundWorkGroupId; label: string; kinds: readonly BackgroundWorkKind[] }> = [
+  { id: 'scheduled', label: 'Loops & goals', kinds: ['loop', 'goal'] },
+  { id: 'tasks', label: 'Tasks', kinds: ['task'] },
+  { id: 'sessions', label: 'Agent sessions', kinds: ['managed_conversation', 'delegated_session'] },
+  { id: 'commands', label: 'Background commands', kinds: ['background_command'] },
+];
+
+/** Drawer sections in display order, each sorted by activity; empty sections are omitted. */
+export function groupBackgroundWork(items: readonly BackgroundWorkItem[]): BackgroundWorkGroup[] {
+  return groupOrder.flatMap(({ id, label, kinds }) => {
+    const grouped = sortBackgroundWorkByActivity(items.filter((item) => kinds.includes(item.kind)));
+    return grouped.length > 0 ? [{ id, label, items: grouped }] : [];
+  });
 }
 
 export function directChildBackgroundWork(
@@ -195,6 +232,8 @@ function foldedDelegation(
   return {
     kind: 'delegated_session',
     work_id: sessionId,
+    // Timeline entries are discovery fallbacks; controls come from the projection.
+    actions: [],
     controller_conversation_id: controllerConversationId,
     session_id: sessionId,
     title: stringValue(payload.title) || stringValue(payload.task_title) || 'Delegated work',
@@ -248,6 +287,7 @@ export function currentCycleDelegations(
     bySessionId.set(item.child_session_id, {
       kind: 'delegated_session',
       work_id: item.child_session_id,
+      actions: [],
       controller_conversation_id: controllerConversationId,
       session_id: item.child_session_id,
       title: item.title || 'Delegated work',

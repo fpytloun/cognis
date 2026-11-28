@@ -8,8 +8,14 @@ def test_migration_graph_has_one_head() -> None:
     script = ScriptDirectory(str(migrations))
     heads = script.get_heads()
     assert len(heads) == 1, f"Deployment requires exactly one Alembic head: {heads}"
-    assert heads == ["190_document_write_access"]
+    assert heads == ["201_executor_tool_names"]
     ancestors = {item.revision for item in script.walk_revisions()}
+    assert {
+        "197_recordings",
+        "198_step_profiles_table",
+        "199_conversation_drivers",
+        "200_step_profile_references",
+    } <= ancestors
     assert {"157_artifact_agent_access", "157_workflow_creation_origin"} <= ancestors
     assert {
         "180_document_sharing",

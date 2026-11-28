@@ -28,13 +28,29 @@ Use bounded parallel workers appropriate to the machine. Keep file-local
 fixtures together when using pytest-xdist (`--dist loadfile`). Do not run
 multiple overlapping full baselines while debugging one failing boundary.
 Use the shared-lock Make targets described in `AGENTS.md`, or wrap a custom
-check with `make validate COMMAND='command args'`. Tests, type checks, and builds
-share one slot across worktrees for the same host/user. A waiting command reports
-the lock owner PID immediately and every five minutes, and gives up after
-`VALIDATION_LOCK_TIMEOUT` seconds (3600 by default, caller-overridable), without
-starting validation. Selective tests use the same lock:
+check with `make validate COMMAND='command args'`. Cheap static checks (Ruff
+lint/format, changelog generation/checks, and `git diff --check`) run without the
+lock; use `make lint` or invoke them directly, not through `make validate`.
+Prepare dependencies first; `make lint` uses `uv run --no-sync` so it cannot
+turn a lightweight check into a dependency install. Full test suites, type
+checks, builds, dependency installs, and E2E remain locked. Keep compound lock
+acquisitions limited to heavy work rather than including cheap checks that could
+run independently. Heavy work shares one slot across worktrees for the same
+host/user. A waiting command reports the lock owner PID immediately and every
+five minutes, and gives up after `VALIDATION_LOCK_TIMEOUT` seconds (3600 by
+default, caller-overridable), without starting validation.
+`make check-ui` raises the Node heap to 6 GiB: `svelte-check` over the whole UI
+exceeds Node's default limit (about 2 GiB on a 16 GiB host) and aborts with an
+out-of-memory error. Running `npm run check` directly needs the same
+`NODE_OPTIONS=--max-old-space-size=6144`.
+Focused test selections skip the lock so they never wait behind a full run, and
+are capped at two workers (`-n 2`, `--maxWorkers=2`):
 `make test PYTEST_ARGS='tests/unit/test_validation_lock.py -q -k deadline'` or
-`make test-ui VITEST_ARGS='src/lib/chat-v2/outbox-clone.test.ts --maxWorkers=2'`.
+`make test-ui VITEST_ARGS='src/lib/chat-v2/outbox-clone.test.ts'`. A pytest run is
+focused when every positional in `PYTEST_ARGS` is a path or test node below
+`tests/` other than a suite root; a Vitest run when every positional in
+`VITEST_ARGS` is a test file. Known option values are skipped, and anything
+ambiguous (for example `-k` without a path) takes the lock.
 `make test` sets `TMPDIR` to `/dev/shm/cognis-pytest-<uid>` when `/dev/shm`
 exists: tests create many file-backed SQLite databases, and on a disk every DDL
 statement syncs, which made runs several times slower. Passing tests' `tmp_path`

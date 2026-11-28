@@ -69,14 +69,14 @@ Files likely touched:
 ### 2. Skill-load context protection
 
 - Mark `skill_load` results with a protected-context flag when emitted.
-- Update `cognis/core/pruning.py:prune_tool_outputs` to skip protected
-  `skill_load` entries during budget pruning.
+- Update budget pruning to skip protected `skill_load` entries (superseded:
+  the context projection rule in `docs/guide/context-management.md` replaced pruning).
 - Cap cumulative protected skill-load content at a configured token budget;
   on overflow, evict oldest protected entry with a user-visible warning event.
 
 Files likely touched:
 
-- `cognis/core/pruning.py`
+- `cognis/core/context_projection.py`
 - `cognis/core/skill_management.py` or `cognis/tools/builtin/skill_management.py`
 - `cognis/core/events.py`
 

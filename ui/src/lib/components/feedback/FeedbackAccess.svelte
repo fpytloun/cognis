@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { captureSharingLease, getDocumentSharing } from '$lib/document-sharing-context';
+  import { captureSharingLease, getDocumentSharing, notifyDocumentAccessChanged } from '$lib/document-sharing-context';
   import type { FeedbackShare, ResolvedFeedbackSource } from '$lib/feedback/types';
   import { feedbackApi } from '$lib/feedback/api';
   import Button from '$lib/components/ui/Button.svelte';
@@ -38,7 +38,7 @@
     if (busy || uncertain) return;
     busy = true; onBusy(true); error = '';
     const current = epoch;
-    try { const guard = captureSharingLease(sharing); await guard.validate(); await action(); await guard.validate(); if (current === epoch) await load(); }
+    try { const guard = captureSharingLease(sharing); await guard.validate(); await action(); notifyDocumentAccessChanged(); await guard.validate(); if (current === epoch) await load(); }
     catch { if (current === epoch) { uncertain = true; error = 'The change was not confirmed. Reload links before trying again.'; } }
     finally { if (current === epoch) { busy = false; onBusy(false); } }
   }
@@ -71,8 +71,15 @@
             <input type="checkbox" checked={share.allow_comments} disabled={busy || uncertain}
               onchange={event => {
                 const checked = event.currentTarget.checked;
-                void mutate(() => feedbackApi.updateShare(share, checked));
+                void mutate(() => feedbackApi.updateShare(share, { allow_comments: checked }));
               }} />Allow comments
+          </label>
+          <label class="flex min-h-10 flex-1 items-center gap-2 text-sm">
+            <input type="checkbox" checked={share.allow_actions} disabled={busy || uncertain}
+              onchange={event => {
+                const checked = event.currentTarget.checked;
+                void mutate(() => feedbackApi.updateShare(share, { allow_actions: checked }));
+              }} />Allow actions
           </label>
         {/if}
         <Button variant="secondary" size="icon-mobile" aria-label="Copy public link"

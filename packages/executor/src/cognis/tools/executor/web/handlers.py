@@ -18,6 +18,7 @@ from cognis.tools.executor.web.backends import (
     resolve_search_backend,
 )
 from cognis.tools.executor.web.backends.formatting import build_fetch_tool_result
+from cognis.tools.executor.web.backends.reddit import logged_out_reddit_url
 from cognis.tools.executor.web.backends.tavily import TavilyBackend
 from cognis.tools.executor.web.concurrency import (
     WebConcurrencyController,
@@ -624,6 +625,23 @@ def _merge_result_metadata(result: ToolResult, metadata: dict[str, Any]) -> Tool
 
 async def handle_web_fetch(arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
     """Fetch content from a URL and return it as text or markdown."""
+    requested_url = arguments.get("url", "")
+    fetch_url = (
+        logged_out_reddit_url(requested_url) if isinstance(requested_url, str) else requested_url
+    )
+    if fetch_url == requested_url:
+        return await _fetch_url(arguments, context)
+    result = await _fetch_url({**arguments, "url": fetch_url}, context)
+    result.metadata = {
+        **(result.metadata or {}),
+        "requested_url": requested_url,
+        "url_rewritten_to": fetch_url,
+        "url_rewrite_reason": "old_reddit_requires_login",
+    }
+    return result
+
+
+async def _fetch_url(arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
     url = arguments.get("url", "")
     if not url:
         return ToolResult(output="No URL provided.", is_error=True)

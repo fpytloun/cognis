@@ -33,23 +33,41 @@ from cognis.core.canonical_history import (
     read_complete_history,
     require_completed_history_copy,
 )
-from cognis.core.context_budget import LOOP_PRESSURE_THRESHOLD_RATIO
+from cognis.core.context_projection import (
+    EVENT_SCOPED_OPERATIONS,
+    OMIT_PRIOR_THINKING,
+    ContextProjectionPolicy,
+)
+from cognis.core.historical_tool_output import native_tool_input
 from cognis.core.immutable_prefix import (
     PREFIX_EVENT_TYPES,
     ImmutablePrefixEntry,
     sort_prefix_entries,
 )
 from cognis.core.memory_aliases import MEMORY_ALIASES_METADATA, MemoryAliasState
+from cognis.core.message_markers import PROJECT_CONTEXT
 from cognis.core.project_context import (
+    PROJECT_CONTEXT_EXPOSURE_SOURCE,
     PROJECT_CONTEXT_STATUS_LOADED,
+    PROJECT_EXPOSURE_FULL,
+    PROJECT_EXPOSURE_REFERENCE,
     ProjectContextEntry,
     ProjectMetadataEntry,
     normalize_project_path,
     project_context_from_event_data,
     project_metadata_from_event_data,
 )
+from cognis.core.prompt_cache_state import (
+    PROMPT_CACHE_METADATA_KEY,
+    last_model_response_at,
+    prompt_cache_status,
+)
 from cognis.core.redis_service import RedisService
-from cognis.core.tool_output_recovery import COMPACT_RESULT_RENDERING_POLICY_VERSION
+from cognis.core.tool_output_recovery import (
+    COMPACT_RESULT_RENDERING_POLICY_VERSION,
+    NO_COPY_RESULT_RENDERING_VERSION,
+    RECOVERY_KINDS,
+)
 from cognis.core.tool_result_context import COMPACT_ATTACHMENT_RENDERING_POLICY_VERSION
 from cognis.guardrails_redaction import redact_runtime_evidence
 from cognis.logging import get_logger
@@ -178,7 +196,6 @@ class CachedSessionState:
     last_event_seq: int = 0
     last_compaction_seq: int = 0
     last_compaction_summary: str | None = None
-    auto_compaction_cooldown_turns: int = 0
     intention: str | None = None
     intention_updated_at: str | None = None
     touched_at: float = field(default_factory=monotonic)
@@ -222,10 +239,11 @@ class CachedSessionState:
     activated_skill_tool_ids: set[str] = field(default_factory=set)
     skill_tool_classifications: dict[str, list[str]] = field(default_factory=dict)
     # Per-session memo of resolved tool classification results.
-    # Keyed by ``inventory_fingerprint`` (sha1 of sorted stable_tool_ids);
-    # value is the list of classified ToolDefinitions for that exact
-    # inventory.  Invalidated on skill mutation (via
-    # ``skill_epoch_stale``) or explicitly by callers.
+    # Keyed by ``inventory_fingerprint`` (tool IDs plus their contract hashes
+    # and routing fields); value is the list of classified ToolDefinitions for
+    # that exact inventory.  Invalidated on skill mutation (via
+    # ``skill_epoch_stale``), executor contract rejection, or explicitly by
+    # callers.
     classified_inventory: dict[str, list[Any]] = field(default_factory=dict)
     # Monotonic projection decisions derived from canonical Intaris events.
     # Keys are tool call ids; values contain only finite operation metadata.
@@ -233,6 +251,9 @@ class CachedSessionState:
     discovered_tool_handles: dict[str, DiscoveredToolHandle] = field(default_factory=dict)
     project_metadata_contexts: dict[str, ProjectMetadataEntry] = field(default_factory=dict)
     project_contexts: dict[str, ProjectContextEntry] = field(default_factory=dict)
+    # Process-local memo of project_exposure_view keyed by the event head and
+    # projection revision (not persisted).
+    project_exposure_memo: tuple[tuple[int, int, int, int], ProjectExposureView] | None = None
     memory_aliases: MemoryAliasState = field(default_factory=MemoryAliasState)
     redis_generation: str = ""
     projection_revision: int = 0
@@ -249,10 +270,57 @@ class CachedSessionState:
 # Redis L2 serialization helpers
 # ---------------------------------------------------------------------------
 
-_REDIS_KEY_PREFIX = "cognis:session-cache:v3:"
+# Each version isolates entries written by replicas that understand a newer
+# projection decision: v4 compact_result rendering version 3, v5
+# omit_prior_thinking. An older entry may come from a replica that dropped such
+# decisions and still advanced its event watermark, so it is never read; it is
+# only deleted on invalidation. Remove those deletions once no deployment runs
+# a pre-v5 replica.
+_REDIS_KEY_PREFIX = "cognis:session-cache:v5:"
+_OLDER_REPLICA_REDIS_KEY_PREFIXES = ("cognis:session-cache:v4:", "cognis:session-cache:v3:")
 _LEGACY_REDIS_KEY_PREFIX = "cognis:session-cache:v2:"
 _RUNTIME_REDIS_KEY_PREFIX = "cognis:session-runtime:v1:"
 _REDIS_DEFAULT_TTL = 3600  # 1 hour
+
+# Canonical response events (assistant message or first tool call of a model
+# response) carry the content-free calibration observed for that request, so a
+# restarted replica or one without Redis runtime metadata still calibrates.
+PROMPT_TOKEN_CALIBRATION_EVENT_FIELD = "prompt_token_calibration"
+_CALIBRATION_EVENT_TYPES = frozenset({"assistant_message", "tool_call"})
+# Intaris rejects an event whose data, serialized as compact JSON with ASCII
+# escaping (``json.dumps(data, separators=(",", ":"))``), is longer than 1 MiB.
+INTARIS_EVENT_DATA_MAX_CHARS = 1_048_576
+
+
+def drop_prompt_token_calibration_if_oversized(data: dict[str, Any]) -> None:
+    """Remove the optional calibration when the event would not fit Intaris with it.
+
+    Call on the final event data, after every other field is set and before
+    the append and its idempotency key are built. A response must stay
+    recordable; only the calibration is lost.
+    """
+
+    if PROMPT_TOKEN_CALIBRATION_EVENT_FIELD not in data:
+        return
+    encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=True)
+    if len(encoded) > INTARIS_EVENT_DATA_MAX_CHARS:
+        del data[PROMPT_TOKEN_CALIBRATION_EVENT_FIELD]
+
+
+def _recorded_prompt_token_calibration(events: list[CachedEvent]) -> dict[str, Any] | None:
+    """Return the calibration recorded on the newest model-response event, if any.
+
+    A compacted session starts with the copied recent history of its source,
+    so its first request reuses the source's ratio for the same tokenizer.
+    """
+
+    for event in reversed(events):
+        if event.type not in _CALIBRATION_EVENT_TYPES:
+            continue
+        recorded = event.data.get(PROMPT_TOKEN_CALIBRATION_EVENT_FIELD)
+        if isinstance(recorded, dict):
+            return recorded
+    return None
 
 
 def _serialize_entry(entry: CachedSessionState, *, include_events: bool = True) -> str:
@@ -285,7 +353,6 @@ def _entry_payload(
         "last_event_seq": entry.last_event_seq,
         "last_compaction_seq": entry.last_compaction_seq,
         "last_compaction_summary": entry.last_compaction_summary,
-        "auto_compaction_cooldown_turns": entry.auto_compaction_cooldown_turns,
         "intention": entry.intention,
         "intention_updated_at": entry.intention_updated_at,
         "initialized": entry.initialized,
@@ -350,6 +417,11 @@ def _entry_payload(
                 "content_hash": item.content_hash,
                 "working_directory": item.working_directory,
                 "seq": item.seq,
+                "repo_identity": item.repo_identity,
+                "instructions_hash": item.instructions_hash,
+                "exposure_kind": item.exposure_kind,
+                "base_root": item.base_root,
+                "turn_id": item.turn_id,
             }
             for item in sorted(
                 entry.project_contexts.values(), key=lambda item: (item.seq, item.project_root)
@@ -419,7 +491,6 @@ def _entry_from_payload(data: dict[str, Any]) -> CachedSessionState:
         last_event_seq=data.get("last_event_seq", 0),
         last_compaction_seq=data.get("last_compaction_seq", 0),
         last_compaction_summary=data.get("last_compaction_summary"),
-        auto_compaction_cooldown_turns=int(data.get("auto_compaction_cooldown_turns") or 0),
         intention=data.get("intention"),
         intention_updated_at=data.get("intention_updated_at"),
         initialized=data.get("initialized", False),
@@ -531,6 +602,11 @@ def _entry_from_payload(data: dict[str, Any]) -> CachedSessionState:
                     ),
                     working_directory=normalize_project_path(item.get("working_directory")),
                     seq=int(item.get("seq") or 0),
+                    repo_identity=_optional_str(item.get("repo_identity")),
+                    instructions_hash=_optional_str(item.get("instructions_hash")),
+                    exposure_kind=_optional_str(item.get("exposure_kind")),
+                    base_root=normalize_project_path(item.get("base_root")),
+                    turn_id=_optional_str(item.get("turn_id")),
                 )
                 for item in data.get("project_contexts", [])
                 if isinstance(item, dict) and isinstance(item.get("project_root"), str)
@@ -584,6 +660,29 @@ def _entry_from_payload(data: dict[str, Any]) -> CachedSessionState:
         entry.events.append(cached_event)
         entry.event_seqs.add(cached_event.seq)
     return entry
+
+
+def _optional_str(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _project_base_available(
+    entry: CachedSessionState, project_context: ProjectContextEntry
+) -> bool:
+    """Whether a reference exposure's full base is loaded in this session.
+
+    Rotation can carry a reference without its base; dropping it lets the next
+    access to that root expose the full instructions again.
+    """
+
+    if project_context.exposure_kind != PROJECT_EXPOSURE_REFERENCE:
+        return True
+    base = entry.project_contexts.get(project_context.base_root or "")
+    return (
+        base is not None
+        and base.status == PROJECT_CONTEXT_STATUS_LOADED
+        and base.exposure_kind == PROJECT_EXPOSURE_FULL
+    )
 
 
 def _serialize_discovered_tool_handle(handle: DiscoveredToolHandle) -> dict[str, Any]:
@@ -669,6 +768,75 @@ def is_retry_admission_notice(event: Any) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectExposureView:
+    """Project instructions delivered to the model, derived from canonical events."""
+
+    # Exposure content -> seq of the still-visible delivery that introduced it:
+    # an exposure notice no projection decision omits, or a project block of
+    # the latest preamble revision (preamble events are never projected).
+    delivered: dict[str, int]
+    # Contents of every exposure notice, visible or omitted.
+    noticed: frozenset[str]
+    # Project blocks of the latest preamble revision.
+    preamble: frozenset[str]
+
+    def pending_redelivery(self, item: ProjectContextEntry, turn_id: str | None) -> bool:
+        """Whether ``item`` was (re)discovered in ``turn_id`` and is not visible.
+
+        Such content is delivered by this turn: preamble assembly at the turn
+        start, or the exposure notice queued after a mid-turn tool batch.
+        """
+
+        return (
+            turn_id is not None
+            and item.turn_id == turn_id
+            and bool(item.content)
+            and item.content not in self.delivered
+        )
+
+
+def project_exposure_view(
+    events: list[CachedEvent], projection_decisions: dict[str, list[dict[str, Any]]]
+) -> ProjectExposureView:
+    """Derive which project instructions the model still sees.
+
+    The one definition shared by preamble assembly and tool admission, so a
+    root is never counted as exposed when its delivery was projected away.
+    """
+
+    omitted = {
+        decision.get("parameters", {}).get("event_seq")
+        for decisions in projection_decisions.values()
+        for decision in decisions
+        if decision.get("operation") == "omit_event"
+    }
+    delivered: dict[str, int] = {}
+    noticed: set[str] = set()
+    preamble: dict[str, int] = {}
+    for event in events:
+        data = event.data
+        content = data.get("content")
+        source = data.get("source")
+        if source == PROJECT_CONTEXT_EXPOSURE_SOURCE and isinstance(content, str):
+            noticed.add(content)
+            if event.seq not in omitted:
+                delivered.setdefault(content, event.seq)
+        elif event.type == "lifecycle" and data.get("event") == "context_preamble":
+            preamble = {
+                str(block["content"]): preamble.get(str(block["content"]), event.seq)
+                for block in data.get("blocks") or []
+                if isinstance(block, dict) and block.get(PROJECT_CONTEXT)
+            }
+    for content, seq in preamble.items():
+        delivered[content] = min(seq, delivered.get(content, seq))
+    return ProjectExposureView(
+        delivered=delivered,
+        noticed=frozenset(noticed),
+        preamble=frozenset(preamble),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class CanonicalContextSnapshot:
     """Detached canonical state owned by one assembly or compaction."""
 
@@ -679,6 +847,9 @@ class CanonicalContextSnapshot:
     last_compaction_seq: int
     projection_revision: int
     projection_decisions: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    # The session's prompt budget sizes the verbatim compaction tail; without it
+    # compaction falls back to the (often much larger) compaction model window.
+    available_prompt_tokens: int = 0
 
     def preamble_events(self) -> list[CachedEvent]:
         """Return durable preamble revisions in this Intaris session.
@@ -1037,9 +1208,10 @@ class SessionCache:
         try:
             raw = await self._redis_service.get(f"{_REDIS_KEY_PREFIX}{session_id}")
             if raw is None:
-                # Rolling upgrades can still leave a v2 snapshot. The first
-                # successful v3 write migrates it; remove this fallback after
-                # every supported deployment has written v3 session entries.
+                # Rolling upgrades can still leave a v2 snapshot, written before
+                # any replica could record v3 decisions. The first successful
+                # write migrates it; remove this fallback after every supported
+                # deployment has written v3 or newer session entries.
                 raw = await self._redis_service.get(f"{_LEGACY_REDIS_KEY_PREFIX}{session_id}")
                 if raw is not None:
                     entry = _deserialize_entry(raw.decode("utf-8"))
@@ -1232,14 +1404,29 @@ class SessionCache:
         counter_key = f"{_RUNTIME_REDIS_KEY_PREFIX}{entry.session_id}:revision"
         payload_key = f"{_RUNTIME_REDIS_KEY_PREFIX}{entry.session_id}"
         try:
+            # Clients keep the usage with the highest revision they have seen.
+            # The counter expires with the payload, so after expiry or a Redis
+            # data loss it restarts at the Redis server clock in milliseconds
+            # (and above revisions this replica saw); otherwise every usage
+            # after an idle hour would be dropped as older than a stale one.
+            # That is not a guaranteed high-water mark: a restarted counter can
+            # still land below an old revision when the Redis clock runs back
+            # (failover to a host whose clock lags) or when earlier revisions
+            # outpaced one per millisecond. Clients then keep the older usage
+            # until the clock passes it or the page reloads.
             revision = await self._redis_service.eval(
                 (
+                    "local now = redis.call('TIME'); "
+                    "local floor = math.max(tonumber(now[1]) * 1000 "
+                    "+ math.floor(tonumber(now[2]) / 1000), tonumber(ARGV[2])); "
                     "local value = redis.call('INCR', KEYS[1]); "
+                    "if value < floor then "
+                    "redis.call('SET', KEYS[1], string.format('%d', floor)); value = floor end; "
                     "redis.call('EXPIRE', KEYS[1], ARGV[1]); "
                     "return value"
                 ),
                 keys=(counter_key,),
-                args=(self._redis_ttl,),
+                args=(self._redis_ttl, str(entry.runtime_metadata_revision + 1)),
             )
             if not isinstance(revision, int):
                 return None
@@ -1283,6 +1470,8 @@ class SessionCache:
             return
         try:
             await self._redis_service.delete(f"{_REDIS_KEY_PREFIX}{session_id}")
+            for prefix in _OLDER_REPLICA_REDIS_KEY_PREFIXES:
+                await self._redis_service.delete(f"{prefix}{session_id}")
             await self._redis_service.delete(f"{_LEGACY_REDIS_KEY_PREFIX}{session_id}")
         except Exception:
             REDIS_ERRORS.inc()
@@ -1623,7 +1812,6 @@ class SessionCache:
             entry.last_event_seq = 0
             entry.last_compaction_seq = 0
             entry.last_compaction_summary = None
-            entry.auto_compaction_cooldown_turns = 0
             entry.intention = None
             entry.intention_updated_at = None
             entry.prefix_entries.clear()
@@ -1672,33 +1860,7 @@ class SessionCache:
         async with entry.lock:
             if revision <= entry.runtime_metadata_revision:
                 return
-            entry.last_prompt_tokens = int(payload.get("last_prompt_tokens") or 0)
-            entry.max_context_tokens = int(payload.get("max_context_tokens") or 0)
-            entry.max_input_tokens = int(payload.get("max_input_tokens") or 0)
-            entry.available_prompt_tokens = int(payload.get("available_prompt_tokens") or 0)
-            entry.context_model = str(payload.get("context_model") or "")
-            entry.context_provider_id = payload.get("context_provider_id")
-            entry.reserve_output_tokens = int(payload.get("reserve_output_tokens") or 0)
-            entry.effective_reserve_output_tokens = int(
-                payload.get("effective_reserve_output_tokens") or 0
-            )
-            entry.last_llm_usage = {
-                str(key): int(value)
-                for key, value in (payload.get("last_llm_usage") or {}).items()
-                if isinstance(key, str) and isinstance(value, int | float)
-            }
-            entry.last_generation_performance = (
-                dict(payload["last_generation_performance"])
-                if isinstance(payload.get("last_generation_performance"), dict)
-                else None
-            )
-            entry.context_metadata = (
-                dict(payload["context_metadata"])
-                if isinstance(payload.get("context_metadata"), dict)
-                else {}
-            )
-            entry.runtime_metadata_revision = revision
-            entry.inference_target = dict(payload.get("inference_target") or {})
+            _apply_runtime_payload(entry, payload)
 
     async def persist_runtime_metadata(self, session_id: str) -> None:
         """Write the latest context and generation diagnostics through to Redis."""
@@ -1706,9 +1868,14 @@ class SessionCache:
         entry = self.get_entry(session_id)
         if entry is None:
             return
+        await self._write_runtime_metadata(entry)
+
+    async def _write_runtime_metadata(self, entry: CachedSessionState) -> bool:
         revision = await self._redis_set_runtime_metadata(entry)
-        if revision is not None:
-            entry.runtime_metadata_revision = max(entry.runtime_metadata_revision, revision)
+        if revision is None:
+            return False
+        entry.runtime_metadata_revision = max(entry.runtime_metadata_revision, revision)
+        return True
 
     def get_intention(self, session_id: str) -> str | None:
         """Get the cached intention for a session."""
@@ -1734,15 +1901,20 @@ class SessionCache:
         agent_profile_synthetic: bool | None = None,
         reserve_output_tokens: int | None = None,
         effective_reserve_output_tokens: int | None = None,
-        compaction_threshold: float | None = None,
-        projection_policy: dict[str, Any] | None = None,
         raw_prompt_tokens: int | None = None,
         estimator_identity: str | None = None,
         prompt_token_calibration: dict[str, Any] | None = None,
         turn_id: str | None = None,
         runtime_selection_revision: int | None = None,
+        explicit_prompt_cache: bool | None = None,
+        prompt_cache_keepalive_turn_id: str | None = None,
     ) -> None:
-        """Store the latest prompt-usage snapshot for a session."""
+        """Store the latest prompt-usage snapshot for a session.
+
+        ``explicit_prompt_cache`` says whether the model's provider caches with
+        a TTL the controller requests. ``prompt_cache_keepalive_turn_id`` names
+        the running turn when it may refresh that cache between model calls.
+        """
 
         entry = self._entries.get(session.session_id)
         if entry is not None:
@@ -1769,6 +1941,8 @@ class SessionCache:
                 "measurement_source": "projected_prompt",
                 "raw_prompt_tokens": raw_prompt_tokens,
                 "estimator_identity": estimator_identity,
+                "explicit_prompt_cache": explicit_prompt_cache,
+                "prompt_cache_keepalive_turn_id": prompt_cache_keepalive_turn_id,
             }
             for key, value in runtime_metadata.items():
                 if value is None:
@@ -1779,16 +1953,53 @@ class SessionCache:
                 entry.reserve_output_tokens = reserve_output_tokens
             if effective_reserve_output_tokens is not None:
                 entry.effective_reserve_output_tokens = effective_reserve_output_tokens
-            if compaction_threshold is not None:
-                entry.context_metadata["compaction_threshold"] = float(compaction_threshold)
-            if projection_policy is not None:
-                entry.context_metadata["projection_policy"] = dict(projection_policy)
             if prompt_token_calibration is None:
                 entry.context_metadata.pop("applied_prompt_token_calibration", None)
             else:
                 entry.context_metadata["applied_prompt_token_calibration"] = dict(
                     prompt_token_calibration
                 )
+
+    def note_context_projection(
+        self,
+        session_id: str,
+        *,
+        phase: str,
+        before_prompt_tokens: int,
+        after_prompt_tokens: int,
+    ) -> None:
+        """Record the latest delivered context projection for the context details."""
+
+        entry = self._entries.get(session_id)
+        if entry is None:
+            return
+        entry.context_metadata["last_projection"] = {
+            "phase": phase,
+            "before_prompt_tokens": int(before_prompt_tokens),
+            "after_prompt_tokens": int(after_prompt_tokens),
+            "at": datetime.now(UTC).isoformat(),
+        }
+        entry.context_metadata["projection_recoveries"] = 0
+
+    def note_projection_recovery(self, session_id: str) -> None:
+        """Count a tool call that reused evidence the latest projections cleared."""
+
+        entry = self._entries.get(session_id)
+        if entry is None:
+            return
+        count = entry.context_metadata.get("projection_recoveries")
+        entry.context_metadata["projection_recoveries"] = count + 1 if isinstance(count, int) else 1
+
+    async def end_prompt_cache_keepalive(self, session_id: str) -> None:
+        """Mark that no turn refreshes this session's cache any more, on every replica."""
+
+        entry = self._entries.get(session_id)
+        if (
+            entry is None
+            or entry.context_metadata.pop("prompt_cache_keepalive_turn_id", None) is None
+        ):
+            return
+        await self._write_runtime_metadata(entry)
 
     def get_context_usage(self, session_id: str) -> dict[str, Any] | None:
         """Get the cached context usage for a session.
@@ -1798,50 +2009,71 @@ class SessionCache:
         """
 
         entry = self.get_entry(session_id)
-        if entry is None or entry.max_context_tokens <= 0:
+        return None if entry is None else _context_usage(entry)
+
+    async def load_context_usage(self, session_id: str) -> dict[str, Any] | None:
+        """Return context usage, from the shared runtime metadata when not cached here.
+
+        A replica that has not run the session since it started holds no
+        entry. Runtime frames it sends must still carry the latest usage;
+        otherwise clients keep showing whatever they cached earlier.
+        """
+
+        entry = self.get_entry(session_id)
+        if entry is not None:
+            usage = _context_usage(entry)
+            if usage is not None:
+                return usage
+        payload = await self._redis_get_runtime_metadata(session_id)
+        if payload is None:
             return None
-        effective_prompt_budget = entry.available_prompt_tokens
-        if effective_prompt_budget <= 0:
-            effective_prompt_budget = max(
-                0, entry.max_context_tokens - entry.effective_reserve_output_tokens
-            )
-        return {
-            "runtime_metadata_revision": entry.runtime_metadata_revision,
-            "prompt_tokens": entry.last_prompt_tokens,
-            "max_context_tokens": entry.max_context_tokens,
-            "max_input_tokens": entry.max_input_tokens,
-            "available_prompt_tokens": effective_prompt_budget,
-            "percentage": round(entry.last_prompt_tokens / entry.max_context_tokens * 100, 1),
-            "model": entry.context_model,
-            "provider_id": entry.context_provider_id,
-            "reasoning_effort": entry.context_metadata.get(
-                "reasoning_effort", entry.reasoning_effort_override
-            ),
-            "agent_id": entry.context_metadata.get("agent_id"),
-            "agent_profile_id": entry.context_metadata.get("agent_profile_id"),
-            "requested_agent_profile_id": entry.context_metadata.get("requested_agent_profile_id"),
-            "agent_profile_source": entry.context_metadata.get("agent_profile_source"),
-            "agent_profile_synthetic": entry.context_metadata.get("agent_profile_synthetic"),
-            "reserve_output_tokens": entry.reserve_output_tokens,
-            "effective_reserve_output_tokens": entry.effective_reserve_output_tokens,
-            "reserve_output_tokens_clamped": (
-                entry.reserve_output_tokens != entry.effective_reserve_output_tokens
-            ),
-            "effective_prompt_budget": effective_prompt_budget,
-            "loop_pressure_threshold": int(effective_prompt_budget * LOOP_PRESSURE_THRESHOLD_RATIO),
-            "compaction_threshold": entry.context_metadata.get("compaction_threshold"),
-            "projection_policy": entry.context_metadata.get("projection_policy"),
-            "turn_id": entry.context_metadata.get("turn_id"),
-            "runtime_selection_revision": entry.context_metadata.get("runtime_selection_revision"),
-            "measured_at": entry.context_metadata.get("measured_at"),
-            "measurement_source": entry.context_metadata.get("measurement_source"),
-            "raw_prompt_tokens": entry.context_metadata.get("raw_prompt_tokens"),
-            "estimator_identity": entry.context_metadata.get("estimator_identity"),
-            "prompt_token_calibration": entry.context_metadata.get(
-                "applied_prompt_token_calibration"
-            ),
-            "last_llm_usage": dict(entry.last_llm_usage),
-        }
+        if entry is not None:
+            # An entry kept from before another replica measured the session.
+            revision = int(payload.get("revision") or 0)
+            async with entry.lock:
+                if revision > entry.runtime_metadata_revision:
+                    _apply_runtime_payload(entry, payload)
+            return _context_usage(entry)
+        transient = CachedSessionState(session_id=session_id, intaris_session_id=session_id)
+        _apply_runtime_payload(transient, payload)
+        return _context_usage(transient)
+
+    def note_prompt_cache_observation(
+        self, session_id: str, observation: dict[str, Any] | None
+    ) -> None:
+        """Record the latest provider prompt-cache observation for cold-cache estimates."""
+
+        entry = self._entries.get(session_id)
+        if entry is None or observation is None:
+            return
+        entry.context_metadata[PROMPT_CACHE_METADATA_KEY] = dict(observation)
+
+    async def publish_prompt_cache_observation(
+        self, session_id: str, observation: dict[str, Any] | None
+    ) -> bool:
+        """Record an observation and write it through to the shared runtime metadata.
+
+        Returns whether every controller replica can now read it. Without Redis
+        this replica's entry is the only runtime metadata. False means the
+        session is not cached here or the Redis write did not land.
+        """
+
+        entry = self.get_entry(session_id)
+        if entry is None or observation is None:
+            return False
+        entry.context_metadata[PROMPT_CACHE_METADATA_KEY] = dict(observation)
+        if self._redis_service is None:
+            return True
+        return await self._write_runtime_metadata(entry)
+
+    def get_prompt_cache_observation(self, session_id: str) -> dict[str, Any] | None:
+        """Return the latest prompt-cache observation, if this session has one."""
+
+        entry = self.get_entry(session_id)
+        if entry is None:
+            return None
+        observation = entry.context_metadata.get(PROMPT_CACHE_METADATA_KEY)
+        return dict(observation) if isinstance(observation, dict) else None
 
     def update_last_llm_usage(self, session_id: str, usage: dict[str, int] | None) -> None:
         """Store provider-reported token usage for the latest LLM call."""
@@ -1865,14 +2097,25 @@ class SessionCache:
         entry = self._entries.get(session_id)
         if entry is None or raw_prompt_tokens <= 0:
             return raw_prompt_tokens, None
-        calibration = entry.context_metadata.get("prompt_token_calibration")
-        if not isinstance(calibration, dict):
-            return raw_prompt_tokens, None
-        if (
-            calibration.get("provider_id") != provider_id
-            or calibration.get("model") != model
-            or calibration.get("estimator_identity") != estimator_identity
-        ):
+        # The newest response event in the canonical history decides when it
+        # matches: every replica sees the same order, and it survives restarts
+        # and Redis expiry. Otherwise runtime metadata may still hold a matching
+        # observation, for example when the event had no room for the field.
+        calibration = next(
+            (
+                candidate
+                for candidate in (
+                    _recorded_prompt_token_calibration(entry.events),
+                    entry.context_metadata.get("prompt_token_calibration"),
+                )
+                if isinstance(candidate, dict)
+                and candidate.get("provider_id") == provider_id
+                and candidate.get("model") == model
+                and candidate.get("estimator_identity") == estimator_identity
+            ),
+            None,
+        )
+        if calibration is None:
             return raw_prompt_tokens, None
         ratio = calibration.get("applied_ratio")
         if not isinstance(ratio, int | float) or ratio <= 0:
@@ -2134,9 +2377,8 @@ class SessionCache:
         entry = self.get_entry(session_id)
         if entry is None:
             return
-        # Keep only the latest fingerprint to bound memo size — the inventory
-        # can only change shape on skill load/unload, so older fingerprints
-        # are immediately stale anyway.
+        # Keep only the latest fingerprint to bound memo size — a changed
+        # inventory or tool contract makes older fingerprints stale anyway.
         entry.classified_inventory = {inventory_fingerprint: list(classified)}
 
     def invalidate_classified_inventory(self, session_id: str) -> None:
@@ -2234,6 +2476,60 @@ class SessionCache:
             entry.project_contexts.values(), key=lambda item: (item.seq, item.project_root)
         )
 
+    def visible_project_contexts(
+        self, session_id: str, *, turn_id: str | None
+    ) -> list[ProjectContextEntry]:
+        """Return loaded project contexts whose instructions the model can still see.
+
+        Visibility follows ``project_exposure_view``. Content discovered in
+        the current turn also counts: preamble assembly delivers it at the
+        turn start unless it is already visible, and a mid-turn discovery is
+        queued as an exposure notice after the tool batch; current-turn notices
+        are never projected. A reference is visible only while the full copy
+        it points to is visible and older than it. Discovery
+        state alone never counts as exposure.
+        """
+
+        entry = self.get_entry(session_id)
+        if entry is None:
+            return []
+        memo_key = (
+            entry.last_compaction_seq,
+            entry.last_event_seq,
+            len(entry.events),
+            entry.projection_revision,
+        )
+        if entry.project_exposure_memo is None or entry.project_exposure_memo[0] != memo_key:
+            entry.project_exposure_memo = (
+                memo_key,
+                project_exposure_view(entry.events, entry.projection_decisions),
+            )
+        view = entry.project_exposure_memo[1]
+
+        def exposure(item: ProjectContextEntry) -> int | None:
+            if view.pending_redelivery(item, turn_id):
+                return item.seq
+            return view.delivered.get(item.content or "")
+
+        visible: list[ProjectContextEntry] = []
+        for item in self.get_project_contexts(session_id):
+            if item.status != PROJECT_CONTEXT_STATUS_LOADED or not item.content:
+                continue
+            seq = exposure(item)
+            if seq is None:
+                continue
+            if item.exposure_kind == PROJECT_EXPOSURE_REFERENCE:
+                base = entry.project_contexts.get(item.base_root or "")
+                base_seq = (
+                    exposure(base)
+                    if base is not None and base.exposure_kind == PROJECT_EXPOSURE_FULL
+                    else None
+                )
+                if base_seq is None or base_seq > seq:
+                    continue
+            visible.append(item)
+        return visible
+
     def get_project_metadata_contexts(self, session_id: str) -> list[ProjectMetadataEntry]:
         """Return frozen DB project metadata contexts in stable load order."""
 
@@ -2314,8 +2610,14 @@ class SessionCache:
         self,
         session_id: str,
         project_context: ProjectContextEntry,
+        *,
+        replace: bool = False,
     ) -> ProjectContextEntry:
-        """Persist one frozen project context in cache state."""
+        """Persist one frozen project context in cache state.
+
+        A loaded context stays frozen unless ``replace`` re-exposes a root
+        whose instructions are no longer visible.
+        """
 
         normalized_root = normalize_project_path(project_context.project_root)
         if normalized_root is None:
@@ -2331,10 +2633,15 @@ class SessionCache:
             content_hash=project_context.content_hash,
             working_directory=normalize_project_path(project_context.working_directory),
             seq=int(project_context.seq or 0),
+            repo_identity=project_context.repo_identity,
+            instructions_hash=project_context.instructions_hash,
+            exposure_kind=project_context.exposure_kind,
+            base_root=normalize_project_path(project_context.base_root),
+            turn_id=project_context.turn_id,
         )
         async with entry.lock:
             existing = entry.project_contexts.get(normalized_root)
-            if existing is None:
+            if existing is None or replace:
                 entry.project_contexts[normalized_root] = normalized_context
             elif existing.status != PROJECT_CONTEXT_STATUS_LOADED:
                 normalized_context.seq = existing.seq or normalized_context.seq
@@ -2439,6 +2746,27 @@ class SessionCache:
         entry.events_since_compaction_memo = {memo_key: events}
         return events
 
+    def find_tool_event_seqs(self, session_id: str, call_id: str, kind: str) -> list[int]:
+        """Locate a current-session tool event and, for calls, its native input carrier.
+
+        Returns the ``kind`` event sequence first. For ``tool_call`` a second
+        sequence names the event whose native provider envelope holds the exact
+        input when that is another event of the same response. Content is never
+        returned; readers verify ownership before reading the events.
+        """
+
+        primary: int | None = None
+        carrier: int | None = None
+        for event in self.get_events_since_compaction(session_id):
+            data = event.data if isinstance(event.data, dict) else {}
+            if event.type == kind and data.get("call_id") == call_id:
+                primary = event.seq
+            if kind == "tool_call" and carrier is None and native_tool_input(data, call_id):
+                carrier = event.seq
+        if primary is None:
+            return []
+        return [primary] if carrier is None or carrier == primary else [primary, carrier]
+
     def get_context_snapshot(self, session_id: str) -> CanonicalContextSnapshot:
         """Capture a complete generation without yielding to invalidation.
 
@@ -2465,6 +2793,7 @@ class SessionCache:
             last_compaction_seq=entry.last_compaction_seq,
             projection_revision=entry.projection_revision,
             projection_decisions=deepcopy(entry.projection_decisions),
+            available_prompt_tokens=entry.available_prompt_tokens,
         )
         # No serialization or recursive sizing on this event-loop critical path.
         with contextlib.suppress(Exception):
@@ -2988,7 +3317,8 @@ class SessionCache:
                     parameters = raw_decision.get("parameters", {})
                     event_seq = raw_decision.get("event_seq")
                     if (
-                        operation == "omit_event"
+                        isinstance(operation, str)
+                        and operation in EVENT_SCOPED_OPERATIONS
                         and isinstance(event_seq, int)
                         and not isinstance(event_seq, bool)
                         and event_seq > 0
@@ -2997,11 +3327,16 @@ class SessionCache:
                         parameters = {"event_seq": event_seq}
                     allowed_parameter_keys = (
                         {
-                            "compact_result": set(),
+                            "compact_result": (
+                                {"recovery_kind"}
+                                if version == NO_COPY_RESULT_RENDERING_VERSION
+                                else set()
+                            ),
                             "compact_attachment": set(),
                             "clear_arguments": {"threshold"},
                             "compact_delegation_result": set(),
                             "omit_event": {"event_seq"},
+                            OMIT_PRIOR_THINKING: {"event_seq"},
                             "omit_tool_group": set(),
                         }.get(operation)
                         if isinstance(operation, str)
@@ -3027,19 +3362,28 @@ class SessionCache:
                             "clear_arguments",
                             "compact_delegation_result",
                             "omit_event",
+                            OMIT_PRIOR_THINKING,
                             "omit_tool_group",
                         }
                         or not isinstance(version, int)
                         or isinstance(version, bool)
                         or version
                         not in (
-                            (1, COMPACT_RESULT_RENDERING_POLICY_VERSION)
+                            (
+                                1,
+                                COMPACT_RESULT_RENDERING_POLICY_VERSION,
+                                NO_COPY_RESULT_RENDERING_VERSION,
+                            )
                             if operation == "compact_result"
                             else (1, COMPACT_ATTACHMENT_RENDERING_POLICY_VERSION)
                             if operation == "compact_attachment"
                             else (1,)
                         )
                         or not parameters_are_bounded_numeric
+                        or (
+                            "recovery_kind" in parameters
+                            and parameters["recovery_kind"] not in RECOVERY_KINDS
+                        )
                         or len(json.encode(parameters)) > 512
                     ):
                         continue
@@ -3097,12 +3441,15 @@ class SessionCache:
                 ):
                     entry.project_metadata_contexts[project_metadata.project_id] = project_metadata
             project_context = project_context_from_event_data(event.data, seq=event.seq)
-            if project_context is not None:
+            if project_context is not None and _project_base_available(entry, project_context):
                 existing = entry.project_contexts.get(project_context.project_root)
+                # A later loaded event re-exposed the root; older sessions have
+                # at most one loaded event per root.
                 if (
                     existing is None
                     or existing.status != PROJECT_CONTEXT_STATUS_LOADED
                     or existing.seq <= 0
+                    or project_context.status == PROJECT_CONTEXT_STATUS_LOADED
                 ):
                     entry.project_contexts[project_context.project_root] = project_context
             if (
@@ -3456,3 +3803,101 @@ class SessionCache:
         CACHE_EVICTIONS.inc()
         CACHE_SIZE.set(len(self._entries))
         return True
+
+
+def _context_usage(entry: CachedSessionState) -> dict[str, Any] | None:
+    """Build the context usage reported to clients from one cache entry."""
+
+    if entry.max_context_tokens <= 0:
+        return None
+    effective_prompt_budget = entry.available_prompt_tokens
+    if effective_prompt_budget <= 0:
+        effective_prompt_budget = max(
+            0, entry.max_context_tokens - entry.effective_reserve_output_tokens
+        )
+    return {
+        # Lets clients tell which session a conversation-scoped overlay measured.
+        "session_id": entry.session_id,
+        "runtime_metadata_revision": entry.runtime_metadata_revision,
+        "prompt_tokens": entry.last_prompt_tokens,
+        "max_context_tokens": entry.max_context_tokens,
+        "max_input_tokens": entry.max_input_tokens,
+        "available_prompt_tokens": effective_prompt_budget,
+        "percentage": round(entry.last_prompt_tokens / entry.max_context_tokens * 100, 1),
+        "model": entry.context_model,
+        "provider_id": entry.context_provider_id,
+        "reasoning_effort": entry.context_metadata.get(
+            "reasoning_effort", entry.reasoning_effort_override
+        ),
+        "agent_id": entry.context_metadata.get("agent_id"),
+        "agent_profile_id": entry.context_metadata.get("agent_profile_id"),
+        "requested_agent_profile_id": entry.context_metadata.get("requested_agent_profile_id"),
+        "agent_profile_source": entry.context_metadata.get("agent_profile_source"),
+        "agent_profile_synthetic": entry.context_metadata.get("agent_profile_synthetic"),
+        "reserve_output_tokens": entry.reserve_output_tokens,
+        "effective_reserve_output_tokens": entry.effective_reserve_output_tokens,
+        "reserve_output_tokens_clamped": (
+            entry.reserve_output_tokens != entry.effective_reserve_output_tokens
+        ),
+        "effective_prompt_budget": effective_prompt_budget,
+        "context_projection_policy": (
+            ContextProjectionPolicy.from_budget(effective_prompt_budget).as_metadata()
+            if effective_prompt_budget > 0
+            else None
+        ),
+        "turn_id": entry.context_metadata.get("turn_id"),
+        "runtime_selection_revision": entry.context_metadata.get("runtime_selection_revision"),
+        "measured_at": entry.context_metadata.get("measured_at"),
+        "measurement_source": entry.context_metadata.get("measurement_source"),
+        "raw_prompt_tokens": entry.context_metadata.get("raw_prompt_tokens"),
+        "estimator_identity": entry.context_metadata.get("estimator_identity"),
+        "prompt_token_calibration": entry.context_metadata.get("applied_prompt_token_calibration"),
+        "last_llm_usage": dict(entry.last_llm_usage),
+        "prompt_cache": _prompt_cache_usage(entry),
+        "last_projection": entry.context_metadata.get("last_projection"),
+        "projection_recoveries": entry.context_metadata.get("projection_recoveries"),
+    }
+
+
+def _prompt_cache_usage(entry: CachedSessionState) -> dict[str, Any] | None:
+    explicit = entry.context_metadata.get("explicit_prompt_cache")
+    if explicit is None:
+        return None
+    observation = entry.context_metadata.get(PROMPT_CACHE_METADATA_KEY)
+    status = prompt_cache_status(
+        observation if isinstance(observation, dict) else None,
+        last_response_at=last_model_response_at(entry.events),
+        explicit_cache=bool(explicit),
+    )
+    status["keepalive_active"] = bool(entry.context_metadata.get("prompt_cache_keepalive_turn_id"))
+    return status
+
+
+def _apply_runtime_payload(entry: CachedSessionState, payload: dict[str, Any]) -> None:
+    """Load the shared runtime diagnostics written by ``_redis_set_runtime_metadata``."""
+
+    entry.last_prompt_tokens = int(payload.get("last_prompt_tokens") or 0)
+    entry.max_context_tokens = int(payload.get("max_context_tokens") or 0)
+    entry.max_input_tokens = int(payload.get("max_input_tokens") or 0)
+    entry.available_prompt_tokens = int(payload.get("available_prompt_tokens") or 0)
+    entry.context_model = str(payload.get("context_model") or "")
+    entry.context_provider_id = payload.get("context_provider_id")
+    entry.reserve_output_tokens = int(payload.get("reserve_output_tokens") or 0)
+    entry.effective_reserve_output_tokens = int(payload.get("effective_reserve_output_tokens") or 0)
+    entry.last_llm_usage = {
+        str(key): int(value)
+        for key, value in (payload.get("last_llm_usage") or {}).items()
+        if isinstance(key, str) and isinstance(value, int | float)
+    }
+    entry.last_generation_performance = (
+        dict(payload["last_generation_performance"])
+        if isinstance(payload.get("last_generation_performance"), dict)
+        else None
+    )
+    entry.context_metadata = (
+        dict(payload["context_metadata"])
+        if isinstance(payload.get("context_metadata"), dict)
+        else {}
+    )
+    entry.runtime_metadata_revision = int(payload.get("revision") or 0)
+    entry.inference_target = dict(payload.get("inference_target") or {})

@@ -17,7 +17,7 @@ from cognis.api.serializers import session_to_response
 from cognis.core.runtime_selection import resolve_runtime_selection
 from cognis.core.session import _to_conversation_model
 from cognis.models.config import GenerationPerformanceSnapshot, TokenUsage
-from cognis.models.session import SessionModel
+from cognis.models.session import SIDE_THREAD_DELEGATION_MODE, SessionModel
 from cognis.store.queries import get_conversation, get_session_row
 
 logger = logging.getLogger(__name__)
@@ -170,6 +170,11 @@ async def cancel_session(request: Request, session_id: str) -> SessionCancelResp
         if row is None:
             raise api_exception(404, "not_found", "Session not found")
         require_resource_owner(request, row.user_email)
+        if row.delegation_mode == SIDE_THREAD_DELEGATION_MODE:
+            # The side-thread service owns their lifecycle and always ends turns itself.
+            raise api_exception(
+                409, "side_thread_not_cancellable", "Side threads cannot be cancelled"
+            )
     ok = await request.app.state.session_manager.mark_cancelled(
         session_id,
         result_summary="cancelled via API",

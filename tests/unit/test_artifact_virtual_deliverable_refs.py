@@ -806,7 +806,8 @@ async def test_nested_deliverable_denies_malformed_lineage_edge(
     )
 
     assert result.is_error is True
-    assert result.output == "Artifact not found: dlv_grandchild"
+    assert result.output.startswith("Access denied: dlv_grandchild is owned by agent ")
+    assert "Nested deliverable" not in result.output
 
 
 @pytest.mark.asyncio
@@ -879,4 +880,9 @@ async def test_direct_deliverable_denies_unrelated_or_invalid_accessor(
     )
 
     assert result.is_error is True
-    assert result.output == "Artifact not found: dlv_child"
+    if user_email == "owner@example.com" and runtime_metadata is not None:
+        # The person owns it: the acting agent is told it is denied, with the reason.
+        assert result.output.startswith("Access denied: "), result.output
+        assert "dlv_child" in result.output and "Child deliverable" not in result.output
+    else:
+        assert result.output == "Artifact not found: dlv_child"

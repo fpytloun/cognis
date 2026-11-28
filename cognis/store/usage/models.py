@@ -240,6 +240,23 @@ class UsageAttemptRow(UsageTrafficDimensions, UsageCounts, UsageTiming, Base):
             postgresql_where=text("client_session_id IS NOT NULL"),
         ),
         Index("ix_usage_owner_day_row", "owner_key", "bucket_day", "row_id"),
+        # Scoped readiness witnesses probe each owner/day for one subject; without
+        # the subject they must visit every foreign attempt row of that day.
+        Index(
+            "ix_usage_owner_day_subject_time",
+            "owner_key",
+            "bucket_day",
+            "usage_subject_key",
+            "started_at_observed",
+        ),
+        # The same witness for one project scope.
+        Index(
+            "ix_usage_owner_day_project_time",
+            "owner_key",
+            "bucket_day",
+            "project_id",
+            "started_at_observed",
+        ),
         Index(
             "ix_usage_next_expiry",
             "finalized_at",
@@ -684,6 +701,15 @@ class UsageRequestStatsRow(Base):
             ),
         ),
     )
+
+
+# Project-scoped readiness reads the project from the typed attribution contract;
+# the expression must match the query's `attribution["resources"]["project_id"]`.
+Index(
+    "ix_usage_request_project_time",
+    UsageRequestStatsRow.attribution["resources"]["project_id"].as_string(),
+    UsageRequestStatsRow.request_started_at,
+)
 
 
 class UsageProjectionOutboxRow(Base):

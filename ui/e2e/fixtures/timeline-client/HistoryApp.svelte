@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import FullChat from '../../../src/routes/(app)/chat/[conversationId]/+page.svelte';
   import ScopedChat from '$lib/components/chat-v2/ScopedChatV2Timeline.svelte';
+  import CompactConversationChat from '$lib/components/chat-v2/CompactConversationChat.svelte';
+  import { createIndexedDbChatV2Outbox } from '$lib/chat-v2/outbox';
   import TimelineDiagnosticExportPanel from '$lib/components/chat/TimelineDiagnosticExportPanel.svelte';
   import { api } from '$lib/api/client';
   import { auth } from '$lib/stores/auth';
@@ -25,6 +27,7 @@
   const scrollScenario = new URLSearchParams(location.search).get('scenario') ?? '';
   const carriedMode = new URLSearchParams(location.search).has('carried-response');
   const queuedAdmissionMode = new URLSearchParams(location.search).has('queued-admission');
+  const rejectedSendMode = new URLSearchParams(location.search).has('rejected-send');
   const failedAdmissionMode = queuedAdmissionMode || new URLSearchParams(location.search).has('failed-admission');
   const cachedManagedMode = new URLSearchParams(location.search).has('cached-managed');
   const forceRefreshMode = new URLSearchParams(location.search).has('force-refresh');
@@ -169,6 +172,7 @@
         releaseSnapshot: null as (() => void) | null,
         syncRequests: 0,
         admissionRequests: 0,
+        retriedMessages: [] as { txn: string; body: unknown }[],
         resolveFailedAdmission: null as (() => void) | null,
         releaseSync: null as (() => void) | null,
         preloadNext: () => {
@@ -242,10 +246,23 @@
       };
       Object.assign(window, { historyFixture: state });
       const admissionReleases = new Map<string, () => void>();
-      window.fetch = async input => {
+      window.fetch = async (input, init) => {
         if (String(input) === '/api/readyz') return Response.json({ status: 'ready' });
         if (String(input) === '/api/v1/feedback/conversations/synthetic-history/staging') {
           return Response.json({ conversation_id: scope.conversation_id, version: 0, items: [], receipts: [] });
+        }
+        if (rejectedSendMode && /\/messages\/[^/]+\/admission/.test(String(input))) {
+          return Response.json({ detail: 'Message admission not found' }, { status: 404 });
+        }
+        if (rejectedSendMode && init?.method === 'PUT' && /\/messages\/[^/]+$/.test(String(input))) {
+          const txn = String(input).split('/').at(-1)!;
+          const body = JSON.parse(String(init.body));
+          state.retriedMessages.push({ txn, body });
+          return Response.json({
+            status: 'accepted', conversation_id: scope.conversation_id,
+            client_txn_id: txn, client_message_id: body.client_message_id,
+            server_time: '2026-01-02T00:00:00Z',
+          });
         }
         if (auditPreloads && String(input) === '/api/auth/me') {
           return Response.json({ email: 'history-fixture@cognis.test', role: 'user' });
@@ -446,6 +463,29 @@
         lease.controller.persist();
         lease.release();
       }
+      if (rejectedSendMode) {
+        const outbox = createIndexedDbChatV2Outbox();
+        if (!sessionStorage.getItem('rejected-send-seeded')) for (const [id, content] of [
+          ['retry-send', 'Retained rejected attachment'],
+          ['delete-send', 'Discard this rejected message'],
+        ]) {
+          if (await outbox.get(id)) continue;
+          await outbox.put({
+            client_txn_id: id, client_message_id: `message-${id}`,
+            conversation_id: scope.conversation_id!, content, status: 'failed',
+            retryable: false, last_error: 'Validation error',
+            attachments: id === 'retry-send' ? [{
+              artifact_id: 'att_rejected_input', kind: 'file', mime_type: 'text/plain',
+              filename: 'notes.txt', size_bytes: 123,
+            }] : [],
+            created_at: '2026-01-02T00:00:00Z', updated_at: '2026-01-02T00:00:00Z',
+          });
+        }
+        sessionStorage.setItem('rejected-send-seeded', 'true');
+        const receipts = new ChatV2ApiClient({ fetch: (input, init) => window.fetch(input, init) });
+        chatV2Api.messageAdmission = receipts.messageAdmission.bind(receipts);
+        chatV2Api.sendMessage = receipts.sendMessage.bind(receipts);
+      }
       ready = true;
     })().catch(error => { failure = String(error); });
   });
@@ -460,7 +500,10 @@
     <section class="relative flex min-h-0 shrink-0 flex-col border-t {forceRefreshMode ? 'max-h-80 overflow-y-auto bg-surface p-4 text-foreground' : 'h-56'}" data-testid="scoped-surface">
       {#if forceRefreshMode && recoveryController}
         <TimelineDiagnosticExportPanel clientState={recoveryController.store.snapshot} visibleItems={recoveryController.store.visibleItems} />
-      {:else if scopedVisible}<ScopedChat {scope} autoBackfill={false} compact hasEditableComposer />{/if}
+      {:else if scopedVisible}
+        {#if rejectedSendMode}<CompactConversationChat conversationId={scope.conversation_id!} />
+        {:else}<ScopedChat {scope} autoBackfill={false} compact hasEditableComposer />{/if}
+      {/if}
     </section>
   </div>
 {/if}

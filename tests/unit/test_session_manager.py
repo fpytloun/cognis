@@ -273,6 +273,7 @@ class _Providers:
     def __init__(self, fail: bool = False) -> None:
         self.guardrails = _Guardrails(fail=fail)
         self.memory = object()
+        self.llm = object()
 
 
 class _StreamGuardrails(_Guardrails):
@@ -482,6 +483,41 @@ async def test_seed_rotated_tail_events_accepts_legacy_user_message_without_elig
     recorded_event = providers.guardrails.recorded_events[0][1][0]
     assert "intention_eligible" not in recorded_event.data
 
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rotated_tail_copy_drops_calibration_that_no_longer_fits(tmp_path) -> None:
+    """A response stored exactly at the Intaris limit gains rotation metadata when copied."""
+
+    import json
+
+    limit = 1_048_576  # Intaris: compact, ASCII-escaped JSON of the event data
+    calibration = {"provider_id": "anthropic", "model": "claude-test", "observed_ratio": 1.56}
+    data = {"content": "", "turn_id": "turn-1", "prompt_token_calibration": calibration}
+    data["content"] = "a" * (limit - len(json.dumps(data, separators=(",", ":"))))
+    assert len(json.dumps(data, separators=(",", ":"))) == limit
+    engine, session_factory = await _session_factory(tmp_path)
+    providers = _Providers()
+    manager = SessionManager(session_factory, providers, _Cache())
+    new_session = SessionModel(
+        session_id="new-session",
+        conversation_id="conv-1",
+        user_email="user@example.com",
+        agent_id="agent-1",
+    )
+
+    await manager._seed_rotated_tail_events(
+        new_session,
+        tail_events=[SimpleNamespace(seq=41, type="assistant_message", data=data)],
+        previous_session_id="old-session",
+    )
+
+    copied = providers.guardrails.recorded_events[0][1][0].data
+    assert "prompt_token_calibration" not in copied
+    assert copied["content"] == data["content"]
+    assert (copied["compaction_tail"], copied["source_seq"]) == (True, 41)
+    assert len(json.dumps(copied, separators=(",", ":"))) <= limit
     await engine.dispose()
 
 
@@ -1462,7 +1498,6 @@ async def test_managed_policy_snapshot_rotates_once_from_creation_flow(tmp_path)
         session_cache=cache,
         session_manager=manager,
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     assembled = await assembler.assemble(
         session=managed_session,
@@ -2103,7 +2138,6 @@ async def test_rotated_execution_admission_survives_cold_context_assembly(tmp_pa
         session_cache=cold_cache,
         session_manager=cold_manager,
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     assembled = await assembler.assemble(
         session=successor,

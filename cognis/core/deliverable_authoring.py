@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import re
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
 
 from cognis import json_codec as json
 from cognis.channels.rich_markdown import render_rich_markdown
-from cognis.core.artifact_access import artifact_authorized_for_conversation
+from cognis.core.artifact_access import (
+    artifact_authorized_for_conversation,
+    content_access_denial,
+)
 from cognis.models.artifact import ArtifactStatus
-from cognis.models.deliverable import normalize_required_rich_payload
+from cognis.models.deliverable import RICH_DELIVERABLE_MAX_BYTES, normalize_required_rich_payload
 from cognis.store.queries import get_artifact_record
 
-MAX_RICH_PAYLOAD_BYTES = 256 * 1024
+# The published file is bounded like the canonical compact payload it must produce.
+MAX_RICH_PAYLOAD_BYTES = RICH_DELIVERABLE_MAX_BYTES
 _PUBLISHED_ARTIFACT_ID_RE = re.compile(r"^art_[0-9a-f]{32}$")
 _JSON_MIME_TYPES = frozenset({"application/json"})
 _RICH_ACTIONS = {
@@ -184,7 +189,7 @@ async def resolve_deliverable_authoring(
             "The Rich payload artifact content changed after validation.",
         )
 
-    presentation = _RICH_ACTIONS[str(action)]
+    specialized = _RICH_ACTIONS[str(action)]
     authored_metadata = payload.get("metadata")
     if authored_metadata is not None and not isinstance(authored_metadata, dict):
         raise DeliverableAuthoringError(
@@ -192,20 +197,115 @@ async def resolve_deliverable_authoring(
             "$.payload.metadata",
             "Rich payload metadata must be a JSON object.",
         )
-    if isinstance(authored_metadata, dict) and "presentation" in authored_metadata:
+    explicit_type = payload.get("type")
+    if explicit_type is not None and (
+        not isinstance(explicit_type, str) or explicit_type not in {"report", "dashboard", "pulse"}
+    ):
         raise DeliverableAuthoringError(
-            "author_selected_presentation",
-            "$.payload.metadata.presentation",
-            "The Rich action owns metadata.presentation. Omit this field.",
+            "invalid_type",
+            "$.payload.type",
+            "Rich type must be report, dashboard, or pulse.",
+        )
+    if explicit_type is not None and specialized is not None and explicit_type != specialized:
+        raise DeliverableAuthoringError(
+            "conflicting_presentation",
+            "$.payload.type",
+            "Rich type conflicts with the specialized action.",
+        )
+    legacy = authored_metadata.get("presentation") if isinstance(authored_metadata, dict) else None
+    base_type = None
+    # A revision that omits the viewer identity keeps its document's identity (and
+    # icon); an explicit null clears it.
+    inherit_identity = bool(supersedes) and not (
+        isinstance(authored_metadata, dict) and "viewer_identity" in authored_metadata
+    )
+    base_payload: dict[str, Any] = {}
+    if supersedes and (explicit_type is None or inherit_identity):
+        from cognis.core.content_refs import authorize_supersedes_target
+        from cognis.store.deliverable_storage import hydrate_deliverable_payload
+
+        async with session_factory() as db_session:
+            base = await authorize_supersedes_target(
+                db_session,
+                supersedes,
+                user_email=owner_email,
+                accessor_conversation_id=conversation_id,
+                accessor_agent_id=agent_id,
+            )
+            await hydrate_deliverable_payload(base, artifact_store)
+        base_payload = base.rich_payload or {}
+        if explicit_type is None:
+            base_type = base_payload.get("type") or base_payload.get("metadata", {}).get(
+                "presentation"
+            )
+    selected = explicit_type or base_type or legacy or specialized or "report"
+    if specialized is not None and selected != specialized:
+        raise DeliverableAuthoringError(
+            "conflicting_presentation",
+            "$.payload.type",
+            "Rich type conflicts with the specialized action.",
         )
     payload = dict(payload)
     payload["metadata"] = dict(authored_metadata) if isinstance(authored_metadata, dict) else {}
-    if presentation is not None:
-        payload["metadata"]["presentation"] = presentation
+    payload["type"] = selected
+    base_identity = base_payload.get("metadata", {}).get("viewer_identity")
+    if inherit_identity and isinstance(base_identity, dict):
+        payload["metadata"]["viewer_identity"] = deepcopy(base_identity)
+    if selected == "report":
+        payload["metadata"].pop("presentation", None)
+    else:
+        payload["metadata"]["presentation"] = selected
     normalized, _warnings = normalize_required_rich_payload(payload)
-    title = _required_title(normalized)
-    content = render_rich_markdown(
+    from cognis.core.rich_custom import authorize_custom_sources
+
+    await authorize_custom_sources(
+        session_factory,
+        artifact_store,
         normalized,
+        owner_email=owner_email,
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+    )
+    if normalized.get("data_sources"):
+        from cognis.core.rich_sources import resolve_sources
+
+        async with session_factory() as session:
+            await resolve_sources(
+                session,
+                normalized["data_sources"],
+                owner_email=owner_email,
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+            )
+    title = _required_title(normalized)
+    snapshot = normalized
+    if normalized.get("data_sources"):
+        from types import SimpleNamespace
+
+        from cognis.core.rich_data import (
+            DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
+            data_service,
+            evaluated_payload,
+        )
+
+        evaluated = await data_service(session_factory).evaluate(
+            SimpleNamespace(
+                deliverable_id="authoring:"
+                + hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest(),
+                rich_payload=normalized,
+                author_email=owner_email,
+                owner_email=owner_email,
+                author_agent_id=agent_id,
+                owner_agent_id=agent_id,
+                conversation_id=conversation_id,
+            ),
+            {},
+            strict=True,
+            timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
+        )
+        snapshot = evaluated_payload(normalized, evaluated)
+    content = render_rich_markdown(
+        snapshot,
         title=title,
         full_view_link=None,
         deliverable_id="",
@@ -291,6 +391,18 @@ async def _load_payload_artifact(
             conversation_id=conversation_id,
             agent_id=agent_id,
         )
+        if record is not None and not authorized:
+            denial = await content_access_denial(
+                session,
+                artifact_id,
+                user_email=owner_email,
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+            )
+            if denial is not None:
+                raise DeliverableAuthoringError(
+                    "artifact_access_denied", f"{path}.artifact_id", denial
+                )
         if (
             record is None
             or not authorized
@@ -298,12 +410,19 @@ async def _load_payload_artifact(
             or record.status != ArtifactStatus.ATTACHED
             or record.deleted_at is not None
             or record.expires_at is not None
-            or record.purpose != "artifact_publish"
         ):
             raise DeliverableAuthoringError(
                 "artifact_unavailable",
                 f"{path}.artifact_id",
                 "The published artifact is unavailable in the current scope.",
+            )
+        if record.purpose != "artifact_publish":
+            raise DeliverableAuthoringError(
+                "invalid_payload_artifact_purpose",
+                f"{path}.artifact_id",
+                "payload_artifact needs a file published with artifact_publish and no custom "
+                f"purpose; {artifact_id} has purpose '{record.purpose}'. Publish the payload "
+                "file again without a purpose.",
             )
         mime_type = str(record.mime_type).split(";", 1)[0].strip().lower()
         if mime_type not in _JSON_MIME_TYPES:
@@ -370,6 +489,10 @@ async def _load_payload_artifact(
     except (json.JSONDecodeError, ValueError) as exc:
         raise DeliverableAuthoringError(
             "invalid_json", f"{path}.artifact_id", f"The Rich payload is invalid JSON: {exc}"
+        ) from exc
+    except RecursionError as exc:
+        raise DeliverableAuthoringError(
+            "invalid_json", f"{path}.artifact_id", "The Rich payload JSON nests too deeply."
         ) from exc
     if not isinstance(payload, dict):
         raise DeliverableAuthoringError(

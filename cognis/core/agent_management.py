@@ -18,10 +18,12 @@ from cognis.api.serializers import agent_to_response
 from cognis.core.agent_management_catalog import assignable_knowledgebases
 from cognis.core.agent_profiles import (
     agent_profile_options,
+    profile_provider_id,
     resolve_agent_profile,
     validate_agent_profile_configuration,
 )
 from cognis.core.agent_registry import SYSTEM_AGENTS, AgentRegistry, validate_agent_id
+from cognis.core.avatar_access import delete_removed_agent_avatar
 from cognis.core.credential_grants import (
     CredentialGrantError,
     credential_assignment_metadata,
@@ -40,6 +42,7 @@ from cognis.core.system_agent_overrides import (
 )
 from cognis.logging import get_logger
 from cognis.models.agent import (
+    MIN_CONTEXT_WINDOW_LIMIT,
     AgentCapabilities,
     AgentDefinition,
     AgentDelegationPolicy,
@@ -63,11 +66,11 @@ from cognis.store.models import (
 from cognis.store.queries import (
     create_agent,
     create_agent_grant,
+    get_active_user,
     get_agent,
     get_agent_grant,
     get_agent_grant_for_user,
     get_system_agent_override,
-    get_user,
     list_agent_grants,
     list_agents,
     list_executors,
@@ -781,9 +784,13 @@ async def _validated_runtime_profile(
 
     providers = await list_llm_providers(session)
     provider_ids = {provider.provider_id for provider in providers}
-    effective_provider = profile.provider_id
-    if effective_provider is None and isinstance(row.llm_config, dict):
-        effective_provider = _optional_string(row.llm_config.get("provider_id"))
+    effective_provider = profile_provider_id(
+        profile.provider_id,
+        profile.model,
+        _optional_string(row.llm_config.get("provider_id"))
+        if isinstance(row.llm_config, dict)
+        else None,
+    )
     if profile.provider_id is not None and profile.provider_id not in provider_ids:
         raise AgentManagementError(f"Invalid provider_id: {profile.provider_id}")
     if profile.model is not None and effective_provider is not None:
@@ -1518,7 +1525,9 @@ async def _avatar_remove(
         await session.commit()
     if old_image_id and deps.artifact_store is not None:
         with contextlib.suppress(Exception):
-            await deps.artifact_store.async_delete_object("avatars", old_image_id)
+            await delete_removed_agent_avatar(
+                deps.session_factory, deps.artifact_store, old_image_id, row.owner_email
+            )
     await _publish_profile_updated(deps, row.agent_id)
     await _audit(deps, actor_email, row.agent_id, "avatar_remove", "success", arguments)
     return {"status": "updated", "ok": ok, "agent_id": row.agent_id}
@@ -1563,7 +1572,7 @@ async def _share_create(
         except ExecutorConfigurationError as exc:
             raise AgentManagementError(str(exc)) from exc
     async with deps.session_factory() as session:
-        if await get_user(session, grantee_email) is None:
+        if await get_active_user(session, grantee_email) is None:
             raise AgentManagementError("Grantee user not found")
         from cognis.store.queries import lock_resource_share_transition
 
@@ -1644,6 +1653,10 @@ async def _share_update(
         grant = await get_agent_grant(session, grant_id)
         if grant is None or grant.agent_id != row.agent_id or grant.revoked_at is not None:
             raise AgentManagementError("Grant not found")
+        if grant.grantee_user_email and not await get_active_user(
+            session, grant.grantee_user_email
+        ):
+            raise AgentManagementError("Grantee user is disabled; the grant can only be revoked")
         changed = grant.executor_scope != executor_scope
         updated = await update_agent_grant(
             session,
@@ -1918,9 +1931,11 @@ async def _validated_system_overrides(
         providers = await _provider_catalog()
         if provider_id is not None and provider_id not in providers:
             raise AgentManagementError(f"Invalid {field}.provider_id: {provider_id}")
-        effective_provider = provider_id
-        if effective_provider is None and base.llm_config is not None:
-            effective_provider = base.llm_config.provider_id
+        effective_provider = profile_provider_id(
+            provider_id,
+            model,
+            base.llm_config.provider_id if base.llm_config is not None else None,
+        )
         allowed = providers.get(effective_provider, set()) if effective_provider else set()
         if model is not None and allowed and model not in allowed:
             raise AgentManagementError(
@@ -2337,6 +2352,7 @@ async def _settings_updates(
             "model",
             "temperature",
             "max_tokens",
+            "context_window_limit",
             "reasoning_effort",
             "voice",
             "voices",
@@ -2414,6 +2430,7 @@ def _settings_field_names() -> set[str]:
         "model",
         "temperature",
         "max_tokens",
+        "context_window_limit",
         "reasoning_effort",
         "voice",
         "voices",
@@ -2502,6 +2519,16 @@ def _apply_llm_setting(
     elif field == "max_tokens":
         if value is not None and not isinstance(value, int):
             raise AgentManagementError("max_tokens must be an integer")
+        llm_config[field] = value
+    elif field == "context_window_limit":
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < MIN_CONTEXT_WINDOW_LIMIT
+        ):
+            raise AgentManagementError(
+                f"context_window_limit must be null or an integer >= {MIN_CONTEXT_WINDOW_LIMIT}"
+            )
         llm_config[field] = value
 
 

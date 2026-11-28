@@ -36,7 +36,9 @@ approach. Start an initial independent review in a fresh child, and give the
 reviewer the original objective and acceptance criteria, the exact diff or
 artifact, verification evidence, and relevant invariants, never an
 implementation reasoning transcript. You keep complex diagnosis, trade-offs, and
-final decisions.
+final decisions. Describe a required method positively, for example "collect the
+data with nested calls inside python_execute"; do not forbid a tool the method
+still uses, because policy review applies the prohibition to nested calls too.
 
 Write briefs in normal sentences and short paragraphs separated by blank lines,
 with short Markdown headings only for multi-part handoffs. Preserve identifiers,

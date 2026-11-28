@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 
 from cognis.api.common import api_exception, require_current_user
 from cognis.api.mcp_reconfigure import schedule_mcp_server_executor_reconfigure_for_app
@@ -14,6 +15,7 @@ from cognis.core.mcp_oauth import MCPOAuthError, oauth_status_payload
 from cognis.logging import get_logger
 from cognis.models.tool import effective_mcp_auth_config
 from cognis.store.queries import (
+    fail_unfinished_mcp_oauth_transactions,
     get_mcp_oauth_token,
     get_mcp_oauth_token_for_server,
     get_mcp_oauth_transaction,
@@ -44,6 +46,7 @@ async def start_mcp_oauth(request: Request, server_id: str) -> dict[str, Any]:
         )
     except MCPOAuthError as exc:
         raise api_exception(400, "mcp_oauth_error", str(exc)) from exc
+    await _emit_mcp_oauth_status_changed(request.app, user_email=user.email, server_id=server_id)
     return {
         "authorization_url": started.authorization_url,
         "transaction_id": started.transaction_id,
@@ -65,10 +68,51 @@ async def start_mcp_oauth(request: Request, server_id: str) -> dict[str, Any]:
     }
 
 
+class MCPOAuthPastedCallbackRequest(BaseModel):
+    """Address the user's browser reached after a loopback authorization."""
+
+    callback_url: str = Field(min_length=1, max_length=8192)
+
+
+@router.post("/api/v1/mcp-servers/{server_id}/oauth/complete")
+async def complete_mcp_oauth_from_pasted_url(
+    request: Request,
+    server_id: str,
+    body: MCPOAuthPastedCallbackRequest,
+) -> dict[str, Any]:
+    user = require_current_user(request)
+    try:
+        await _service(request).complete_pasted_callback(
+            user_email=user.email,
+            server_id=server_id,
+            callback_url=body.callback_url,
+        )
+    except MCPOAuthError as exc:
+        raise api_exception(400, "mcp_oauth_error", str(exc)) from exc
+    payload = await _mcp_oauth_status_payload_for_user(
+        request.app,
+        user_email=user.email,
+        server_id=server_id,
+    )
+    if payload is None:
+        raise api_exception(404, "not_found", "MCP server not found")
+    return payload
+
+
 @router.get("/api/v1/mcp/oauth/callback")
-async def mcp_oauth_callback(request: Request, state: str, code: str | None = None) -> HTMLResponse:
+async def mcp_oauth_callback(
+    request: Request,
+    state: str,
+    code: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
+) -> HTMLResponse:
     if not code:
-        return HTMLResponse("<h1>MCP authorization failed</h1>", status_code=400)
+        detail = error_description or error
+        return HTMLResponse(
+            "<h1>MCP authorization failed</h1>" + (f"<p>{escape(detail)}</p>" if detail else ""),
+            status_code=400,
+        )
     try:
         transaction_id = await _service(request).complete_callback(state=state, code=code)
     except MCPOAuthError as exc:
@@ -217,16 +261,30 @@ async def _mcp_oauth_status_payload_for_user(
                     pending_payload = svc._decrypt(pending.encrypted_payload)
                 except Exception:
                     continue
-                if pending_payload.get("flow") != "device_code":
+                if pending_payload.get("flow") == "device_code":
+                    pending_authorization = {
+                        "flow": "device_code",
+                        "transaction_id": pending.transaction_id,
+                        "verification_uri": pending_payload.get("verification_uri"),
+                        "verification_uri_complete": pending_payload.get(
+                            "verification_uri_complete"
+                        ),
+                        "user_code": pending_payload.get("user_code"),
+                        "expires_at": pending.expires_at.isoformat(),
+                        "interval": pending_payload.get("interval"),
+                    }
+                    break
+                if not pending_payload.get("authorization_url"):
                     continue
                 pending_authorization = {
-                    "flow": "device_code",
+                    "flow": "authorization_code",
                     "transaction_id": pending.transaction_id,
-                    "verification_uri": pending_payload.get("verification_uri"),
-                    "verification_uri_complete": pending_payload.get("verification_uri_complete"),
-                    "user_code": pending_payload.get("user_code"),
+                    "authorization_url": pending_payload.get("authorization_url"),
+                    "callback_mode": pending_payload.get("callback_mode"),
+                    "oauth_executor_id": pending_payload.get("oauth_executor_id"),
+                    "oauth_executor_name": pending_payload.get("oauth_executor_name"),
+                    "redirect_uri": pending.redirect_uri,
                     "expires_at": pending.expires_at.isoformat(),
-                    "interval": pending_payload.get("interval"),
                 }
                 break
     if pending_authorization is not None:
@@ -297,6 +355,16 @@ async def disconnect_mcp_oauth_for_user(
         )
         if server is None:
             raise api_exception(404, "not_found", "MCP server not found")
+        # Fence open browser flows before reading the token, in this transaction:
+        # an exchange that commits first is revoked below, and one that commits
+        # later finds its attempt failed and cannot save a token.
+        cancelled = await fail_unfinished_mcp_oauth_transactions(
+            session,
+            user_email=user_email,
+            mcp_server_id=server.server_id,
+            error_code="cancelled",
+            error_description="Authorization was disconnected",
+        )
         auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
         issuer = (auth_config.issuer or auth_config.authorization_server or "").rstrip("/")
         row = None
@@ -317,8 +385,12 @@ async def disconnect_mcp_oauth_for_user(
         if row is not None:
             row.status = "revoked"
             row.resource_key = row.resource_key or mcp_oauth_resource_key(row.resource)
-            await session.commit()
             should_reconfigure = True
+        await session.commit()
+    service = getattr(app.state, "mcp_oauth_service", None)
+    if service is not None:
+        for transaction_id in cancelled:
+            await service.reconcile_terminal_cleanup(transaction_id)
     if should_reconfigure:
         await schedule_mcp_server_executor_reconfigure_for_app(
             app,

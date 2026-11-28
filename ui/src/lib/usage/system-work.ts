@@ -24,11 +24,14 @@ const PURPOSE: Record<string, string> = {
   image_generation: 'Image generation',
   image_edit: 'Image editing',
   speech_to_text: 'Speech to text',
+  recording_transcription: 'Recording transcription',
   text_to_speech: 'Text to speech',
   video: 'Video generation',
   video_extend: 'Video extension',
   source_context: 'Source context',
-  policy_compile: 'Policy compilation'
+  policy_compile: 'Policy compilation',
+  side_thread: 'Side threads',
+  loop: 'Loops'
 };
 
 export function serviceLabel(id: string | null): string {

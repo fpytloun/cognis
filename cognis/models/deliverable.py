@@ -13,10 +13,15 @@ from typing import Any, Literal, NoReturn, cast
 from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
 from pydantic import BaseModel, field_validator
 
 from cognis import json_codec as json
+from cognis.rendering.chart_colors import CHART_HUE_TOKENS, SERIES_COLORS_KEY, is_color_pin
+from cognis.rendering.rich_pages import rich_block_roots
 from cognis.rendering.rich_visuals import RICH_ICON_SYMBOLS, normalize_chart
+from cognis.rendering.value_format import TONE_ALIASES
 
 
 class TaskDeliverableFreshness(BaseModel):
@@ -46,9 +51,18 @@ class DeliverableFormat(StrEnum):
     RICH = "rich"
 
 
-RICH_DELIVERABLE_MAX_BYTES = 256_000
+RICH_DELIVERABLE_MAX_BYTES = 1_000_000
 RICH_DELIVERABLE_PROJECTION_MAX_BYTES = 64_000
-RICH_DELIVERABLE_MAX_BLOCKS = 64
+# A viewer evaluates and mounts one page at a time; exports and previews take the
+# whole document. A document without `pages` is a single page.
+RICH_PAGE_MAX_BLOCKS = 80
+RICH_DELIVERABLE_MAX_BLOCKS = 512
+RICH_PAGE_MAX_QUERIES = 80
+RICH_DELIVERABLE_MAX_QUERIES = 512
+RICH_BLOCK_MAX_DEPTH = 64
+# Raw JSON nesting, checked iteratively before any recursive walk of the payload.
+# Each block level nests an object and a list; block fields add a few more levels.
+RICH_JSON_MAX_DEPTH = 4 * RICH_BLOCK_MAX_DEPTH
 RICH_DELIVERABLE_MAX_DATASET_ROWS = 2_000
 RICH_DELIVERABLE_MAX_STRING_LENGTH = 16_384
 RICH_SURFACES = ("plain", "subtle", "outlined", "raised", "accent")
@@ -72,7 +86,226 @@ CANONICAL_CHART_TYPES = {
 CHART_AXIS_TYPES = ("time", "category", "linear")
 CHART_LEGEND_POSITIONS = ("top", "right", "bottom", "none")
 CHART_PALETTE_TOKENS = ("default", "cool", "warm", "categorical")
+CHART_COLORS_MAX_ENTRIES = 64
+CHART_COLORS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "maxProperties": CHART_COLORS_MAX_ENTRIES,
+    "propertyNames": {"minLength": 1, "maxLength": 200},
+    "additionalProperties": {
+        "type": "string",
+        "anyOf": [
+            {"enum": list(CHART_HUE_TOKENS)},
+            {"pattern": "^#[0-9a-fA-F]{6}$"},
+        ],
+    },
+    "description": (
+        "Series or donut category name -> colour. Prefer a theme hue token ("
+        + ", ".join(CHART_HUE_TOKENS)
+        + "): every theme renders it in its own matching shade. Use an exact #rrggbb only "
+        "for brand or semantic colours; it renders as is in every theme."
+    ),
+}
 LEGACY_CHART_FIELDS = ("data", "x_key", "y_key", "series_key")
+
+RICH_MEDIA_INPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "ref": {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "Authorized saved Cognis artifact-compatible image ref. artifact_id and "
+                "content_ref are accepted aliases."
+            ),
+        },
+        "artifact_id": {"type": "string", "minLength": 1},
+        "content_ref": {"type": "string", "minLength": 1},
+        "key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Existing media key from the superseded revision.",
+        },
+        "alt": {"type": "string"},
+        "credit": {"type": "string"},
+        "source_url": {"type": "string"},
+        "role": {"type": "string"},
+        "aspect_ratio": {"type": "string"},
+        "focal_point": {
+            "oneOf": [
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number", "minimum": 0, "maximum": 1},
+                        "y": {"type": "number", "minimum": 0, "maximum": 1},
+                    },
+                    "required": ["x", "y"],
+                    "additionalProperties": False,
+                },
+            ]
+        },
+    },
+    "anyOf": [
+        {"required": ["ref"]},
+        {"required": ["artifact_id"]},
+        {"required": ["content_ref"]},
+        {"required": ["key"]},
+    ],
+    "additionalProperties": False,
+}
+
+PRODUCT_CRITERION_KINDS = ("rating", "text", "price")
+_PRODUCT_KEY_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"
+_PRODUCT_TEXT = {"type": "string", "minLength": 1, "maxLength": 400, "pattern": "\\S"}
+_PRODUCT_SHORT_TEXT = {"type": "string", "minLength": 1, "maxLength": 120, "pattern": "\\S"}
+_PRODUCT_VALUE_SCHEMA: dict[str, Any] = {
+    "oneOf": [
+        _PRODUCT_SHORT_TEXT,
+        {
+            "type": "object",
+            "properties": {
+                "score": {"type": "number", "minimum": 0, "maximum": 10},
+                "label": _PRODUCT_SHORT_TEXT,
+                "note": {**_PRODUCT_TEXT, "maxLength": 240},
+            },
+            "anyOf": [{"required": ["score"]}, {"required": ["label"]}],
+            "additionalProperties": False,
+        },
+    ],
+    "description": (
+        "Value for one criterion: a short label string, or {score?, label?, note?}. "
+        "rating criteria need score (0..max)."
+    ),
+}
+PRODUCT_COMPARISON_BLOCK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Product search result: declare each product once. Renders product cards "
+        "(image first) followed by a comparison table built from the same values."
+    ),
+    "properties": {
+        "type": {"const": "product_comparison"},
+        "title": {"type": "string"},
+        "dek": {"type": "string"},
+        "locale": {
+            "type": "string",
+            "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$",
+            "description": "Language or language-REGION locale for price formatting, e.g. cs-CZ.",
+        },
+        "cta_label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "pattern": "\\S",
+            "description": "Shop link button text in the document language (default 'Shop').",
+        },
+        "criteria": {
+            "type": "array",
+            "maxItems": 12,
+            "description": (
+                "Comparison rows in order of importance; cards show the first four "
+                "non-price criteria."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "pattern": _PRODUCT_KEY_PATTERN},
+                    "label": {**_PRODUCT_SHORT_TEXT, "maxLength": 80},
+                    "kind": {"type": "string", "enum": list(PRODUCT_CRITERION_KINDS)},
+                    "max": {"type": "integer", "minimum": 1, "maximum": 10},
+                },
+                "required": ["key", "label"],
+                "additionalProperties": False,
+            },
+        },
+        "products": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 12,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "pattern": _PRODUCT_KEY_PATTERN},
+                    "title": {**_PRODUCT_SHORT_TEXT, "maxLength": 160},
+                    "brand": {**_PRODUCT_SHORT_TEXT, "maxLength": 80},
+                    "media": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": RICH_MEDIA_INPUT_SCHEMA,
+                        "description": "Product photos; the first is the card image.",
+                    },
+                    "price": {
+                        "type": "object",
+                        "properties": {
+                            "from": {"type": "number", "minimum": 0},
+                            "to": {"type": "number", "minimum": 0},
+                            "currency": {
+                                "type": "string",
+                                "pattern": "^[A-Z]{3}$",
+                                "description": "ISO 4217 code, e.g. CZK or EUR.",
+                            },
+                            "note": {**_PRODUCT_SHORT_TEXT, "maxLength": 80},
+                        },
+                        "required": ["from", "currency"],
+                        "additionalProperties": False,
+                    },
+                    "href": {"type": "string", "description": "http(s) product page."},
+                    "shop": {**_PRODUCT_SHORT_TEXT, "maxLength": 80},
+                    "recommended": {"type": "boolean"},
+                    "badge": {**_PRODUCT_SHORT_TEXT, "maxLength": 40},
+                    "summary": _PRODUCT_TEXT,
+                    "values": {
+                        "type": "object",
+                        "propertyNames": {"pattern": _PRODUCT_KEY_PATTERN},
+                        "additionalProperties": _PRODUCT_VALUE_SCHEMA,
+                    },
+                    "pros": {
+                        "type": "array",
+                        "maxItems": 6,
+                        "items": {**_PRODUCT_TEXT, "maxLength": 200},
+                    },
+                    "cons": {
+                        "type": "array",
+                        "maxItems": 6,
+                        "items": {**_PRODUCT_TEXT, "maxLength": 200},
+                    },
+                },
+                "required": ["id", "title"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["type", "products"],
+}
+
+RICH_UNIT_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 64,
+    "description": (
+        "Grafana-style unit ID (for example currencyCZK, percent, bytes, ms, celsius) "
+        "or custom notation prefix:, suffix:, si:, count:, currency:, time:, bool:. "
+        "Numbers are formatted with it; see describe_tool rich_value_format."
+    ),
+}
+RICH_DECIMALS_SCHEMA: dict[str, Any] = {"type": "integer", "minimum": 0, "maximum": 10}
+RICH_NUMBER_FORMAT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "locale": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 35,
+            "description": "BCP 47 locale such as cs-CZ; omitted means the viewer's locale.",
+        },
+        "grouping": {
+            "type": "string",
+            "maxLength": 3,
+            "description": "Thousands separator override such as '.', or '' for none.",
+        },
+    },
+    "additionalProperties": False,
+}
 
 _CHART_AXIS_SCHEMA: dict[str, Any] = {
     "oneOf": [
@@ -82,7 +315,14 @@ _CHART_AXIS_SCHEMA: dict[str, Any] = {
             "properties": {
                 "type": {"type": "string", "enum": list(CHART_AXIS_TYPES)},
                 "label": {"type": ["string", "null"]},
-                "unit": {"type": ["string", "null"]},
+                "unit": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "Unit ID or custom notation (see RICH unit catalog); other "
+                        "text is shown as a plain suffix label."
+                    ),
+                },
+                "decimals": RICH_DECIMALS_SCHEMA,
                 "min": {"type": ["number", "null"]},
                 "max": {"type": ["number", "null"]},
             },
@@ -108,6 +348,8 @@ CANONICAL_CHART_BLOCK_SCHEMA: dict[str, Any] = {
                     "id": {"type": ["string", "null"]},
                     "label": {"type": ["string", "null"]},
                     "stack": {"type": ["string", "null"]},
+                    "unit": RICH_UNIT_SCHEMA,
+                    "decimals": RICH_DECIMALS_SCHEMA,
                     "points": {
                         "type": "array",
                         "minItems": 1,
@@ -155,6 +397,12 @@ CANONICAL_CHART_BLOCK_SCHEMA: dict[str, Any] = {
         "source": {"type": ["string", "null"]},
         "source_url": {"type": ["string", "null"]},
         "observed_at": {"type": ["string", "null"]},
+        "number_format": RICH_NUMBER_FORMAT_SCHEMA,
+        "series_colors": {
+            **CHART_COLORS_SCHEMA,
+            "description": "This chart's colours; override the document chart_colors. "
+            + CHART_COLORS_SCHEMA["description"],
+        },
     },
     "required": ["type", "spec_version", "chart_type", "series"],
     "not": {"anyOf": [{"required": [field]} for field in LEGACY_CHART_FIELDS]},
@@ -676,6 +924,29 @@ PULSE_PRESENTATION_DESCRIPTOR: dict[str, Any] = {
     "valid_skeleton": PULSE_DAILY_SKELETON,
 }
 
+
+def rich_pages_input_schema(block_schema: dict[str, Any]) -> dict[str, Any]:
+    """Describe the shared page contract for each Rich authoring presentation."""
+    from cognis.models.rich_data import NAME_PATTERN
+
+    return {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 8,
+        "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "pattern": NAME_PATTERN},
+                "title": {"type": "string", "minLength": 1, "maxLength": 80, "pattern": "\\S"},
+                "icon": {"type": "string", "enum": sorted(RICH_ICON_SYMBOLS)},
+                "blocks": {"type": "array", "items": block_schema},
+            },
+            "required": ["id", "title", "blocks"],
+            "additionalProperties": False,
+        },
+    }
+
+
 PULSE_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "definitions": {"pulseRichBlock": PULSE_RICH_BLOCK_INPUT_SCHEMA},
@@ -696,6 +967,7 @@ PULSE_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
                     "maxItems": 10,
                     "items": PULSE_RICH_BLOCK_INPUT_SCHEMA,
                 },
+                "pages": rich_pages_input_schema(PULSE_RICH_BLOCK_INPUT_SCHEMA),
                 "assets": {"type": "array", "items": {"type": "object"}},
                 "sources": {"type": "array", "items": {"type": "object"}},
                 "datasets": {"type": "array", "items": {"type": "object"}},
@@ -712,7 +984,8 @@ PULSE_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
                     "required": ["presentation", "pulse_version"],
                 },
             },
-            "required": ["blocks", "metadata"],
+            "required": ["metadata"],
+            "oneOf": [{"required": ["blocks"]}, {"required": ["pages"]}],
         },
         "title": {"type": "string"},
         "target": {"type": "string", "enum": ["channel", "none"]},
@@ -722,6 +995,12 @@ PULSE_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
 }
 
 SUPPORTED_RICH_BLOCK_TYPES = {
+    "data_table",
+    "select",
+    "date_range",
+    "toggle",
+    "search",
+    "segmented",
     "hero",
     "section_header",
     "section",
@@ -739,6 +1018,7 @@ SUPPORTED_RICH_BLOCK_TYPES = {
     "status",
     "status_grid",
     "action",
+    "actions",
     "metric",
     "kv",
     "key_value",
@@ -754,6 +1034,7 @@ SUPPORTED_RICH_BLOCK_TYPES = {
     "gallery",
     "table",
     "comparison_matrix",
+    "product_comparison",
     "decision_matrix",
     "research_answer",
     "evidence_report",
@@ -764,6 +1045,7 @@ SUPPORTED_RICH_BLOCK_TYPES = {
     "link_preview",
     "source_list",
     "code",
+    "custom",
 }
 
 _CHILD_BLOCK_KEYS = ("blocks", "children")
@@ -775,6 +1057,73 @@ _FORBIDDEN_RICH_EMBED_FIELDS = {"html", "svg", "css", "style"}
 
 def _json_size_bytes(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _json_depth_exceeds(value: Any, limit: int) -> bool:
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict):
+            children: Any = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        if depth > limit:
+            return True
+        stack.extend((child, depth + 1) for child in children)
+    return False
+
+
+@dataclass
+class _Counts:
+    blocks: int = 0
+    queries: int = 0
+
+
+@dataclass(frozen=True)
+class _BlockBudget:
+    """Blocks and SQL definitions of one page, counted against it and the document."""
+
+    page: _Counts
+    document: _Counts
+    paged: bool
+
+    def count(self, path: str, *, blocks: int = 0, queries: int = 0) -> None:
+        self.page.blocks += blocks
+        self.page.queries += queries
+        self.document.blocks += blocks
+        self.document.queries += queries
+        scope = "per page " if self.paged else ""
+        for used, limit, reason, expected in (
+            (
+                self.page.blocks,
+                RICH_PAGE_MAX_BLOCKS,
+                "rich_block_count_exceeded",
+                f"at most {RICH_PAGE_MAX_BLOCKS} blocks {scope}including nested blocks",
+            ),
+            (
+                self.document.blocks,
+                RICH_DELIVERABLE_MAX_BLOCKS,
+                "rich_block_count_exceeded",
+                f"at most {RICH_DELIVERABLE_MAX_BLOCKS} blocks per document including "
+                "nested blocks",
+            ),
+            (
+                self.page.queries,
+                RICH_PAGE_MAX_QUERIES,
+                "rich_query_count_exceeded",
+                f"at most {RICH_PAGE_MAX_QUERIES} SQL query definitions {scope}".rstrip(),
+            ),
+            (
+                self.document.queries,
+                RICH_DELIVERABLE_MAX_QUERIES,
+                "rich_query_count_exceeded",
+                f"at most {RICH_DELIVERABLE_MAX_QUERIES} SQL query definitions per document",
+            ),
+        ):
+            if used > limit:
+                raise RichPayloadValidationError(reason=reason, path=path, expected=expected)
 
 
 class RichPayloadValidationError(ValueError):
@@ -1145,7 +1494,12 @@ def _story_has_link(block: dict[str, Any], allowed_urls: set[str]) -> bool:
 
 def _media_quality_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
     rendered: list[dict[str, Any]] = []
-    for block, _path, _inside_agenda in _walk_rendered_blocks(payload.get("blocks", [])):
+    walked = [
+        entry
+        for root, path in rich_block_roots(payload)
+        for entry in _walk_rendered_blocks(root, parent_path=path)
+    ]
+    for block, _path, _inside_agenda in walked:
         media = block.get("media")
         if isinstance(media, dict):
             rendered.append({"type": block.get("type"), **media})
@@ -1163,7 +1517,11 @@ def _media_quality_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
 def pulse_quality_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     """Return structural, measurable Pulse quality evidence for evaluators."""
 
-    walked = _walk_rendered_blocks(payload.get("blocks", []))
+    walked = [
+        entry
+        for root, path in rich_block_roots(payload)
+        for entry in _walk_rendered_blocks(root, parent_path=path)
+    ]
     charts = [block for block, _path, _agenda in walked if block.get("type") == "chart"]
     meaningful_charts = [block for block in charts if _chart_quality(block)[0]]
     rendered_media = [
@@ -1319,7 +1677,7 @@ def _validate_pulse_v2(payload: dict[str, Any]) -> None:
             )
         else:
             for index, action in enumerate(_rendered_nested_blocks(feature_children[1])):
-                if action.get("type") != "card" or _rendered_nested_blocks(action):
+                if action.get("type") not in {"card", "action"} or _rendered_nested_blocks(action):
                     issues.append(
                         _pulse_issue(
                             f"$.blocks[3].blocks[1].blocks[{index}]",
@@ -1711,7 +2069,11 @@ def _validate_dashboard(payload: dict[str, Any]) -> None:
             received=title,
             descriptor=DASHBOARD_PRESENTATION_DESCRIPTOR,
         )
-    walked = _walk_rendered_blocks(payload["blocks"])
+    walked = [
+        entry
+        for blocks, path in rich_block_roots(payload)
+        for entry in _walk_rendered_blocks(blocks, parent_path=path)
+    ]
     signal_count = sum(
         block.get("type") in {"metric", "status"} for block, _path, _inside_agenda in walked
     )
@@ -2126,6 +2488,137 @@ def _validate_table_cell(value: Any, path: str) -> None:
         )
 
 
+RICH_TABLE_FOOTER_AGGREGATES = ("sum", "avg", "min", "max", "count")
+_VALUE_FORMAT_BLOCK_TYPES = frozenset({"chart", "metric", "table", "data_table"})
+
+
+def _validate_decimals(value: Any, path: str) -> None:
+    if type(value) is not int or not 0 <= value <= 10:
+        raise RichPayloadValidationError(
+            reason="invalid_rich_decimals",
+            path=path,
+            expected="integer 0..10 or omitted (automatic)",
+            received=value,
+        )
+
+
+def _validate_number_format(value: Any, path: str) -> None:
+    from cognis.rendering.value_format import number_format_error
+
+    error = number_format_error(value)
+    if error:
+        raise RichPayloadValidationError(
+            reason="invalid_rich_number_format",
+            path=path,
+            expected=f"{{locale?, grouping?}}: {error}",
+            received=value,
+        )
+
+
+def _validate_unit_fields(owner: dict[str, Any], path: str) -> None:
+    """Validate ``unit``/``decimals`` on a chart series, metric or table column."""
+
+    from cognis.rendering.value_format import unit_error
+
+    if "unit" in owner:
+        error = unit_error(owner["unit"])
+        if error:
+            raise RichPayloadValidationError(
+                reason="invalid_rich_unit",
+                path=_json_path(path, "unit"),
+                expected=error,
+                received=owner["unit"],
+            )
+    if "decimals" in owner:
+        _validate_decimals(owner["decimals"], _json_path(path, "decimals"))
+
+
+def _validate_value_formatting(block: dict[str, Any], block_type: str, path: str) -> None:
+    """Validate unit, decimals, number_format and column footers of numeric blocks."""
+
+    if block_type not in _VALUE_FORMAT_BLOCK_TYPES:
+        return
+    if "number_format" in block:
+        _validate_number_format(block["number_format"], _json_path(path, "number_format"))
+    if block_type == "metric":
+        # metric.unit predates unit IDs: free text stays a suffix label.
+        if "decimals" in block:
+            _validate_decimals(block["decimals"], _json_path(path, "decimals"))
+        tone = block.get("tone")
+        # Metric tones were free text before validation existed; stored documents
+        # use the success/danger aliases the viewer still renders.
+        if isinstance(tone, str) and TONE_ALIASES.get(tone, tone) not in RICH_SEMANTIC_TONES:
+            raise RichPayloadValidationError(
+                reason="invalid_metric_tone",
+                path=_json_path(path, "tone"),
+                expected=f"one of {list(RICH_SEMANTIC_TONES)}",
+                received=tone,
+            )
+    if block_type not in {"table", "data_table"}:
+        return
+    columns = block.get("columns")
+    if not isinstance(columns, list):
+        return
+    for index, column in enumerate(columns):
+        if not isinstance(column, dict):
+            continue
+        column_path = _json_path(_json_path(path, "columns"), index)
+        _validate_unit_fields(column, column_path)
+        if "footer" in column and column["footer"] not in RICH_TABLE_FOOTER_AGGREGATES:
+            raise RichPayloadValidationError(
+                reason="invalid_rich_table_footer",
+                path=_json_path(column_path, "footer"),
+                expected=(
+                    f"one of {list(RICH_TABLE_FOOTER_AGGREGATES)}; numeric cells only, "
+                    "text such as '470.000 Kč' is skipped"
+                ),
+                received=column["footer"],
+            )
+
+
+RICH_TABLE_MAX_WIDTH_RANGE = (8, 120)
+
+
+def _validate_table_layout(block: dict[str, Any], block_type: str, path: str) -> None:
+    """Validate the table layout hints: sticky header, frozen column, column wrapping."""
+
+    if block_type not in {"table", "data_table"}:
+        return
+    for key in ("sticky_header", "freeze_first_column"):
+        if key in block and not isinstance(block[key], bool):
+            raise RichPayloadValidationError(
+                reason="invalid_rich_table_layout",
+                path=_json_path(path, key),
+                expected="boolean",
+                received=block[key],
+            )
+    columns = block.get("columns")
+    if not isinstance(columns, list):
+        return
+    low, high = RICH_TABLE_MAX_WIDTH_RANGE
+    for index, column in enumerate(columns):
+        if not isinstance(column, dict):
+            continue
+        column_path = _json_path(_json_path(path, "columns"), index)
+        if "wrap" in column and not isinstance(column["wrap"], bool):
+            raise RichPayloadValidationError(
+                reason="invalid_rich_table_layout",
+                path=_json_path(column_path, "wrap"),
+                expected="boolean",
+                received=column["wrap"],
+            )
+        width = column.get("max_width")
+        if "max_width" in column and (
+            isinstance(width, bool) or not isinstance(width, int) or not low <= width <= high
+        ):
+            raise RichPayloadValidationError(
+                reason="invalid_rich_table_layout",
+                path=_json_path(column_path, "max_width"),
+                expected=f"integer character width {low}-{high}",
+                received=width,
+            )
+
+
 def _validate_table_cells(block: dict[str, Any], path: str) -> None:
     row_key = "rows" if block.get("rows") else "data"
     rows = block.get(row_key)
@@ -2162,15 +2655,17 @@ def _validate_chart_axis(value: Any, path: str, *, default_type: str) -> str:
             expected="axis object, null, or omitted",
             received=value,
         )
-    unknown = set(value) - {"type", "label", "unit", "min", "max"}
+    unknown = set(value) - {"type", "label", "unit", "decimals", "min", "max"}
     if unknown:
         key = sorted(unknown)[0]
         _chart_validation_error(
             reason="invalid_chart_axis_field",
             path=_json_path(path, key),
-            expected="one of type, label, unit, min, max",
+            expected="one of type, label, unit, decimals, min, max",
             received=value[key],
         )
+    if "decimals" in value:
+        _validate_decimals(value["decimals"], _json_path(path, "decimals"))
     axis_type = value.get("type", default_type)
     if axis_type not in CHART_AXIS_TYPES:
         _chart_validation_error(
@@ -2246,7 +2741,9 @@ def _validate_chart_y(value: Any, path: str, chart_type: str) -> None:
         )
 
 
-def _validate_canonical_chart(block: dict[str, Any], path: str) -> None:
+def _validate_canonical_chart(
+    block: dict[str, Any], path: str, *, allow_empty: bool = False
+) -> None:
     for key in LEGACY_CHART_FIELDS:
         if key in block:
             _chart_validation_error(
@@ -2298,7 +2795,7 @@ def _validate_canonical_chart(block: dict[str, Any], path: str) -> None:
         default_type="linear",
     )
     series = block.get("series")
-    if not isinstance(series, list) or not series:
+    if not isinstance(series, list) or (not series and not allow_empty):
         _chart_validation_error(
             reason="invalid_chart_series",
             path=_json_path(path, "series"),
@@ -2314,19 +2811,20 @@ def _validate_canonical_chart(block: dict[str, Any], path: str) -> None:
                 expected="chart series object",
                 received=item,
             )
-        unknown = set(item) - {"id", "label", "points", "stack"}
+        unknown = set(item) - {"id", "label", "points", "stack", "unit", "decimals"}
         if unknown:
             key = sorted(unknown)[0]
             _chart_validation_error(
                 reason="invalid_chart_series_field",
                 path=_json_path(series_path, key),
-                expected="one of id, label, points, stack",
+                expected="one of id, label, points, stack, unit, decimals",
                 received=item[key],
             )
+        _validate_unit_fields(item, series_path)
         for key in ("id", "label", "stack"):
             _validate_chart_optional_string(item, series_path, key)
         points = item.get("points")
-        if not isinstance(points, list) or not points:
+        if not isinstance(points, list) or (not points and not allow_empty):
             _chart_validation_error(
                 reason="invalid_chart_points",
                 path=_json_path(series_path, "points"),
@@ -2373,6 +2871,8 @@ def _validate_canonical_chart(block: dict[str, Any], path: str) -> None:
                 expected=f"one of {list(values)}",
                 received=value,
             )
+    if "series_colors" in block:
+        validate_chart_colors(block["series_colors"], _json_path(path, "series_colors"))
     if "source_ids" in block and not (
         isinstance(block["source_ids"], list)
         and all(isinstance(item, str) and item.strip() for item in block["source_ids"])
@@ -2395,7 +2895,133 @@ def _validate_canonical_chart(block: dict[str, Any], path: str) -> None:
         _validate_chart_optional_string(block, path, key)
 
 
-def _normalize_block(block: Any, path: str, block_count: list[int]) -> dict[str, Any]:
+def validate_chart_colors(value: Any, path: str) -> None:
+    """Validate a ``chart_colors`` or ``series_colors`` mapping of names to pins."""
+    if not isinstance(value, dict) or len(value) > CHART_COLORS_MAX_ENTRIES:
+        raise RichPayloadValidationError(
+            reason="invalid_chart_colors",
+            path=path,
+            expected=f"object of at most {CHART_COLORS_MAX_ENTRIES} series names to colours",
+            received=value,
+        )
+    for name, pin in value.items():
+        if not name.strip() or len(name) > 200:
+            raise RichPayloadValidationError(
+                reason="invalid_chart_colors",
+                path=path,
+                expected="non-empty series or category names of at most 200 characters",
+                received=name,
+            )
+        if not is_color_pin(pin):
+            raise RichPayloadValidationError(
+                reason="invalid_chart_color",
+                path=_json_path(path, name),
+                expected=f"a theme hue token ({', '.join(CHART_HUE_TOKENS)}) or #rrggbb",
+                received=pin,
+            )
+
+
+_PRODUCT_COMPARISON_VALIDATOR = Draft202012Validator(PRODUCT_COMPARISON_BLOCK_SCHEMA)
+
+
+def _validate_product_comparison(block: dict[str, Any], path: str) -> None:
+    error = best_match(_PRODUCT_COMPARISON_VALIDATOR.iter_errors(block))
+    if error is not None:
+        error_path = path
+        for part in error.absolute_path:
+            error_path = _json_path(error_path, part)
+        raise RichPayloadValidationError(
+            reason="invalid_product_comparison",
+            path=error_path,
+            expected=error.message,
+            received=error.instance,
+        )
+    criteria = {item["key"]: item for item in block.get("criteria", [])}
+    if len(criteria) != len(block.get("criteria", [])):
+        raise RichPayloadValidationError(
+            reason="duplicate_product_criterion",
+            path=_json_path(path, "criteria"),
+            expected="unique criterion keys",
+            received=[item["key"] for item in block["criteria"]],
+        )
+    seen: set[str] = set()
+    for index, product in enumerate(block["products"]):
+        product_path = _json_path(_json_path(path, "products"), index)
+        if product["id"] in seen:
+            raise RichPayloadValidationError(
+                reason="duplicate_product_id",
+                path=_json_path(product_path, "id"),
+                expected="product id unique within the block",
+                received=product["id"],
+            )
+        seen.add(product["id"])
+        href = product.get("href")
+        if href is not None and not _safe_rich_url(href, allow_relative=False):
+            raise RichPayloadValidationError(
+                reason="unsafe_rich_url",
+                path=_json_path(product_path, "href"),
+                expected="http(s) URL or omitted",
+                received=href,
+            )
+        for media_index, media in enumerate(product.get("media", [])):
+            source_url = media.get("source_url")
+            if source_url is not None and not _safe_rich_url(source_url, allow_relative=False):
+                raise RichPayloadValidationError(
+                    reason="unsafe_rich_url",
+                    path=_json_path(
+                        _json_path(_json_path(product_path, "media"), media_index), "source_url"
+                    ),
+                    expected="http(s) URL or omitted",
+                    received=source_url,
+                )
+        price = product.get("price")
+        if price is not None and price.get("to", price["from"]) < price["from"]:
+            raise RichPayloadValidationError(
+                reason="invalid_product_price_range",
+                path=_json_path(_json_path(product_path, "price"), "to"),
+                expected=f"number >= price.from ({price['from']})",
+                received=price["to"],
+            )
+        for key, value in product.get("values", {}).items():
+            value_path = _json_path(_json_path(product_path, "values"), key)
+            criterion = criteria.get(key)
+            if criterion is None:
+                raise RichPayloadValidationError(
+                    reason="unknown_product_criterion",
+                    path=value_path,
+                    expected=f"one of the declared criteria keys {sorted(criteria)}",
+                    received=key,
+                )
+            kind = criterion.get("kind", "text")
+            if kind == "price":
+                raise RichPayloadValidationError(
+                    reason="product_price_value_not_allowed",
+                    path=value_path,
+                    expected="omitted; price criteria render the product's price object",
+                    received=value,
+                )
+            if kind == "rating":
+                maximum = criterion.get("max", 5)
+                score = value.get("score") if isinstance(value, dict) else None
+                if score is None or score > maximum:
+                    raise RichPayloadValidationError(
+                        reason="invalid_product_rating",
+                        path=value_path,
+                        expected=f"object with numeric score in range 0..{maximum}",
+                        received=value,
+                    )
+
+
+def _normalize_block(
+    block: Any, path: str, budget: _BlockBudget | None, depth: int = 1
+) -> dict[str, Any]:
+    """Validate one block tree; ``budget`` is None for a single evaluated block."""
+    if depth > RICH_BLOCK_MAX_DEPTH:
+        raise RichPayloadValidationError(
+            reason="rich_block_depth_exceeded",
+            path=path,
+            expected=f"blocks nested at most {RICH_BLOCK_MAX_DEPTH} levels deep",
+        )
     if not isinstance(block, dict):
         raise RichPayloadValidationError(
             reason="invalid_rich_block",
@@ -2419,17 +3045,32 @@ def _normalize_block(block: Any, path: str, block_count: list[int]) -> dict[str,
             expected=f"one of {sorted(SUPPORTED_RICH_BLOCK_TYPES)}",
             received=raw_type,
         )
-    block_count[0] += 1
-    if block_count[0] > RICH_DELIVERABLE_MAX_BLOCKS:
-        raise RichPayloadValidationError(
-            reason="rich_block_count_exceeded",
-            path=path,
-            expected=f"at most {RICH_DELIVERABLE_MAX_BLOCKS} blocks including nested blocks",
-            received=block,
-        )
+    if budget is not None:
+        budget.count(path, blocks=1)
 
     normalized = dict(block)
     normalized["type"] = block_type
+    if block_type == "custom":
+        normalized = _normalize_custom_block(normalized, path)
+    from cognis.models.rich_data import BINDABLE_FIELDS, block_definitions, field_definition
+
+    definitions = {}
+    for key, sql in BINDABLE_FIELDS.get(block_type, {}).items():
+        try:
+            definition = field_definition(normalized.get(key), sql=sql)
+        except ValueError as exc:
+            raise RichPayloadValidationError(
+                reason="invalid_rich_data_definition",
+                path=_json_path(path, key),
+                expected=str(exc),
+            ) from exc
+        if definition is not None:
+            definitions[key] = definition.model_dump()
+    if budget is not None:
+        budget.count(
+            path,
+            queries=sum("query" in value for _key, value in block_definitions(normalized)),
+        )
     surface = normalized.get("surface")
     if surface is not None and surface not in RICH_SURFACES:
         raise RichPayloadValidationError(
@@ -2506,15 +3147,23 @@ def _normalize_block(block: Any, path: str, block_count: list[int]) -> dict[str,
         for key in ("badges", "tags"):
             if key in normalized:
                 normalized[key] = _normalize_hero_badges(normalized[key], _json_path(path, key))
-    if block_type in {"kv", "key_value"}:
+    if block_type in {"kv", "key_value"} and "items" not in definitions:
         _validate_key_value_block(normalized, path)
     if block_type == "metric" and "progress" in normalized:
         _validate_progress(normalized["progress"], _json_path(path, "progress"))
-    if block_type == "table":
+    if block_type in {"table", "data_table"} and "rows" not in definitions:
         _validate_table_cells(normalized, path)
+    _validate_value_formatting(normalized, block_type, path)
+    _validate_table_layout(normalized, block_type, path)
     if block_type == "chart":
-        _validate_canonical_chart(normalized, path)
-    if block_type == "markdown":
+        _validate_canonical_chart(
+            {**normalized, "series": []} if "series" in definitions else normalized,
+            path,
+            allow_empty="series" in definitions,
+        )
+    if block_type == "product_comparison":
+        _validate_product_comparison(normalized, path)
+    if block_type == "markdown" and "content" not in definitions:
         content = normalized.get("content")
         if not isinstance(content, str) or not content.strip():
             raise RichPayloadValidationError(
@@ -2648,7 +3297,13 @@ def _normalize_block(block: Any, path: str, block_count: list[int]) -> dict[str,
             )
     if block_type == "day_agenda":
         normalized = _normalize_day_agenda(normalized)
-    _validate_string_caps(normalized, path)
+    # Custom source has its own byte cap; every other string keeps the shared one.
+    _validate_string_caps(
+        {key: value for key, value in normalized.items() if key != "source"}
+        if block_type == "custom"
+        else normalized,
+        path,
+    )
     child_keys = list(_CHILD_BLOCK_KEYS)
     if block_type in _ITEM_BACKED_BLOCK_TYPES:
         child_keys.append("items")
@@ -2672,10 +3327,31 @@ def _normalize_block(block: Any, path: str, block_count: list[int]) -> dict[str,
                     "type": "figure" if block_type == "gallery" else "section",
                 }
             normalized_children.append(
-                _normalize_block(child, _json_path(child_path, index), block_count)
+                _normalize_block(child, _json_path(child_path, index), budget, depth + 1)
             )
         normalized[key] = normalized_children
     return normalized
+
+
+def _normalize_custom_block(block: dict[str, Any], path: str) -> dict[str, Any]:
+    from pydantic import ValidationError
+
+    from cognis.models.rich_custom import CustomBlock
+
+    try:
+        model = CustomBlock.model_validate(block)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        location = [part for part in error["loc"] if isinstance(part, (str, int))]
+        field_path = path
+        for part in location[:2]:
+            field_path = _json_path(field_path, part)
+        raise RichPayloadValidationError(
+            reason="invalid_custom_block",
+            path=field_path,
+            expected=str(error["msg"]).removeprefix("Value error, "),
+        ) from exc
+    return model.model_dump(mode="json", exclude_defaults=True)
 
 
 def _normalize_hero_badges(value: Any, path: str) -> list[str | dict[str, str]]:
@@ -2795,6 +3471,29 @@ def _validate_key_value_block(block: dict[str, Any], path: str) -> None:
                 )
 
 
+VIEWER_ACCENT_NONE = "none"
+VIEWER_HEADERS = ("tint", "plain")
+VIEWER_ACCENT_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "anyOf": [
+        {"enum": [*CHART_HUE_TOKENS, VIEWER_ACCENT_NONE]},
+        {"pattern": "^#[0-9a-fA-F]{6}$"},
+    ],
+    "description": (
+        "Document accent colour: a theme hue token ("
+        + ", ".join(CHART_HUE_TOKENS)
+        + ") that every theme renders in its own shade, or an exact #rrggbb. It tints the "
+        "header and marks the active page, links, buttons and the first chart colour. "
+        'Without one, an image icon\'s dominant colour is used; "none" turns the accent off.'
+    ),
+}
+VIEWER_HEADER_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "enum": list(VIEWER_HEADERS),
+    "description": "Header band: tint (default when an accent exists) or plain.",
+}
+
+
 def _normalize_viewer_identity(metadata: dict[str, Any]) -> None:
     if "viewer_identity" not in metadata or metadata["viewer_identity"] is None:
         metadata.pop("viewer_identity", None)
@@ -2808,14 +3507,33 @@ def _normalize_viewer_identity(metadata: dict[str, Any]) -> None:
             expected="object with label and/or registered semantic icon",
             received=value,
         )
-    unknown = set(value) - {"label", "icon"}
+    unknown = set(value) - {"label", "icon", "accent", "header"}
     if unknown:
         key = sorted(unknown)[0]
         raise RichPayloadValidationError(
             reason="unknown_viewer_identity_field",
             path=_json_path(path, key),
-            expected="one of label, icon",
+            expected="one of label, icon, accent, header",
             received=value[key],
+        )
+    accent = value.get("accent")
+    if accent is not None and accent != VIEWER_ACCENT_NONE and not is_color_pin(accent):
+        raise RichPayloadValidationError(
+            reason="invalid_viewer_identity_accent",
+            path=_json_path(path, "accent"),
+            expected=(
+                f"a theme hue token ({', '.join(CHART_HUE_TOKENS)}), an exact #rrggbb, "
+                f'or "{VIEWER_ACCENT_NONE}"'
+            ),
+            received=accent,
+        )
+    header = value.get("header")
+    if header is not None and header not in VIEWER_HEADERS:
+        raise RichPayloadValidationError(
+            reason="invalid_viewer_identity_header",
+            path=_json_path(path, "header"),
+            expected=f"one of {list(VIEWER_HEADERS)}",
+            received=header,
         )
     label = value.get("label")
     if label is not None and (not isinstance(label, str) or not 1 <= len(label.strip()) <= 64):
@@ -2832,25 +3550,43 @@ def _normalize_viewer_identity(metadata: dict[str, Any]) -> None:
             raise RichPayloadValidationError(
                 reason="invalid_viewer_identity_icon",
                 path=icon_path,
-                expected="object with registered name and optional alt",
+                expected="object with a registered name or an image ref, and alt",
                 received=icon,
             )
-        icon_unknown = set(icon) - {"name", "alt"}
+        icon_unknown = set(icon) - {"name", "ref", "key", "alt"}
         if icon_unknown:
             key = sorted(icon_unknown)[0]
             raise RichPayloadValidationError(
                 reason="unknown_viewer_identity_icon_field",
                 path=_json_path(icon_path, key),
-                expected="one of name, alt",
+                expected="one of name, ref, key, alt",
                 received=icon[key],
             )
+        sources = [field for field in ("name", "ref", "key") if field in icon]
+        if len(sources) != 1:
+            raise RichPayloadValidationError(
+                reason="invalid_viewer_identity_icon",
+                path=icon_path,
+                expected="exactly one of name (icon set) or ref (image artifact)",
+                received=icon,
+            )
+        source = sources[0]
         name = icon.get("name")
-        if not isinstance(name, str) or name not in RICH_ICON_SYMBOLS:
+        if source == "name" and (not isinstance(name, str) or name not in RICH_ICON_SYMBOLS):
             raise RichPayloadValidationError(
                 reason="invalid_viewer_identity_icon_name",
                 path=_json_path(icon_path, "name"),
                 expected=f"one of {sorted(RICH_ICON_SYMBOLS)}",
                 received=name,
+            )
+        if source != "name" and (
+            not isinstance(icon[source], str) or not 1 <= len(icon[source].strip()) <= 128
+        ):
+            raise RichPayloadValidationError(
+                reason="invalid_viewer_identity_icon_ref",
+                path=_json_path(icon_path, source),
+                expected="authorized image artifact ref (PNG, JPEG, WebP or SVG)",
+                received=icon[source],
             )
         alt = icon.get("alt")
         if alt is not None and (not isinstance(alt, str) or not 1 <= len(alt.strip()) <= 64):
@@ -2860,25 +3596,29 @@ def _normalize_viewer_identity(metadata: dict[str, Any]) -> None:
                 expected="plain trimmed text with length 1..64",
                 received=alt,
             )
-        if label is None and alt is None:
+        if alt is None and (label is None or source != "name"):
             raise RichPayloadValidationError(
                 reason="missing_viewer_identity_accessible_name",
                 path=_json_path(icon_path, "alt"),
-                expected="non-empty alt when icon is the only identity",
+                expected="non-empty alt for an image icon or an icon without a label",
                 received=alt,
             )
-    if label is None and icon is None:
+    if label is None and icon is None and accent is None:
         raise RichPayloadValidationError(
             reason="missing_viewer_identity",
             path=path,
-            expected="at least one of label or icon",
+            expected="at least one of label, icon or accent",
             received=value,
         )
     normalized: dict[str, Any] = {}
+    if isinstance(accent, str):
+        normalized["accent"] = accent.lower()
+    if isinstance(header, str):
+        normalized["header"] = header
     if isinstance(label, str):
         normalized["label"] = label.strip()
     if isinstance(icon, dict):
-        normalized_icon = {"name": icon["name"]}
+        normalized_icon = {source: icon[source].strip()}
         if isinstance(icon.get("alt"), str):
             normalized_icon["alt"] = icon["alt"].strip()
         normalized["icon"] = normalized_icon
@@ -2961,6 +3701,34 @@ def _validate_source_list_references(
                 )
 
 
+def _validate_custom_placement(payload: dict[str, Any]) -> None:
+    """Bound the frames per document; `fill` owns a whole page of an app."""
+    from cognis.models.rich_custom import CUSTOM_BLOCKS_MAX
+
+    sole_page_blocks = {
+        id(page["blocks"][0]) for page in payload.get("pages", []) if len(page["blocks"]) == 1
+    }
+    custom = [
+        (block, path)
+        for root, root_path in rich_block_roots(payload)
+        for block, path, _ in _walk_rendered_blocks(root, parent_path=root_path)
+        if block.get("type") == "custom"
+    ]
+    if len(custom) > CUSTOM_BLOCKS_MAX:
+        raise RichPayloadValidationError(
+            reason="custom_block_count_exceeded",
+            path=custom[CUSTOM_BLOCKS_MAX][1],
+            expected=f"at most {CUSTOM_BLOCKS_MAX} custom blocks per document",
+        )
+    for block, path in custom:
+        if block.get("fill") and id(block) not in sole_page_blocks:
+            raise RichPayloadValidationError(
+                reason="invalid_custom_block",
+                path=f"{path}.fill",
+                expected="fill only on the single block of a page in a `pages` document",
+            )
+
+
 def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]]:
     """Strictly validate and normalize the renderer-neutral rich payload.
 
@@ -2977,6 +3745,13 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
             path="$",
             expected="object with blocks/assets/sources/datasets/exports/metadata",
             received=value,
+        )
+    if _json_depth_exceeds(value, RICH_JSON_MAX_DEPTH):
+        raise RichPayloadValidationError(
+            reason="rich_payload_too_deep",
+            path="$",
+            expected=f"JSON nested at most {RICH_JSON_MAX_DEPTH} levels and blocks at most "
+            f"{RICH_BLOCK_MAX_DEPTH} levels deep",
         )
     size_bytes = _json_size_bytes(value)
     if size_bytes > RICH_DELIVERABLE_MAX_BYTES:
@@ -2995,23 +3770,111 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
             expected="omitted; this field is controller-owned",
             received=normalized["media_manifest"],
         )
-    blocks = normalized.get("blocks")
-    if not isinstance(blocks, list):
+    if SERIES_COLORS_KEY in normalized:
+        raise RichPayloadValidationError(
+            reason="reserved_series_colors",
+            path=f"$.{SERIES_COLORS_KEY}",
+            expected="omitted; evaluation assigns it. Pin colours with chart_colors",
+        )
+    if ("pages" in normalized) == ("blocks" in normalized):
         raise RichPayloadValidationError(
             reason="invalid_rich_blocks",
-            path="$.blocks",
-            expected="array of supported block objects",
-            received=blocks,
+            path="$",
+            expected="exactly one of blocks or pages",
         )
-    block_count = [0]
-    normalized["blocks"] = [
-        _normalize_block(block, f"$.blocks[{index}]", block_count)
-        for index, block in enumerate(blocks)
-    ]
+    if "number_format" in normalized:
+        _validate_number_format(normalized["number_format"], "$.number_format")
+    if "chart_colors" in normalized:
+        validate_chart_colors(normalized["chart_colors"], "$.chart_colors")
+    document_counts = _Counts()
+    if "pages" in normalized:
+        from cognis.models.rich_data import NAME_PATTERN
+
+        pages = normalized["pages"]
+        if not isinstance(pages, list) or not 2 <= len(pages) <= 8:
+            raise RichPayloadValidationError(
+                reason="invalid_rich_pages", path="$.pages", expected="2 to 8 pages"
+            )
+        seen: set[str] = set()
+        normalized["pages"] = []
+        for index, page in enumerate(pages):
+            path = f"$.pages[{index}]"
+            if not isinstance(page, dict) or set(page) - {"id", "title", "icon", "blocks"}:
+                raise RichPayloadValidationError(
+                    reason="invalid_rich_page",
+                    path=path,
+                    expected="page with id, title, optional icon and blocks",
+                )
+            page = dict(page)
+            name = page.get("id")
+            if not isinstance(name, str) or not re.fullmatch(NAME_PATTERN, name) or name in seen:
+                raise RichPayloadValidationError(
+                    reason="invalid_rich_page_id",
+                    path=f"{path}.id",
+                    expected="unique identifier matching " + NAME_PATTERN,
+                )
+            seen.add(name)
+            if (
+                not isinstance(page.get("title"), str)
+                or not page["title"].strip()
+                or len(page["title"]) > 80
+            ):
+                raise RichPayloadValidationError(
+                    reason="invalid_rich_page_title",
+                    path=f"{path}.title",
+                    expected="non-empty title, at most 80 characters",
+                )
+            if "icon" in page and (
+                not isinstance(page["icon"], str) or page["icon"] not in RICH_ICON_SYMBOLS
+            ):
+                raise RichPayloadValidationError(
+                    reason="invalid_rich_page_icon",
+                    path=f"{path}.icon",
+                    expected="existing viewer icon name",
+                )
+            blocks = page.get("blocks")
+            if not isinstance(blocks, list):
+                raise RichPayloadValidationError(
+                    reason="invalid_rich_blocks",
+                    path=f"{path}.blocks",
+                    expected="array of supported block objects",
+                    received=blocks,
+                )
+            budget = _BlockBudget(page=_Counts(), document=document_counts, paged=True)
+            page["blocks"] = [
+                _normalize_block(block, f"{path}.blocks[{i}]", budget)
+                for i, block in enumerate(blocks)
+            ]
+            normalized["pages"].append(page)
+    else:
+        blocks = normalized["blocks"]
+        if not isinstance(blocks, list):
+            raise RichPayloadValidationError(
+                reason="invalid_rich_blocks",
+                path="$.blocks",
+                expected="array of supported block objects",
+                received=blocks,
+            )
+        budget = _BlockBudget(page=_Counts(), document=document_counts, paged=False)
+        normalized["blocks"] = [
+            _normalize_block(block, f"$.blocks[{index}]", budget)
+            for index, block in enumerate(blocks)
+        ]
+    _validate_custom_placement(normalized)
+    from cognis.models.rich_data import validate_data_contract
+
+    validate_data_contract(normalized)
+    from cognis.models.rich_actions import validate_actions_contract
+
+    validate_actions_contract(normalized)
+    from cognis.models.document_chat import validate_chat_contract
+
+    validate_chat_contract(normalized)
 
     for key in _ARRAY_OBJECT_KEYS:
         normalized[key] = _validate_array_of_objects(normalized.get(key), f"$.{key}")
-    _validate_source_list_references(normalized["blocks"], normalized["sources"])
+    for blocks, path in rich_block_roots(normalized):
+        _validate_source_list_references(blocks, normalized["sources"], path)
     datasets = normalized.get("datasets", [])
     if _dataset_row_count(datasets) > RICH_DELIVERABLE_MAX_DATASET_ROWS:
         raise RichPayloadValidationError(
@@ -3055,6 +3918,23 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
         raw = normalized.get(key)
         _validate_string_caps(raw, f"$.{key}")
     metadata = normalized["metadata"]
+    payload_type = normalized.get("type")
+    if payload_type is not None:
+        if not isinstance(payload_type, str) or payload_type not in {
+            "report",
+            "dashboard",
+            "pulse",
+        }:
+            raise RichPayloadValidationError(
+                reason="invalid_rich_type",
+                path="$.type",
+                expected="report, dashboard, or pulse",
+                received=payload_type,
+            )
+        if payload_type == "report":
+            metadata.pop("presentation", None)
+        else:
+            metadata["presentation"] = payload_type
     _normalize_viewer_identity(metadata)
     for key, values in (
         ("canvas", ("standard", "wide")),
@@ -3099,7 +3979,13 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
             ],
         )
     else:
-        _RICH_PRESENTATIONS[presentation].validator(normalized)
+        presentation_payload = normalized
+        if presentation == "pulse" and "pages" in normalized:
+            presentation_payload = {
+                **normalized,
+                "blocks": [block for root, _path in rich_block_roots(normalized) for block in root],
+            }
+        _RICH_PRESENTATIONS[presentation].validator(presentation_payload)
     return normalized, warnings
 
 
@@ -3117,10 +4003,41 @@ def normalize_required_rich_payload(value: Any) -> tuple[dict[str, Any], list[st
     return payload, warnings
 
 
+def _render_viewer_identity(metadata: Any, media_manifest: Any) -> dict[str, Any] | None:
+    """The authored identity plus its resolved accent, for listings that never load the payload.
+
+    An explicit accent wins and "none" removes it; otherwise the hue token derived from an
+    image icon at write time (``media_manifest[key].dominant_hue``) applies. The derived
+    value lives only in this render metadata, never in the authored payload.
+    """
+    identity = metadata.get("viewer_identity") if isinstance(metadata, dict) else None
+    if not isinstance(identity, dict):
+        return None
+    resolved = dict(identity)
+    accent = identity.get("accent")
+    if accent == VIEWER_ACCENT_NONE:
+        resolved.pop("accent")
+    elif accent is None:
+        icon = identity.get("icon")
+        entry = (
+            media_manifest.get(icon.get("key"))
+            if isinstance(icon, dict) and isinstance(media_manifest, dict)
+            else None
+        )
+        derived = entry.get("dominant_hue") if isinstance(entry, dict) else None
+        if isinstance(derived, str) and is_color_pin(derived):
+            resolved["accent"] = derived
+    return resolved
+
+
 def rich_render_metadata(
     payload: dict[str, Any] | None, warnings: list[str] | None = None
 ) -> dict[str, Any]:
-    blocks = payload.get("blocks", []) if isinstance(payload, dict) else []
+    blocks = (
+        [block for root, _path in rich_block_roots(payload) for block in root]
+        if isinstance(payload, dict)
+        else []
+    )
     metadata = payload.get("metadata", {}) if isinstance(payload, dict) else {}
     media_manifest = payload.get("media_manifest", {}) if isinstance(payload, dict) else {}
     presentation = metadata.get("presentation") if isinstance(metadata, dict) else None
@@ -3149,9 +4066,7 @@ def rich_render_metadata(
         "pulse_valid": presentation == "pulse",
         "projection_max_bytes": RICH_DELIVERABLE_PROJECTION_MAX_BYTES,
         "warnings": warnings or [],
-        "viewer_identity": (
-            metadata.get("viewer_identity") if isinstance(metadata, dict) else None
-        ),
+        "viewer_identity": _render_viewer_identity(metadata, media_manifest),
     }
     if presentation == "pulse" and pulse_version == 2 and isinstance(payload, dict):
         quality = pulse_quality_metadata(payload)
@@ -3209,7 +4124,7 @@ def rich_payload_for_projection(payload: dict[str, Any] | None) -> dict[str, Any
         return None
     if _json_size_bytes(payload) <= RICH_DELIVERABLE_PROJECTION_MAX_BYTES:
         return payload
-    blocks = payload.get("blocks", [])
+    blocks = [block for root, _path in rich_block_roots(payload) for block in root]
     return {
         "blocks": [],
         "assets": [],

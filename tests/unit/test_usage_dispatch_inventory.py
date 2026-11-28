@@ -149,7 +149,9 @@ DISPATCH_INVENTORY = {
         ("stream_synthesis", "stream"): "observed HTTP speech fallback in the native lifetime",
         ("stream_transcription", "send"): "native owned transcription websocket lifetime",
         ("stream_transcription.commit", "send"): "transcription commit in the observed lifetime",
-        ("stream_transcription.send_audio", "send"): "transcription PCM in the observed lifetime",
+        ("stream_transcription.send_audio.send", "send"): (
+            "transcription PCM in the observed lifetime"
+        ),
     },
     "packages/common/src/cognis/providers/llm/anthropic/transport.py": {
         ("AnthropicMessagesClient._request", "send"): "native owned HTTP and decoded SSE lifetime",

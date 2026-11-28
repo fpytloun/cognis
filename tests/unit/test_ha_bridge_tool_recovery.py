@@ -35,6 +35,19 @@ def loop_with_pool():
     instance.tool_router = MagicMock()
     instance.tool_router.execute = AsyncMock()
     instance.providers = MagicMock()
+    instance.providers.llm.classify = AsyncMock(
+        return_value={
+            "model": "routes/classifier",
+            "answers": {
+                "retryable": {
+                    "type": "choice",
+                    "choice": "unsafe",
+                    "confidence": 1.0,
+                    "probabilities": {"safe": 0.0, "unsafe": 1.0},
+                }
+            },
+        }
+    )
     instance.session_manager = SimpleNamespace(session_factory=None)
     instance.session_cache = SimpleNamespace(
         get_loaded_skill_snapshots=lambda _: {},

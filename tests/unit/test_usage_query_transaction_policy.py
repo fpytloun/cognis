@@ -39,7 +39,7 @@ async def test_usage_sql_policy_precedes_authorization_and_releases_session(
         )
     if dialect == "postgresql":
         expected.append(
-            "SELECT set_config('statement_timeout', '1000ms', true), set_config('jit', 'off', true)"
+            "SELECT set_config('statement_timeout', '15s', true), set_config('jit', 'off', true)"
         )
     query = UsageSummaryRequest(
         items=[{"kind": "session", "id": "session_policy"}], inclusion=inclusion
@@ -54,7 +54,6 @@ async def test_usage_sql_policy_precedes_authorization_and_releases_session(
         assert kwargs == {
             "actor": "consumer@usage.test",
             "requested": query.scope,
-            "invocation": None,
             "actor_role": None,
         }
         if failure == "authorization":
@@ -69,7 +68,7 @@ async def test_usage_sql_policy_precedes_authorization_and_releases_session(
     )
 
     async def request() -> None:
-        async with service._request("consumer@usage.test", query, None, None) as result:
+        async with service._request("consumer@usage.test", query, None) as result:
             assert result == (session, scope)
             if failure == "query":
                 raise refused

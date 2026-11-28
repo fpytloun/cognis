@@ -347,10 +347,10 @@ def _item(
 
 
 async def request_logs(
-    service: Any, actor: str, query: Any, *, invocation: Any = None, actor_role: str | None = None
+    service: Any, actor: str, query: Any, *, actor_role: str | None = None
 ) -> UsageRequestPage:
     """Page request headers before any attempt hydration or aggregation."""
-    async with service._request(actor, query, invocation, actor_role) as (session, scope):
+    async with service._request(actor, query, actor_role) as (session, scope):
         meta = await source_meta(
             session, scope, start=query.start, end=query.end, precision="exact"
         )
@@ -458,10 +458,10 @@ async def request_logs(
 
 
 async def request_detail(
-    service: Any, actor: str, query: Any, *, invocation: Any = None, actor_role: str | None = None
+    service: Any, actor: str, query: Any, *, actor_role: str | None = None
 ) -> UsageRequestDetail:
     """Resolve an encrypted request selection under current ownership/resource SQL."""
-    async with service._request(actor, query, invocation, actor_role) as (session, scope):
+    async with service._request(actor, query, actor_role) as (session, scope):
         meta = await source_meta(
             session, scope, start=query.start, end=query.end, precision="exact"
         )

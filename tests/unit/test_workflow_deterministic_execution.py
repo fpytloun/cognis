@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import uuid
 from types import SimpleNamespace
@@ -88,8 +89,10 @@ async def artifact_workflow_database(tmp_path, request):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("final_tool", ["artifact_write", "artifact_get_metadata"])
-async def test_artifact_tool_after_run_recovers_executor(
+@pytest.mark.parametrize(
+    "final_tool", ["executor_probe", "artifact_write", "artifact_get_metadata"]
+)
+async def test_tool_step_after_run_recovers_only_its_own_executor(
     tmp_path, monkeypatch, final_tool, artifact_workflow_database
 ) -> None:
     from cognis.api import runtime_support
@@ -114,7 +117,17 @@ async def test_artifact_tool_after_run_recovers_executor(
     engine._session_manager = manager
     engine._providers._session_factory = factory
     connection = SimpleNamespace(
-        list_tools=AsyncMock(return_value=[]),
+        list_tools=AsyncMock(
+            return_value=[
+                NativeToolDefinition(
+                    name="executor_probe",
+                    description="Executor-routed probe",
+                    source=ToolSource(type="executor"),
+                    read_only=True,
+                    capabilities=["read"],
+                ).model_dump(mode="json")
+            ]
+        ),
         environment=AsyncMock(return_value=None),
     )
     ready = True
@@ -185,6 +198,8 @@ async def test_artifact_tool_after_run_recovers_executor(
     )
 
     async def dispatch(ctx, call):
+        if call.name == "executor_probe":
+            return ToolResult(output='{"probed": true}')
         return await handle_artifact_tool(
             call.name,
             call.arguments,
@@ -215,15 +230,15 @@ async def test_artifact_tool_after_run_recovers_executor(
 
     loop.execute_controller_tool = dispatch
     loop.run_step = AsyncMock(side_effect=run)
-    final_args = (
-        {
+    final_args = {
+        "executor_probe": {},
+        "artifact_write": {
             "filename": "state.json",
             "content": '{"pending":false}',
             "supersedes": "{{ steps.save_pending.outputs.artifact_id }}",
-        }
-        if final_tool == "artifact_write"
-        else {"artifact_id": "{{ steps.save_pending.outputs.artifact_id }}"}
-    )
+        },
+        "artifact_get_metadata": {"artifact_id": "{{ steps.save_pending.outputs.artifact_id }}"},
+    }[final_tool]
     workflow = Workflow(
         workflow_id=f"wf_{uuid.uuid4().hex}",
         name="Artifact checkpoint",
@@ -257,29 +272,37 @@ async def test_artifact_tool_after_run_recovers_executor(
     )
     try:
         result = await engine.execute_workflow(task, workflow)
-        assert result.status == TaskStatus.READY
-        assert result.workflow_state.current_step_index == 2
-        ready = True
-        async with factory() as db:
-            assert await update_task_status(
-                db, task.task_id, status="running", expected_status="ready"
-            )
-            await db.commit()
-        result = await engine.execute_workflow(result, workflow)
+        if final_tool == "executor_probe":
+            # An executor-routed step waits durably for the pinned executor.
+            assert result.status == TaskStatus.READY
+            assert result.workflow_state.current_step_index == 2
+            ready = True
+            async with factory() as db:
+                assert await update_task_status(
+                    db, task.task_id, status="running", expected_status="ready"
+                )
+                await db.commit()
+            result = await engine.execute_workflow(result, workflow)
         loop.run_step.assert_awaited_once()
         for output in result.workflow_state.step_outputs.values():
             assert not output.get("error"), output
         assert result.status == TaskStatus.COMPLETED, result.workflow_state.pending_pause_payload
         ack = result.workflow_state.step_outputs["ack"]["outputs"]
-        assert ack["revision"] == (3 if final_tool == "artifact_write" else 2)
-        assert ack["project_id"] == task.project_id
         engine._providers.executor.websocket.wait_for_connection.assert_not_awaited()
-        # The recovery window must be durable, not reset by a projection rollback.
         async with factory() as db:
             notices = list((await db.scalars(select(ExecutorRecoveryNoticeRow))).all())
+        if final_tool == "executor_probe":
+            assert ack["probed"] is True
+            # The recovery window must be durable, not reset by a projection rollback.
             assert {notice.recovered for notice in notices} == {False, True}
             assert len({notice.unavailable_since for notice in notices}) == 1
             assert all(notice.delivered_at for notice in notices)
+        else:
+            # Controller artifact tools never use the executor, so its outage
+            # neither suspends the step nor opens a recovery window.
+            assert ack["revision"] == (3 if final_tool == "artifact_write" else 2)
+            assert ack["project_id"] == task.project_id
+            assert notices == []
     finally:
         await db_engine.dispose()
 
@@ -410,7 +433,8 @@ async def test_scheduled_artifact_write_uses_live_lineage_grant(tmp_path, permis
             TaskStatus.COMPLETED if permission == "write" else TaskStatus.FAILED
         )
         if permission == "read":
-            assert "supersedes_not_found" in result.workflow_state.step_outputs["save"]["error"]
+            # A read share is visible, so the denial is honest rather than "not found".
+            assert "supersedes_access_denied" in result.workflow_state.step_outputs["save"]["error"]
         async with factory() as db:
             rows = list(
                 await db.scalars(
@@ -430,12 +454,142 @@ async def test_scheduled_artifact_write_uses_live_lineage_grant(tmp_path, permis
         await db_engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_data_sql_tool_step_follows_fixed_artifact_id(tmp_path):
+    from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
+    from cognis.core.artifact_revisions import ContentActor, write_artifact_document
+    from cognis.core.evaluation_runtime import EvaluationRuntime
+    from cognis.core.rich_data import RichDataService
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.session import ConversationContext, ConversationModel, SessionModel
+    from cognis.models.workflow import ToolCallStepConfig
+    from cognis.store.queries import create_conversation, create_session, get_artifact_lineage_head
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+
+    class SqlLoop(_DeterministicAgentLoop):
+        async def execute_controller_tool(self, ctx, tool_call):
+            return await router.execute(
+                tool_call,
+                ctx.session,
+                ctx.agent,
+                ctx.tool_registry,
+                executor=None,
+                workflow_step_scope=ctx.workflow_step_scope,
+            )
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path, agent_loop=SqlLoop())
+    store = ArtifactStore(ArtifactStoreConfig(path=str(tmp_path / "sql-state")))
+    pool = EvaluationRuntime()
+    service = RichDataService(factory, store, pool)
+    factory.configure(info={"rich_data_service": service})
+    guardrails = AsyncMock()
+    guardrails.evaluate.return_value = EvaluationResult(decision="approve", call_id="eval_sql")
+    router = ToolRouter(guardrails=guardrails, artifact_store=store, session_factory=factory)
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    engine._resolve_step_runtime = AsyncMock(
+        return_value=ResolvedStepRuntime(
+            tool_registry=registry,
+            executor_connection=None,
+            cleanup=AsyncMock(),
+            executor_environment=None,
+        )
+    )
+    engine._session_manager.refresh_intaris_session_policy = AsyncMock(
+        return_value={"evaluation_policy_version": "hybrid_v1"}
+    )
+
+    async def persisted_session(task, step_def, agent, **kwargs):
+        async with factory() as db:
+            convo = await create_conversation(db, task.created_by, agent.agent_id, "agent_task")
+            session = await create_session(
+                db, convo.conversation_id, task.created_by, agent.agent_id
+            )
+            await db.commit()
+        return (
+            ConversationModel(
+                conversation_id=convo.conversation_id,
+                user_email=task.created_by,
+                agent_id=agent.agent_id,
+                context=ConversationContext(type=convo.context_type),
+            ),
+            SessionModel.model_validate(session, from_attributes=True),
+            False,
+        )
+
+    engine._reuse_or_create_step_session = persisted_session
+    try:
+        original, _ = await write_artifact_document(
+            session_factory=factory,
+            artifact_store=store,
+            actor=ContentActor(task.created_by, task.agent_id, None, None),
+            content=b"quantity\n10\n",
+            filename="stock.csv",
+            mime_type="text/csv",
+            kind="file",
+            purpose="artifact_write",
+        )
+        workflow = Workflow(
+            workflow_id=f"wf_{uuid.uuid4().hex}",
+            name="stock",
+            defaults={"evaluate": False},
+            steps=[
+                StepDefinition(
+                    name="increment",
+                    type="tool_call",
+                    tool_call=ToolCallStepConfig(
+                        tool="data_sql",
+                        allow_side_effects=True,
+                        args={
+                            "sources": {"stock": original.artifact_id},
+                            "sql": "UPDATE stock SET quantity = CAST(quantity AS INTEGER) + 1",
+                            "commit": "Increment stock",
+                        },
+                    ),
+                )
+            ],
+        )
+        for number in (11, 12):
+            run = task.model_copy(
+                update={
+                    "task_id": f"sql-{number}",
+                    "workflow_state": WorkflowState(),
+                }
+            )
+            async with factory() as db:
+                await create_task(
+                    db,
+                    task_id=run.task_id,
+                    created_by=run.created_by,
+                    agent_id=run.agent_id,
+                    title=run.title,
+                    status="running",
+                    source_type="scheduler",
+                    workflow_state=run.workflow_state.model_dump(mode="json"),
+                )
+                await db.commit()
+            result = await engine.execute_workflow(run, workflow)
+            assert result.status == TaskStatus.COMPLETED, result.workflow_state.step_outputs
+            async with factory() as db:
+                head = await get_artifact_lineage_head(db, original.artifact_id)
+            assert head is not None and head.revision == number - 9
+            content, _ = await store.async_load(head.namespace, head.object_id, head.filename)
+            assert content == f"quantity\n{number}\n".encode()
+    finally:
+        await pool.close()
+        await service.close()
+        await db_engine.dispose()
+
+
 class _DeterministicAgentLoop:
     def __init__(self, result: ToolResult | None = None) -> None:
         self.result = result or ToolResult(output='{"messages":[]}')
         self.calls: list[object] = []
         self.run_step = AsyncMock()
         self.artifact_store = None
+
+    async def prepare_dispatch_authority(self, _ctx: object) -> None:
+        return None
 
     async def execute_controller_tool(self, _ctx: object, tool_call: object) -> ToolResult:
         self.calls.append(tool_call)
@@ -456,7 +610,14 @@ class _DeterministicAgentLoop:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["receipt", "before_dispatch", "unresolved_read_only", "reconciled_not_sent"]
+    "mode",
+    [
+        "receipt",
+        "before_dispatch",
+        "unresolved_read_only",
+        "unresolved_bash",
+        "reconciled_not_sent",
+    ],
 )
 async def test_task_dispatch_recovery_after_owner_restart(
     tmp_path, monkeypatch, mode, artifact_workflow_database
@@ -473,14 +634,18 @@ async def test_task_dispatch_recovery_after_owner_restart(
         reset_task_execution_fence,
     )
     from cognis.store.models import Task as TaskRow
+    from cognis.tools.executor.definitions import BASH_TOOL
 
     db_engine, factory, engine, task, _ = await _engine_runtime(
         tmp_path, database_engine=artifact_workflow_database
     )
     registry = ToolRegistry()
+    tool_name = "bash" if mode == "unresolved_bash" else "mutate"
     registry.register(
         RegisteredTool(
-            definition=NativeToolDefinition(
+            definition=BASH_TOOL
+            if mode == "unresolved_bash"
+            else NativeToolDefinition(
                 name="mutate",
                 description="Test tool with explicit effect capabilities",
                 source=ToolSource(type="executor"),
@@ -512,8 +677,8 @@ async def test_task_dispatch_recovery_after_owner_restart(
                 name="mutate",
                 type="tool_call",
                 tool_call={
-                    "tool": "mutate",
-                    "args": {},
+                    "tool": tool_name,
+                    "args": {"command": "git status --short"} if mode == "unresolved_bash" else {},
                     "allow_side_effects": True,
                     "outputs": {"value": "{{ result.value.value }}"},
                 },
@@ -555,7 +720,7 @@ async def test_task_dispatch_recovery_after_owner_restart(
                 loop,
                 ctx,
                 tc=tc,
-                registered=registry.get("mutate"),
+                registered=registry.get(tool_name),
                 target_executor_id=executor_id,
                 failed_connection=None,
                 output_chunk_callback=None,
@@ -576,7 +741,10 @@ async def test_task_dispatch_recovery_after_owner_restart(
         )
         if not (mode == "reconciled_not_sent" and first_call):
             effects.append(tc.call_id)
-        if mode in {"unresolved_read_only", "reconciled_not_sent"} and first_call:
+        if (
+            mode in {"unresolved_read_only", "unresolved_bash", "reconciled_not_sent"}
+            and first_call
+        ):
             ctx.executor_pool = SimpleNamespace(
                 by_id=lambda identifier: SimpleNamespace(executor_type="websocket")
             )
@@ -584,7 +752,7 @@ async def test_task_dispatch_recovery_after_owner_restart(
                 loop,
                 ctx,
                 tc=tc,
-                registered=registry.get("mutate"),
+                registered=registry.get(tool_name),
                 target_executor_id=executor_id,
                 failed_connection=None,
                 output_chunk_callback=None,
@@ -605,6 +773,10 @@ async def test_task_dispatch_recovery_after_owner_restart(
     loop.execute_controller_tool = AsyncMock(side_effect=accepted_then_disconnected)
     loop.run_step = AsyncMock(return_value=StepOutput(summary="Verified", content="Verified"))
     loop.providers = engine._providers
+    if mode == "unresolved_bash":
+        loop.providers.llm.classify = AsyncMock(
+            side_effect=AssertionError("Receipt recovery must precede command classification")
+        )
     loop._bind_tool_dispatch_fence = AgentLoop._bind_tool_dispatch_fence
     loop._handle_tool_after_same_executor_transient_failure = MethodType(
         AgentLoop._handle_tool_after_same_executor_transient_failure, loop
@@ -613,6 +785,7 @@ async def test_task_dispatch_recovery_after_owner_restart(
     loop._tool_safe_for_same_executor_retry = MethodType(
         AgentLoop._tool_safe_for_same_executor_retry, loop
     )
+    loop._tool_call_can_replay_unknown = MethodType(AgentLoop._tool_call_can_replay_unknown, loop)
     loop._reconcile_accepted_tool_call = AsyncMock(
         return_value=(
             "terminal",
@@ -624,7 +797,7 @@ async def test_task_dispatch_recovery_after_owner_restart(
                 ("unresolved", None, "instance_mismatch"),
                 ("terminal", ToolResult(output='{"value":42}'), "recovered"),
             ]
-            if mode == "unresolved_read_only"
+            if mode in {"unresolved_read_only", "unresolved_bash"}
             else [("not_sent", None, "legacy_not_seen")]
             if mode == "reconciled_not_sent"
             else None
@@ -653,7 +826,7 @@ async def test_task_dispatch_recovery_after_owner_restart(
                 assert descriptor["executor_id"] == executor_id
                 assert descriptor["executor_instance_id"] is None
                 assert not effects
-            elif mode == "unresolved_read_only":
+            elif mode in {"unresolved_read_only", "unresolved_bash"}:
                 descriptor = next(iter(row.result_data["execution_recovery"].values()))[
                     "tool_calls"
                 ][0]
@@ -703,6 +876,7 @@ async def test_task_dispatch_recovery_after_owner_restart(
                 "receipt": 1,
                 "before_dispatch": 0,
                 "unresolved_read_only": 2,
+                "unresolved_bash": 2,
                 "reconciled_not_sent": 1,
             }[mode]
         )
@@ -802,10 +976,13 @@ async def _engine_runtime(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cause", ["auth_denial", "uncertain_effect", "real_failure"])
+@pytest.mark.parametrize(
+    "cause", ["auth_denial", "uncertain_effect", "step_profile_gone", "real_failure"]
+)
 async def test_recovery_failure_keeps_source_and_truthful_status(tmp_path, cause):
     import httpx
 
+    from cognis.core.step_profiles import StepProfileUnavailableError
     from cognis.core.task_recovery_errors import TaskRecoveryBlocked
     from cognis.providers.guardrails.errors import IntarisHTTPError
     from cognis.store.models import Task
@@ -838,6 +1015,9 @@ async def test_recovery_failure_keeps_source_and_truthful_status(tmp_path, cause
         )
     elif cause == "uncertain_effect":
         failure = TaskRecoveryBlocked("Mutation outcome needs reconciliation.")
+    elif cause == "step_profile_gone":
+        # Settling pending calls needs the step's profile to judge them.
+        failure = StepProfileUnavailableError("office-lite", "task")
     else:
         failure = RuntimeError("private unexpected diagnostic")
     engine._execute_run_step = AsyncMock(side_effect=failure)
@@ -860,6 +1040,10 @@ async def test_recovery_failure_keeps_source_and_truthful_status(tmp_path, cause
             else:
                 assert row.status == "paused"
                 assert row.result_data["recovery_blocked"]["error_type"] == type(failure).__name__
+                if cause == "step_profile_gone":
+                    assert row.result_summary == (
+                        "Step profile 'office-lite' is no longer available (selected by the task)."
+                    )
                 assert result.workflow_state.resume_failed_step
                 assert any(
                     call.args[0].type == EventType.TASK_PAUSED
@@ -2125,6 +2309,196 @@ def test_large_tool_output_context_is_bounded_and_keeps_recovery_reference() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oversized", "site", "template", "field"),
+    [
+        (True, "condition", "{{ steps.fetch.outputs.status == 'ok' }}", "status"),
+        (True, "when", "{{ steps.fetch.outputs['status'] | default(false) }}", ""),
+        (True, "when", "{{ steps.fetch.outputs[task.title] | default(false) }}", ""),
+        (True, "args", "{{ steps.fetch.outputs.latest_artifact_id }}", "latest_artifact_id"),
+        (True, "summary", "Status: {{ steps.fetch.outputs.status }}", "status"),
+        (True, "mapping", "{{ result.value.status }}", "status"),
+        (True, "mapping", "{{ result.value['status'] | default('fallback') }}", ""),
+        (True, "array-mapping", "{{ result.value[0].approved | default(false) }}", ""),
+        (True, "array-mapping", "{{ result.value[:1] }}", ""),
+        (True, "array-mapping", "{{ result.value | length }}", None),
+        (
+            True,
+            "condition",
+            "{{ steps.fetch.outputs.result_truncated_bytes > 32000 "
+            "and steps.fetch.outputs.tool_output_ref | length > 0 }}",
+            None,
+        ),
+        (
+            True,
+            "mapping",
+            "{{ result.value_truncated_bytes }}",
+            None,
+        ),
+        (False, "condition", "{{ steps.fetch.outputs.status | default(false) }}", None),
+        (
+            False,
+            "small-marker",
+            "{{ steps.fetch.outputs.result_truncated_bytes != 40000 "
+            "or steps.fetch.outputs.status | default(false) }}",
+            None,
+        ),
+        (True, "skip", "{{ steps.not_run.outputs.status | default(false) }}", None),
+    ],
+)
+async def test_tool_output_truncation_during_workflow_rendering(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+    oversized: bool,
+    site: str,
+    template: str,
+    field: str | None,
+) -> None:
+    payload: dict[str, object] = {
+        "body": "é" * 20_000,
+        "status": "ok",
+        "latest_artifact_id": "art_test",
+    }
+    if not oversized:
+        payload = {"body": "short"}
+        if site == "small-marker":
+            payload["result_truncated_bytes"] = 40_000
+    if site == "array-mapping":
+        raw_output = json.dumps([{"approved": True, "body": "x" * 40_000}])
+    else:
+        raw_output = json.dumps(payload, ensure_ascii=False)
+    original_bytes = len(raw_output.encode())
+    agent_loop = _DeterministicAgentLoop(
+        ToolResult(output="bounded preview", metadata={"_raw_output": raw_output})
+    )
+    db_engine, session_factory, engine, task, _ = await _engine_runtime(
+        tmp_path, agent_loop=agent_loop
+    )
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=NativeToolDefinition(
+                name="fetch_record",
+                description="Fetch a record.",
+                parameters={"type": "object"},
+                source=ToolSource(type="executor"),
+                read_only=True,
+            )
+        )
+    )
+    _mock_tool_runtime(engine, monkeypatch, registry)
+    mapped_outputs: dict[str, str] = {}
+    if site in {"mapping", "array-mapping"}:
+        mapped_outputs["mapped"] = template
+        if site == "array-mapping" and field is None:
+            mapped_outputs["preview"] = "{{ result.value }}"
+    steps = [
+        StepDefinition(
+            name="fetch",
+            type="tool_call",
+            tool_call={"tool": "fetch_record", "outputs": mapped_outputs},
+        )
+    ]
+    if site == "skip":
+        steps.append(
+            StepDefinition(
+                name="not_run",
+                type="tool_call",
+                when="{{ false }}",
+                tool_call={"tool": "fetch_record"},
+                on_skip={
+                    "summary": "Not run.",
+                    "outputs": {
+                        "result": "{{ steps.fetch.outputs.result }}",
+                        "result_truncated_bytes": "{{ steps.fetch.outputs.result_truncated_bytes }}",
+                    },
+                },
+            )
+        )
+    if site in {"condition", "small-marker", "skip"}:
+        steps.append(
+            StepDefinition(
+                name="check",
+                type="condition",
+                condition={"if": template, "then": "yes", "else": "no"},
+            )
+        )
+    if site == "args":
+        steps.append(
+            StepDefinition(
+                name="check",
+                type="tool_call",
+                tool_call={"tool": "fetch_record", "args": {"id": template}},
+            )
+        )
+    if site in {"summary", "when"}:
+        steps.append(
+            StepDefinition(
+                name="check",
+                type="complete",
+                when=template if site == "when" else None,
+                complete={"summary": template if site == "summary" else "Checked."},
+            )
+        )
+    steps.extend(
+        StepDefinition(
+            name=name,
+            type="complete",
+            complete={"summary": name, "delivery_mode_override": "silent"},
+        )
+        for name in ("yes", "no")
+    )
+    workflow = Workflow(
+        workflow_id="wf-truncated-output", name="Truncated tool output", steps=steps
+    )
+
+    try:
+        result = await engine.execute_workflow(task, workflow)
+        assert result.workflow_state is not None
+        outputs = result.workflow_state.step_outputs
+        if field is None:
+            assert result.status == TaskStatus.COMPLETED
+            assert ("yes" if oversized and site != "skip" else "no") in outputs
+            if site == "mapping":
+                assert outputs["fetch"]["outputs"] == {"mapped": original_bytes}
+                assert "tool_result_truncated_bytes" not in outputs["fetch"]["metadata"]
+            elif site == "array-mapping":
+                assert outputs["fetch"]["outputs"] == {
+                    "mapped": MAX_CONTEXT_STRING_BYTES,
+                    "preview": raw_output[: MAX_CONTEXT_STRING_BYTES - 3] + "...",
+                }
+            elif site == "condition" and oversized:
+                async with session_factory() as db:
+                    run = await get_latest_step_run_for_task_step(
+                        db, task.task_id, "fetch", attempt_number=task.attempt_number
+                    )
+                assert run is not None
+                assert run.output["metadata"]["tool_result_truncated_bytes"] == original_bytes
+            elif site == "small-marker":
+                assert "tool_result_truncated_bytes" not in outputs["fetch"]["metadata"]
+            return
+        assert result.status == TaskStatus.FAILED
+        assert "yes" not in outputs and "no" not in outputs
+        failed_step = "fetch" if mapped_outputs else "check"
+        async with session_factory() as db:
+            run = await get_latest_step_run_for_task_step(
+                db, task.task_id, failed_step, attempt_number=task.attempt_number
+            )
+        assert run is not None and run.status == "failed"
+        error = run.output["error"]
+        assert "'fetch'" in error
+        if field:
+            assert repr(field) in error
+        else:
+            assert "the requested field" in error and task.title not in error
+            assert "'status'" not in error
+        assert f"{original_bytes} bytes" in error
+        assert "artifact or tool-output reference" in error and "explicit outputs" in error
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("large_section", ["instructions", "templates"])
 async def test_skill_assets_step_excludes_model_only_metadata(
     tmp_path, monkeypatch, large_section
@@ -2624,3 +2998,989 @@ async def test_owner_configured_tool_step_retry_does_not_report_twice(
 
     assert len(events) == 1
     report_reasoning.assert_awaited_once()
+
+
+def _plain_step(name: str) -> StepDefinition:
+    return StepDefinition(name=name, type="run", completion={"evaluate": False})
+
+
+def _shipped_step(name: str) -> StepDefinition:
+    return next(
+        step.model_copy(deep=True)
+        for step in SOFTWARE_DEVELOPMENT_WORKFLOW.steps
+        if step.name == name
+    )
+
+
+def _scripted_run_steps(
+    outputs: dict[str, StepOutput],
+) -> tuple[AsyncMock, list[tuple[str, str | None]]]:
+    """Return scripted run-step results and record each run with its revision context."""
+
+    calls: list[tuple[str, str | None]] = []
+
+    async def _run(
+        task: TaskModel, step_def: StepDefinition, state: WorkflowState, *args, **kwargs
+    ) -> tuple[StepOutput, str]:
+        del task, args, kwargs
+        calls.append((step_def.name, state.last_revision_context))
+        return outputs[step_def.name].model_copy(deep=True), f"run-{len(calls)}"
+
+    return AsyncMock(side_effect=_run), calls
+
+
+def _review_output(reason: str, **metadata: object) -> StepOutput:
+    return StepOutput(
+        summary="Review completed.",
+        content=f"Review findings: {reason}",
+        metadata=dict(metadata),
+        outcome={"status": "rejected", "reason": reason},
+    )
+
+
+@pytest.mark.asyncio
+async def test_rejected_architect_review_routes_to_plan_until_loop_limit(
+    tmp_path: object,
+) -> None:
+    workflow = Workflow(
+        workflow_id="wf-architect-review",
+        name="Architect review",
+        interaction={"mode": "none"},
+        steps=[
+            _shipped_step("plan"),
+            _shipped_step("architect_review"),
+            _shipped_step("architect_review_route"),
+            _plain_step("pre_implement_gate"),
+        ],
+    )
+    db_engine, _factory, engine, task, _event_bus = await _engine_runtime(tmp_path)
+    run_step, calls = _scripted_run_steps(
+        {
+            "plan": StepOutput(summary="Plan ready."),
+            "architect_review": _review_output(
+                "Session boundary is wrong.", decision="revise", must_fix_count=3
+            ),
+            "pre_implement_gate": StepOutput(summary="unreachable"),
+        }
+    )
+    engine._execute_run_step = run_step
+    try:
+        result = await engine.execute_workflow(task, workflow)
+    finally:
+        await db_engine.dispose()
+
+    plan_runs = [context for name, context in calls if name == "plan"]
+    # The shipped route allows five backward iterations; the sixth review exhausts it.
+    assert len(plan_runs) == 6
+    assert plan_runs[0] is None
+    assert all("Session boundary is wrong." in (context or "") for context in plan_runs[1:])
+    assert all("`architect_review`" in (context or "") for context in plan_runs[1:])
+    assert "pre_implement_gate" not in [name for name, _ in calls]
+    # Exhaustion uses the route's own on_exhausted=gate, which fails in autonomous mode.
+    assert result.status == TaskStatus.FAILED
+    assert result.workflow_state.loop_iterations["condition:architect_review_route->plan"] == 5
+
+
+@pytest.mark.asyncio
+async def test_rejected_architect_review_with_approval_metadata_continues(
+    tmp_path: object,
+) -> None:
+    workflow = Workflow(
+        workflow_id="wf-architect-review-ok",
+        name="Architect review",
+        steps=[
+            _shipped_step("plan"),
+            _shipped_step("architect_review"),
+            _shipped_step("architect_review_route"),
+            _plain_step("pre_implement_gate"),
+        ],
+    )
+    db_engine, _factory, engine, task, _event_bus = await _engine_runtime(tmp_path)
+    run_step, calls = _scripted_run_steps(
+        {
+            "plan": StepOutput(summary="Plan ready."),
+            "architect_review": _review_output(
+                "Minor wording only.", decision="approved", must_fix_count=0
+            ),
+            "pre_implement_gate": StepOutput(summary="Implemented."),
+        }
+    )
+    engine._execute_run_step = run_step
+    try:
+        result = await engine.execute_workflow(task, workflow)
+    finally:
+        await db_engine.dispose()
+
+    assert [name for name, _ in calls] == ["plan", "architect_review", "pre_implement_gate"]
+    assert result.status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_rejected_code_review_routes_to_implement_then_exhausts_to_named_gate(
+    tmp_path: object,
+) -> None:
+    workflow = Workflow(
+        workflow_id="wf-code-review",
+        name="Code review",
+        steps=[
+            _shipped_step("implement"),
+            _shipped_step("code_review"),
+            _shipped_step("code_review_route"),
+            _plain_step("code_review_exhausted_gate"),
+            _plain_step("post_review_gate"),
+        ],
+    )
+    db_engine, _factory, engine, task, _event_bus = await _engine_runtime(tmp_path)
+    run_step, calls = _scripted_run_steps(
+        {
+            "implement": StepOutput(summary="Implemented."),
+            "code_review": _review_output(
+                "Missing regression test.",
+                decision="revise",
+                required_scope_complete=True,
+                missing_scope_count=0,
+                must_fix_count=1,
+                should_fix_count=0,
+            ),
+            "code_review_exhausted_gate": StepOutput(summary="Escalated."),
+            "post_review_gate": StepOutput(summary="Reviewed."),
+        }
+    )
+    engine._execute_run_step = run_step
+    try:
+        result = await engine.execute_workflow(task, workflow)
+    finally:
+        await db_engine.dispose()
+
+    assert [name for name, _ in calls] == [
+        "implement",
+        "code_review",
+        "implement",
+        "code_review",
+        "code_review_exhausted_gate",
+        "post_review_gate",
+    ]
+    assert calls[0][1] is None
+    assert "Missing regression test." in (calls[2][1] or "")
+    assert "`code_review`" in (calls[2][1] or "")
+    assert result.status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successor", ["run", "unrelated_condition"])
+async def test_rejected_step_without_downstream_handler_still_fails(
+    tmp_path: object,
+    successor: str,
+) -> None:
+    follow = (
+        _plain_step("next")
+        if successor == "run"
+        else StepDefinition(
+            name="next",
+            type="condition",
+            condition={"if": "true", "then": "done", "revision_source": "draft"},
+        )
+    )
+    workflow = Workflow(
+        workflow_id="wf-unrouted-rejection",
+        name="Unrouted rejection",
+        steps=[
+            _plain_step("draft"),
+            StepDefinition(
+                name="review",
+                type="run",
+                completion={"evaluate": False},
+                outcome_routes=[{"status": "failed", "action": "gate"}],
+            ),
+            follow,
+            _plain_step("done"),
+        ],
+    )
+    db_engine, _factory, engine, task, _event_bus = await _engine_runtime(tmp_path)
+    run_step, calls = _scripted_run_steps(
+        {
+            "draft": StepOutput(summary="Draft."),
+            "review": _review_output("Not acceptable.", decision="revise"),
+            "next": StepOutput(summary="unreachable"),
+            "done": StepOutput(summary="unreachable"),
+        }
+    )
+    engine._execute_run_step = run_step
+    try:
+        result = await engine.execute_workflow(task, workflow)
+    finally:
+        await db_engine.dispose()
+
+    assert [name for name, _ in calls] == ["draft", "review"]
+    assert result.status == TaskStatus.FAILED
+    assert result.workflow_state.current_step_index == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_step", ["draft", "build", None])
+async def test_failed_task_resumes_from_step_with_operator_instruction(
+    tmp_path: object,
+    from_step: str | None,
+) -> None:
+    from cognis.core.task_queue import TaskQueue
+
+    workflow = Workflow(
+        workflow_id="wf-resume",
+        name="Resume",
+        steps=[_plain_step("research"), _plain_step("draft"), _plain_step("build")],
+    )
+    db_engine, factory, engine, task, _event_bus = await _engine_runtime(tmp_path)
+    async with factory() as db:
+        row = await db.get(TaskRow, task.task_id)
+        row.workflow_id = workflow.workflow_id
+        await db.commit()
+    seen: list[tuple[str, str | None, bool, dict[str, object]]] = []
+    build_outcome = {"status": "failed", "reason": "Wrong database."}
+
+    async def run_step(
+        task: TaskModel, step_def: StepDefinition, state: WorkflowState, *args, **kwargs
+    ) -> tuple[StepOutput, str]:
+        del task, args, kwargs
+        seen.append(
+            (
+                step_def.name,
+                state.last_operator_instruction,
+                state.resume_failed_step,
+                dict(state.step_outputs),
+            )
+        )
+        if step_def.name == "build":
+            return StepOutput(summary="Built.", outcome=build_outcome), "run-build"
+        return StepOutput(summary=f"{step_def.name} done."), f"run-{step_def.name}"
+
+    engine._execute_run_step = AsyncMock(side_effect=run_step)
+    queue = TaskQueue(
+        session_factory=factory,
+        workflow_engine=engine,
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    launched: list[TaskModel] = []
+    queue._launch_claimed_task_run = lambda task, claim: launched.append(task)
+    try:
+        failed = await engine.execute_workflow(task, workflow)
+        assert failed.status == TaskStatus.FAILED
+        assert failed.workflow_state.current_step_index == 2
+        async with factory() as db:
+            assert (await get_task(db, task.task_id)).status == "failed"
+
+        seen.clear()
+        build_outcome = {"status": "success"}
+        resumed = await queue.retry_failed_task(
+            task.task_id, from_step=from_step, instruction="Use the staging database."
+        )
+        assert resumed.attempt_number == 1
+        assert len(launched) == 1
+        completed = await engine.execute_workflow(launched[0], workflow)
+    finally:
+        await db_engine.dispose()
+
+    assert completed.status == TaskStatus.COMPLETED
+    expected_first = from_step or "build"
+    expected = ["draft", "build"] if expected_first == "draft" else ["build"]
+    assert [name for name, *_ in seen] == expected
+    first_name, instruction, resumed_in_session, prior_outputs = seen[0]
+    assert first_name == expected_first
+    assert instruction == "Use the staging database."
+    assert resumed_in_session is (expected_first == "build")
+    assert prior_outputs["research"]["summary"] == "research done."
+    # The instruction is one-shot: later steps do not see it again.
+    assert all(later[1] is None for later in seen[1:])
+
+
+async def _failed_queue_runtime(
+    tmp_path: object, workflow: Workflow
+) -> tuple[object, object, WorkflowEngine, TaskModel, object, list[TaskModel]]:
+    from cognis.core.task_queue import TaskQueue
+
+    db_engine, factory, engine, task, _event_bus = await _engine_runtime(tmp_path)
+    async with factory() as db:
+        row = await db.get(TaskRow, task.task_id)
+        row.workflow_id = workflow.workflow_id
+        await db.commit()
+    queue = TaskQueue(
+        session_factory=factory,
+        workflow_engine=engine,
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    launched: list[TaskModel] = []
+    queue._launch_claimed_task_run = lambda task, claim: launched.append(task)
+    return db_engine, factory, engine, task, queue, launched
+
+
+@pytest.mark.asyncio
+async def test_resume_before_review_route_reevaluates_the_route(tmp_path: object) -> None:
+    """A retry from plan must not reuse the route's earlier approval."""
+
+    workflow = Workflow(
+        workflow_id="wf-resume-route",
+        name="Resume across a route",
+        interaction={"mode": "none"},
+        steps=[
+            _shipped_step("plan"),
+            _shipped_step("architect_review"),
+            _shipped_step("architect_review_route"),
+            _plain_step("pre_implement_gate"),
+        ],
+    )
+    db_engine, _factory, engine, task, queue, launched = await _failed_queue_runtime(
+        tmp_path, workflow
+    )
+    outputs = {
+        "plan": StepOutput(summary="Plan ready."),
+        "architect_review": StepOutput(
+            summary="Approved.", metadata={"decision": "approved", "must_fix_count": 0}
+        ),
+        "pre_implement_gate": StepOutput(
+            summary="Broke.", outcome={"status": "failed", "reason": "x"}
+        ),
+    }
+    run_step, calls = _scripted_run_steps(outputs)
+    engine._execute_run_step = run_step
+    try:
+        failed = await engine.execute_workflow(task, workflow)
+        assert failed.status == TaskStatus.FAILED
+        assert [name for name, _ in calls] == ["plan", "architect_review", "pre_implement_gate"]
+
+        calls.clear()
+        outputs["architect_review"] = _review_output(
+            "New plan breaks the API.", decision="revise", must_fix_count=1
+        )
+        await queue.retry_failed_task(
+            task.task_id, from_step="plan", instruction="Plan for the new API."
+        )
+        result = await engine.execute_workflow(launched[0], workflow)
+    finally:
+        await db_engine.dispose()
+
+    names = [name for name, _ in calls]
+    # The re-entered route evaluates the new rejection instead of its old approval.
+    assert names[:3] == ["plan", "architect_review", "plan"]
+    assert "pre_implement_gate" not in names
+    assert result.status == TaskStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_resume_from_step_clears_its_earlier_skip(tmp_path: object) -> None:
+    workflow = Workflow(
+        workflow_id="wf-resume-skip",
+        name="Resume a skipped step",
+        steps=[_plain_step("draft"), _plain_step("publish")],
+    )
+    db_engine, factory, engine, task, queue, launched = await _failed_queue_runtime(
+        tmp_path, workflow
+    )
+    # draft was skipped after exhausting its attempts, so the task ended failed.
+    async with factory() as db:
+        row = await db.get(TaskRow, task.task_id)
+        row.status = "failed"
+        row.workflow_state = pin_effective_workflow(
+            WorkflowState(status="failed", current_step_index=2, skipped_steps=["draft"]),
+            workflow,
+        ).model_dump(mode="json")
+        await db.commit()
+    run_step, calls = _scripted_run_steps(
+        {"draft": StepOutput(summary="Draft."), "publish": StepOutput(summary="Published.")}
+    )
+    engine._execute_run_step = run_step
+    try:
+        # publish reads draft's output; it would be skipped again, so it is refused.
+        with pytest.raises(ValueError, match="input draft was skipped"):
+            await queue.retry_failed_task(
+                task.task_id, from_step="publish", instruction="Publish anyway."
+            )
+        assert launched == []
+        await queue.retry_failed_task(task.task_id, from_step="draft", instruction="Retry it.")
+        result = await engine.execute_workflow(launched[0], workflow)
+    finally:
+        await db_engine.dispose()
+
+    assert [name for name, _ in calls] == ["draft", "publish"]
+    assert result.status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_resume_instruction_rejects_a_deterministic_target(tmp_path: object) -> None:
+    workflow = Workflow(
+        workflow_id="wf-resume-condition",
+        name="Resume a condition",
+        steps=[
+            _shipped_step("architect_review"),
+            _shipped_step("architect_review_route"),
+            _plain_step("implement"),
+        ],
+    )
+    db_engine, factory, _engine, task, queue, launched = await _failed_queue_runtime(
+        tmp_path, workflow
+    )
+    async with factory() as db:
+        row = await db.get(TaskRow, task.task_id)
+        row.status = "failed"
+        row.workflow_state = pin_effective_workflow(
+            WorkflowState(status="failed", current_step_index=2), workflow
+        ).model_dump(mode="json")
+        await db.commit()
+    try:
+        with pytest.raises(ValueError, match="agent run step"):
+            await queue.retry_failed_task(
+                task.task_id, from_step="architect_review_route", instruction="Approve it."
+            )
+        async with factory() as db:
+            row = await db.get(TaskRow, task.task_id)
+        assert row.status == "failed"
+        assert row.workflow_state["current_step_index"] == 2
+        assert launched == []
+        # The refused request released its claim, so a valid resume is still admitted.
+        await queue.retry_failed_task(
+            task.task_id, from_step="architect_review", instruction="Re-review."
+        )
+        assert len(launched) == 1
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_refuses_to_rewind_across_a_failed_tool_step(tmp_path: object) -> None:
+    workflow = Workflow(
+        workflow_id="wf-resume-tool",
+        name="Resume across a tool",
+        steps=[
+            _plain_step("prepare"),
+            StepDefinition(
+                name="deploy",
+                type="tool_call",
+                tool_call={"tool": "artifact_write", "allow_side_effects": True, "args": {}},
+            ),
+        ],
+    )
+    db_engine, factory, _engine, task, queue, launched = await _failed_queue_runtime(
+        tmp_path, workflow
+    )
+    async with factory() as db:
+        row = await db.get(TaskRow, task.task_id)
+        row.status = "failed"
+        row.workflow_state = pin_effective_workflow(
+            WorkflowState(status="failed", current_step_index=1), workflow
+        ).model_dump(mode="json")
+        await create_step_run(
+            db,
+            task_id=task.task_id,
+            step_name="deploy",
+            step_type="tool_call",
+            agent_id="agent-1",
+            attempt_number=row.attempt_number or 1,
+            status="failed",
+            runtime_info={"dispatch_started": True, "error": "boom"},
+        )
+        await db.commit()
+    try:
+        with pytest.raises(ValueError, match="executes tools"):
+            await queue.retry_failed_task(
+                task.task_id, from_step="prepare", instruction="Prepare differently."
+            )
+        async with factory() as db:
+            row = await db.get(TaskRow, task.task_id)
+        assert row.status == "failed"
+        assert row.workflow_state["current_step_index"] == 1
+        assert launched == []
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_status", "runtime_info"),
+    [
+        ("failed", {"error": "boom", "error_action": "continue"}),
+        ("skipped", {"error": "boom", "error_action": "skip"}),
+        ("approved", {"tool_error": True}),
+    ],
+)
+async def test_resume_refuses_to_rewind_across_an_earlier_failed_tool_run(
+    tmp_path: object,
+    run_status: str,
+    runtime_info: dict[str, str],
+) -> None:
+    """A tool step whose error the workflow tolerated is not dispatched again."""
+
+    workflow = Workflow(
+        workflow_id="wf-resume-tool-continued",
+        name="Resume across a continued tool failure",
+        steps=[
+            _plain_step("prepare"),
+            StepDefinition(
+                name="deploy",
+                type="tool_call",
+                tool_call={"tool": "artifact_write", "allow_side_effects": True, "args": {}},
+            ),
+            _plain_step("verify"),
+        ],
+    )
+    db_engine, factory, _engine, task, queue, launched = await _failed_queue_runtime(
+        tmp_path, workflow
+    )
+    async with factory() as db:
+        row = await db.get(TaskRow, task.task_id)
+        row.status = "failed"
+        row.workflow_state = pin_effective_workflow(
+            WorkflowState(status="failed", current_step_index=2), workflow
+        ).model_dump(mode="json")
+        await create_step_run(
+            db,
+            task_id=task.task_id,
+            step_name="deploy",
+            step_type="tool_call",
+            agent_id="agent-1",
+            attempt_number=row.attempt_number or 1,
+            status=run_status,
+            runtime_info=runtime_info,
+        )
+        await db.commit()
+    try:
+        with pytest.raises(ValueError, match="'deploy' executes tools and did not complete"):
+            await queue.retry_failed_task(
+                task.task_id, from_step="prepare", instruction="Prepare differently."
+            )
+        assert launched == []
+        # Resuming after the tool step is still allowed.
+        await queue.retry_failed_task(task.task_id, from_step="verify", instruction="Verify.")
+        assert len(launched) == 1
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_instruction_does_not_follow_a_declared_revise_route(
+    tmp_path: object,
+) -> None:
+    workflow = Workflow(
+        workflow_id="wf-resume-revise-route",
+        name="Resume with a revise route",
+        interaction={"mode": "none"},
+        steps=[
+            _plain_step("plan"),
+            StepDefinition(
+                name="review",
+                type="run",
+                completion={"evaluate": False},
+                outcome_routes=[
+                    {"status": "rejected", "action": "revise(plan)", "max_loop_iterations": 1}
+                ],
+            ),
+        ],
+    )
+    db_engine, factory, engine, task, queue, launched = await _failed_queue_runtime(
+        tmp_path, workflow
+    )
+    async with factory() as db:
+        row = await db.get(TaskRow, task.task_id)
+        row.status = "failed"
+        row.workflow_state = pin_effective_workflow(
+            WorkflowState(
+                status="failed",
+                current_step_index=1,
+                step_outputs={"plan": {"summary": "Plan ready."}},
+            ),
+            workflow,
+        ).model_dump(mode="json")
+        await db.commit()
+    seen: list[tuple[str, str | None]] = []
+
+    async def run_step(
+        task: TaskModel, step_def: StepDefinition, state: WorkflowState, *args, **kwargs
+    ) -> tuple[StepOutput, str]:
+        del task, args, kwargs
+        seen.append((step_def.name, state.last_operator_instruction))
+        if step_def.name == "review":
+            return _review_output("Plan misses the migration."), f"run-{len(seen)}"
+        return StepOutput(summary="Plan ready."), f"run-{len(seen)}"
+
+    engine._execute_run_step = AsyncMock(side_effect=run_step)
+    try:
+        await queue.retry_failed_task(task.task_id, instruction="Review the migration only.")
+        await engine.execute_workflow(launched[0], workflow)
+    finally:
+        await db_engine.dispose()
+
+    assert seen[0] == ("review", "Review the migration only.")
+    assert seen[1] == ("plan", None)
+
+
+@pytest.mark.asyncio
+# The second ID holds words the transient-failure heuristics retry on.
+@pytest.mark.parametrize("profile_id", ["office-lite", "dns-timeout-temporary"])
+async def test_unattended_task_fails_once_with_the_step_profile_message(
+    tmp_path: object, profile_id: str
+) -> None:
+    """A schedule's task (no interaction) whose profile is gone fails at once, readably."""
+
+    message = f"Step profile '{profile_id}' is no longer available (selected by the task)."
+    db_engine, _factory, engine, task, _bus = await _engine_runtime(tmp_path)
+    task.step_profile_id = profile_id
+    task.interaction_mode_override = "none"
+    engine._execute_run_step = AsyncMock(
+        return_value=StepOutput(
+            summary=message,
+            error=message,
+            metadata={
+                "error_code": "step_profile_unavailable",
+                "profile_id": profile_id,
+                "referenced_by": "task",
+            },
+        )
+    )
+    workflow = Workflow(
+        workflow_id="wf-profile",
+        name="Profile",
+        steps=[StepDefinition(name="work", type="run", completion={"evaluate": False})],
+    )
+    try:
+        result = await engine.execute_workflow(task, workflow)
+    finally:
+        await db_engine.dispose()
+
+    # No retry can bring the profile back, so the step is not run again.
+    engine._execute_run_step.assert_awaited_once()
+    assert result.status == TaskStatus.FAILED
+    assert result.result_summary == message
+
+
+async def _fire_schedule_for_task(monkeypatch: pytest.MonkeyPatch, **schedule: object) -> dict:
+    """Fire one schedule through the scheduler and return the task it submits."""
+
+    from cognis.core.scheduler import Scheduler
+    from tests.unit.test_scheduler import _schedule_row
+
+    submitted: dict = {}
+
+    class _TaskQueue:
+        async def submit(self, **kwargs: object) -> SimpleNamespace:
+            submitted.update(kwargs)
+            return SimpleNamespace(task_id="task_1")
+
+    class _Session:
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    async def _get_schedule(_db: object, _schedule_id: str) -> object:
+        return _schedule_row(**schedule)
+
+    async def _get_task(_db: object, _task_id: str) -> object:
+        return SimpleNamespace(status="ready")
+
+    async def _ignore(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler._task_queue = _TaskQueue()  # type: ignore[attr-defined]
+    scheduler._db_session = lambda: _Session()  # type: ignore[attr-defined]
+    scheduler._event_bus = EventBus()  # type: ignore[attr-defined]
+    scheduler._max_concurrent_runs = 1  # type: ignore[attr-defined]
+    scheduler._max_consecutive_errors = 3  # type: ignore[attr-defined]
+    monkeypatch.setattr("cognis.core.scheduler.update_schedule_fire_state", _ignore)
+    monkeypatch.setattr("cognis.core.scheduler.get_schedule", _get_schedule)
+    monkeypatch.setattr("cognis.core.scheduler.get_task", _get_task)
+    monkeypatch.setattr("cognis.core.scheduler.count_active_tasks_for_schedule", _ignore)
+    await scheduler._fire_schedule("sched_1")  # type: ignore[attr-defined]
+    return submitted
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_task_whose_step_profile_is_gone_fails_with_the_message(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import MethodType
+
+    from cognis.core.agent_loop import AgentLoop
+    from cognis.core.step_profiles import StepProfileRegistry
+
+    # The schedule names a profile that was deleted after it was saved.
+    submitted = await _fire_schedule_for_task(monkeypatch, step_profile_id="office-lite")
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    task.step_profile_id = submitted["step_profile_id"]
+    task.interaction_mode_override = submitted["interaction_mode_override"]
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=NativeToolDefinition(
+                name="lookup",
+                description="Read-only lookup",
+                source=ToolSource(type="executor"),
+                read_only=True,
+                capabilities=["read"],
+            )
+        )
+    )
+    _mock_tool_runtime(engine, monkeypatch, registry=registry)
+    loop = engine._agent_loop
+    # The real resolution, over the stored profiles (seeds only: office-lite is gone).
+    loop._step_profile_registry = StepProfileRegistry()
+    for name in ("prepare_dispatch_authority", "_resolve_turn_tool_profile", "_tool_profile"):
+        setattr(loop, name, MethodType(getattr(AgentLoop, name), loop))
+    workflow = Workflow(
+        workflow_id="wf-scheduled-profile",
+        name="Scheduled profile",
+        steps=[
+            StepDefinition(
+                name="lookup",
+                type="tool_call",
+                on_error="continue",
+                tool_call={"tool": "lookup", "args": {}},
+            ),
+            StepDefinition(name="done", type="complete", complete={"summary": "Done"}),
+        ],
+    )
+    try:
+        result = await engine.execute_workflow(task, workflow)
+        async with factory() as db:
+            row = await db.get(TaskRow, task.task_id)
+    finally:
+        await db_engine.dispose()
+
+    expected = "Step profile 'office-lite' is no longer available (selected by the task)."
+    # Unattended: the task fails with the message; on_error cannot continue past it.
+    assert (result.status, result.result_summary) == (TaskStatus.FAILED, expected)
+    assert (row.status, row.result_summary) == ("failed", expected)
+    assert loop.calls == []
+    assert "done" not in result.workflow_state.step_outputs
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_dispatch_whose_step_profile_is_gone_pauses_with_its_receipt(
+    tmp_path, monkeypatch, artifact_workflow_database
+):
+    from types import MethodType
+
+    from cognis.core.agent_loop import AgentLoop
+    from cognis.core.step_profiles import StepProfileUnavailableError
+    from cognis.core.task_execution import (
+        TaskExecutionFence,
+        TaskExecutionStore,
+        bind_task_execution_fence,
+        reset_task_execution_fence,
+    )
+    from cognis.core.task_queue import _row_to_task_model
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(
+        tmp_path, database_engine=artifact_workflow_database
+    )
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=NativeToolDefinition(
+                name="mutate",
+                description="Test tool with explicit effect capabilities",
+                source=ToolSource(type="executor"),
+                capabilities=["write"],
+            )
+        )
+    )
+    _mock_tool_runtime(engine, monkeypatch, registry=registry)
+    workflow = Workflow(
+        workflow_id="wf-interrupted-profile",
+        name="Interrupted profile",
+        defaults={"evaluate": False},
+        steps=[
+            StepDefinition(
+                name="mutate",
+                type="tool_call",
+                tool_call={
+                    "tool": "mutate",
+                    "args": {},
+                    "allow_side_effects": True,
+                    "outputs": {"value": "{{ result.value.value }}"},
+                },
+            )
+        ],
+    )
+    effects: list[str] = []
+
+    async def accepted_then_disconnected(ctx, tc):
+        await ctx.execution_fence.record_tool_dispatch(
+            session_id=ctx.session.intaris_session_id or ctx.session.session_id,
+            turn_id=ctx.turn_id,
+            descriptors=[
+                {"call_id": tc.call_id, "tool_name": tc.name, "dispatch_state": "pending"}
+            ],
+        )
+        await ctx.execution_fence.bind_tool_dispatch(
+            tc.call_id,
+            "executor-1",
+            "instance-1",
+            session_id=ctx.session.intaris_session_id or ctx.session.session_id,
+            turn_id=ctx.turn_id,
+            dispatch_state="sent",
+        )
+        effects.append(tc.call_id)
+        raise TransientExecutorUnavailable(
+            "Accepted call is still active", executor_id="executor-1", retry_after_seconds=30
+        )
+
+    loop = engine._agent_loop
+    loop.execute_controller_tool = AsyncMock(side_effect=accepted_then_disconnected)
+    # Receipt reconciliation as in test_task_dispatch_recovery_after_owner_restart.
+    loop.providers = engine._providers
+    loop._bind_tool_dispatch_fence = AgentLoop._bind_tool_dispatch_fence
+    loop._handle_tool_after_same_executor_transient_failure = MethodType(
+        AgentLoop._handle_tool_after_same_executor_transient_failure, loop
+    )
+    loop._resolve_target_connection = lambda **kwargs: None
+    loop._tool_safe_for_same_executor_retry = MethodType(
+        AgentLoop._tool_safe_for_same_executor_retry, loop
+    )
+    loop._tool_call_can_replay_unknown = MethodType(AgentLoop._tool_call_can_replay_unknown, loop)
+    loop._reconcile_accepted_tool_call = AsyncMock(
+        return_value=("terminal", ToolResult(output='{"value":42}'), "recovered")
+    )
+    token = None
+    fence = None
+    try:
+        first_owner = TaskExecutionStore(
+            factory, owner_id="profile-owner-first", max_active_global=1, max_active_per_agent=1
+        )
+        claim = await first_owner.claim_existing(task.task_id, statuses={"running"})
+        fence = TaskExecutionFence(first_owner, claim, asyncio.Event())
+        token = bind_task_execution_fence(fence)
+        assert (await engine.execute_workflow(task, workflow)).status == TaskStatus.READY
+        reset_task_execution_fence(token)
+        token = None
+        await fence.close()
+        fence = None
+        async with factory() as db:
+            row = await db.get(TaskRow, task.task_id)
+            pending = row.result_data["execution_recovery"]
+            # Advance the durable retry deadline without a wall-clock sleep.
+            row.scheduled_for = None
+            await db.commit()
+
+        # The profile is deleted while the call's receipt is still pending.
+        loop.prepare_dispatch_authority = AsyncMock(
+            side_effect=StepProfileUnavailableError("office-lite", "task")
+        )
+        replacement = TaskExecutionStore(
+            factory, owner_id="profile-owner-second", max_active_global=1, max_active_per_agent=1
+        )
+        claim = await replacement.claim_ready()
+        assert claim is not None
+        fence = TaskExecutionFence(replacement, claim, asyncio.Event())
+        token = bind_task_execution_fence(fence)
+        second = await engine.execute_workflow(task, workflow)
+        async with factory() as db:
+            row = await db.get(TaskRow, task.task_id)
+            paused_row = (row.status, row.result_summary, row.result_data["execution_recovery"])
+            step_run = await get_latest_step_run_for_task_step(
+                db, task.task_id, "mutate", attempt_number=task.attempt_number
+            )
+        reset_task_execution_fence(token)
+        token = None
+        await fence.close()
+        fence = None
+
+        # The profile exists again and the owner resumes the task.
+        del loop.prepare_dispatch_authority
+        canonical_call = next(
+            event.model_dump(mode="json")
+            for recorded in engine._providers.guardrails.record_events.await_args_list
+            for event in recorded.kwargs["events"]
+            if event.type == "tool_call"
+        )
+        monkeypatch.setattr(
+            "cognis.core.task_tool_recovery.read_canonical_tool_pairs",
+            AsyncMock(return_value={effects[0]: (canonical_call, None)}),
+        )
+        resumer = TaskExecutionStore(
+            factory, owner_id="profile-owner-third", max_active_global=1, max_active_per_agent=1
+        )
+        claim = await resumer.claim_paused(task.task_id)
+        assert claim is not None
+        async with factory() as db:
+            assert await update_task_status(db, task.task_id, "running")
+            await db.commit()
+            resumed_task = _row_to_task_model(await db.get(TaskRow, task.task_id))
+        fence = TaskExecutionFence(resumer, claim, asyncio.Event())
+        token = bind_task_execution_fence(fence)
+        third = await engine.execute_workflow(resumed_task, workflow)
+        async with factory() as db:
+            final_row = await db.get(TaskRow, task.task_id)
+    finally:
+        if token is not None:
+            reset_task_execution_fence(token)
+        if fence is not None:
+            await fence.close()
+        await db_engine.dispose()
+
+    expected = "Step profile 'office-lite' is no longer available (selected by the task)."
+    # Paused, not failed: the pending receipt stays for recovery once the profile exists.
+    assert second.status == TaskStatus.PAUSED
+    assert paused_row == ("paused", expected, pending)
+    assert second.workflow_state.resume_failed_step
+    # Not finalized: no output, so a resume recovers the pending call.
+    assert (step_run.status, step_run.output) == ("paused", None)
+    assert step_run.runtime_info["deterministic_substate"] == "executing"
+    # Resumed after the fix: the original receipt settles, nothing is sent again.
+    assert third.status == TaskStatus.COMPLETED
+    assert third.workflow_state.step_outputs["mutate"]["outputs"]["value"] == 42
+    assert loop.execute_controller_tool.await_count == 1
+    assert len(effects) == 1
+    assert not final_row.result_data.get("execution_recovery")
+
+
+@pytest.mark.asyncio
+async def test_a_model_step_blocked_on_its_profile_pauses_and_keeps_its_step_run(
+    tmp_path, monkeypatch
+):
+    from cognis.core.step_profiles import StepProfileUnavailableError
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    _mock_tool_runtime(engine, monkeypatch, registry=ToolRegistry())
+    conversation, session, _ = engine._reuse_or_create_step_session.return_value
+    engine._create_step_session = AsyncMock(return_value=(conversation, session))
+    # What run_step raises when the step's interrupted calls cannot be settled.
+    engine._agent_loop.run_step = AsyncMock(
+        side_effect=StepProfileUnavailableError("office-lite", "task")
+    )
+    workflow = Workflow(
+        workflow_id="wf-model-profile",
+        name="Model profile",
+        defaults={"evaluate": False},
+        steps=[
+            StepDefinition(
+                name="work",
+                type="run",
+                prompt="Work.",
+                require_deliverable=False,
+                input={"type": "null"},
+            )
+        ],
+    )
+    try:
+        result = await engine.execute_workflow(task, workflow)
+        async with factory() as db:
+            row = await db.get(TaskRow, task.task_id)
+            step_run = await get_latest_step_run_for_task_step(
+                db, task.task_id, "work", attempt_number=task.attempt_number
+            )
+    finally:
+        await db_engine.dispose()
+
+    expected = "Step profile 'office-lite' is no longer available (selected by the task)."
+    assert (result.status, row.status, row.result_summary) == (
+        TaskStatus.PAUSED,
+        "paused",
+        expected,
+    )
+    assert result.workflow_state.resume_failed_step
+    # The step is waiting for its calls, not failed past them.
+    assert step_run.status == "paused"

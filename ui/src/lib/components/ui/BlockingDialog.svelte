@@ -21,6 +21,8 @@
     children: Snippet;
     header?: Snippet;
     footer?: Snippet;
+    portalTarget?: HTMLElement;
+    returnFocus?: HTMLElement;
   }
 
   let {
@@ -38,7 +40,9 @@
     onEscape,
     children,
     header,
-    footer
+    footer,
+    portalTarget,
+    returnFocus
   }: Props = $props();
 
   let panelEl = $state<HTMLDivElement | null>(null);
@@ -112,7 +116,8 @@
       return;
     }
 
-    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    previousFocus = returnFocus
+      ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const handle = registerOverlay({ kind: 'blocking', blocksChrome: true, root: () => panelEl });
     overlayId = handle.id;
     unregisterOverlay = handle.unregister;
@@ -133,7 +138,7 @@
 
 {#if open}
   <div
-    use:portal
+    use:portal={portalTarget}
     class={cn('app-viewport-frame fixed inset-x-0 z-[90] isolate', className)}
     role="presentation"
   >

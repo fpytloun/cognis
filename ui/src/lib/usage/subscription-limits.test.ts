@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ProviderMonitor } from '$lib/types/api';
-import { historyWindow, pointsByWindow, providerLimits, windowLabel } from './subscription-limits';
+import { historyWindow, limitOutlook, pointsByWindow, providerLimits, windowLabel } from './subscription-limits';
 
 const window = (used: number, mins: number | null, extra: Record<string, unknown> = {}) =>
   ({ used_percent: used, window_duration_mins: mins, resets_at: '2026-11-03T20:00:00Z', reset_after_seconds: null, ...extra });
@@ -46,6 +46,45 @@ describe('subscription limits', () => {
     ]).get('primary')!;
     expect(points.map((p) => p.percent)).toEqual([10, 40, 40]);
     expect(points[1].at).toBe(Date.parse('2026-11-03T12:00:00Z'));
+  });
+
+  describe('outlook', () => {
+    const hour = 3_600_000;
+    const now = Date.parse('2026-11-03T12:00:00Z');
+    const at = (hours: number) => now + hours * hour;
+    const fiveHours = { durationMs: 5 * hour, resetsAt: new Date(at(2)).toISOString() };
+
+    it('projects the recent pace to the reset', () => {
+      // 20 % → 40 % over the last two hours: 10 points per hour, two hours left.
+      const outlook = limitOutlook({ ...fiveHours, current: 40, points: [{ at: at(-2), percent: 20 }, { at: at(-1), percent: 30 }] }, now)!;
+      expect(outlook.ratePerHour).toBeCloseTo(10);
+      expect(outlook.atReset).toBeCloseTo(60);
+      expect(outlook.exhaustsAt).toBeNull();
+    });
+
+    it('reports when the pace hits the limit before the reset', () => {
+      // 30 points per hour from 70 % reaches 100 % in one hour, before the reset in two.
+      const outlook = limitOutlook({ ...fiveHours, current: 70, points: [{ at: at(-1), percent: 40 }] }, now)!;
+      expect(outlook.exhaustsAt).toBe(at(1));
+      expect(outlook.atReset).toBeCloseTo(130);
+    });
+
+    it('ignores observations from before the last reset', () => {
+      // 90 % belongs to the previous window; the current one rose 0 → 10 % in an hour.
+      const outlook = limitOutlook({ ...fiveHours, current: 10, points: [{ at: at(-2.5), percent: 90 }, { at: at(-1), percent: 0 }] }, now)!;
+      expect(outlook.ratePerHour).toBeCloseTo(10);
+    });
+
+    it('falls back to the average since the window opened, and needs one of the two', () => {
+      // Opened three hours ago (reset in two of five), now at 30 %.
+      expect(limitOutlook({ ...fiveHours, current: 30, points: [] }, now)!.ratePerHour).toBeCloseTo(10);
+      expect(limitOutlook({ durationMs: null, resetsAt: null, current: 30, points: [] }, now)).toBeNull();
+      expect(limitOutlook({ ...fiveHours, current: null, points: [] }, now)).toBeNull();
+    });
+
+    it('has no outlook for a window whose reset already passed', () => {
+      expect(limitOutlook({ durationMs: 5 * hour, resetsAt: new Date(at(-1)).toISOString(), current: 80, points: [] }, now)).toBeNull();
+    });
   });
 
   it('clamps history to the 90-day API window', () => {

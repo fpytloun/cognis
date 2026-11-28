@@ -127,12 +127,12 @@ describe('child view navigation', () => {
   it('derives delegate and managed fallbacks from projected work without using ID prefixes', () => {
     const work: BackgroundWorkItem[] = [
       {
-        kind: 'delegated_session', work_id: 'delegate-work', controller_conversation_id: 'root',
+        kind: 'delegated_session', work_id: 'delegate-work', actions: [], controller_conversation_id: 'root',
         session_id: 'plain-session', title: 'Delegate work', agent_id: 'worker',
         status: 'running', todos: [],
       },
       {
-        kind: 'managed_conversation', work_id: 'managed-work', controller_conversation_id: 'root',
+        kind: 'managed_conversation', work_id: 'managed-work', actions: [], controller_conversation_id: 'root',
         target_conversation_id: 'target-conversation', session_id: 'another-session',
         title: 'Managed work', agent_id: 'manager', status: 'queued', todos: [],
       },

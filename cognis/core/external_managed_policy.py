@@ -39,6 +39,19 @@ def restrict_external_memory_policy(
 ) -> MemoryRuntimePolicy:
     """Keep configured bootstrap memory but disable ambient recall and writes."""
 
+    from cognis.core.document_chat_policy import document_chat_binding
+
+    if document_chat_binding(context) is not None:
+        # Untrusted document readers must not reach the owner's memories in any form.
+        return replace(
+            policy,
+            enabled=False,
+            bootstrap_instructions=False,
+            bootstrap_core=False,
+            auto_recall=False,
+            auto_remember=False,
+            tools_enabled=False,
+        )
     if external_managed_policy(context) is None:
         return policy
     return replace(policy, auto_recall=False, auto_remember=False)

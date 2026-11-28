@@ -36,8 +36,10 @@ from cognis.models.executor_resources import (
     ExecutorResourceSnapshot,
     normalize_executor_resource_snapshot,
 )
+from cognis.models.program import PROGRAM_FULL_RESULTS_PROTOCOL
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
 from cognis.models.tool import (
+    BACKGROUND_SHELL_STOP_PROTOCOL,
     MCP_CREDENTIAL_BINDING_PROTOCOL,
     MCP_SERVER_IDS_KEY,
     ExecutorCapabilities,
@@ -47,6 +49,7 @@ from cognis.models.tool import (
 )
 from cognis.ownership import is_shared_owner_email
 from cognis.providers.executor.websocket import WebSocketExecutorProvider
+from cognis.providers.llm.stt_segments import STT_SEGMENTS_PROTOCOL
 from cognis.store.queries import (
     get_executor_row,
     get_mcp_server,
@@ -293,6 +296,13 @@ async def handle_executor_websocket(
         conn.capabilities.mcp_credential_bindings = (
             params.get("mcp_credential_binding_protocol") == MCP_CREDENTIAL_BINDING_PROTOCOL
         )
+        conn.capabilities.program_full_results = (
+            params.get("program_result_protocol") == PROGRAM_FULL_RESULTS_PROTOCOL
+        )
+        conn.capabilities.background_shell_stop = (
+            params.get("background_shell_stop_protocol") == BACKGROUND_SHELL_STOP_PROTOCOL
+        )
+        conn.capabilities.stt_segments_v1 = params.get("stt_protocol") == STT_SEGMENTS_PROTOCOL
         conn.register_call_snapshot_callback(_call_snapshot_received)
         conn.start_receiver()
 
@@ -625,6 +635,8 @@ async def _resolve_executor_mcp_payload(
                             row,
                             str(server_id),
                         ),
+                        # Reconciliation must not replace an OAuth flow the user is completing.
+                        start_authorization_if_required=False,
                     )
                 except MCPOAuthError as exc:
                     warning = (

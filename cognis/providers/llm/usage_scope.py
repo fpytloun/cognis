@@ -17,6 +17,9 @@ class UsageExecutionBinding:
     project_id: str | None = None
     task_id: str | None = None
     step_run_id: str | None = None
+    initiating_actor: str | None = None
+    purpose: str | None = None
+    """Overrides the caller's purpose for every request of this execution."""
 
     def request_values(self) -> dict[str, str]:
         """Return resource fields without fabricating absent identifiers."""

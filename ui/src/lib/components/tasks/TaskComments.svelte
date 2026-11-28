@@ -2,12 +2,15 @@
   import { onMount, untrack } from 'svelte';
 
   import { api, asApiError } from '$lib/api/client';
+  import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import UserIdentity from '$lib/components/UserIdentity.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import { addToast } from '$lib/stores/toasts';
   import { formatAbsoluteTime, formatRelativeTime } from '$lib/time';
   import { renderMarkdown } from '$lib/markdown';
   import type { TaskComment, TaskDetail } from '$lib/types/api';
+  import { userAvatarUrl } from '$lib/user-avatar';
 
   type CommentIntent = 'record_only' | 'context_only' | 'answer_pause' | 'request_revision';
 
@@ -415,7 +418,7 @@
               {/if}
               <span class="ml-auto text-quiet" title={formatAbsoluteTime(comment.created_at)}>{formatRelativeTime(comment.created_at)}</span>
             </header>
-            <p class="mt-1 text-xs text-quiet">{comment.author_email}</p>
+            <p class="mt-1 flex items-center gap-1.5 text-xs text-quiet"><AgentAvatar name={comment.author_email} avatarUrl={userAvatarUrl(comment.author_email)} draggable={false} class="h-5 w-5 rounded-full text-xs" /><UserIdentity label={comment.author_email} disabled={comment.author_disabled} /></p>
             <div class="prose prose-sm prose-invert mt-2 max-w-none text-foreground">{@html renderMarkdown(comment.body)}</div>
           </article>
         {/each}

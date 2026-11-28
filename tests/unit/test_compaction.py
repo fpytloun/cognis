@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 
 import pytest
 
 from cognis.core.compaction import (
-    LONG_LIVED_CHAT_COMPACTION_ADDENDUM,
     CompactionModelContext,
     CompactionStrategy,
+    LiveSummaryRequest,
+    SummaryPreparationFailed,
     _format_events_for_compaction,
     _mechanical_summary,
 )
@@ -122,24 +124,46 @@ def _session() -> SessionModel:
     )
 
 
+def _summary_request(
+    summarize: Callable[[], Awaitable[str]] | None = None,
+    *,
+    prompt_budget_tokens: int | None = None,
+) -> tuple[Callable[[], Awaitable[LiveSummaryRequest]], list[int]]:
+    """A live request preparer whose request answers "summary text"; counts sends."""
+    calls: list[int] = []
+
+    async def answer() -> str:
+        calls.append(1)
+        return await summarize() if summarize is not None else "summary text"
+
+    async def prepare() -> LiveSummaryRequest:
+        return LiveSummaryRequest(
+            summarize=answer,
+            model="test-model",
+            provider_id="provider-1",
+            prompt_budget_tokens=prompt_budget_tokens,
+        )
+
+    return prepare, calls
+
+
 @pytest.mark.asyncio
-async def test_compaction_keeps_snapshot_when_cache_invalidates_during_model_resolution() -> None:
+async def test_compaction_keeps_snapshot_when_cache_invalidates_during_summary_request() -> None:
     cache = _Cache()
 
-    class InvalidatingLLM(_LLM):
-        async def resolve_model(self, *args: object, **kwargs: object) -> str:
-            cache.entry.events.clear()
-            cache.entry.canonical_stale = True
-            return "test-model"
+    async def invalidate() -> str:
+        cache.entry.events.clear()
+        cache.entry.canonical_stale = True
+        return "summary text"
 
     strategy = CompactionStrategy(
         guardrails=_Guardrails(),
-        llm=InvalidatingLLM(),
+        llm=_LLM(),
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
-    result = await strategy.compact(_session())
+    request, _calls = _summary_request(invalidate)
+    result = await strategy.compact(_session(), prepare_summary_request=request)
     assert result.compacted is True
     assert [event.seq for event in result.preserved_tail_events] == [3, 4, 5]
 
@@ -158,11 +182,10 @@ async def test_compaction_does_not_apply_unacknowledged_summary() -> None:
         guardrails=RejectingGuardrails(),
         llm=_LLM(),
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
     with pytest.raises(CanonicalHistoryUnavailable):
-        await strategy.compact(_session())
+        await strategy.compact(_session(), prepare_summary_request=_summary_request()[0])
     assert cache.applied == []
 
 
@@ -174,21 +197,99 @@ async def test_compaction_records_summary_and_updates_cache() -> None:
         guardrails=_Guardrails(),
         llm=llm,
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
+    request, calls = _summary_request()
 
-    result = await strategy.compact(_session())
+    result = await strategy.compact(_session(), prepare_summary_request=request)
 
     assert result.compacted is True
     assert result.method == "llm"
     assert cache.applied == [("summary text", 6)]
-    assert llm.kwargs[0]["cognis_session_id"] == "session-1"
-    assert llm.kwargs[0]["model"] is None
-    assert llm.kwargs[0]["task_type"] == "compaction"
+    # The conversation's own request writes the summary; no separate model call.
+    assert calls == [1]
+    assert llm.messages == []
     assert result.tail_start_seq == 3
     assert [event.seq for event in result.preserved_tail_events] == [3, 4, 5]
     assert result.tokens_after > len("summary text")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_enabled", [True, False])
+async def test_compaction_without_summary_text_falls_back_or_fails(fallback_enabled: bool) -> None:
+    """An answer with only tool calls has no visible text and writes no summary."""
+    cache = _Cache()
+    strategy = CompactionStrategy(
+        guardrails=_Guardrails(),
+        llm=_LLM(),
+        session_cache=cache,
+        preserve_turns=2,
+        llm_max_attempts=2,
+        fallback_enabled=fallback_enabled,
+    )
+
+    async def no_text() -> str:
+        return ""
+
+    request, calls = _summary_request(no_text)
+    result = await strategy.compact(_session(), prepare_summary_request=request)
+
+    assert calls == [1]
+    if fallback_enabled:
+        assert result.compacted is True
+        assert result.method == "mechanical_sliding_window"
+        assert len(cache.applied) == 1
+    else:
+        assert result.compacted is False
+        assert result.method == "llm_failed"
+        assert cache.applied == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_enabled", [True, False])
+async def test_failed_summary_preparation_takes_the_fallback_policy(
+    fallback_enabled: bool,
+) -> None:
+    cache = _Cache()
+    strategy = CompactionStrategy(
+        guardrails=_Guardrails(),
+        llm=_LLM(),
+        session_cache=cache,
+        preserve_turns=2,
+        fallback_enabled=fallback_enabled,
+    )
+
+    async def prepare() -> LiveSummaryRequest:
+        raise SummaryPreparationFailed("runtime unavailable")
+
+    result = await strategy.compact(_session(), prepare_summary_request=prepare)
+
+    if fallback_enabled:
+        assert result.method == "mechanical_sliding_window"
+        assert [event.seq for event in result.preserved_tail_events] == [3, 4, 5]
+        assert len(cache.applied) == 1
+    else:
+        assert (result.compacted, result.method) == (False, "llm_failed")
+        assert cache.applied == []
+
+
+@pytest.mark.asyncio
+async def test_other_summary_preparation_errors_propagate() -> None:
+    """Interruption and ownership errors are not summary failures."""
+    cache = _Cache()
+    strategy = CompactionStrategy(
+        guardrails=_Guardrails(), llm=_LLM(), session_cache=cache, preserve_turns=2
+    )
+
+    class Interrupted(Exception):
+        pass
+
+    async def prepare() -> LiveSummaryRequest:
+        raise Interrupted
+
+    with pytest.raises(Interrupted):
+        await strategy.compact(_session(), prepare_summary_request=prepare)
+    assert cache.applied == []
 
 
 @pytest.mark.asyncio
@@ -200,11 +301,10 @@ async def test_compaction_preview_summary_does_not_record_or_update_cache() -> N
         guardrails=guardrails,
         llm=llm,
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
 
-    result = await strategy.preview_summary(_session())
+    result = await strategy.preview_summary_from_events(_session(), events=list(cache.entry.events))
 
     assert result.compacted is True
     assert result.method == "llm"
@@ -224,11 +324,10 @@ async def test_compaction_preview_mechanical_fallback_does_not_record_or_update_
         guardrails=guardrails,
         llm=_FailingLLM(),
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
 
-    result = await strategy.preview_summary(_session())
+    result = await strategy.preview_summary_from_events(_session(), events=list(cache.entry.events))
 
     assert result.compacted is True
     assert result.method == "mechanical_sliding_window"
@@ -236,40 +335,6 @@ async def test_compaction_preview_mechanical_fallback_does_not_record_or_update_
     assert result.compaction_seq is None
     assert guardrails.calls == 0
     assert cache.applied == []
-
-
-@pytest.mark.asyncio
-async def test_compaction_prompt_adds_long_lived_chat_addendum() -> None:
-    cache = _Cache()
-    llm = _LLM()
-    strategy = CompactionStrategy(
-        guardrails=_Guardrails(),
-        llm=llm,
-        session_cache=cache,
-        compaction_threshold=0.85,
-        preserve_turns=2,
-    )
-
-    await strategy.compact(_session(), long_lived_chat=True)
-
-    assert LONG_LIVED_CHAT_COMPACTION_ADDENDUM in str(llm.messages[0][0]["content"])
-
-
-@pytest.mark.asyncio
-async def test_compaction_prompt_default_omits_long_lived_chat_addendum() -> None:
-    cache = _Cache()
-    llm = _LLM()
-    strategy = CompactionStrategy(
-        guardrails=_Guardrails(),
-        llm=llm,
-        session_cache=cache,
-        compaction_threshold=0.85,
-        preserve_turns=2,
-    )
-
-    await strategy.compact(_session())
-
-    assert LONG_LIVED_CHAT_COMPACTION_ADDENDUM not in str(llm.messages[0][0]["content"])
 
 
 @pytest.mark.asyncio
@@ -294,11 +359,10 @@ async def test_llm_compaction_appends_recoverable_tool_handles() -> None:
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=1,
     )
 
-    result = await strategy.compact(_session())
+    result = await strategy.compact(_session(), prepare_summary_request=_summary_request()[0])
 
     assert result.compacted is True
     assert cache.applied
@@ -316,12 +380,11 @@ async def test_compaction_write_failure_leaves_cache_unchanged() -> None:
         guardrails=_Guardrails(fail=True),
         llm=_LLM(),
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
 
     with pytest.raises(RuntimeError, match="write failed"):
-        await strategy.compact(_session())
+        await strategy.compact(_session(), prepare_summary_request=_summary_request()[0])
 
     assert cache.applied == []
 
@@ -643,11 +706,10 @@ async def test_compaction_uses_idempotency_key() -> None:
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
 
-    result = await strategy.compact(_session())
+    result = await strategy.compact(_session(), prepare_summary_request=_summary_request()[0])
 
     assert result.compacted is True
     assert len(guardrails.idempotency_keys) == 1
@@ -655,19 +717,21 @@ async def test_compaction_uses_idempotency_key() -> None:
 
 
 @pytest.mark.asyncio
-async def test_compaction_updates_previous_summary_anchor() -> None:
+async def test_summary_preview_updates_previous_summary_anchor() -> None:
     cache = _Cache()
-    cache.entry.last_compaction_summary = "## Goal\n- old goal"
     llm = _LLM()
     strategy = CompactionStrategy(
         guardrails=_Guardrails(),
         llm=llm,
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
 
-    result = await strategy.compact(_session())
+    result = await strategy.preview_summary_from_events(
+        _session(),
+        events=list(cache.entry.events),
+        last_compaction_summary="## Goal\n- old goal",
+    )
 
     assert result.compacted is True
     raw_prompt = llm.messages[0][1]["content"]
@@ -692,12 +756,12 @@ async def test_same_session_compaction_forwards_model_context() -> None:
         guardrails=_Guardrails(),
         llm=llm,
         session_cache=_Cache(),
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
 
-    result = await strategy.compact(
+    result = await strategy.preview_summary_from_events(
         _session(),
+        events=list(_Cache().entry.events),
         model_context=CompactionModelContext(
             model="agent-model",
             provider_id="agent-provider",
@@ -726,13 +790,14 @@ async def test_same_session_compaction_requires_resolved_model_context() -> None
         guardrails=_Guardrails(),
         llm=llm,
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=2,
         fallback_enabled=True,
     )
 
     with pytest.raises(RuntimeError, match="__same_session_model__"):
-        await strategy.compact(_session(), model_context=CompactionModelContext())
+        await strategy.preview_summary_from_events(
+            _session(), events=list(cache.entry.events), model_context=CompactionModelContext()
+        )
 
     assert llm.kwargs == []
     assert cache.applied == []
@@ -752,12 +817,12 @@ async def test_compaction_route_resolution_failure_preserves_route_behavior() ->
         guardrails=_Guardrails(),
         llm=llm,
         session_cache=_Cache(),
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
 
-    result = await strategy.compact(
+    result = await strategy.preview_summary_from_events(
         _session(),
+        events=list(_Cache().entry.events),
         model_context=CompactionModelContext(
             model="agent-model",
             provider_id="agent-provider",
@@ -835,12 +900,12 @@ async def test_compaction_max_input_uses_compaction_route_provider_only_for_same
         guardrails=_Guardrails(),
         llm=llm,
         session_cache=_Cache(),
-        compaction_threshold=0.85,
         preserve_turns=2,
     )
 
-    result = await strategy.compact(
+    result = await strategy.preview_summary_from_events(
         _session(),
+        events=list(_Cache().entry.events),
         model_context=CompactionModelContext(
             model="agent-model",
             provider_id="agent-provider",
@@ -1115,18 +1180,18 @@ async def test_compaction_summarizes_inside_long_single_turn() -> None:
     cache = _Cache()
     cache.entry.events = _long_single_turn_events()
     guardrails = _CapturingGuardrails()
-    llm = _LLM()
     strategy = CompactionStrategy(
         guardrails=guardrails,
-        llm=llm,
+        llm=_LLM(),
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=10,
     )
-    # 30% of this budget is the preserved-tail budget.
-    strategy.max_input_tokens = 130_000
+    # 30% of the request's prompt budget is the preserved-tail budget.
+    request, _calls = _summary_request(prompt_budget_tokens=130_000)
 
-    result = await strategy.compact(_session(), trigger="tool_loop_pressure")
+    result = await strategy.compact(
+        _session(), prepare_summary_request=request, trigger="tool_loop_pressure"
+    )
 
     assert result.compacted is True
     assert result.turns_compacted == 0
@@ -1140,9 +1205,85 @@ async def test_compaction_summarizes_inside_long_single_turn() -> None:
     assert marker_data["tail_start_seq"] == suffix_start
     assert marker_data["events_compacted"] == result.events_compacted
     assert marker_data["turns_compacted"] == 0
-    # The summarizer still reads the active instruction it reports progress on.
-    summary_input = str(llm.messages[0][1]["content"])
-    assert "Work it out fully until QA ready" in summary_input
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["timeout", "preparation_failed"])
+async def test_mechanical_fallback_without_a_target_still_cuts_inside_a_long_turn(
+    path: str,
+) -> None:
+    """Regression: without a prepared target the tail was sized by event count only.
+
+    One long tool-heavy turn stays below the event-count cutoff, so the fallback
+    kept everything and compaction was a no-op despite the measured budget.
+    """
+    cache = _Cache()
+    cache.entry.events = _long_single_turn_events()
+    # 60 results of 6,000 characters: about 90k tokens against a 45k-token tail.
+    cache.entry.available_prompt_tokens = 150_000
+    strategy = CompactionStrategy(
+        guardrails=_CapturingGuardrails(),
+        llm=_LLM(),
+        session_cache=cache,
+        preserve_turns=10,
+    )
+
+    if path == "timeout":
+        result = await strategy.compact_with_fallback(_session(), trigger="tool_loop_pressure")
+    else:
+
+        async def prepare() -> LiveSummaryRequest:
+            raise SummaryPreparationFailed("runtime unavailable")
+
+        result = await strategy.compact(
+            _session(), prepare_summary_request=prepare, trigger="tool_loop_pressure"
+        )
+
+    assert result.method == "mechanical_sliding_window"
+    assert result.events_compacted > 0
+    assert [event.seq for event in result.preserved_tail_events[:2]] == [2, 3]
+    tail_chars = sum(
+        len(str(event.data.get("result", ""))) for event in result.preserved_tail_events
+    )
+    assert 0 < tail_chars // 4 <= 45_000
+
+
+@pytest.mark.asyncio
+async def test_pressure_compaction_sizes_tail_by_session_prompt_budget() -> None:
+    """Regression: the tail was sized by the compaction model's larger window.
+
+    A long first turn plus a short follow-up fit 30% of a 1M-token compaction
+    window, so the whole history became the "tail" and pressure compaction was
+    a no-op; the follow-up turn then ended without a reply.
+    """
+    cache = _Cache()
+    first_turn = _long_single_turn_events(cycles=20, result_chars=6_000, with_retry_notice=False)
+    follow_up_seq = len(first_turn) + 1
+    cache.entry.events = [
+        *first_turn,
+        CachedEvent(
+            seq=follow_up_seq,
+            type="user_message",
+            data={"content": "Follow-up instruction", "turn_id": "turn-3"},
+        ),
+    ]
+    # About 125k character-tokens of history against a 150k session prompt budget.
+    cache.entry.available_prompt_tokens = 150_000
+    strategy = CompactionStrategy(
+        guardrails=_CapturingGuardrails(),
+        llm=_LLM(),
+        session_cache=cache,
+        preserve_turns=10,
+    )
+    request, _calls = _summary_request(prompt_budget_tokens=1_000_000)
+
+    result = await strategy.compact(
+        _session(), prepare_summary_request=request, trigger="pre_model_pressure"
+    )
+
+    assert result.compacted is True
+    assert [event.seq for event in result.preserved_tail_events] == [follow_up_seq]
+    assert cache.applied
 
 
 @pytest.mark.asyncio
@@ -1150,20 +1291,82 @@ async def test_compaction_is_noop_before_recording_when_only_seeds_would_be_summ
     cache = _Cache()
     cache.entry.events = _long_single_turn_events(cycles=3, result_chars=10)
     guardrails = _CapturingGuardrails()
-    llm = _LLM()
     strategy = CompactionStrategy(
         guardrails=guardrails,
-        llm=llm,
+        llm=_LLM(),
         session_cache=cache,
-        compaction_threshold=0.85,
         preserve_turns=10,
     )
-    strategy.max_input_tokens = 1_000_000
+    request, calls = _summary_request(prompt_budget_tokens=1_000_000)
 
-    result = await strategy.compact(_session(), trigger="tool_loop_pressure")
+    result = await strategy.compact(
+        _session(), prepare_summary_request=request, trigger="tool_loop_pressure"
+    )
 
     assert result.compacted is False
     assert result.method == "noop"
-    assert llm.messages == []
+    assert calls == []
     assert guardrails.calls == 0
     assert cache.applied == []
+
+
+@pytest.mark.asyncio
+async def test_summary_preview_input_fits_budget_in_provider_tokens_for_calibrated_session() -> (
+    None
+):
+    """Regression: the text summary input was sized with the raw local estimate.
+
+    The provider counted 1.06M tokens for an input the estimator sized under the
+    850k budget, so the summary request was rejected.
+    """
+
+    class CalibratedCache(_Cache):
+        apply_prompt_token_calibration = SessionCache.apply_prompt_token_calibration
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._entries = {"session-1": self.entry}
+
+    class SameSessionLLM(_LLM):
+        async def resolve_model(self, *args: object, **kwargs: object) -> str:
+            return "__same_session_model__"
+
+        def token_estimator_identity(self, model: str) -> str:
+            return f"chars:{model}"
+
+    provider_ratio = 1.5
+    cache = CalibratedCache()
+    cache.entry.events = [
+        CachedEvent(
+            seq=seq,
+            type="user_message" if seq % 2 else "assistant_message",
+            data={"content": f"message {seq} " + "x" * 300},
+        )
+        for seq in range(1, 22)
+    ]
+    cache.entry.context_metadata["prompt_token_calibration"] = {
+        "provider_id": "anthropic",
+        "model": "session-model",
+        "estimator_identity": "chars:session-model",
+        "applied_ratio": provider_ratio,
+    }
+    llm = SameSessionLLM()
+    strategy = CompactionStrategy(
+        guardrails=_Guardrails(),
+        llm=llm,
+        session_cache=cache,
+        preserve_turns=1,
+    )
+    budget = 4_000
+    strategy.max_input_tokens = budget
+
+    result = await strategy.preview_summary_from_events(
+        _session(),
+        events=list(cache.entry.events),
+        model_context=CompactionModelContext(model="session-model", provider_id="anthropic"),
+    )
+
+    assert result.compacted is True
+    summary_input = str(llm.messages[0][1]["content"])
+    # The uncalibrated history (~6.6k chars) would have been sent whole.
+    assert len(summary_input) * provider_ratio <= budget

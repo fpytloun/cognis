@@ -1234,6 +1234,27 @@ def test_messages_to_responses_input_drops_filename_for_existing_input_file_url(
     ]
 
 
+def test_messages_to_responses_input_keeps_inline_file_data() -> None:
+    data_url = "data:application/pdf;base64,JVBERi0x"
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "file", "file": {"file_data": data_url, "filename": "report.pdf"}},
+            ],
+        }
+    ]
+
+    result = messages_to_responses_input(messages)
+
+    assert result == [
+        {
+            "role": "user",
+            "content": [{"type": "input_file", "file_data": data_url, "filename": "report.pdf"}],
+        }
+    ]
+
+
 def test_split_messages_for_responses_extracts_prefix_into_instructions() -> None:
     messages = [
         {"role": "system", "content": "Immutable persona block.", "_immutable_prefix": True},
@@ -1701,6 +1722,55 @@ def test_responses_request_kwargs_ignores_unsupported_string_response_format() -
     result = responses_request_kwargs({"response_format": "xml"})
 
     assert "text" not in result
+
+
+def test_responses_request_kwargs_sends_function_tools_non_strict_by_default() -> None:
+    parameters = {
+        "type": "object",
+        "properties": {
+            "conversation_id": {"type": "string"},
+            "delivery_id": {"type": "string"},
+            "tools": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+        },
+        "oneOf": [
+            {"required": ["conversation_id"], "not": {"required": ["delivery_id"]}},
+            {"required": ["delivery_id"]},
+        ],
+    }
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "recover", "description": "", "parameters": parameters},
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "",
+                "parameters": {"type": "object", "properties": {}},
+                "strict": True,
+            },
+        },
+    ]
+
+    result = responses_request_kwargs({"tools": tools})
+
+    assert result["tools"] == [
+        {
+            "type": "function",
+            "name": "recover",
+            "description": "",
+            "parameters": parameters,
+            "strict": False,
+        },
+        {
+            "type": "function",
+            "name": "bash",
+            "description": "",
+            "parameters": {"type": "object", "properties": {}},
+            "strict": True,
+        },
+    ]
 
 
 def test_responses_request_kwargs_maps_reasoning_effort_to_reasoning_summary_auto() -> None:

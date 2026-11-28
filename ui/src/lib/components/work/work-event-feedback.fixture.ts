@@ -39,6 +39,6 @@ export function resolved(source: FeedbackSourceRef, comment = true): ResolvedFee
   return { source, context, subject_id: `subject-${source.source_event.seq}-${source.file_ordinal}`,
     source_token: `token-${source.source_event.seq}-${source.file_ordinal}`, content_digest: 'a'.repeat(64),
     availability: 'available', permitted_locator_kinds: ['whole', 'diff'], lineage_id: null, revision: null,
-    latest_content_ref: null, capabilities: { read: true, comment, moderate: false, dispatch: true, disclose: false },
+    latest_content_ref: null, capabilities: { read: true, comment, act: false, moderate: false, dispatch: true, disclose: false },
     title: source.path, format: 'diff', canonical_text: null };
 }

@@ -28,7 +28,7 @@ for (const width of [390, 1440]) {
     }));
     await page.goto('/rich-canvas-smoke');
     const viewer = page.getByTestId('rich-deliverable');
-    const chrome = page.getByTestId('rich-viewer-chrome');
+    const chrome = page.getByTestId('document-toolbar');
     for (const theme of ['light', 'dark'] as const) {
       await page.evaluate(() => window.scrollTo(0, 0));
       await selectViewerTheme(viewer, theme);
@@ -69,13 +69,15 @@ for (const width of [390, 1440]) {
       await page.evaluate(() => document.fonts.ready);
       await page.screenshot({ path: `/tmp/rich-${scenario}-${theme}-${width}.png`, fullPage: true });
       await page.evaluate(() => window.scrollTo(0, 600));
-      await expect.poll(async () => (await chrome.boundingBox())!.y).toBeLessThan(-400);
+      // Phones tuck the floating toolbar away while reading down; wider screens keep it on screen.
+      if (width === 390) await expect(chrome).toHaveAttribute('data-hidden', 'true');
+      else await expect.poll(async () => (await chrome.boundingBox())!.y).toBeGreaterThanOrEqual(0);
     }
   });
 }
 }
 
-test('full view fills viewport and toolbar scrolls away without changing embedded frame', async ({ page }) => {
+test('full view fills viewport and its floating toolbar stays on screen without changing embedded frame', async ({ page }) => {
   await page.goto('/rich-deliverable-fixture?scenario=design-document-composed&surface=embedded');
   const embedded = page.getByTestId('rich-deliverable');
   const border = await embedded.evaluate(el => getComputedStyle(el).borderTopWidth);
@@ -84,7 +86,7 @@ test('full view fills viewport and toolbar scrolls away without changing embedde
   const panel = full.locator('.rich-full-panel');
   expect((await panel.boundingBox())!.width).toBe(page.viewportSize()!.width);
   await full.evaluate(el => { el.scrollTop = 600; });
-  await expect.poll(async () => (await full.getByTestId('rich-viewer-chrome').boundingBox())!.y).toBeLessThan(-400);
+  await expect.poll(async () => (await full.getByTestId('document-toolbar').boundingBox())!.y).toBeGreaterThanOrEqual(0);
   await page.keyboard.press('Escape');
   await expect(full).toHaveCount(0);
   await expect(embedded).toHaveCSS('border-top-width', border);

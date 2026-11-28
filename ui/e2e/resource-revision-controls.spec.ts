@@ -96,8 +96,8 @@ for (const width of [390, 1440]) {
         const options = page.getByTestId(`${prefix}-revision-option`);
         await expect(options).toHaveCount(2);
         await expect(options.first()).toContainText('Latest');
-        await expect(options.first()).toContainText('By Riker');
-        await expect(options.last()).toContainText('By krtek');
+        await expect(options.first()).toContainText('Riker');
+        await expect(options.last()).toContainText('krtek');
         const menu = page.locator('.revision-panel:visible');
         await expect.poll(async () => {
           const box = await menu.boundingBox();

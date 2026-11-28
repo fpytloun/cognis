@@ -297,6 +297,13 @@ async def test_invalid_lineage_or_accessor_is_denied_on_every_deliverable_surfac
 
     if surface == "read_task_deliverable":
         assert result == {"ok": False, "error": "not_found"}
+    elif case.user_email == "owner@example.com":
+        # The person owns the deliverable, so the agent is told it is denied, not that
+        # the deliverable is missing.
+        assert result.is_error is True
+        assert "Access denied: " in result.output
+        assert case.deliverable_id in result.output
+        assert "Child deliverable" not in result.output
     else:
         assert result.is_error is True
         assert f"Artifact not found: {case.deliverable_id}" in result.output

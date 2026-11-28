@@ -1372,7 +1372,7 @@ export async function installTaskCockpitFixture(
       });
     }
     if (path === '/api/v1/conversations/sidebar') {
-      const isTaskFilter = url.searchParams.get('status') === 'task';
+      const isTaskFilter = url.searchParams.getAll('context_types').includes('task_chat');
       return json({
         agents: [{
           agent_id: 'agent-stage39',

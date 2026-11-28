@@ -25,7 +25,11 @@ from cognis.models.channel import (
     ChannelRecipientResult,
     ResolvedChannelTarget,
 )
-from cognis.store.models import ChannelAccountRow, ChannelRecipientIntentRow
+from cognis.store.models import (
+    ChannelAccountRow,
+    ChannelDeliveryOutboxRow,
+    ChannelRecipientIntentRow,
+)
 from cognis.store.queries import (
     claim_channel_recipient_intent,
     create_or_get_channel_delivery_outbox,
@@ -48,6 +52,10 @@ _MATRIX_ALIAS = re.compile(r"^#[^: \t\r\n]+:[^: \t\r\n]+$")
 _MATRIX_USER = re.compile(r"^@[^: \t\r\n]+:[^: \t\r\n]+$")
 _GOOGLE_SPACE = re.compile(r"^spaces/[A-Za-z0-9_-]+$")
 _GOOGLE_USER = re.compile(r"^users/[A-Za-z0-9._~:-]+$")
+REVOKED_ACCESS_MESSAGE = (
+    "You revoked this person's access to {refs}. Sending does not restore it; "
+    "share the document again in the Library or send without it."
+)
 
 _CHAT_KINDS: dict[str, dict[str, tuple[str, ...]]] = {
     "web": {"cognis_user_email": ("direct",)},
@@ -278,6 +286,28 @@ class RecipientResolutionService:
                     ),
                 )
             delivery_id = f"cdel_recipient_{admission.intent_id}"
+            # An idempotent replay reports the existing delivery, not today's access.
+            if (
+                target.channel_type == "web"
+                and target.chat_id
+                and (await session.get(ChannelDeliveryOutboxRow, delivery_id) is None)
+            ):
+                from cognis.core.document_people import revoked_person_refs
+
+                revoked = await revoked_person_refs(
+                    session, user_email, target.chat_id, list(artifact_metadata)
+                )
+                if revoked:
+                    await session.rollback()
+                    return ChannelRecipientResult(
+                        status="blocked",
+                        intent_id=admission.intent_id,
+                        target_ref=None,
+                        error=ChannelRecipientError(
+                            code="recipient_access_revoked",
+                            message=REVOKED_ACCESS_MESSAGE.format(refs=", ".join(revoked)),
+                        ),
+                    )
             outbox, _created = await create_or_get_channel_delivery_outbox(
                 session,
                 delivery_id=delivery_id,
@@ -299,6 +329,30 @@ class RecipientResolutionService:
             row.resolved_route_json = _target_data(target)
             row.safe_error_json = None
             await session.commit()
+        if outbox.status == "suppressed":
+            # A replay of a terminally refused delivery reports why, never "queued".
+            try:
+                failure = json.loads(outbox.last_error or "")
+            except ValueError:
+                failure = None
+            access_revoked = (
+                isinstance(failure, dict) and failure.get("kind") == "recipient_access_revoked"
+            )
+            return ChannelRecipientResult(
+                status="blocked" if access_revoked else "failed",
+                intent_id=admission.intent_id,
+                delivery_id=outbox.delivery_id,
+                target_ref=None,
+                error=ChannelRecipientError(
+                    code="recipient_access_revoked" if access_revoked else "delivery_suppressed",
+                    message=(
+                        "The recipient's access to an attachment was revoked before delivery, "
+                        "so nothing was delivered."
+                        if access_revoked
+                        else "The delivery failed permanently and will not be retried."
+                    ),
+                ),
+            )
         return ChannelRecipientResult(
             status="sent" if outbox.status == "sent" else "queued",
             intent_id=admission.intent_id,

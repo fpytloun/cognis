@@ -17,6 +17,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 
 from cognis.api.datetimes import utc_datetime
+from cognis.core.deliverable_icon import DeliverableIcon
 from cognis.core.question_sets import normalize_questions, normalize_reply
 from cognis.models.config import GenerationPerformanceSnapshot, TokenUsage
 from cognis.models.conversation_state import ConversationStateEnvelope
@@ -309,6 +310,15 @@ class UserResponse(BaseModel):
     last_login_at: datetime | None = None
     disabled_at: datetime | None = None
     disabled_by: str | None = None
+    avatar_image_id: str | None = None
+    avatar_url: str | None = None
+
+
+class UserDataDeleteResponse(BaseModel):
+    """Result of deleting a disabled user's data: removed rows per table."""
+
+    email: str
+    deleted: dict[str, int]
 
 
 class UserCreateRequest(BaseModel):
@@ -316,16 +326,29 @@ class UserCreateRequest(BaseModel):
     name: str | None = None
     password: str = Field(min_length=8)
     role: str = "user"
+    # An image the admin uploaded; the user receives their own copy.
+    avatar_image_id: str | None = None
 
 
 class UserUpdateRequest(BaseModel):
     name: str | None = None
     role: str | None = None
     password: str | None = Field(default=None, min_length=8)
+    # Explicit null removes the avatar; omit to keep it.
+    avatar_image_id: str | None = None
 
 
 class ProfileUpdateRequest(BaseModel):
     name: str | None = None
+    # Explicit null removes the avatar; omit to keep it.
+    avatar_image_id: str | None = None
+
+
+class ProfileResponse(BaseModel):
+    email: str
+    name: str | None = None
+    role: str
+    avatar_url: str | None = None
 
 
 class UserDisplayPreferences(BaseModel):
@@ -626,6 +649,11 @@ class ConversationUpdateRequest(BaseModel):
     visibility: ResourceVisibility | None = None
     archived: bool | None = None
     starred_at: datetime | None = None
+    step_profile_id: str | None = Field(
+        default=None,
+        max_length=80,
+        description="Set to a step profile ID to limit this chat's tools, or explicitly to null to clear.",
+    )
 
 
 AttentionActionKind = Literal[
@@ -711,6 +739,7 @@ class AttentionActionDisplay(BaseModel):
     user_code: str | None = None
     callback_mode: str | None = None
     executor_name: str | None = None
+    mcp_server_id: str | None = None
 
 
 class AttentionActionDetail(AttentionActionSummary):
@@ -730,6 +759,7 @@ class ConversationResponse(BaseModel):
     user_email: str
     agent_id: str
     agent_profile_id: str | None = None
+    step_profile_id: str | None = None
     project_id: str | None = None
     visibility: str = "private"
     is_readonly_for_caller: bool = False
@@ -1055,6 +1085,7 @@ class ProjectDeliverableItem(BaseModel):
     created_at: datetime | None = None
     lineage_id: str | None = None
     revision: int = 1
+    icon: DeliverableIcon | None = None
 
 
 class ProjectArtifactItem(BaseModel):
@@ -1087,6 +1118,7 @@ class ProjectGrantResponse(BaseModel):
     granted_at: datetime | None = None
     revoked_at: datetime | None = None
     note: str | None = None
+    grantee_disabled: bool = False
 
 
 class ProjectCreateRequest(BaseModel):
@@ -1118,6 +1150,7 @@ class ProjectResponse(BaseModel):
     color: str = "#38bdf8"
     project_id: str
     owner_email: str
+    owner_disabled: bool = False
     name: str
     description: str | None = None
     instructions: str | None = None
@@ -1188,6 +1221,43 @@ class RuntimeSelectionResponse(BaseModel):
     reasoning_effort_source: str
     fast_mode: bool | None = None
     fast_mode_source: str
+
+
+class ContextWindowPreviewRequest(BaseModel):
+    """Model and output reserve inputs for agent/profile context window choices."""
+
+    provider_id: str | None = None
+    model: str | None = None
+    max_tokens: int | None = Field(default=None, gt=0)
+    include_limits: list[int] = Field(default_factory=list, max_length=8)
+
+
+class ContextWindowOptionResponse(BaseModel):
+    """Budget derived from one context window limit; null limit means the model maximum."""
+
+    context_window_limit: int | None = None
+    effective_context_window: int
+    available_prompt_tokens: int
+    trigger_tokens: int
+    cross_turn_target_tokens: int
+    within_turn_target_tokens: int
+
+
+class ContextWindowPreviewResponse(BaseModel):
+    """Catalog limits of the resolved model and the derived budget per offered limit."""
+
+    provider_id: str | None = None
+    model: str
+    catalog_context_window: int
+    catalog_max_input_tokens: int | None = None
+    minimum_context_window_limit: int
+    slider_min_tokens: int
+    slider_step_tokens: int
+    # Anchor ticks below the catalog window, ascending.
+    anchors: list[int]
+    # Smallest limit that already yields the model-maximum budget; null when none does.
+    no_effect_from_limit: int | None = None
+    options: list[ContextWindowOptionResponse]
 
 
 class IntarisSessionDetailResponse(BaseModel):
@@ -1348,9 +1418,25 @@ class BackgroundWorkTodoResponse(BaseModel):
     priority: str = "normal"
 
 
+BackgroundWorkKind = Literal[
+    "task",
+    "managed_conversation",
+    "delegated_session",
+    "background_command",
+    "loop",
+    "goal",
+]
+BackgroundWorkAction = Literal["stop", "run_now"]
+
+
 class BackgroundWorkItemResponse(BaseModel):
-    kind: Literal["task", "managed_conversation", "delegated_session", "background_command"]
+    kind: BackgroundWorkKind
     work_id: str
+    # Controls the current user may apply now; the server decides from state.
+    actions: list[BackgroundWorkAction] = Field(default_factory=list)
+    subtitle: str | None = None
+    next_run_at: datetime | None = None
+    expires_at: datetime | None = None
     controller_conversation_id: str
     controller_session_id: str | None = None
     target_conversation_id: str | None = None
@@ -1372,15 +1458,27 @@ class BackgroundCommandDetailResponse(BaseModel):
     executor_id: str
     session_id: str | None = None
     command: str
+    description: str | None = None
     cwd: str | None = None
     pid: int | None = None
     status: str
+    done: bool = False
+    completion_reason: str | None = None
     runtime_seconds: float = 0
     idle_seconds: float = 0
     exit_code: int | None = None
     output_tail: str = ""
     output_chars: int = 0
     trimmed_chars: int = 0
+
+
+class BackgroundWorkActionResponse(BaseModel):
+    """Outcome of one Ongoing-work control; clients refresh the projection after it."""
+
+    kind: BackgroundWorkKind
+    work_id: str
+    action: BackgroundWorkAction
+    status: str
 
 
 class BackgroundWorkProjectionResponse(BaseModel):
@@ -1453,6 +1551,7 @@ class AgentGrantResponse(BaseModel):
     revoked_at: datetime | None = None
     note: str | None = None
     grantee_overrides: dict[str, Any] | None = None
+    grantee_disabled: bool = False
 
 
 class AgentGrantOverrideUpdateRequest(BaseModel):
@@ -1651,6 +1750,7 @@ class ModelRoutingResponse(CompanionRoutingEntries):
     compaction: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     evaluator: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     speech_to_text: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
+    recording_transcription: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     text_to_speech: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     audio_narrative: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     image_generation: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
@@ -1668,6 +1768,7 @@ class ModelRoutingUpdateRequest(CompanionRoutingEntries):
     compaction: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     evaluator: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     speech_to_text: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
+    recording_transcription: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     text_to_speech: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     audio_narrative: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     image_generation: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
@@ -1771,6 +1872,7 @@ class TaskCreateRequest(BaseModel):
     allow_silent_completion: bool | None = None
     on_finish_instructions: str | None = Field(default=None, max_length=8000)
     interaction_mode_override: InteractionModeOverride | None = None
+    step_profile_id: str | None = Field(default=None, max_length=80)
     escalation_timeout_seconds: int | None = Field(default=None, ge=1, le=86400, strict=True)
     session_policy: SessionPolicy = Field(default_factory=SessionPolicy)
     source_type: str = "api"
@@ -1814,6 +1916,7 @@ class TaskUpdateRequest(BaseModel):
     allow_silent_completion: bool | None = None
     on_finish_instructions: str | None = Field(default=None, max_length=8000)
     interaction_mode_override: InteractionModeOverride | None = None
+    step_profile_id: str | None = Field(default=None, max_length=80)
     escalation_timeout_seconds: int | None = Field(default=None, ge=1, le=86400, strict=True)
     session_policy: SessionPolicy | None = None
     workspace_root: str | None = None
@@ -1914,6 +2017,7 @@ class TaskCommentResponse(BaseModel):
     comment_id: str
     task_id: str
     author_email: str
+    author_disabled: bool = False
     body: str
     intent: str = "record_only"
     noop: bool = True
@@ -2037,6 +2141,7 @@ class TaskResponse(BaseModel):
     allow_silent_completion: bool = False
     on_finish_instructions: str | None = None
     interaction_mode_override: InteractionModeOverride | None = None
+    step_profile_id: str | None = None
     escalation_timeout_seconds: int | None = None
     session_policy: SessionPolicy = Field(default_factory=SessionPolicy)
     workflow_id: str | None = None
@@ -2155,6 +2260,7 @@ class DeliverableResponse(BaseModel):
     validation_warnings: list[str] = Field(default_factory=list)
     render_metadata: dict[str, Any] = Field(default_factory=dict)
     export_metadata: dict[str, Any] = Field(default_factory=dict)
+    icon: DeliverableIcon | None = None
     status: str
     evaluator_feedback: str | None = None
     created_at: datetime | None = None
@@ -2166,6 +2272,7 @@ class DeliverableRevisionSummary(BaseModel):
 
     deliverable_id: str
     author_email: str | None = None
+    author_disabled: bool = False
     author_agent_id: str | None = None
     revision: int
     title: str | None = None
@@ -2176,6 +2283,7 @@ class DeliverableRevisionSummary(BaseModel):
     conversation_id: str | None = None
     created_at: datetime | None = None
     is_latest: bool = False
+    icon: DeliverableIcon | None = None
 
 
 class DeliverableRevisionsResponse(BaseModel):
@@ -2191,6 +2299,7 @@ class ArtifactRevisionSummary(BaseModel):
 
     artifact_id: str
     author_email: str | None = None
+    author_disabled: bool = False
     author_agent_id: str | None = None
     revision: int
     filename: str
@@ -2209,6 +2318,13 @@ class ArtifactRevisionsResponse(BaseModel):
     latest_artifact_id: str
     latest_revision: int
     revisions: list[ArtifactRevisionSummary] = Field(default_factory=list)
+
+
+class AttachmentUploadLimits(BaseModel):
+    """Limits a client checks before uploading chat attachments."""
+
+    max_upload_bytes: int
+    max_attachments_per_message: int
 
 
 class ChannelPairingRequestResponse(BaseModel):
@@ -2302,6 +2418,7 @@ class CreateScheduleRequest(BaseModel):
     allow_silent_completion: bool = False
     on_finish_instructions: str | None = Field(default=None, max_length=8000)
     interaction_mode_override: InteractionModeOverride | None = "none"
+    step_profile_id: str | None = Field(default=None, max_length=80)
     session_policy: SessionPolicy = Field(default_factory=SessionPolicy)
 
     @field_validator("agent_profile_id", "workflow_id", "project_id", "skill_id", mode="before")
@@ -2356,6 +2473,7 @@ class UpdateScheduleRequest(BaseModel):
     allow_silent_completion: bool | None = None
     on_finish_instructions: str | None = Field(default=None, max_length=8000)
     interaction_mode_override: InteractionModeOverride | None = None
+    step_profile_id: str | None = Field(default=None, max_length=80)
     session_policy: SessionPolicy | None = None
 
     @field_validator("agent_profile_id", "workflow_id", "project_id", "skill_id", mode="before")
@@ -2400,6 +2518,7 @@ class ScheduleResponse(BaseModel):
     allow_silent_completion: bool = False
     on_finish_instructions: str | None = None
     interaction_mode_override: InteractionModeOverride | None = "none"
+    step_profile_id: str | None = None
     session_policy: SessionPolicy = Field(default_factory=SessionPolicy)
     last_fired_at: datetime | None = None
     next_fire_at: datetime | None = None
@@ -2425,6 +2544,13 @@ class GateResponseRequest(BaseModel):
     step_name: str | None = None
     action: str
     feedback: str | None = None
+
+
+class TaskRetryRequest(BaseModel):
+    """Optional operator instruction for resuming a failed task."""
+
+    instruction: str | None = Field(default=None, min_length=1)
+    from_step: str | None = Field(default=None, min_length=1)
 
 
 class StepResponseRequest(BaseModel):
@@ -2478,20 +2604,40 @@ class WorkflowUpdateRequest(BaseModel):
 class StepProfileResponse(BaseModel):
     profile_id: str
     name: str
+    description: str = ""
     mode: str = "soft"
     config: dict[str, Any] = Field(default_factory=dict)
     has_override: bool = False
     is_custom: bool = False
+    is_system: bool = False
+    revision: int = 1
+    # Reference counts by kind (workflows, tasks, schedules, agents, ...); list only.
+    usage: dict[str, int] = Field(default_factory=dict)
 
 
 class StepProfileUpdateRequest(BaseModel):
     name: str | None = None
+    description: str | None = Field(default=None, max_length=2000)
     mode: str = "soft"
     config: dict[str, Any] = Field(default_factory=dict)
 
 
 class StepProfileCreateRequest(StepProfileUpdateRequest):
     profile_id: str
+
+
+class StepProfileDuplicateRequest(BaseModel):
+    profile_id: str
+    name: str | None = None
+
+
+class StepProfileReferencesResponse(BaseModel):
+    profile_id: str
+    # Every use, by kind.
+    counts: dict[str, int] = Field(default_factory=dict)
+    # IDs of the uses the caller owns, by kind; other owners' resources are counted only.
+    references: dict[str, list[str]] = Field(default_factory=dict)
+    replaceable: bool = True
 
 
 class WorkflowResponse(BaseModel):
@@ -2937,7 +3083,8 @@ class ExecutorCreateRequest(BaseModel):
     name: str
     executor_type: str = "in_process"
     labels: dict[str, Any] = Field(default_factory=dict)
-    enabled_tools: list[str] = Field(default_factory=list)
+    # New executors start with every tool enabled; restrict them explicitly.
+    enabled_tools: list[str] = Field(default_factory=lambda: ["*"])
     enabled_tool_groups: list[str] = Field(default_factory=list)
     config: dict[str, Any] = Field(default_factory=dict)
     is_default: bool = False
@@ -2946,6 +3093,9 @@ class ExecutorCreateRequest(BaseModel):
 
 class ExecutorUpdateRequest(BaseModel):
     expected_config_version: int | None = Field(default=None, ge=0)
+    # Configuration precondition for every executor type; runtime observations
+    # do not move updated_at, unlike desired_config_version for local executors.
+    expected_updated_at: str | None = None
     name: str | None = None
     executor_type: str | None = None
     labels: dict[str, Any] | None = None

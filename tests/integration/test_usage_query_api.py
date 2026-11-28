@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from cognis.api.authentication import AuthenticatedUser
 from cognis.api.common import require_current_user
 from cognis.api.routes.usage import create_usage_router
+from cognis.core.usage import query_limits
 from cognis.core.usage.access import UsageAccessError
 from cognis.core.usage.dimensions import (
     UsageDimensions,
@@ -37,6 +38,7 @@ from cognis.runtime_context import RuntimeAccessContext
 from cognis.store.models import (
     Base,
     Conversation,
+    LLMProvider,
     ManagedConversationLink,
     Schedule,
     ScheduleFireRow,
@@ -54,6 +56,7 @@ from cognis.store.queries import (
     create_user,
 )
 from cognis.store.usage.models import (
+    ProviderUsageSampleRow,
     UsageAttemptRow,
     UsageDailyTotalRow,
     UsageHourlyTotalRow,
@@ -814,6 +817,50 @@ async def test_project_step_lineage_is_narrow_and_recovers_delegate_binding(db, 
     response = await client.post("/api/v1/usage/query", json=query)
     assert response.status_code == 200, response.text
     assert "task_usage_0" in {g["key"] for g in response.json()["groups"]}
+    # A step-bound row outside the lineage stays hidden even while another row of
+    # the same step is on it.
+    async with db.factory() as session:
+        await create_session(
+            session,
+            conversation_id="conv_usage_0",
+            user_email=ACTOR,
+            agent_id="agent_usage",
+            session_id="session_usage_off_lineage",
+        )
+        on_lineage = dict(
+            (
+                await session.execute(
+                    select(UsageHourlyTotalRow.__table__)
+                    .where(UsageHourlyTotalRow.session_id == "session_usage_rotated")
+                    .limit(1)
+                )
+            )
+            .mappings()
+            .one()
+        )
+        await session.execute(
+            insert(UsageHourlyTotalRow),
+            [
+                {
+                    **on_lineage,
+                    "session_id": "session_usage_off_lineage",
+                    "dimension_key": "off_lineage",
+                }
+            ],
+        )
+        await session.commit()
+    sessions = await client.post(
+        "/api/v1/usage/query",
+        json=body(
+            scope={"mode": "project", "project_id": "project_usage"},
+            view="ranking",
+            group_by="session",
+        ),
+    )
+    assert sessions.status_code == 200, sessions.text
+    visible = {g["key"] for g in sessions.json()["groups"]}
+    assert "session_usage_rotated" in visible
+    assert "session_usage_off_lineage" not in visible
     async with db.factory() as session:
         await session.execute(
             update(Session)
@@ -1518,29 +1565,164 @@ async def test_unknown_dimension_version_is_unavailable_not_a_raw_fallback(db, c
     assert response.json()["detail"]["code"] == "usage_source_incompatible"
 
 
-async def test_tool_cannot_inherit_admin_or_accept_forged_context(db):
-    handler = build_usage_tool_handlers(
+def usage_tool(db, user_email: str):
+    """The tool as composed for an agent with no usage of its own."""
+    return build_usage_tool_handlers(
         db.service,
         RuntimeAccessContext(
-            user_email=ACTOR,
-            agent_id="agent_usage",
-            agent_owner_email=ACTOR,
+            user_email=user_email,
+            agent_id="agent_reporter",
+            agent_owner_email=user_email,
+            conversation_id="conv_reporter",
         ),
     )["query_usage"]
-    result = await handler(
-        {
-            "request": {
-                "operation": "query",
-                "query": body(
-                    scope={"mode": "admin"},
-                ),
-            }
-        },
+
+
+async def test_tool_reads_acting_users_usage_across_agents(db, client):
+    tool = usage_tool(db, ACTOR)
+    attempts = await tool(
+        {"request": {"operation": "attempts", "query": body()}},
+        # Caller-visible context cannot replace the composed acting user.
         SimpleNamespace(runtime_metadata={"user_email": OTHER}),
     )
-    assert result["error"] == "usage_access_denied"
-    result = await handler({"request": {"operation": "attempts", "query": body()}}, None)
-    assert len(result["items"]) == 2
+    assert sorted(item["attempt_id"] for item in attempts["items"]) == [
+        "attempt_usage_0",
+        "attempt_usage_2",
+    ]
+    long_window = body(
+        view="trend",
+        bucket="day",
+        group_by="agent",
+        end=(START + timedelta(days=60)).isoformat(),
+    )
+    result = await tool({"request": {"operation": "query", "query": long_window}}, None)
+    response = await client.post("/api/v1/usage/query", json=long_window)
+    assert response.status_code == 200, response.text
+    assert result["total"]["finalized_attempts"] == 2
+    assert [group["key"] for group in result["groups"]] == ["agent_usage"]
+    assert {key: value for key, value in result.items() if key != "meta"} == {
+        key: value for key, value in response.json().items() if key != "meta"
+    }
+
+
+async def test_tool_project_and_admin_scopes_follow_acting_user(db):
+    admin, member = usage_tool(db, ACTOR), usage_tool(db, OTHER)
+    project = {"mode": "project", "project_id": "project_usage"}
+    for tool in (admin, member):
+        result = await tool({"request": {"operation": "query", "query": body(scope=project)}}, None)
+        assert result["total"]["finalized_attempts"] == 2
+    query = {"request": {"operation": "query", "query": body(scope={"mode": "admin"})}}
+    assert (await admin(query, None))["total"]["finalized_attempts"] == 4
+    assert (await member(query, None))["error"] == "usage_access_denied"
+    personal = await member({"request": {"operation": "query", "query": body()}}, None)
+    assert personal["total"]["finalized_attempts"] == 2
+
+
+async def test_tool_quota_history_follows_provider_ownership_and_admin(db):
+    async with db.factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="provider_owned",
+                display_name="Owned",
+                location="remote",
+                backend="openai",
+                owner_email=OTHER,
+                config={},
+            )
+        )
+        session.add(
+            ProviderUsageSampleRow(
+                sample_id="sample_owned",
+                provider_id="provider_owned",
+                provider_owner=OTHER,
+                account_scope_id="account_owned",
+                configuration_generation="1",
+                source="headers",
+                observation_id="observation_owned",
+                window_key="requests",
+                first_observed_at=START,
+                last_observed_at=START + timedelta(hours=1),
+                sample_count=1,
+                content_digest="0" * 64,
+            )
+        )
+        await session.commit()
+
+    def history(mode: str) -> dict:
+        return {
+            "request": {
+                "operation": "provider_history",
+                "provider_id": "provider_owned",
+                "query": body(scope={"mode": mode}),
+            }
+        }
+
+    admin, owner = usage_tool(db, ACTOR), usage_tool(db, OTHER)
+    owned = await owner(history("personal"), None)
+    assert [sample["sample_id"] for sample in owned["samples"]] == ["sample_owned"]
+    assert (await owner(history("admin"), None))["error"] == "usage_access_denied"
+    assert (await admin(history("personal"), None))["error"] == "usage_access_denied"
+    global_history = await admin(history("admin"), None)
+    assert [sample["sample_id"] for sample in global_history["samples"]] == ["sample_owned"]
+
+
+async def test_closed_projected_trend_buckets_are_complete(db, client):
+    response = await client.post("/api/v1/usage/query", json=body(view="trend", bucket="hour"))
+    assert response.status_code == 200, response.text
+    buckets = response.json()["buckets"]
+    assert buckets and all(bucket["complete"] for bucket in buckets)
+
+    async with db.factory() as session:
+        await session.execute(update(UsageProjectionStateRow).values(ready=False))
+        await session.commit()
+    building = await client.post("/api/v1/usage/query", json=body(view="trend", bucket="hour"))
+    assert building.status_code == 200, building.text
+    assert not any(bucket["complete"] for bucket in building.json()["buckets"])
+
+
+async def test_hourly_grouped_trend_budget_scales_with_bucket_count(db, client, monkeypatch):
+    # 24 hours x 45 models is 1080 strata: more than a fixed 1000-row budget,
+    # within the 100-per-bucket trend budget of a one-day hourly range.
+    monkeypatch.setattr(query_limits, "MAX_RESULT_ROWS", 1000)
+    async with db.factory() as session:
+        source = dict(
+            (
+                await session.execute(
+                    select(UsageHourlyTotalRow.__table__)
+                    .where(UsageHourlyTotalRow.usage_subject_key == subject_key(ACTOR))
+                    .limit(1)
+                )
+            )
+            .mappings()
+            .one()
+        )
+        rows = []
+        for hour in range(24):
+            for number in range(45):
+                model = f"model_strata_{number}"
+                rows.append(
+                    {
+                        **source,
+                        "bucket_hour": hour,
+                        "effective_model": model,
+                        "dimensions": {**source["dimensions"], "effective_model": model},
+                        "dimension_key": f"strata_{hour}_{number}",
+                    }
+                )
+        await session.execute(insert(UsageHourlyTotalRow), rows)
+        await session.commit()
+    response = await client.post(
+        "/api/v1/usage/query",
+        json=body(view="trend", bucket="hour", group_by="model", metric="attempts"),
+    )
+    assert response.status_code == 200, response.text
+    buckets = response.json()["buckets"]
+    assert len(buckets) == 24
+    later = next(bucket for bucket in buckets if bucket["start"].endswith("T05:00:00Z"))
+    assert sorted(group["key"] for group in later["groups"]) == sorted(
+        f"model_strata_{number}" for number in range(45)
+    )
+    assert later["metrics"]["finalized_attempts"] == 45
 
 
 async def test_degraded_projection_is_not_zero(db, client):

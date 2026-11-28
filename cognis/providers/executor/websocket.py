@@ -23,7 +23,12 @@ from cognis.core.executor_connection_ownership import (
     EXECUTOR_CONNECTION_LEASE_TTL_SECONDS,
     ExecutorConnectionOwner,
 )
-from cognis.executor_transport import CHUNKED_JSON_PROTOCOL, JSONMessageReceiver, JSONMessageSender
+from cognis.executor_transport import (
+    CHUNKED_JSON_PROTOCOL,
+    EXECUTOR_WS_MAX_MESSAGE_BYTES,
+    JSONMessageReceiver,
+    JSONMessageSender,
+)
 from cognis.logging import get_logger
 from cognis.models.config import ProviderHealth
 from cognis.models.executor_calls import normalize_executor_call_snapshot
@@ -358,6 +363,7 @@ class WebSocketExecutorConnection:
         self._tool_catalog: list[dict[str, Any]] | None = None
         self._tool_catalog_epoch = 0
         self._tool_catalog_lock = asyncio.Lock()
+        self._tool_catalog_changed_callback: Callable[[str, str], None] | None = None
         self._close_code: int | None = None
         self._close_reason: str | None = None
         self._close_error_type: str | None = None
@@ -425,14 +431,32 @@ class WebSocketExecutorConnection:
         handler = self._program_tool_call_handlers.get(key) if key is not None else None
         try:
             if handler is None:
+                _logger.warning(
+                    "executor_ws: program tool dispatch has no live invocation",
+                    extra={
+                        "extra_data": {
+                            "executor_id": self.executor_id,
+                            "registered_invocations": len(self._program_tool_call_handlers),
+                        }
+                    },
+                )
                 response = {
                     "jsonrpc": "2.0",
                     "id": request_id,
-                    "error": {"code": -32090, "message": "Program tool dispatch is unavailable."},
+                    "error": {
+                        "code": -32090,
+                        "message": (
+                            "Program tool dispatch is unavailable: this controller has no "
+                            "live invocation for the program."
+                        ),
+                    },
                 }
             else:
                 try:
                     result = await handler(params)
+                    # Executors before value_trust reject unknown ProgramToolValue fields.
+                    if params.get("value_trust") is not True and isinstance(result, dict):
+                        result = {key: value for key, value in result.items() if key != "trust"}
                     response = {"jsonrpc": "2.0", "id": request_id, "result": result}
                 except asyncio.CancelledError:
                     raise
@@ -449,7 +473,10 @@ class WebSocketExecutorConnection:
                     response = {
                         "jsonrpc": "2.0",
                         "id": request_id,
-                        "error": {"code": -32090, "message": "Program tool dispatch failed."},
+                        "error": {
+                            "code": -32090,
+                            "message": f"Program tool dispatch failed ({type(exc).__name__}).",
+                        },
                     }
             await self._ensure_current_ownership()
             await self._send_rpc_message(response)
@@ -460,6 +487,21 @@ class WebSocketExecutorConnection:
     @property
     def epoch(self) -> int | None:
         return self.connection_owner.epoch if self.connection_owner is not None else None
+
+    @property
+    def tool_catalog_notified(self) -> bool:
+        """Whether the current catalog is covered by the executor's change notifications."""
+        return self._connected and self._tool_catalog is not None
+
+    @property
+    def program_full_results(self) -> bool:
+        """Whether nested program results reach this executor complete.
+
+        Requires an executor that advertised ``PROGRAM_FULL_RESULTS_PROTOCOL``.
+        Connections without this property keep receiving the model-facing
+        previews.
+        """
+        return self.capabilities.program_full_results is True
 
     @property
     def close_metadata(self) -> dict[str, Any]:
@@ -587,6 +629,20 @@ class WebSocketExecutorConnection:
             "params": request_params,
             "id": request_id,
         }
+        if not self._message_sender.enabled:
+            # Executors without chunked transport close the socket on a larger
+            # message, which would also fail every other call on it.
+            request_bytes = len(json.encode(request))
+            if request_bytes > EXECUTOR_WS_MAX_MESSAGE_BYTES:
+                raise ExecutorDeliveryError(
+                    f"Executor request is {request_bytes / (1024 * 1024):.1f} MiB; executor "
+                    f"{self.executor_id} accepts at most "
+                    f"{EXECUTOR_WS_MAX_MESSAGE_BYTES // (1024 * 1024)} MiB per message "
+                    "until it is updated to a version with chunked transport",
+                    DeliveryState.NOT_SENT,
+                    code="executor_message_too_large",
+                    executor_id=self.executor_id,
+                )
 
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
@@ -904,6 +960,17 @@ class WebSocketExecutorConnection:
     def _invalidate_tool_catalog(self) -> None:
         self._tool_catalog_epoch += 1
         self._tool_catalog = None
+        if self._tool_catalog_changed_callback is not None:
+            self._tool_catalog_changed_callback(
+                self.executor_id, f"{self.epoch}:{self._tool_catalog_epoch}"
+            )
+
+    def register_tool_catalog_changed_callback(
+        self, callback: Callable[[str, str], None] | None
+    ) -> None:
+        """Register a synchronous callback for catalog invalidations of this connection."""
+
+        self._tool_catalog_changed_callback = callback
 
     async def fetch_tool_result(
         self, call_id: str, *, timeout: float = 30.0, scope: dict[str, Any] | None = None
@@ -934,6 +1001,7 @@ class WebSocketExecutorConnection:
         on_sent: Callable[[str, str | None], Awaitable[None]] | None = None,
     ) -> ToolResult:
         """Execute a tool call on the remote executor."""
+        call_id = tool_call.executor_call_id
         tracked = False
         if self._tool_call_started is not None:
             tracked = self._tool_call_started()
@@ -948,12 +1016,12 @@ class WebSocketExecutorConnection:
                     },
                 )
         if output_chunk_callback is not None:
-            self._tool_chunk_callbacks[tool_call.call_id] = output_chunk_callback
+            self._tool_chunk_callbacks[call_id] = output_chunk_callback
         try:
             result = await self.rpc_call(
                 "tool.execute",
                 {
-                    "call_id": tool_call.call_id,
+                    "call_id": call_id,
                     "tool_name": tool_call.name,
                     "arguments": tool_call.arguments,
                     "runtime_metadata": tool_call.runtime_metadata,
@@ -1046,7 +1114,7 @@ class WebSocketExecutorConnection:
             error_detail = str(exc)[:500]
             return ToolResult(output=f"Tool execution failed: {error_detail}", is_error=True)
         finally:
-            self._tool_chunk_callbacks.pop(tool_call.call_id, None)
+            self._tool_chunk_callbacks.pop(call_id, None)
             if tracked and self._tool_call_finished is not None:
                 self._tool_call_finished()
 
@@ -1342,6 +1410,29 @@ class WebSocketExecutorConnection:
             timeout=10.0,
         )
         return bind_shell_status(result, self.executor_id)
+
+    async def background_shell_stop(
+        self, *, shell_id: str, conversation_id: str, incarnation: str
+    ) -> dict[str, Any]:
+        """Stop one background shell on its owner's request.
+
+        Not replay-safe: a lost response is reported to the caller, which
+        reconciles through a fresh status read instead of resending.
+        """
+        if not self._connected:
+            raise ExecutorDisconnectedError(
+                f"Executor {self.executor_id} is not connected",
+                DeliveryState.NOT_SENT,
+                code="executor_disconnected",
+                executor_id=self.executor_id,
+                retry_after=1.0,
+            )
+        await self._ensure_current_ownership()
+        return await self.rpc_call(
+            "shell.background_stop",
+            {"shell_id": shell_id, "conversation_id": conversation_id, "incarnation": incarnation},
+            timeout=15.0,
+        )
 
     async def file_digests(self, *, paths: list[str]) -> dict[str, Any]:
         """Read-only SHA-256 of regular files on this executor, without caching."""
@@ -2130,6 +2221,7 @@ class WebSocketExecutorProvider:
         self._ready_events: dict[str, asyncio.Event] = {}
         self._connection_waiters: dict[str, set[asyncio.Event]] = {}
         self._background_shell_completed_callback: Any | None = None
+        self._tool_catalog_changed_callback: Callable[[str, str], None] | None = None
         self._oauth_loopback_callback: Any | None = None
         self._local_model_progress_callback: Any | None = None
         self._local_model_completed_callback: Any | None = None
@@ -2471,6 +2563,7 @@ class WebSocketExecutorProvider:
             tool_call_finished=self._tool_call_finished,
         )
         conn.register_background_shell_completed_callback(self._background_shell_completed_callback)
+        conn.register_tool_catalog_changed_callback(self._tool_catalog_changed_callback)
         conn.register_oauth_loopback_callback(self._oauth_loopback_callback)
         conn.register_local_model_callbacks(
             on_progress=self._local_model_progress_callback,
@@ -2607,6 +2700,15 @@ class WebSocketExecutorProvider:
         self._background_shell_completed_callback = callback
         for connection in self._connections.values():
             connection.register_background_shell_completed_callback(callback)
+
+    def register_tool_catalog_changed_callback(
+        self, callback: Callable[[str, str], None] | None
+    ) -> None:
+        """Register callback for catalog invalidations of all current and future connections."""
+
+        self._tool_catalog_changed_callback = callback
+        for connection in self._connections.values():
+            connection.register_tool_catalog_changed_callback(callback)
 
     def register_oauth_loopback_callback(self, callback: Any | None) -> None:
         """Register callback for all current and future OAuth loopback callbacks."""

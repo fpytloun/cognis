@@ -6,9 +6,11 @@ from typing import Any
 
 from sqlalchemy import select
 
+from cognis.api.chat_v2.side_thread_transcript import SideThreadTranscriptReader
 from cognis.api.chat_v2.sync import ConversationSessionRef
 from cognis.api.common import api_exception
 from cognis.core.historical_tool_output import source_session_authority
+from cognis.core.side_threads import transcript_boundary
 from cognis.providers.guardrails.events import EventStoreAuthority
 from cognis.store.models import Agent
 
@@ -120,6 +122,10 @@ def _bind_ref(
             agent_owner_email=agent_owner_email,
         )
     )
+    boundary = transcript_boundary(session_row)
+    if boundary is not None:
+        # Every Chat v2 read of a side thread shows only its own transcript.
+        reader = SideThreadTranscriptReader(reader, boundary)
     authority_token = getattr(reader, "authority_token", None)
     if not isinstance(authority_token, str) or not authority_token:
         raise api_exception(

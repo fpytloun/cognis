@@ -4,11 +4,13 @@ import { tick } from 'svelte';
 
 import ConversationModalWorkspace from './ConversationModalWorkspace.svelte';
 const requests = vi.hoisted(() => ({
-  detail: vi.fn(), managedAction: vi.fn(), activityOverview: vi.fn(), goto: vi.fn(),
+  detail: vi.fn(), managedAction: vi.fn(), activityOverview: vi.fn(), snapshot: vi.fn(), goto: vi.fn(),
 }));
 vi.mock('$app/navigation', () => ({ goto: requests.goto }));
 vi.mock('$lib/stores/confirm', () => ({ confirmAction: vi.fn(async () => true) }));
-vi.mock('$lib/chat-v2/api', () => ({ chatV2Api: { activityOverview: requests.activityOverview } }));
+vi.mock('$lib/chat-v2/api', () => ({
+  chatV2Api: { activityOverview: requests.activityOverview, snapshot: requests.snapshot },
+}));
 
 vi.mock('$lib/api/client', () => ({
   api: {
@@ -52,6 +54,7 @@ describe('ConversationModalWorkspace inspector', () => {
     requests.detail.mockReset();
     requests.managedAction.mockReset();
     requests.goto.mockReset();
+    requests.snapshot.mockReset().mockRejectedValue(new Error('no snapshot in tests'));
     requests.activityOverview.mockReset().mockResolvedValue({ workstreams: [] });
   });
   beforeAll(() => {
@@ -244,6 +247,53 @@ describe('ConversationModalWorkspace inspector', () => {
       open: true,
       controlsId: 'dashboard-conversation-inspector-conversation-one',
     });
+  });
+
+  it('shows the root context usage from the displayed timeline without a session snapshot', async () => {
+    const view = render(ConversationModalWorkspace, {
+      conversationId: 'conversation-one', sessionId: 'session-root', inspectorControlInHeader: true,
+    });
+    await view.component.toggleInspector(true);
+    await fireEvent.click(screen.getByRole('button', { name: 'Runtime context' }));
+    const tokens = () => screen.getByTestId('dashboard-conversation-inspector-conversation-one-context-tokens');
+    await waitFor(() => expect(tokens()).toHaveTextContent('4321'));
+    expect(requests.snapshot).not.toHaveBeenCalled();
+
+    // After rotation the earlier session's usage is not shown as the new one's;
+    // the new session's own diagnostics are read instead.
+    await fireEvent.click(screen.getByRole('button', { name: 'Rotate session' }));
+    await waitFor(() => expect(requests.snapshot).toHaveBeenCalledWith(
+      expect.objectContaining({ session_id: 'session-rotated' }), expect.anything(),
+    ));
+    expect(tokens()).toHaveTextContent('');
+  });
+
+  it('falls back to the session diagnostics when the timeline fails or drops its measurement', async () => {
+    const view = render(ConversationModalWorkspace, {
+      conversationId: 'conversation-one', sessionId: 'session-root', inspectorControlInHeader: true,
+    });
+    await view.component.toggleInspector(true);
+    await fireEvent.click(screen.getByRole('button', { name: 'Runtime context' }));
+    const tokens = () => screen.getByTestId('dashboard-conversation-inspector-conversation-one-context-tokens');
+    await waitFor(() => expect(tokens()).toHaveTextContent('4321'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Timeline failed' }));
+    await waitFor(() => expect(requests.snapshot).toHaveBeenCalledWith(
+      expect.objectContaining({ session_id: 'session-root' }), expect.anything(),
+    ));
+    expect(tokens()).toHaveTextContent('');
+  });
+
+  it('does not show usage measured for another session as the displayed one', async () => {
+    const view = render(ConversationModalWorkspace, {
+      conversationId: 'conversation-one', sessionId: 'session-root', inspectorControlInHeader: true,
+    });
+    await view.component.toggleInspector(true);
+    await fireEvent.click(screen.getByRole('button', { name: 'Runtime context for another session' }));
+    await waitFor(() => expect(requests.snapshot).toHaveBeenCalledWith(
+      expect.objectContaining({ session_id: 'session-root' }), expect.anything(),
+    ));
+    expect(screen.getByTestId('dashboard-conversation-inspector-conversation-one-context-tokens'))
+      .toHaveTextContent('');
   });
 
   it('switches narrow containers to a collapsed overlay without unmounting chat', async () => {

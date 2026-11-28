@@ -3,15 +3,87 @@ from __future__ import annotations
 import pytest
 
 from cognis.core.followups import (
+    GOAL_NOT_MET_REASON,
+    MID_STREAM_FAILURE_CONTINUATION_REASON,
+    TOOL_CALL_CEILING_CONTINUATION_REASON,
+    ContinuationFollowUp,
     FollowUpMode,
     FollowUpOriginKind,
     FollowUpPolicy,
     FollowUpRequiredAction,
     FollowUpStatus,
     GateFollowUp,
+    LoopFollowUp,
+    build_automatic_continuation_follow_up,
     build_follow_up_id,
+    follow_up_origin_kind,
+    loop_iteration_identity,
+    parse_follow_up_metadata,
     render_follow_up_block,
 )
+
+
+def test_successors_of_a_loop_fire_keep_its_iteration_and_report_loop() -> None:
+    fire = LoopFollowUp(
+        follow_up_id="loop:loop_0123456789:7",
+        mode="integrate",
+        origin_kind="loop",
+        relevance_hint="same_thread",
+        required_action="integrate_result",
+        status="completed",
+        driver_id="loop_0123456789",
+        fire_seq=7,
+        trigger="interval",
+        prompt="check PR 412",
+        iteration=7,
+    )
+    ceiling = build_automatic_continuation_follow_up(
+        conversation_id="chat",
+        turn_id="turn-1",
+        reason=TOOL_CALL_CEILING_CONTINUATION_REASON,
+        metadata={},
+        prior_follow_up=fire,
+    )
+    recovery = build_automatic_continuation_follow_up(
+        conversation_id="chat",
+        turn_id="turn-2",
+        reason=MID_STREAM_FAILURE_CONTINUATION_REASON,
+        metadata={},
+        prior_follow_up=ceiling,
+    )
+    goal = ContinuationFollowUp(
+        follow_up_id="goal:chat:1",
+        mode="integrate",
+        origin_kind="continuation",
+        relevance_hint="same_thread",
+        required_action="integrate_result",
+        status="completed",
+        reason=GOAL_NOT_MET_REASON,
+        attempt=1,
+        max_attempts=5,
+    )
+    plain = build_automatic_continuation_follow_up(
+        conversation_id="chat",
+        turn_id="turn-3",
+        reason=TOOL_CALL_CEILING_CONTINUATION_REASON,
+        metadata={},
+        prior_follow_up=goal,
+    )
+
+    assert ceiling is not None and recovery is not None and plain is not None
+    # The identity survives the durable payload round trip the scheduler uses.
+    restored = parse_follow_up_metadata(recovery.model_dump(mode="json"))
+    assert [loop_iteration_identity(item) for item in (fire, ceiling, restored)] == [
+        ("loop_0123456789", 7)
+    ] * 3
+    assert loop_iteration_identity(goal) is None and loop_iteration_identity(plain) is None
+    assert [follow_up_origin_kind(item) for item in (fire, ceiling, goal, plain, None)] == [
+        "loop",
+        "loop",
+        "continuation",
+        "continuation",
+        None,
+    ]
 
 
 @pytest.mark.asyncio
@@ -118,6 +190,45 @@ def test_gate_follow_up_rejects_non_paused_status() -> None:
             gate_message="Need approval",
             gate_options=[],
         )
+
+
+def test_user_stopped_background_command_follow_up_attributes_the_stop() -> None:
+    # A busy command fills the whole 1200-char tail the executor reports, so
+    # the follow-up's truncated output never reaches the stop notice at its end.
+    full_tail = ("request served in 3ms\n" * 60)[-1180:] + "\n[Stopped by the user from Cognis.]\n"
+    follow_up = FollowUpPolicy().build_background_tool_follow_up(
+        conversation_id="conv-1",
+        shell_id="shell_123",
+        executor_id="exec-a",
+        executor_type="websocket",
+        status="killed",
+        exit_code=-15,
+        command="npm run dev",
+        description="Dev server",
+        runtime_seconds=40.0,
+        output_tail=full_tail[-1200:],
+        stopped_by="user",
+    )
+
+    assert follow_up.status is FollowUpStatus.CANCELLED
+    rendered = render_follow_up_block(follow_up)
+    assert "status: cancelled" in rendered
+    assert "stopped_by: user" in rendered
+    assert "[truncated]" in rendered
+
+    agent_kill = FollowUpPolicy().build_background_tool_follow_up(
+        conversation_id="conv-1",
+        shell_id="shell_124",
+        executor_id="exec-a",
+        executor_type="websocket",
+        status="killed",
+        exit_code=-15,
+        command="npm run dev",
+        description="Dev server",
+        runtime_seconds=40.0,
+        output_tail="ready",
+    )
+    assert "stopped_by" not in render_follow_up_block(agent_kill)
 
 
 def test_background_tool_follow_up_renders_executor_and_description() -> None:

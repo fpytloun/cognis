@@ -20,7 +20,8 @@ describe('rich deliverable action menus', () => {
     expect(deliverable).toContain('--rich-action-size: 2.25rem;');
     for (const source of [share, download]) {
       expect(source).toContain("import './document-actions.css'");
-      expect(source).toContain('class="document-icon-action"');
+      // Share drops the header frame when it renders as a labelled ⋯ menu row.
+      expect(source).toContain('document-icon-action');
       expect(source).not.toMatch(/width: 44px; height: 44px/);
     }
     expect(actions).toMatch(/width: var\(--rich-action-size,/);

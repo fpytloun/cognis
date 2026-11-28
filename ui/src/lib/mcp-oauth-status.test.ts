@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { formatMcpOAuthStatus, isMcpOAuthStatusCritical } from './mcp-oauth-status';
+import { formatMcpOAuthStatus, mcpOAuthPhase } from './mcp-oauth-status';
 
 describe('MCP OAuth status formatting', () => {
   it('does not render access-token expiry as connection lifetime', () => {
@@ -11,7 +11,7 @@ describe('MCP OAuth status formatting', () => {
       expires_at: '2026-06-08T09:29:00Z'
     });
 
-    expect(formatted).toContain('Connected · access token valid until');
+    expect(formatted).toContain('Access token valid until');
     expect(formatted).toContain('authorization refreshable; no refresh expiry reported');
     expect(formatted).not.toContain('Connected until');
   });
@@ -24,7 +24,7 @@ describe('MCP OAuth status formatting', () => {
       authorization_expires_at: '2026-07-08T09:29:00Z'
     });
 
-    expect(formatted).toContain('Connected · access token valid until');
+    expect(formatted).toContain('Access token valid until');
     expect(formatted).toContain('authorization refreshable until');
   });
 
@@ -39,11 +39,13 @@ describe('MCP OAuth status formatting', () => {
     expect(formatted).toContain('MCP server is not functional');
     expect(formatted).toContain('refresh authorization expired');
     expect(formatted).toContain('Re-authenticate');
-    expect(isMcpOAuthStatusCritical({
+    expect(mcpOAuthPhase({
       connected: false,
+      authorized: false,
       refreshable: true,
+      status: 'active',
       authorization_expires_at: '2000-01-01T00:00:00Z'
-    })).toBe(true);
+    })).toBe('attention');
   });
 
   it('never renders Connected for an expired token waiting on refresh', () => {
@@ -59,12 +61,41 @@ describe('MCP OAuth status formatting', () => {
 
     expect(formatted).toContain('access token is expired');
     expect(formatted).not.toContain('Connected');
-    expect(isMcpOAuthStatusCritical({
+    expect(mcpOAuthPhase({
       connected: false,
       authorized: true,
       runtime_connected: false,
       refresh_state: 'refresh_due'
-    })).toBe(true);
+    })).toBe('connecting');
+  });
+
+  it('moves through the authorization lifecycle without a stale failure state', () => {
+    expect(mcpOAuthPhase(undefined)).toBe('loading');
+    expect(mcpOAuthPhase({ connected: false })).toBe('not_authorized');
+    expect(mcpOAuthPhase({
+      connected: false,
+      pending_authorization: {
+        flow: 'authorization_code',
+        transaction_id: 'tx',
+        expires_at: '2099-01-01T00:00:00Z',
+        authorization_url: 'https://issuer.example/authorize'
+      }
+    })).toBe('awaiting_authorization');
+    expect(mcpOAuthPhase({
+      connected: true,
+      authorized: true,
+      runtime_connected: true,
+      pending_authorization: {
+        flow: 'authorization_code',
+        transaction_id: 'reauth',
+        expires_at: '2099-01-01T00:00:00Z',
+        authorization_url: 'https://issuer.example/authorize'
+      }
+    })).toBe('awaiting_authorization');
+    expect(mcpOAuthPhase({ connected: true, authorized: true, runtime_connected: false })).toBe('connecting');
+    expect(mcpOAuthPhase({ connected: true, authorized: true, runtime_connected: true })).toBe('connected');
+    expect(mcpOAuthPhase({ connected: false, authorized: false, status: 'revoked' })).toBe('not_authorized');
+    expect(mcpOAuthPhase({ connected: false, authorized: false, invalid: true, status: 'invalid' })).toBe('attention');
   });
 
   it('requires reauthentication after an indeterminate rotating refresh', () => {

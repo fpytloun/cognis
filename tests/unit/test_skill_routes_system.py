@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cognis.api.app import create_app
@@ -192,18 +193,21 @@ def test_non_admin_cannot_reset_system_skill(monkeypatch: object, tmp_path: Path
         assert response.status_code == 403
 
 
+@pytest.mark.parametrize("skill_id", ["cognis-task-manager", "cognis-rich-deliverable"])
 def test_reset_system_skill_is_idempotent_when_already_default(
-    monkeypatch: object, tmp_path: Path
+    monkeypatch: object,
+    tmp_path: Path,
+    skill_id: str,
 ) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
         client.portal.call(lambda: _seed_user(client.app, email="admin@example.com", role="admin"))
         headers = _auth_headers(client.app, email="admin@example.com", role="admin")
 
-        first = client.get("/api/v1/skills/cognis-task-manager", headers=headers)
+        first = client.get(f"/api/v1/skills/{skill_id}", headers=headers)
         assert first.status_code == 200
         original_version = first.json()["current_version_id"]
 
-        reset = client.post("/api/v1/skills/cognis-task-manager/reset", headers=headers)
+        reset = client.post(f"/api/v1/skills/{skill_id}/reset", headers=headers)
 
         assert reset.status_code == 200
         assert reset.json()["current_version_id"] == original_version

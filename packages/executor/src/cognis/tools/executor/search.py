@@ -221,6 +221,10 @@ async def _glob_with_fd(base: Path, pattern: str) -> ToolResult | None:
         error = stderr.decode("utf-8", errors="replace").strip()
         return ToolResult(output=f"Glob error: {error or 'fd failed'}", is_error=True)
 
+    return await asyncio.to_thread(_glob_fd_results_sync, base, stdout)
+
+
+def _glob_fd_results_sync(base: Path, stdout: bytes) -> ToolResult:
     matches = [
         Path(line)
         for line in stdout.decode("utf-8", errors="replace").splitlines()

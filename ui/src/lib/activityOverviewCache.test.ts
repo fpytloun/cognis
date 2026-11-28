@@ -849,22 +849,17 @@ describe('activityOverviewCache', () => {
     pending.resolve(overview(scope));
   });
 
-  it('emits only fixed client cache and request metric names', async () => {
+  it('reports timings for network reads only, not for cache lookups', async () => {
     const scope = conversationTimelineScope('conversation-metrics');
     const metric = vi.mocked(chatV2Api.clientPerformance);
     metric.mockClear();
     expect(getActivityOverviewEntry(scope)).toBeNull();
     await requestActivityOverview(scope, async () => overview(scope));
-    expect(getActivityOverviewEntry(scope)?.state).toBe('fresh');
+    for (let index = 0; index < 5; index++) expect(getActivityOverviewEntry(scope)?.state).toBe('fresh');
     invalidateActivityOverview(scope.key);
     expect(getActivityOverviewEntry(scope)?.state).toBe('stale');
 
-    expect(new Set(metric.mock.calls.map(([name]) => name))).toEqual(new Set([
-      'activity_overview_cache_miss_ms',
-      'activity_overview_cache_fresh_ms',
-      'activity_overview_cache_stale_ms',
-      'activity_overview_request_success_ms',
-    ]));
+    expect(metric.mock.calls.map(([name]) => name)).toEqual(['activity_overview_request_success_ms']);
   });
 
   it('debounces cached revision bursts to one latest exact-scope request', async () => {

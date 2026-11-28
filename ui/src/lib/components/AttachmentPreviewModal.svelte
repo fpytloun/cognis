@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { getAttachmentAccess } from '$lib/attachments/access';
+  const access = getAttachmentAccess();
+  const documentAccess = access?.documentAccess ?? true;
   import X from 'lucide-svelte/icons/x';
   import Search from 'lucide-svelte/icons/search';
   import Button from './ui/Button.svelte';
@@ -24,6 +27,8 @@
   import type { AttachmentRef } from '$lib/types/api';
   import DocumentLinkActions from './rich/DocumentLinkActions.svelte';
   import DocumentFavoriteButton from './DocumentFavoriteButton.svelte';
+  import DocumentToolbar from './document/DocumentToolbar.svelte';
+  import { provideContentsBridge } from './document/toolbar-bridge';
   import DeferredPrivateView from './ui/DeferredPrivateView.svelte';
   import { deliverableAudio } from './ui/private-view-definitions';
   import { appDocumentAudioClient } from '$lib/app-document-audio';
@@ -85,13 +90,13 @@
     : api.artifacts.signedUrl(shown.attachment.artifact_id, 3600, 'download').then(result => result.url);
 
   let panel = $state<HTMLDivElement | null>(null);
+  const contents = provideContentsBridge();
   function searchDocument(event?: MouseEvent) {
     const details = event?.currentTarget instanceof Element ? event.currentTarget.closest('details') : null;
     if (details) { details.open = false; details.querySelector('summary')?.focus(); }
     const scope = panel?.querySelector<HTMLElement>('[data-find-scope]');
     if (scope) requestFind(scope);
   }
-  let closeButton = $state<HTMLButtonElement | null>(null);
   let overlayId = $state<string | null>(null);
   let content = $state('');
   let truncated = $state(false);
@@ -133,12 +138,14 @@
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const overlay = registerOverlay({ kind: 'fullscreen', blocksChrome: true, root: () => panel });
     overlayId = overlay.id;
-    void tick().then(() => closeButton?.focus());
+    void tick().then(() => panel?.querySelector<HTMLElement>('[data-close-preview]')?.focus());
     // Revision history is optional: the preview never depends on it loading.
-    void Promise.resolve().then(() => api.artifacts.revisions(attachment.artifact_id))
-      .then(history => { if (!disposed) revisions = history.revisions; }).catch(() => {});
+    if (documentAccess) {
+      void Promise.resolve().then(() => api.artifacts.revisions(attachment.artifact_id))
+        .then(history => { if (!disposed) revisions = history.revisions; }).catch(() => {});
+    }
     if (['text', 'markdown', 'mermaid', 'csv'].includes(kind)) {
-      void api.artifacts.textPreview(attachment.artifact_id).then((result) => {
+      void (access?.textPreview ?? api.artifacts.textPreview)(attachment.artifact_id).then((result) => {
         if (initial.signal.aborted) return;
         content = result.content;
         truncated = result.truncated;
@@ -163,42 +170,36 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-<FeedbackHost source={{ kind: 'document', content_ref: shown.attachment.artifact_id }}>
-<div data-find-container use:portal bind:this={panel} class="attachment-preview app-viewport-overlay app-safe-fullscreen z-[90] isolate overflow-hidden bg-surface text-foreground" role="dialog" aria-modal="true" aria-labelledby="attachment-preview-title" tabindex="-1" data-blocking-overlay>
-    <header data-find-toolbar class="attachment-preview-header app-safe-fullscreen__toolbar flex min-w-0 items-center justify-between gap-2 border-b border-separator bg-chrome py-1">
-      <div class="flex min-w-0 flex-1 items-center gap-1">
-        <div class="min-w-0">
-          <h2 id="attachment-preview-title" class="min-w-0 truncate text-lg font-semibold text-foreground" title={shown.attachment.filename}>{shown.attachment.filename}</h2>
-          <p class="mt-0.5 truncate text-xs text-muted">{shown.attachment.mime_type ?? 'file'}</p>
-        </div>
-        <DocumentFavoriteButton kind="artifact" id={shown.attachment.artifact_id} />
-      </div>
-      <div data-find-actions class="flex shrink-0 items-center gap-2">
+<FeedbackHost source={documentAccess ? { kind: 'document', content_ref: shown.attachment.artifact_id } : null}>
+<div data-find-container use:portal bind:this={panel} class="attachment-preview app-viewport-overlay app-safe-fullscreen z-[90] isolate overflow-hidden bg-surface text-foreground" role="dialog" aria-modal="true" aria-label={shown.attachment.filename} tabindex="-1" data-blocking-overlay>
+    <div class={`attachment-preview-content app-safe-fullscreen__content min-w-0 ${['html', 'pdf', 'video', 'audio'].includes(shown.kind) ? 'flex flex-col overflow-hidden' : 'overflow-auto p-3'}`}>
+      <DocumentToolbar title={shown.attachment.filename} titleReady={!loading} showProgress={!['html', 'pdf', 'video', 'audio'].includes(shown.kind)}
+        toc={!!$contents} tocOpen={$contents?.open ?? false} onToggleToc={$contents?.toggle}
+          contents={$contents?.items ?? []} onNavigateContents={$contents?.navigate}>
         <FeedbackIndicator />
-        <DeferredPrivateView definition={deliverableAudio} label="audio controls" viewProps={{ sourceRef: shown.attachment.artifact_id, client: appDocumentAudioClient, rich: true }} />
-        {#if revisions.length > 1}
-          {#key shown.attachment.artifact_id}
-            <RevisionSwitcher testid="artifact-revision" currentId={shown.attachment.artifact_id}
-              label={`Revision ${revisions.find(revision => revision.artifact_id === shown.attachment.artifact_id)?.revision ?? 1} of ${Math.max(...revisions.map(revision => revision.revision))}`}
-              load={async () => revisions.map(revision => ({ ...revision, id: revision.artifact_id }))}
-              onSelect={revision => void showRevision(revision)} />
-          {/key}
-        {/if}
-        <CompactHeaderActions alwaysShowMenu={searchable}>
-          {#snippet children(menu: boolean)}
-            {#if menu && searchable}<Button variant="ghost" size="inline" data-menu-close onclick={searchDocument}><Search size={18} />Search in document</Button>{/if}
-            {#if !menu || $isCompactViewport}
-            {#key shown.attachment.artifact_id}
-            <AttachmentSaveButton filename={shown.attachment.filename} resolveUrl={downloadUrl} class="document-icon-action" label={menu ? 'Download' : ''} />
-            {/key}
-            <DocumentLinkActions internalUrl={`/library/artifact/${encodeURIComponent(shown.attachment.artifact_id)}`} createLink={$sharingPermission ? createPublicLink : undefined} defaultMode={viewEligible(shown.attachment.mime_type ?? '', shown.attachment.filename) ? 'view' : 'download'} shareLabel={menu ? 'Share link' : ''} />
+        {#if documentAccess}<DeferredPrivateView definition={deliverableAudio} label="audio controls" viewProps={{ sourceRef: shown.attachment.artifact_id, client: appDocumentAudioClient, rich: true }} />{/if}
+        <CompactHeaderActions menuOnly>
+          {#snippet children()}
+            {#if searchable}<Button variant="ghost" size="inline" data-menu-close onclick={searchDocument}><Search size={18} />Search in document</Button>{/if}
+            {#if revisions.length > 1}
+              {#key shown.attachment.artifact_id}
+                <RevisionSwitcher testid="artifact-revision" currentId={shown.attachment.artifact_id}
+                  label={`Revision ${revisions.find(revision => revision.artifact_id === shown.attachment.artifact_id)?.revision ?? 1} of ${Math.max(...revisions.map(revision => revision.revision))}`}
+                  load={async () => revisions.map(revision => ({ ...revision, id: revision.artifact_id }))}
+                  onSelect={revision => void showRevision(revision)} />
+              {/key}
             {/if}
+            {#if documentAccess}<DocumentFavoriteButton kind="artifact" id={shown.attachment.artifact_id} showLabel />{/if}
+            {#key shown.attachment.artifact_id}
+              <AttachmentSaveButton filename={shown.attachment.filename} resolveUrl={downloadUrl} class="" label="Download" />
+            {/key}
+            {#if documentAccess}<DocumentLinkActions internalUrl={`/library/artifact/${encodeURIComponent(shown.attachment.artifact_id)}`} createLink={$sharingPermission ? createPublicLink : undefined} defaultMode={viewEligible(shown.attachment.mime_type ?? '', shown.attachment.filename) ? 'view' : 'download'} shareLabel="Share link" />{/if}
           {/snippet}
         </CompactHeaderActions>
-        <button bind:this={closeButton} class="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-foreground hover:bg-surface-hover" onclick={onClose} type="button" title="Close" aria-label="Close preview"><X class="h-5 w-5" /></button>
-      </div>
-    </header>
-    <div class={`attachment-preview-content app-safe-fullscreen__content min-w-0 ${['html', 'pdf', 'video', 'audio'].includes(shown.kind) ? 'overflow-hidden' : 'overflow-auto p-3'}`}>
+        <Button variant="ghost" size="icon" class="document-icon-action" onclick={onClose} title="Close" aria-label="Close preview" data-close-preview><X aria-hidden="true" /></Button>
+      </DocumentToolbar>
+       <!-- The toolbar takes its row first; media gets exactly the height that remains. -->
+       <div class="min-h-0 flex-1">
        <FeedbackWorkspace>
       {#if loading}
         <p class="text-sm text-muted">Loading preview…</p>
@@ -210,6 +211,7 @@
         {/key}
       {/if}
        </FeedbackWorkspace>
+       </div>
     </div>
 </div>
 </FeedbackHost>
@@ -219,10 +221,5 @@
   .attachment-preview-content {
     margin-left: var(--app-overlay-inner-left, 0px);
     margin-right: var(--app-overlay-inner-right, 0px);
-  }
-  .attachment-preview-header {
-    width: 100%;
-    padding-left: max(.5rem, var(--app-overlay-inner-left, 0px));
-    padding-right: max(.5rem, var(--app-overlay-inner-right, 0px));
   }
 </style>

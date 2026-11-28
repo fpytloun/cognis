@@ -1,7 +1,23 @@
 import { blockType, type RichBlock } from '$lib/rich-deliverable';
 import { richIdentity, tableSource, withTableSource, type RichTableGrid } from '$lib/feedback/annotations/rich';
+import { isFooterAggregate, type FooterAggregate } from '$lib/rich-value-footers';
 
-export type ColumnDef = { key: string; label: string; align?: string };
+export type ColumnDef = {
+  key: string;
+  label: string;
+  align?: string;
+  format?: string;
+  priority?: number;
+  images?: Record<string, unknown>[];
+  /** Unit ID, custom notation or free-text suffix for numeric cells. */
+  unit?: string;
+  decimals?: number;
+  footer?: FooterAggregate;
+  /** true wraps text over lines, false never wraps or clips; omitted decides from the content. */
+  wrap?: boolean;
+  /** Widest the column grows, in characters. */
+  max_width?: number;
+};
 
 export function objectList(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value)
@@ -46,7 +62,8 @@ export function tableRangeGrid(block: RichBlock, rows: Record<string, unknown>[]
 }
 
 export function humanize(value: string): string {
-  return value.replace(/[_-]/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+  // Unicode-aware: an ASCII word boundary sits inside "Káva" and would capitalise its "v".
+  return value.replace(/[_-]/g, ' ').replace(/(?<![\p{L}\p{M}\p{N}_])\p{L}/gu, (char) => char.toUpperCase());
 }
 
 export function valueText(value: unknown): string {
@@ -54,6 +71,12 @@ export function valueText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   return JSON.stringify(value);
+}
+
+export function deltaText(value: unknown): string {
+  return typeof value === 'number'
+    ? new Intl.NumberFormat(undefined, { signDisplay: 'exceptZero', maximumFractionDigits: 2 }).format(value)
+    : valueText(value).replace(/^(\d)/, '+$1');
 }
 
 export function tableRows(block: RichBlock): Record<string, unknown>[] {
@@ -91,11 +114,55 @@ export function tableColumns(block: RichBlock, currentRows: Record<string, unkno
           key,
           label: String(record.label ?? record.title ?? humanize(key)),
           align: String(record.align ?? ''),
+          format: typeof record.format === 'string' ? record.format : undefined,
+          priority: typeof record.priority === 'number' ? record.priority : undefined,
+          images: objectList(record.images),
+          unit: typeof record.unit === 'string' && record.unit.trim() ? record.unit : undefined,
+          decimals: typeof record.decimals === 'number' ? record.decimals : undefined,
+          footer: isFooterAggregate(record.footer) ? record.footer : undefined,
+          wrap: typeof record.wrap === 'boolean' ? record.wrap : undefined,
+          max_width: typeof record.max_width === 'number' ? record.max_width : undefined,
         };
       })
       .filter((col) => col.key);
   }
   return currentRows[0] ? Object.keys(currentRows[0]).map((key) => ({ key, label: humanize(key) })) : [];
+}
+
+/** Text of this many characters with a space in it reads as free text, not a short value. */
+export const LONG_TEXT_LENGTH = 40;
+/** Default widest line of a wrapping column, in characters. */
+export const WRAP_WIDTH = 40;
+
+/**
+ * How a column sizes. `fit` keeps every value on one line at its full width (the table
+ * grows and scrolls instead). `long` is free text that the table may narrow; `wrap` is
+ * text that wraps over lines. `maxWidth` is the widest the column grows, in characters.
+ */
+export type ColumnFit = { mode: 'fit' | 'long' | 'wrap'; maxWidth: number | null };
+
+/** Whether a cell value reads as free text that a `long` column may clip or wrap. */
+export function isLongText(value: unknown): boolean {
+  const cell = asTypedCell(value);
+  const text = valueText(cell ? cell.label ?? cell.value : value);
+  return text.length >= LONG_TEXT_LENGTH && /\s/.test(text);
+}
+
+/**
+ * `wrap: false` wins over `max_width`. In a `long` column only the long values narrow;
+ * its short values still keep one line at full width.
+ */
+export function columnFit(column: ColumnDef, rows: Record<string, unknown>[]): ColumnFit {
+  const maxWidth = column.max_width ?? null;
+  if (column.wrap === true) return { mode: 'wrap', maxWidth: maxWidth ?? WRAP_WIDTH };
+  if (column.wrap === false || column.format === 'image') return { mode: 'fit', maxWidth: null };
+  if (maxWidth !== null) return { mode: 'long', maxWidth };
+  return { mode: rows.some(row => isLongText(row[column.key])) ? 'long' : 'fit', maxWidth: null };
+}
+
+/** Whether a table declares column units, decimals or footers, which need the value formatter. */
+export function tableNeedsValueFormat(block: RichBlock): boolean {
+  return tableColumns(block, []).some((col) => col.unit !== undefined || col.decimals !== undefined || col.footer !== undefined);
 }
 
 export function blockTone(block: RichBlock): string {
@@ -173,10 +240,6 @@ export function blockSources(block: RichBlock, fallbackSources: Record<string, u
 
 export function listBackedItems(block: RichBlock): Record<string, unknown>[] {
   return objectList(block.items ?? block.data ?? block.steps);
-}
-
-export function galleryBlocks(children: RichBlock[]): RichBlock[] {
-  return children.map((child) => ({ ...child, type: String(child.type ?? child.kind ?? 'figure') }));
 }
 
 export function isGroupBlock(block: RichBlock): boolean {

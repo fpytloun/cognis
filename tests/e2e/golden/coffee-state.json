@@ -1,0 +1,5 @@
+{
+  "baseline": {"as_of": "2026-11-01T00:00:00Z", "grams": 375},
+  "accounting": {"delivered_g": 0},
+  "settings": {"consumption_g_day": 50, "reorder_below_g": 250, "target_stock_g": 500}
+}

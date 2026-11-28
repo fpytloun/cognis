@@ -31,6 +31,7 @@ vi.mock('$lib/api/client', () => ({
 }));
 
 import SharedInspectorTabs from './SharedInspectorTabs.svelte';
+import InspectorTabStrip from './InspectorTabStrip.svelte';
 // Controlled loader promises below own readiness, not fixture compilation time.
 import WorkView from '$lib/components/work/WorkView.svelte';
 import SessionDetailsBody from '$lib/components/session/SessionDetailsBody.svelte';
@@ -205,17 +206,19 @@ describe('SharedInspectorTabs', () => {
     expect(sessionTab).toHaveAttribute('aria-selected', 'true');
   });
 
-  it('reuses the same controlled tab header in the chat Inspector without duplicate loading', () => {
-    render(SharedInspectorTabs, {
-      scope,
-      sessionId: 'session-1',
+  it('reuses the same controlled tab header in the chat Inspector without duplicate loading', async () => {
+    const onChange = vi.fn();
+    render(InspectorTabStrip, {
       activeTab: 'session',
-      headerOnly: true,
       idPrefix: 'conversation-info',
       testIdPrefix: 'conversation-info',
+      onChange,
     });
 
     expect(screen.getByRole('tab', { name: 'Session' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: 'Session' })).toHaveAttribute('id', 'conversation-info-tab-session');
+    await fireEvent.click(screen.getByRole('tab', { name: 'Work' }));
+    expect(onChange).toHaveBeenLastCalledWith('work');
     expect(screen.queryByRole('tabpanel')).not.toBeInTheDocument();
     expect(mocks.activityOverview).not.toHaveBeenCalled();
     expect(mocks.intarisDetail).not.toHaveBeenCalled();
@@ -237,7 +240,7 @@ describe('SharedInspectorTabs', () => {
   });
 
   it('renders a Usage header only without mounting any data panel', () => {
-    render(SharedInspectorTabs, { scope, sessionId: 'session-1', activeTab: 'usage', headerOnly: true });
+    render(InspectorTabStrip, { activeTab: 'usage', idPrefix: 'conversation-info', testIdPrefix: 'conversation-info', onChange: vi.fn() });
     expect(screen.getByRole('tab', { name: 'Usage' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.queryByRole('region', { name: 'Usage accounting' })).not.toBeInTheDocument();
     expect(screen.queryByRole('tabpanel')).not.toBeInTheDocument();
@@ -343,15 +346,17 @@ describe('SharedInspectorTabs', () => {
     expect((await screen.findAllByText('Session summary')).length).toBeGreaterThan(0);
     expect(mocks.activityOverview).not.toHaveBeenCalled();
 
+    // A hidden Overview is not reread on Work changes; showing it reads it.
     window.dispatchEvent(new CustomEvent('cognis:work-invalidated', {
       detail: { scopeKey: scope.key },
     }));
-    await waitFor(() => expect(mocks.activityOverview).toHaveBeenCalledOnce());
     await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.activityOverview).not.toHaveBeenCalled();
     expect(screen.getAllByText('Session summary').length).toBeGreaterThan(0);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     await fireEvent.click(screen.getByRole('tab', { name: 'Overview' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Overview unavailable');
+    expect(mocks.activityOverview).toHaveBeenCalledOnce();
   });
 
   it('aborts its non-settling overview on teardown and releases the queued current request', async () => {

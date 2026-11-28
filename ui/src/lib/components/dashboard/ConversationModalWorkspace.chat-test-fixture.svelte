@@ -6,6 +6,7 @@
     onCommandResponse,
     onViewSession,
     onRuntimeActiveChange,
+    onRuntimeChange,
     agent,
   }: {
     conversationId: string;
@@ -14,6 +15,7 @@
     onCommandResponse?: (response: { data?: Record<string, unknown> }) => void;
     onViewSession?: (sessionId: string, node?: Record<string, unknown>) => void;
     onRuntimeActiveChange?: (active: boolean) => void;
+    onRuntimeChange?: (runtime: Record<string, unknown> | null) => void;
     agent?: { agent_id: string } | null;
   } = $props();
   let draft = $state('');
@@ -24,6 +26,9 @@
 <span data-testid="compact-chat-controller-sessions">{controllerSessionIds.join(',')}</span>
 <span data-testid="compact-chat-agent">{agent?.agent_id ?? ''}</span>
 <button onclick={() => onRuntimeActiveChange?.(false)}>Runtime idle</button>
+<button onclick={() => onRuntimeChange?.({ context_usage: { session_id: 'session-root', used_tokens: 4321 } })}>Runtime context</button>
+<button onclick={() => onRuntimeChange?.({ context_usage: { session_id: 'session-other', used_tokens: 9999 } })}>Runtime context for another session</button>
+<button onclick={() => onRuntimeChange?.(null)}>Timeline failed</button>
 <button onclick={() => onViewSession?.('session-delayed')}>View unresolved session</button>
 {#each ['conversation-managed-a', 'conversation-managed-b'] as conversationId}
   <button onclick={() => onViewSession?.(`session-${conversationId}`, {

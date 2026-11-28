@@ -16,13 +16,13 @@ import cognis.core.context as context_module
 from cognis.core.agent_profiles import resolve_conversation_agent_profile
 from cognis.core.context import (
     ContextAssembler,
+    ContextAssemblyResult,
     _build_agent_work_context_info,
     _build_channel_context_info,
     _build_environment_info,
     _build_web_main_chat_context_info,
     _build_web_topic_context_info,
     _find_cache_breakpoint,
-    _is_protected_context_message,
     _limit_history_native_attachment_replay,
     _load_project_instructions,
     events_to_messages,
@@ -44,10 +44,7 @@ from cognis.core.memory_aliases import MemoryAliasState
 from cognis.core.message_markers import (
     AUDIT_METADATA,
     IMMUTABLE_PREFIX,
-    LATEST_MEMORY_RECALL_CONTEXT,
     PROJECT_CONTEXT,
-    TOKEN_ESTIMATE,
-    TURN_BOUNDARY,
 )
 from cognis.core.project_context import ProjectContextEntry, build_project_instruction_message
 from cognis.core.prompts import (
@@ -64,8 +61,9 @@ from cognis.core.session_cache import (
 from cognis.core.step_profiles import (
     resolve_step_profile,
     step_profile_allows_tool,
-    step_profile_visible_by_default,
+    step_profile_selects_tool,
 )
+from cognis.core.untrusted_content import unwrap_untrusted
 from cognis.models.agent import (
     AgentCapabilities,
     AgentDefinition,
@@ -104,7 +102,6 @@ async def test_assembly_never_silently_loses_invalidated_history(
     invalidation_phase: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import cognis.core.context as context_module
 
     cache = _SessionCache()
     cache.history_events = [
@@ -142,7 +139,6 @@ async def test_assembly_never_silently_loses_invalidated_history(
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     kwargs = dict(
         session=_session(),
@@ -199,7 +195,6 @@ async def test_retry_assembly_requires_durable_original_admission(
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     kwargs = dict(
         session=_session(),
@@ -293,7 +288,6 @@ async def test_real_cache_assembly_recovers_invalidation_during_provider_await(
         llm=llm,
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     result = await assembler.assemble(
         session=session,
@@ -674,11 +668,12 @@ class _LLM:
         return sum(max(1, len(str(message.get("content", ""))) // 4) for message in messages)
 
 
-@pytest.mark.parametrize("recoverable", [True, False])
-@pytest.mark.parametrize("threshold", [0.85, 0.9])
-def test_projection_uses_steady_not_legacy_compaction_threshold(
-    recoverable: bool, threshold: float
+@pytest.mark.parametrize("ratio", [0.9, 1.0])
+def test_turn_start_projection_fires_only_at_the_trigger_and_aims_for_the_cross_turn_target(
+    ratio: float,
 ) -> None:
+    """A warm turn start keeps the cached prefix below 85% and projects to 25% at it."""
+
     from cognis.core.message_markers import RECOVERY_CALL_ID
 
     assembler = ContextAssembler(
@@ -687,9 +682,8 @@ def test_projection_uses_steady_not_legacy_compaction_threshold(
         llm=_LLM(),
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
-        compaction_threshold=threshold,
     )
-    messages = [{"role": "user", "content": "Keep this instruction"}]
+    messages: list[dict[str, object]] = [{"role": "user", "content": "Keep this instruction"}]
     for index in range(40):
         call_id = f"call-{index}"
         messages.extend(
@@ -709,85 +703,431 @@ def test_projection_uses_steady_not_legacy_compaction_threshold(
                     "role": "tool",
                     "tool_call_id": call_id,
                     "content": "data " * 4300,
-                    **({RECOVERY_CALL_ID: call_id} if recoverable else {}),
+                    RECOVERY_CALL_ID: call_id,
                 },
             ]
         )
     messages.append({"role": "user", "content": "Continue"})
+    available = 250_240
     raw = _LLM().count_messages_tokens(messages, "test-model")
-    assert 250240 * 0.85 < raw < 250240 * 0.88
-    projected, _, _, _, _, tokens, _ = assembler._finalize_assembled_messages(
+    # 0.9 x raw sits below the 85% trigger, 1.0 x raw above it.
+    assert raw * 0.9 < available * 0.85 <= raw
+
+    projected, _, _, tokens, decisions, projection = assembler._finalize_assembled_messages(
         messages=messages,
         resolved_model="test-model",
-        max_context_tokens=400000,
-        available_prompt_tokens=250240,
-        max_prompt_tokens=237728,
+        max_context_tokens=400_000,
+        available_prompt_tokens=available,
         tool_schema_tokens=0,
+        calibration_ratio=ratio,
     )
-    if recoverable:
-        assert tokens <= 250240 * 0.35
+
+    if raw * ratio < available * 0.85:
+        assert (projected, decisions, projection) == (messages, {}, None)
     else:
-        assert tokens == raw
+        assert tokens <= available * 0.25
+        assert projection is not None and projection.phase == "cross_turn"
+        kept = [m["content"] == "data " * 4300 for m in projected if m["role"] == "tool"]
+        # Oldest first, never the ten newest.
+        assert kept == sorted(kept)
+        assert kept[-10:] == [True] * 10
+        assert not kept[0]
     assert projected[0]["content"] == "Keep this instruction"
 
 
-@pytest.mark.parametrize("ratio", [1.0, 2.361, 3.0])
-def test_cross_turn_projection_uses_calibrated_savings(ratio: float) -> None:
-    import math
+def _cold_cache_tool_result(index: int, words: int) -> str:
+    # ``words`` x 1.25 tokens with the test counter; no edge whitespace to strip.
+    return f"result-{index}:" + " data" * words
 
-    from cognis.core.message_markers import RECOVERY_CALL_ID
 
-    llm = _LLM()
-    assembler = ContextAssembler(
-        memory=_Memory(),
-        guardrails=_Guardrails(),
-        llm=llm,
-        session_cache=_SessionCache(),
-        session_manager=_SessionManager(),
-        compaction_threshold=0.85,
-    )
-    messages = [{"role": "user", "content": "Preserve this instruction"}]
-    for i in range(40):
-        messages.extend(
+class _ExplicitCacheLLM(_LLM):
+    """A model with Anthropic-style explicit cache TTLs."""
+
+    async def get_model_info(self, model_id: str) -> ModelInfo:
+        info = await super().get_model_info(model_id)
+        return info.model_copy(update={"supported_cache_ttls": ["5m", "1h"]})
+
+
+class _ExplicitCacheLongContextLLM(_LLM):
+    async def get_model_info(self, model_id: str) -> ModelInfo:
+        del model_id
+        return ModelInfo(
+            model_id="claude-opus-5-5",
+            context_window=1_000_000,
+            max_input_tokens=872_000,
+            max_output_tokens=128_000,
+            supported_cache_ttls=["5m", "1h"],
+        )
+
+
+def _tool_history_events(
+    *, results: int, words: int, last_response_at: datetime | None = None
+) -> list[dict[str, object]]:
+    """Tool-heavy Intaris history; the final assistant answer closes the last turn."""
+
+    events: list[dict[str, object]] = []
+    for index in range(results):
+        call_id = f"call-{index}"
+        events.extend(
             [
+                {"type": "user_message", "data": {"content": f"Step {index}"}},
                 {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": f"call-{i}",
-                            "type": "function",
-                            "function": {"name": "read", "arguments": "{}"},
-                        }
-                    ],
+                    "type": "tool_call",
+                    "data": {"call_id": call_id, "name": "read", "arguments": "{}"},
                 },
                 {
-                    "role": "tool",
-                    "tool_call_id": f"call-{i}",
-                    RECOVERY_CALL_ID: f"call-{i}",
-                    "content": "data " * 4800,
+                    "type": "tool_result",
+                    "data": {
+                        "call_id": call_id,
+                        "name": "read",
+                        "result": _cold_cache_tool_result(index, words),
+                        "recovery_call_id": call_id,
+                    },
                 },
             ]
         )
-    messages.append({"role": "user", "content": "Now continue the next task"})
-    raw = llm.count_messages_tokens(messages, "test-model") + 10000
-    assert raw < 320000
-    projected, _ = assembler._project_cross_turn_messages(
-        messages=messages,
-        resolved_model="test-model",
-        max_context_tokens=1000000,
-        available_prompt_tokens=839232,
-        max_prompt_tokens=797270,
-        tool_schema_tokens=10000,
-        calibration_ratio=ratio,
+    events.append({"type": "assistant_message", "data": {"content": "Done."}})
+    for seq, event in enumerate(events, start=100):
+        # Above the sequence numbers of the assembled preamble.
+        event["seq"] = seq
+        if last_response_at is not None:
+            event["ts"] = last_response_at.isoformat()
+    return events
+
+
+async def _assemble_after_idle(
+    idle_seconds: int,
+    *,
+    results: int,
+    words: int,
+    llm: object | None = None,
+    agent: AgentDefinition | None = None,
+    session: SessionModel | None = None,
+) -> ContextAssemblyResult:
+    """Assemble the next turn of a tool-heavy history whose last response cached it."""
+
+    import time
+
+    from cognis.core.prompt_cache_state import prompt_cache_observation
+
+    cache = _SessionCache()
+    cache.history_events.extend(_tool_history_events(results=results, words=words))
+    observation = prompt_cache_observation(
+        provider_id="anthropic",
+        model="claude-opus-5-5",
+        ttl="1h",
+        usage={"prompt_tokens": 9_000, "cache_read_input_tokens": 8_000},
+        completed_at=time.time() - idle_seconds,
     )
-    remaining = llm.count_messages_tokens(projected, "test-model") + 10000
-    assert projected[0]["content"] == "Preserve this instruction"
-    if raw * ratio <= 839232 * 0.75:
-        assert projected == messages
-    else:
-        assert math.ceil(remaining * ratio) <= 839232 * 0.35
-        assert remaining < raw
+    cache.get_prompt_cache_observation = lambda session_id: observation
+    assembler = ContextAssembler(
+        memory=_Memory(),
+        guardrails=_Guardrails(),
+        llm=llm or _ExplicitCacheLLM(),
+        session_cache=cache,
+        session_manager=_SessionManager(),
+    )
+    return await assembler.assemble(
+        session=session or _session(),
+        conversation=_conversation(),
+        agent=agent or _agent(),
+        user_message="Continue",
+        skip_memory=True,
+    )
+
+
+def _kept_results(result: ContextAssemblyResult, results: int, words: int) -> list[bool]:
+    text = json.dumps(result.messages)
+    return [_cold_cache_tool_result(index, words) in text for index in range(results)]
+
+
+@pytest.mark.asyncio
+async def test_cold_turn_start_projects_to_the_cross_turn_target_before_the_first_model_call() -> (
+    None
+):
+    """A cold cache makes prefix changes free, so history shrinks below the trigger too."""
+
+    # Still inside the 1h TTL: the cached history stays as it was sent.
+    warm = await _assemble_after_idle(600, results=12, words=800)
+    # Past TTL plus margin: shrinking the prefix costs no cache rewrite.
+    cold = await _assemble_after_idle(3_700, results=12, words=800)
+
+    # About 15k of an 18.8k budget: below the 85% trigger.
+    assert warm.prompt_tokens < warm.compaction_threshold_prompt_tokens
+    assert _kept_results(warm, 12, 800) == [True] * 12
+    # About 1.1k tokens per result: 18% of the budget protects only the
+    # floor of three newest results; the projection clears all older ones.
+    assert _kept_results(cold, 12, 800) == [False] * 9 + [True] * 3
+    assert cold.context_projection_phase == "cold_turn_start"
+    assert cold.prompt_tokens < warm.prompt_tokens
+    cold_text = json.dumps(cold.messages)
+    for index in range(12):
+        assert f"Step {index}" in cold_text
+
+
+@pytest.mark.asyncio
+async def test_turn_start_recommends_compaction_when_the_projection_is_exhausted() -> None:
+    """A projection that stays above its exhaustion point hands over to compaction."""
+
+    # Three results of about 5k tokens: all within the protected floor.
+    exhausted = await _assemble_after_idle(600, results=3, words=4_000)
+    # Twelve results of about 1.1k tokens: the projection clears enough.
+    projection = await _assemble_after_idle(3_700, results=12, words=800)
+
+    assert _kept_results(exhausted, 3, 4_000) == [True] * 3
+    assert exhausted.prompt_tokens >= exhausted.compaction_threshold_prompt_tokens
+    assert exhausted.recommend_compaction is True
+    assert projection.recommend_compaction is False
+
+
+@pytest.mark.asyncio
+async def test_cold_projection_target_follows_the_profile_context_window_limit() -> None:
+    """The same cold history is projected under a 272k profile limit, not under 1M."""
+
+    agent = _agent().model_copy(
+        update={
+            "llm_config": AgentLLMConfig(model="claude-opus-5-5"),
+            "agent_profiles": {"worker": AgentRuntimeProfile(context_window_limit=272_000)},
+        }
+    )
+    limited = _session().model_copy(update={"agent_profile_id": "worker"})
+    # 24 results of about 5k tokens: 120k of history.
+    history = {
+        "results": 24,
+        "words": 4_000,
+        "llm": _ExplicitCacheLongContextLLM(),
+        "agent": agent,
+    }
+
+    full_window_cold = await _assemble_after_idle(3_700, **history)
+    limited_warm = await _assemble_after_idle(600, session=limited, **history)
+    limited_cold = await _assemble_after_idle(3_700, session=limited, **history)
+
+    assert full_window_cold.max_context_tokens == 1_000_000
+    assert limited_cold.max_context_tokens == 272_000
+    # 25% of the full window's prompt budget is above 120k: nothing to project.
+    assert _kept_results(full_window_cold, 24, 4_000) == [True] * 24
+    # Warm, 120k stays below 85% of the limited budget.
+    assert _kept_results(limited_warm, 24, 4_000) == [True] * 24
+    # Cold, the limited history is projected to 25% of the limited prompt budget.
+    assert limited_cold.prompt_tokens <= 0.25 * limited_cold.available_prompt_tokens
+    assert not all(_kept_results(limited_cold, 24, 4_000))
+
+
+class _IntarisHistory(_Guardrails):
+    """Durable Intaris event log shared by every controller replica."""
+
+    def __init__(self, events: list[dict[str, object]]) -> None:
+        super().__init__()
+        self.events = [dict(event, seq=seq) for seq, event in enumerate(events, start=1)]
+
+    async def read_events(self, *, after_seq: int = 0, **kwargs: object) -> object:
+        from cognis.models.session import EventReadResult
+
+        del kwargs
+        return EventReadResult(
+            events=[event for event in self.events if int(event["seq"]) > after_seq],
+            last_seq=len(self.events),
+            has_more=False,
+        )
+
+    async def record_events(self, **kwargs: object) -> object:
+        from cognis.models.session import EventAppendResult
+
+        first_seq = len(self.events) + 1
+        for event in kwargs["events"]:
+            self.events.append(
+                {
+                    "seq": len(self.events) + 1,
+                    "type": event.type,
+                    "data": event.data,
+                    "ts": datetime.now(UTC).isoformat(),
+                }
+            )
+        return EventAppendResult(
+            ok=True,
+            count=len(self.events) - first_seq + 1,
+            first_seq=first_seq,
+            last_seq=len(self.events),
+        )
+
+
+async def _assemble_on_replica(
+    intaris: _IntarisHistory, cache: object, *, llm: object | None = None
+) -> ContextAssemblyResult:
+    assembler = ContextAssembler(
+        memory=_Memory(),
+        guardrails=intaris,
+        llm=llm or _ExplicitCacheLLM(),
+        session_cache=cache,
+        session_manager=_SessionManager(),
+    )
+    return await assembler.assemble(
+        session=_session(),
+        conversation=_conversation(),
+        agent=_agent(),
+        user_message="Continue",
+        skip_memory=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("idle_seconds", "explicit_ttl", "expected_cold"),
+    [
+        # Past the longest TTL plus margin: certainly expired.
+        (3_700, True, True),
+        # Within the longest TTL: a 1h cache may still be warm.
+        (600, True, False),
+        # Implicit caches have no TTL to reason about.
+        (3_700, False, False),
+    ],
+    ids=["expired", "possibly-warm", "implicit-cache"],
+)
+async def test_cold_turn_start_survives_a_restart_or_replica_switch(
+    idle_seconds: int, explicit_ttl: bool, expected_cold: bool
+) -> None:
+    """A replica without the runtime observation still sees the durable response time.
+
+    The previous turn ran on another replica (or before a restart) and the
+    shared runtime metadata expired with Redis' 1h TTL, which is shorter than
+    the coldness threshold of a 1h cache.
+    """
+
+    from cognis.core.session_cache import SessionCache
+
+    last_response = datetime.fromtimestamp(time.time() - idle_seconds, UTC)
+    intaris = _IntarisHistory(
+        _tool_history_events(results=12, words=800, last_response_at=last_response)
+    )
+    fresh_replica = SessionCache(intaris)
+
+    result = await _assemble_on_replica(
+        intaris, fresh_replica, llm=_ExplicitCacheLLM() if explicit_ttl else _LLM()
+    )
+
+    assert fresh_replica.get_prompt_cache_observation("session-1") is None
+    assert _kept_results(result, 12, 800) == [not expected_cold] * 9 + [True] * 3
+
+
+_RECORDING_ATTACHMENT = {
+    "artifact_id": "art_rec",
+    "kind": "recording",
+    "mime_type": "application/vnd.cognis.recording+json",
+    "filename": "recording.json",
+    "size_bytes": 10,
+    "url": "https://example.com/recording.json",
+}
+
+
+@pytest.mark.asyncio
+async def test_history_prompt_is_byte_identical_on_the_serving_and_a_fresh_replica() -> None:
+    """A replica switch, restart or cache reload must not rewrite the cached prefix.
+
+    The serving replica appends recorded events without an Intaris timestamp; a
+    fresh replica loads them from Intaris with one. User messages without a
+    persisted timestamp (question answers, legacy events) used to gain an
+    envelope only on the fresh replica.
+    """
+
+    from cognis.core.session_cache import SessionCache
+
+    intaris = _IntarisHistory(
+        [
+            {
+                "type": "user_message",
+                "data": {"content": "Start", "message_metadata": {"ts": "2026-11-18T09:00:00Z"}},
+                "ts": "2026-11-18T09:00:01Z",
+            }
+        ]
+    )
+    serving = SessionCache(intaris)
+    session = _session()
+    # The first turn freezes the preamble; later turns refresh incrementally.
+    await _assemble_on_replica(intaris, serving)
+    for data in (
+        {"role": "user", "content": "Question answer", "source": "question_answer"},
+        {"role": "assistant", "content": "Thanks."},
+        {
+            "role": "user",
+            "content": "Controller instruction",
+            "message_metadata": {"source": "controller_instruction"},
+        },
+        {"role": "assistant", "content": "On it."},
+        {
+            "role": "user",
+            "content": "Summarize\n\nRecording art_rec:\nRecording: Sync\n\n[00:01] Me: hello",
+            "message_metadata": {"ts": "2026-11-18T09:30:00Z"},
+            "attachments": [_RECORDING_ATTACHMENT],
+        },
+        {"role": "assistant", "content": "Summary."},
+        {"role": "user", "content": "Chat", "message_metadata": {"ts": "2026-11-18T10:00:00Z"}},
+        {"role": "assistant", "content": "Done."},
+    ):
+        events = [SessionEvent(type=f"{data['role']}_message", data=data)]
+        appended = await intaris.record_events(events=events)
+        await serving.append_recorded_events(session, events, appended)
+
+    live = await _assemble_on_replica(intaris, serving)
+    replayed = await _assemble_on_replica(intaris, SessionCache(intaris))
+
+    # Both end with the same new user message, rendered at assembly time.
+    assert live.messages[:-1] == replayed.messages[:-1]
+    assert "Controller instruction" in json.dumps(live.messages)
+    rendered = json.dumps(live.messages)
+    assert rendered.count("[00:01] Me: hello") == 1
+    assert "file_url" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_stale_replica_observation_does_not_call_a_recently_used_cache_cold() -> None:
+    """A replica's old observation yields to a newer response served elsewhere."""
+
+    from cognis.core.prompt_cache_state import prompt_cache_observation
+    from cognis.core.session_cache import SessionCache
+
+    two_hours_ago = time.time() - 7_200
+    intaris = _IntarisHistory(
+        _tool_history_events(
+            results=7,
+            words=800,
+            last_response_at=datetime.fromtimestamp(two_hours_ago, UTC),
+        )
+    )
+    stale_replica = SessionCache(intaris)
+    # This replica served the turn two hours ago and remembers its response.
+    await stale_replica.refresh(_session())
+    stale_replica.note_prompt_cache_observation(
+        "session-1",
+        prompt_cache_observation(
+            provider_id="anthropic",
+            model="claude-opus-5-5",
+            ttl="1h",
+            usage={"prompt_tokens": 9_000, "cache_read_input_tokens": 8_000},
+            completed_at=two_hours_ago,
+        ),
+    )
+    # Another replica answered ten minutes ago and warmed the cache again.
+    intaris.events.extend(
+        [
+            {
+                "seq": len(intaris.events) + 1,
+                "type": "user_message",
+                "data": {"content": "Elsewhere"},
+                "ts": datetime.fromtimestamp(time.time() - 610, UTC).isoformat(),
+            },
+            {
+                "seq": len(intaris.events) + 2,
+                "type": "assistant_message",
+                "data": {"content": "Answered elsewhere."},
+                "ts": datetime.fromtimestamp(time.time() - 600, UTC).isoformat(),
+            },
+        ]
+    )
+
+    result = await _assemble_on_replica(intaris, stale_replica)
+
+    assert _kept_results(result, 7, 800) == [True] * 7
 
 
 @pytest.mark.asyncio
@@ -804,7 +1144,6 @@ async def test_assembly_passes_compatible_calibration_to_worker(skip_memory: boo
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     assembler._finalize_assembled_messages = Mock(wraps=assembler._finalize_assembled_messages)
     result = await assembler.assemble(
@@ -848,7 +1187,6 @@ def test_projection_calibration_is_scoped_to_runtime_identity(mismatch: str | No
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     assert assembler._projection_calibration_ratio("session", "test-model", "provider") == (
         2.361 if mismatch is None else 1.0
@@ -926,199 +1264,6 @@ def test_cache_breakpoint_extends_through_project_context() -> None:
     ]
 
     assert _find_cache_breakpoint(messages) == 1
-
-
-def test_only_latest_memory_recall_block_is_protected() -> None:
-    stale_recall = {
-        "role": "system",
-        "content": "old recall",
-        AUDIT_METADATA: {
-            "context_injection": True,
-            "replayable": True,
-            "visibility": "agent_context",
-        },
-    }
-    latest_recall = {**stale_recall, LATEST_MEMORY_RECALL_CONTEXT: True}
-
-    assert not _is_protected_context_message(stale_recall)
-    assert _is_protected_context_message(latest_recall)
-
-
-def test_pruning_protects_current_turn_boundary_over_later_user_attachment() -> None:
-    assembler = ContextAssembler(
-        memory=_Memory(),
-        guardrails=_Guardrails(),
-        llm=_LLM(),
-        session_cache=_SessionCache(),
-        session_manager=_SessionManager(),
-        max_context_tokens=4096,
-        compaction_threshold=0.85,
-    )
-    current_turn = {"role": "user", "content": "current instruction", TURN_BOUNDARY: True}
-    messages = [
-        {"role": "system", "content": "prefix", IMMUTABLE_PREFIX: True},
-        {"role": "user", "content": "old history " * 200},
-        current_turn,
-        {"role": "user", "content": "attachment context " * 200},
-        {"role": "system", "content": "tail reminder"},
-    ]
-
-    pruned = assembler._prune_messages(
-        messages=messages,
-        resolved_model="test-model",
-        max_prompt_tokens=20,
-        tool_schema_tokens=0,
-    )
-
-    assert current_turn in pruned
-    assert all("old history" not in str(message.get("content", "")) for message in pruned)
-    assert all("attachment context" not in str(message.get("content", "")) for message in pruned)
-
-
-@pytest.mark.parametrize("group_count", [64, 512])
-@pytest.mark.parametrize("underestimate", [False, True])
-def test_pruning_visits_tool_groups_linearly(
-    monkeypatch: pytest.MonkeyPatch, group_count: int, underestimate: bool
-) -> None:
-    from unittest.mock import Mock
-
-    llm = _LLM()
-    assembler = ContextAssembler(
-        memory=_Memory(),
-        guardrails=_Guardrails(),
-        llm=llm,
-        session_cache=_SessionCache(),
-        session_manager=_SessionManager(),
-        compaction_threshold=0.85,
-    )
-    messages = [{"role": "system", "content": "prefix", IMMUTABLE_PREFIX: True}]
-    for index in range(group_count):
-        messages.extend(
-            [
-                {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": f"call-{index}",
-                            "type": "function",
-                            "function": {"name": "read", "arguments": '{"path":"large.py"}'},
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": f"call-{index}",
-                    "content": "large output " * 1000,
-                },
-            ]
-        )
-    protected_result = {
-        "role": "tool",
-        "tool_call_id": "protected-call",
-        "content": "protected evidence " * 1000,
-        "_protected_tool_output": True,
-    }
-    messages.extend(
-        [
-            {
-                "role": "assistant",
-                "tool_calls": [{"id": "protected-call", "function": {"name": "read"}}],
-            },
-            protected_result,
-            {"role": "user", "content": "current instruction", TURN_BOUNDARY: True},
-            {"role": "system", "content": "tail reminder"},
-        ]
-    )
-    original = deepcopy(messages)
-    expected = list(messages)
-    for replacements in context_module._compact_droppable_tool_groups(expected):
-        for index, message in replacements.items():
-            expected[index] = message
-    budget = llm.count_messages_tokens(expected, "test-model") + 100
-    if underestimate:
-        monkeypatch.setattr(assembler, "_message_token_estimate", lambda *_: 1)
-    protection_check = Mock(wraps=context_module._is_protected_context_message)
-    monkeypatch.setattr(context_module, "_is_protected_context_message", protection_check)
-
-    pruned = assembler._prune_messages(
-        messages=messages,
-        resolved_model="test-model",
-        max_prompt_tokens=budget,
-        tool_schema_tokens=100,
-    )
-
-    assert pruned == expected
-    assert messages == original
-    assert protected_result in pruned
-    assert all(pruned[2 + 2 * index]["_projected_compacted"] for index in range(group_count))
-    assert protection_check.call_count <= 3 * len(messages)
-    assert llm.count_messages_tokens(pruned, "test-model") + 100 <= budget
-
-
-def test_pruning_stops_compacting_when_budget_is_met() -> None:
-    assembler = ContextAssembler(
-        memory=_Memory(),
-        guardrails=_Guardrails(),
-        llm=_LLM(),
-        session_cache=_SessionCache(),
-        session_manager=_SessionManager(),
-        compaction_threshold=0.85,
-    )
-    messages = [
-        {"role": "assistant", "tool_calls": [{"id": "old-call", "function": {"name": "read"}}]},
-        {"role": "tool", "tool_call_id": "old-call", "content": "old evidence " * 1000},
-        {"role": "assistant", "tool_calls": [{"id": "new-call", "function": {"name": "read"}}]},
-        {"role": "tool", "tool_call_id": "new-call", "content": "new evidence " * 1000},
-        {"role": "user", "content": "current instruction", TURN_BOUNDARY: True},
-    ]
-    pruned = assembler._prune_messages(
-        messages=messages,
-        resolved_model="test-model",
-        max_prompt_tokens=4000,
-        tool_schema_tokens=0,
-    )
-
-    assert len(pruned) == len(messages)
-    assert pruned[1]["_projected_compacted"]
-    assert pruned[3] is messages[3]
-
-
-def test_pruning_refreshes_cached_assistant_estimate_with_unchanged_arguments() -> None:
-    assembler = ContextAssembler(
-        memory=_Memory(),
-        guardrails=_Guardrails(),
-        llm=_LLM(),
-        session_cache=_SessionCache(),
-        session_manager=_SessionManager(),
-        compaction_threshold=0.85,
-    )
-    messages = [
-        {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "cached-call",
-                    "function": {"name": "read", "arguments": '{"path":"large.py"}'},
-                }
-            ],
-            TOKEN_ESTIMATE: 100_000,
-        },
-        {"role": "tool", "tool_call_id": "cached-call", "content": "large evidence " * 1000},
-        {"role": "user", "content": "current instruction", TURN_BOUNDARY: True},
-    ]
-
-    pruned = assembler._prune_messages(
-        messages=messages,
-        resolved_model="test-model",
-        max_prompt_tokens=1000,
-        tool_schema_tokens=0,
-    )
-
-    assert len(pruned) == len(messages)
-    assert pruned[0]["tool_calls"] == messages[0]["tool_calls"]
-    assert TOKEN_ESTIMATE not in pruned[0]
-    assert pruned[1]["_projected_compacted"]
-    assert messages[0][TOKEN_ESTIMATE] == 100_000
 
 
 class _SessionManager:
@@ -1297,7 +1442,6 @@ async def test_context_assembler_does_not_sync_child_session_title() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
         session_factory=_FailingSessionFactory(),
     )
 
@@ -1484,7 +1628,6 @@ async def test_context_assembler_injects_channel_context_only_for_channel_conver
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     signal_result = await assembler.assemble(
@@ -1567,7 +1710,6 @@ async def test_context_assembler_passes_actor_scope_to_model_resolution() -> Non
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     agent = _agent().model_copy(
         update={"llm_config": AgentLLMConfig(model=None, provider_id="user-claude")}
@@ -1587,6 +1729,63 @@ async def test_context_assembler_passes_actor_scope_to_model_resolution() -> Non
     assert llm.info_calls[0]["acting_user_email"] == "user@example.com"
 
 
+class _LongContextLLM(_LLM):
+    async def get_model_info(self, model_id: str) -> ModelInfo:
+        del model_id
+        return ModelInfo(
+            model_id="claude-opus-5-5",
+            context_window=1_000_000,
+            max_input_tokens=872_000,
+            max_output_tokens=128_000,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("profile_id", "window", "available", "compaction_at"),
+    [
+        # No profile: the agent limit applies.
+        (None, 600_000, 544_543, 462_861),
+        # The profile limit overrides the agent limit.
+        ("worker", 272_000, 229_663, 195_213),
+        # A profile without a limit inherits the agent limit.
+        ("architect", 600_000, 544_543, 462_861),
+    ],
+)
+async def test_context_window_limit_sets_assembled_budget(
+    profile_id: str | None, window: int, available: int, compaction_at: int
+) -> None:
+    assembler = ContextAssembler(
+        memory=_Memory(),
+        guardrails=_Guardrails(),
+        llm=_LongContextLLM(),
+        session_cache=_SessionCache(),
+        session_manager=_SessionManager(),
+    )
+    agent = _agent().model_copy(
+        update={
+            "llm_config": AgentLLMConfig(model="claude-opus-5-5", context_window_limit=600_000),
+            "agent_profiles": {
+                "worker": AgentRuntimeProfile(context_window_limit=272_000),
+                "architect": AgentRuntimeProfile(),
+            },
+        }
+    )
+
+    result = await assembler.assemble(
+        session=_session().model_copy(update={"agent_profile_id": profile_id}),
+        conversation=_conversation(),
+        agent=agent,
+        user_message="please help",
+        tool_definitions=[],
+    )
+
+    assert result.max_context_tokens == window
+    assert result.max_input_tokens == window
+    assert result.available_prompt_tokens == available
+    assert result.compaction_threshold_prompt_tokens == compaction_at
+
+
 @pytest.mark.asyncio
 async def test_context_assembler_model_override_does_not_inherit_agent_provider() -> None:
     llm = _ScopedLLM()
@@ -1597,7 +1796,6 @@ async def test_context_assembler_model_override_does_not_inherit_agent_provider(
         session_cache=_SessionCache(model_override="stale-cache-model"),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     agent = _agent().model_copy(
         update={"llm_config": AgentLLMConfig(model="gpt-5", provider_id="codex")}
@@ -1627,7 +1825,6 @@ async def test_context_assembler_runs_fetches_in_parallel_and_attaches_memory_se
         session_cache=_SessionCache(),
         session_manager=session_manager,
         max_context_tokens=4096,
-        compaction_threshold=0.85,
         recall_ttl_seconds=123,
     )
 
@@ -1666,7 +1863,6 @@ async def test_context_assembler_skips_disabled_artifact_urls() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     blocked_url = "https://cognis.fpy.cz/api/v1/artifacts/content/documents/doc_1/report.pdf"
 
@@ -1721,7 +1917,6 @@ async def test_context_assembler_skips_disabled_artifact_urls_from_history() -> 
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -1974,7 +2169,6 @@ async def test_context_assembler_prioritizes_current_attachments_over_bounded_hi
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=20000,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -2031,7 +2225,6 @@ async def test_context_assembler_skips_disabled_artifact_ids_from_history() -> N
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -2057,7 +2250,6 @@ async def test_context_assembler_skips_disabled_artifact_ids_from_current_turn()
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     artifact_url = "https://cognis.fpy.cz/api/v1/artifacts/content/documents/doc_1/report.pdf"
 
@@ -2110,7 +2302,6 @@ async def test_context_assembler_loads_root_project_instructions(tmp_path: Path)
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -2214,7 +2405,6 @@ async def test_context_assembler_uses_search_mode_for_follow_up_turns() -> None:
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     await assembler.assemble(
@@ -2255,7 +2445,6 @@ async def test_context_assembler_rebuilds_prefix_from_refresh_before_retry_boots
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -2311,7 +2500,6 @@ async def test_context_assembler_repairs_existing_mnemory_session_with_fresh_ses
         session_cache=cache,
         session_manager=session_manager,
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     session = _session(mnemory_session_id="mem-existing")
 
@@ -2364,7 +2552,6 @@ async def test_context_assembler_adopts_forged_per_turn_mnemory_session_and_mark
         session_cache=cache,
         session_manager=session_manager,
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     session = _session(mnemory_session_id="mem-existing")
 
@@ -2407,7 +2594,6 @@ async def test_context_assembler_rebuilds_mnemory_session_after_rotation_with_ca
         session_cache=cache,
         session_manager=session_manager,
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     session = _session(mnemory_session_id=None)
 
@@ -2443,7 +2629,6 @@ async def test_context_assembler_degrades_on_mnemory_failure() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -2499,7 +2684,6 @@ async def test_intaris_status_overlaps_identity_but_recall_uses_adopted_memory_s
         llm=_LLM(),
         session_cache=_SessionCache(cold=True),
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     result = await asyncio.wait_for(
         assembler.assemble(
@@ -2545,7 +2729,6 @@ async def test_cancelled_context_preparation_joins_prefix_and_status_reads() -> 
         llm=_LLM(),
         session_cache=_SessionCache(cold=True),
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     pending = asyncio.create_task(
         assembler.assemble(
@@ -2591,7 +2774,6 @@ async def test_optional_recall_timeout_does_not_limit_core_identity_bootstrap() 
         session_cache=_SessionCache(cold=True),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
         optional_recall_timeout_seconds=0.01,
     )
 
@@ -2634,7 +2816,6 @@ async def test_context_assembler_audits_recalled_memories_as_replayable_develope
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -2809,7 +2990,6 @@ async def test_projection_delta_is_durable_and_replayed_without_a_second_write()
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     decision = {
         "call-projected": [
@@ -2905,7 +3085,6 @@ async def test_projection_decision_event_stays_within_encoded_request_bounds() -
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     decisions = {
         f"call-{index:04d}": [
@@ -2949,7 +3128,6 @@ async def test_large_projection_delta_uses_bounded_independently_replayable_batc
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     decisions = {
         f"{'c' * 240}{index:04d}": [
@@ -3017,7 +3195,6 @@ async def test_pressured_detached_handoff_snapshot_never_persists_projection() -
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     before_events = deepcopy(cache.history_events)
     result = await assembler.assemble_snapshot(
@@ -3028,7 +3205,7 @@ async def test_pressured_detached_handoff_snapshot_never_persists_projection() -
         instruction="Summarize this history for a handoff.",
         tool_schema_tokens=0,
     )
-    assert result.projection_compacted_tool_group_anchors
+    assert result.context_projection_phase == "cross_turn"
     assert not guardrails.record_event_calls
     assert cache.history_events == before_events
 
@@ -3045,7 +3222,6 @@ async def test_projection_event_retry_reuses_idempotency_key_after_append_failur
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     keys: list[str] = []
     attempt = 0
@@ -3160,7 +3336,6 @@ async def test_managed_policy_is_visible_first_reload_and_rotated_prefix() -> No
             session_cache=cache,
             session_manager=_SessionManager(),
             max_context_tokens=4096,
-            compaction_threshold=0.85,
         )
         return (
             await assembler.assemble(
@@ -3242,7 +3417,6 @@ async def test_reasoning_only_profile_switch_preserves_immutable_prefix() -> Non
         llm=_LLM(),
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     agent = _agent().model_copy(
         update={
@@ -3354,7 +3528,7 @@ async def test_reasoning_only_profile_switch_preserves_immutable_prefix() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("oversized", [False, True])
-async def test_assembly_keeps_presentation_references_atomic_under_hard_budget(
+async def test_assembly_keeps_presentation_references_with_oversized_history(
     oversized: bool,
 ) -> None:
     cache = _SessionCache()
@@ -3379,7 +3553,6 @@ async def test_assembly_keeps_presentation_references_atomic_under_hard_budget(
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=20000,
-        compaction_threshold=0.85,
     )
     for _ in range(2):
         result = await assembler.assemble(
@@ -3390,17 +3563,14 @@ async def test_assembly_keeps_presentation_references_atomic_under_hard_budget(
             skip_memory=True,
             tool_definitions=[],
         )
-        assert any(
-            m["role"] == "assistant" and m.get("content") == prose for m in result.messages
-        ) is (not oversized), [
-            (m["role"], str(m.get("content", ""))[:200]) for m in result.messages
-        ]
+        # Assembly never drops history; an oversized history is compacted instead.
+        assert any(m["role"] == "assistant" and m.get("content") == prose for m in result.messages)
+        assert result.recommend_compaction is oversized
         references = [
             m for m in result.messages if "artifact_id=img_historical" in str(m.get("content", ""))
         ]
-        assert len(references) == (0 if oversized else 1)
-        if references:
-            assert references[0]["role"] == "system"
+        assert len(references) == 1
+        assert references[0]["role"] == "system"
         assert any(
             m["role"] == "user" and "Continue" in str(m.get("content", "")) for m in result.messages
         )
@@ -3443,7 +3613,6 @@ async def test_terminal_presentation_batch_cannot_be_partially_pruned() -> None:
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=20000,
-        compaction_threshold=0.85,
     )
     result = await assembler.assemble(
         session=_session(),
@@ -3479,7 +3648,6 @@ async def test_context_assembler_does_not_prune_recalled_memories_first() -> Non
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=900,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -3518,7 +3686,6 @@ async def test_context_assembler_fails_before_search_when_bootstrap_identity_lac
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     with pytest.raises(ImmutablePrefixUnavailable, match="Core memories are unavailable"):
@@ -3543,7 +3710,6 @@ async def test_context_assembler_raises_on_cold_cache_event_failure() -> None:
         session_cache=_SessionCache(fail_refresh=True, cold=True),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     with pytest.raises(RuntimeError, match="event read failed"):
@@ -3568,7 +3734,6 @@ async def test_known_stale_cache_cannot_mask_refresh_failure(skip_memory: bool) 
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     kwargs = dict(
         session=_session(),
@@ -3596,7 +3761,6 @@ async def test_context_assembler_skip_memory_degrades_on_warm_cache_event_failur
         session_cache=_SessionCache(fail_refresh=True, cold=False),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -3626,7 +3790,6 @@ async def test_context_assembler_accounts_for_tool_schema_budget() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=400,
-        compaction_threshold=0.85,
     )
     large_tool = ToolDefinition(
         name="filesystem/read_file",
@@ -3739,7 +3902,6 @@ async def test_context_assembler_appends_executor_pool_tail_reminder() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     result = await assembler.assemble(
         session=_session(),
@@ -3776,7 +3938,6 @@ async def test_context_assembler_includes_environment_info() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -3819,7 +3980,6 @@ async def test_context_assembler_refreshes_environment_between_turns() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     first = await assembler.assemble(
@@ -3874,7 +4034,6 @@ async def test_context_assembler_includes_artifact_ids_with_native_image_blocks(
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -3912,7 +4071,6 @@ async def test_context_assembler_does_not_project_svg_as_native_image() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -3950,7 +4108,6 @@ async def test_context_assembler_keeps_native_attachments_on_user_role_for_syste
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4001,7 +4158,6 @@ async def test_context_assembler_includes_composed_identity_prompt() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4039,7 +4195,6 @@ async def test_immutable_prefix_idempotency_key_includes_counter_and_content_has
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     await assembler.assemble(
@@ -4091,7 +4246,6 @@ async def test_context_assembler_consolidates_immutable_prefix_into_first_messag
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4112,7 +4266,7 @@ async def test_context_assembler_consolidates_immutable_prefix_into_first_messag
     assert "## Behavior" in content
     assert "<memory_instructions>" in content
     assert "Use remember tool to store durable facts." in content
-    assert '<memory_context trust="untrusted">' in content
+    assert re.search(r'<memory_context id="[0-9a-f]{16}" trust="untrusted">', content)
     assert "Prefers Python and pytest." in content
     assert "<available_skills>" in content
     assert "Release Helper" in content
@@ -4131,9 +4285,11 @@ async def test_context_assembler_consolidates_immutable_prefix_into_first_messag
         for message in result.messages
         if "Recalled memories:" in str(message.get("content", ""))
     ]
-    assert recalled_messages == [
-        '<memory_context trust="untrusted">\nRecalled memories:\n- (0.90) Mutable recalled memory\n</memory_context>'
-    ]
+    assert len(recalled_messages) == 1
+    assert (
+        unwrap_untrusted(recalled_messages[0], "memory_context")
+        == "Recalled memories:\n- (0.90) Mutable recalled memory"
+    )
 
 
 @pytest.mark.asyncio
@@ -4145,7 +4301,6 @@ async def test_context_assembler_mentions_skill_write_only_when_visible() -> Non
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4173,7 +4328,6 @@ async def test_context_assembler_includes_auto_loaded_skill_context() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4202,7 +4356,6 @@ async def test_context_assembler_skip_memory_path_uses_consolidated_immutable_pr
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4261,7 +4414,6 @@ async def test_context_assembler_skip_memory_ignores_forked_owner_prefix() -> No
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4329,7 +4481,6 @@ async def test_context_assembler_ignores_per_turn_identity_fields_after_bootstra
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result1 = await assembler.assemble(
@@ -4366,7 +4517,6 @@ async def test_context_assembler_renders_follow_up_boundary_and_active_block() -
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     follow_up = TaskResultFollowUp(
@@ -4411,7 +4561,6 @@ async def test_context_assembler_keeps_follow_up_data_out_of_immutable_prefix() 
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     follow_up = TaskResultFollowUp(
         follow_up_id="fup_1",
@@ -4481,7 +4630,6 @@ async def test_context_assembler_injects_routing_reminder_before_attachment_noti
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     reminder = "Routing hint: this request looks like non-trivial implementation work."
@@ -4536,7 +4684,6 @@ async def test_context_assembler_preserves_current_turn_native_attachments_when_
         ),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4566,6 +4713,31 @@ async def test_context_assembler_preserves_current_turn_native_attachments_when_
         if isinstance(part, dict) and part.get("type") == "text"
     ]
     assert any("artifact_id=att-1" in text for text in text_parts)
+
+
+@pytest.mark.asyncio
+async def test_a_recording_reaches_the_model_only_as_its_transcript_context() -> None:
+    assembler = ContextAssembler(
+        memory=_Memory(),
+        guardrails=_Guardrails(),
+        llm=_FileLLM(),
+        session_cache=_HistorySessionCache([]),
+        session_manager=_SessionManager(),
+        max_context_tokens=4096,
+    )
+    result = await assembler.assemble(
+        session=_session(),
+        conversation=_conversation(),
+        agent=_agent(),
+        user_message="Summarize",
+        user_attachments=[_RECORDING_ATTACHMENT],
+        attachment_context="Recording art_rec:\n[00:01] Me: hello",
+        tool_definitions=[],
+        skip_memory=True,
+    )
+    rendered = json.dumps(result.messages)
+    assert rendered.count("[00:01] Me: hello") == 1
+    assert '"type": "file"' not in rendered and "file_url" not in rendered
 
 
 @pytest.mark.asyncio
@@ -4617,7 +4789,6 @@ async def test_recorded_attachment_context_replaces_replayed_text_without_duplic
         ),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4667,7 +4838,7 @@ async def test_recorded_attachment_context_replaces_replayed_text_without_duplic
 
 
 @pytest.mark.asyncio
-async def test_context_assembler_keeps_small_tool_groups_below_steady_target() -> None:
+async def test_context_assembler_keeps_small_tool_groups_below_the_trigger() -> None:
     events: list[dict[str, object]] = []
     for index in range(4):
         call_id = f"call-{index}"
@@ -4700,7 +4871,6 @@ async def test_context_assembler_keeps_small_tool_groups_below_steady_target() -
         session_cache=_HistorySessionCache(events),
         session_manager=_SessionManager(),
         max_context_tokens=20_000,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4718,8 +4888,7 @@ async def test_context_assembler_keeps_small_tool_groups_below_steady_target() -
         "result-2",
         "result-3",
     ]
-    assert result.projection_compacted_tool_group_anchors == []
-    assert result.projection_mutable_start_index == 0
+    assert result.context_projection_id is None
 
 
 @pytest.mark.asyncio
@@ -4767,6 +4936,20 @@ async def test_context_assembler_projects_older_tool_groups_into_stable_placehol
                 "recovery_call_id": "call-3",
             },
         },
+        {
+            "type": "tool_call",
+            "data": {"name": "read", "call_id": "call-4", "arguments": {"path": "b.py"}},
+        },
+        {
+            "type": "tool_result",
+            "data": {
+                "call_id": "call-4",
+                "name": "read",
+                "result": "recent-3",
+                "output_size": 8,
+                "recovery_call_id": "call-4",
+            },
+        },
     ]
     assembler = ContextAssembler(
         memory=_Memory(),
@@ -4775,7 +4958,6 @@ async def test_context_assembler_projects_older_tool_groups_into_stable_placehol
         session_cache=_HistorySessionCache(events),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -4791,8 +4973,10 @@ async def test_context_assembler_projects_older_tool_groups_into_stable_placehol
     assert "call_id='call-1'" in str(tool_messages[0]["content"])
     assert tool_messages[1]["content"] == "recent-1"
     assert tool_messages[2]["content"] == "recent-2"
-    assert len(result.projection_compacted_tool_group_anchors) == 1
-    assert result.projection_mutable_start_index > 0
+    assert tool_messages[3]["content"] == "recent-3"
+    # The oversized result is outside the protected floor of three newest results.
+    assert result.prompt_tokens <= result.available_prompt_tokens
+    assert result.recommend_compaction is False
 
 
 @pytest.mark.asyncio
@@ -4804,7 +4988,6 @@ async def test_context_assembler_keeps_routing_reminder_out_of_immutable_prefix(
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     reminder = "Routing hint: this request looks like code review or audit work."
@@ -4834,7 +5017,6 @@ async def test_provider_boundary_clears_follow_up_markers_in_skip_memory_path() 
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     follow_up = TaskResultFollowUp(
         follow_up_id="fup_1",
@@ -4906,15 +5088,15 @@ def test_direct_default_profile_keeps_delegate_visible() -> None:
         )
     )
 
-    assert step_profile_visible_by_default(
+    assert step_profile_selects_tool(
         _profile_tool("delegate", category="orchestration", read_only=False),
         profile,
     )
-    assert step_profile_visible_by_default(
+    assert step_profile_selects_tool(
         _profile_tool("create_task", category="orchestration", read_only=False),
         profile,
     )
-    assert not step_profile_visible_by_default(
+    assert not step_profile_selects_tool(
         _profile_tool("bash", category="shell", read_only=False),
         profile,
     )
@@ -4922,11 +5104,11 @@ def test_direct_default_profile_keeps_delegate_visible() -> None:
         _profile_tool("bash", category="shell", read_only=False),
         profile,
     )
-    assert step_profile_visible_by_default(
+    assert step_profile_selects_tool(
         _profile_tool("image_edit", category="image", read_only=True),
         profile,
     )
-    assert not step_profile_visible_by_default(
+    assert not step_profile_selects_tool(
         _profile_tool("get_status", category="system", read_only=True),
         profile,
     )
@@ -4942,27 +5124,27 @@ def test_general_task_profile_uses_matrix_for_visible_tools_but_keeps_broad_sear
         )
     )
 
-    assert step_profile_visible_by_default(
+    assert step_profile_selects_tool(
         _profile_tool("memory_search", category="memory", read_only=True),
         profile,
     )
-    assert step_profile_visible_by_default(
+    assert step_profile_selects_tool(
         _profile_tool("skill_load", category="skill", read_only=True),
         profile,
     )
-    assert step_profile_visible_by_default(
+    assert step_profile_selects_tool(
         _profile_tool("read_tool_output", category="context", read_only=True),
         profile,
     )
-    assert step_profile_visible_by_default(
+    assert step_profile_selects_tool(
         _profile_tool("mcp_googleworkspace__search_messages", category="mcp", read_only=True),
         profile,
     )
-    assert not step_profile_visible_by_default(
+    assert not step_profile_selects_tool(
         _profile_tool("get_status", category="system", read_only=True),
         profile,
     )
-    assert not step_profile_visible_by_default(
+    assert not step_profile_selects_tool(
         _profile_tool("browser_snapshot", category="browser", read_only=True),
         profile,
     )
@@ -4983,7 +5165,7 @@ def test_hard_profile_hides_and_removes_out_of_matrix_tools() -> None:
         )
     )
 
-    assert not step_profile_visible_by_default(
+    assert not step_profile_selects_tool(
         _profile_tool("bash", category="shell", read_only=False),
         profile,
     )
@@ -5020,7 +5202,6 @@ async def test_immutable_prefix_stays_identical_across_turns_when_recall_changes
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     first = await assembler.assemble(
@@ -5086,7 +5267,6 @@ async def test_context_assembler_applies_frozen_memory_mode_policy(
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -5176,7 +5356,6 @@ async def test_policy_fingerprint_transition_replaces_stale_memory_prefix(
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -5222,7 +5401,6 @@ async def test_persisted_message_metadata_prevents_timestamp_boundary_duplicate(
         ),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
 
     result = await assembler.assemble(
@@ -5251,7 +5429,6 @@ async def test_current_untrusted_attachment_text_is_inside_envelope() -> None:
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
         max_context_tokens=4096,
-        compaction_threshold=0.85,
     )
     metadata = {
         "ts": "2026-08-01T10:15:00Z",
@@ -5317,7 +5494,6 @@ async def test_assemble_keeps_event_loop_responsive_during_slow_token_counts() -
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=200_000,
-        compaction_threshold=0.85,
     )
     baseline = ContextAssembler(
         memory=_Memory(),
@@ -5326,7 +5502,6 @@ async def test_assemble_keeps_event_loop_responsive_during_slow_token_counts() -
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=200_000,
-        compaction_threshold=0.85,
     )
 
     gaps: list[float] = []

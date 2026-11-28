@@ -82,6 +82,12 @@ async def schedule_mcp_server_executor_reconfigure_for_app(
             if cleanup_row.terminal_reconfigure_completed_at is not None:
                 await session.rollback()
                 return []
+            if cleanup_row.status == "failed":
+                # A failed attempt committed no credential. Revocation and refresh
+                # failures have their own token-state change paths.
+                cleanup_row.terminal_reconfigure_completed_at = datetime.now(UTC)
+                await session.commit()
+                return []
             bump_generation = cleanup_row.terminal_reconfigure_applied_at is None
         executors = await list_websocket_executors_for_mcp_server(session, server_id)
         scheduled_ids: list[str] = []

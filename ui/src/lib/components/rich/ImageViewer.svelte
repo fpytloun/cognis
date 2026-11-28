@@ -1,13 +1,21 @@
 <script lang="ts">
-  import { createEventDispatcher, onMount, tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { observeViewerTheme } from './viewer-theme';
   import { portal } from '$lib/actions/portal';
   import { registerOverlay } from '$lib/stores/overlays';
+  import Button from '../ui/Button.svelte';
+  import type { LightboxImage } from './lightbox';
 
-  export let src: string;
-  export let alt = '';
+  export let images: LightboxImage[];
+  export let index = 0;
   export let label = 'Image preview';
   export let returnFocus: HTMLElement | null = null;
+  export let onclose: () => void;
+  $: current = images[Math.min(Math.max(0, index), images.length - 1)];
+  /** Inline SVG has no load event: its natural width is the view box width. */
+  $: if (current.svg) naturalWidth = Number(/viewBox="[-\d.]+[ ,]+[-\d.]+[ ,]+([\d.]+)/.exec(current.svg)?.[1]) || 0;
+  $: multiple = images.length > 1;
+  $: hasCaption = Boolean(multiple || current.caption || current.credit || current.sourceUrl);
   let theme = 'dark';
   let family: string | null = null;
   onMount(() => {
@@ -20,11 +28,11 @@
     update();
     return observeViewerTheme(source, update);
   });
-  const dispatch = createEventDispatcher<{ close: void }>();
   let zoomed = false;
+  let swipeOffset = 0;
   let naturalWidth = 0;
   let canvas: HTMLDivElement;
-  let image: HTMLImageElement;
+  let image: HTMLElement;
   let scale = 1;
   let fitScale = 1;
   let zoomRevision = 0;
@@ -49,6 +57,24 @@
     canvas.scrollLeft += box.left + box.width * anchor.x - point.x;
     canvas.scrollTop += box.top + box.height * anchor.y - point.y;
     mouseOrigin = { ...point, left: canvas.scrollLeft, top: canvas.scrollTop };
+  }
+
+  function go(step: number) {
+    if (!multiple) return;
+    ++zoomRevision;
+    zoomed = false;
+    mouseOrigin = null;
+    naturalWidth = 0;
+    swipeOffset = 0;
+    index = (index + step + images.length) % images.length;
+    canvas?.scrollTo(0, 0);
+  }
+
+  function keydown(event: KeyboardEvent) {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    if (!multiple) return;
+    event.preventDefault();
+    go(event.key === 'ArrowRight' ? 1 : -1);
   }
 
   async function resetZoom() {
@@ -77,6 +103,7 @@
     let moved = false;
     let suppressClick = false;
     let pinch: { distance: number; scale: number; anchor: Point } | null = null;
+    let multiTouch = false;
     const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
     const midpoint = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
@@ -92,7 +119,10 @@
         lastTouch = point;
         moved = false;
         pinch = null;
+        multiTouch = false;
       } else if (touches.size === 2) {
+        multiTouch = true;
+        swipeOffset = 0;
         const [a, b] = [...touches.values()];
         const center = midpoint(a, b);
         if (!zoomed) fitScale = image.getBoundingClientRect().width / naturalWidth;
@@ -131,6 +161,9 @@
         node.scrollLeft += lastTouch.x - point.x;
         node.scrollTop += lastTouch.y - point.y;
         mouseOrigin = null;
+      } else if (touches.size === 1 && tapStart && !multiTouch && multiple) {
+        // Unzoomed single-finger drags page between images; the image follows the finger.
+        swipeOffset = point.x - tapStart.x;
       }
       lastTouch = point;
     }
@@ -139,9 +172,15 @@
       if (!touches.delete(event.pointerId)) return;
       if (node.hasPointerCapture(event.pointerId)) node.releasePointerCapture(event.pointerId);
       if (touches.size) { lastTouch = [...touches.values()][0]; return; }
-      if (event.type !== 'pointercancel' && !moved && tapStart) {
+      const swipe = event.type !== 'pointercancel' && tapStart && !multiTouch && !zoomed && multiple
+        ? { x: event.clientX - tapStart.x, y: event.clientY - tapStart.y } : null;
+      swipeOffset = 0;
+      if (swipe && Math.abs(swipe.x) > 48 && Math.abs(swipe.x) > Math.abs(swipe.y) * 1.5) {
+        go(swipe.x < 0 ? 1 : -1);
+        lastTap = null;
+      } else if (event.type !== 'pointercancel' && !moved && tapStart) {
         const now = performance.now();
-        if (tapStart.background) dispatch('close');
+        if (tapStart.background) onclose();
         else if (lastTap && now - lastTap.time < 350 && distance(tapStart, lastTap) < 30) {
           if (zoomed) void resetZoom();
           else {
@@ -196,7 +235,7 @@
     const previous = returnFocus ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const overlay = registerOverlay({ kind: 'blocking', blocksChrome: true });
     const closeOnBackdrop = (event: MouseEvent) => {
-      if (event.target === dialog || event.target === canvas) dispatch('close');
+      if (event.target === dialog || event.target === canvas) onclose();
     };
     dialog.addEventListener('click', closeOnBackdrop);
     dialog.showModal();
@@ -209,8 +248,8 @@
   }
 </script>
 
-<dialog class="image-viewer" class:theme-palette={Boolean(family)} data-theme-family={family} data-resolved-theme={family ? theme : undefined} data-viewer-theme={theme} aria-label={label} use:portal use:mountDialog
-  on:cancel|preventDefault={() => dispatch('close')}>
+<dialog class="image-viewer" class:has-caption={hasCaption} class:theme-palette={Boolean(family)} data-theme-family={family} data-resolved-theme={family ? theme : undefined} data-viewer-theme={theme} aria-label={label} use:portal use:mountDialog
+  on:cancel|preventDefault={onclose} on:keydown={keydown}>
   <nav class="image-controls" aria-label="Image controls">
     <button class="icon-button" type="button" on:click={toggleZoom}
       aria-label={zoomed ? 'Zoom out' : 'Zoom in'} aria-pressed={zoomed}
@@ -221,21 +260,50 @@
         {#if !zoomed}<path d="M10.5 7.5v6" />{/if}
       </svg>
     </button>
-    <button class="icon-button" type="button" on:click={() => dispatch('close')}
+    <Button variant="ghost" size="inline" class="viewer-control" onclick={onclose}
       aria-label="Close image preview" title="Close">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
         <path d="m6 6 12 12M18 6 6 18" />
       </svg>
-    </button>
+    </Button>
   </nav>
   <div class="image-canvas" class:zoomed bind:this={canvas} use:imageGestures>
     <button class="image-toggle" type="button" on:click={toggleZoom}
-      aria-label={zoomed ? 'Fit image to screen' : 'Zoom image'} disabled={!naturalWidth}>
-      <img {src} {alt} class:zoomed bind:this={image} draggable="false"
-        style:width={zoomed && naturalWidth ? `${naturalWidth * scale}px` : undefined}
-        on:load={(event) => naturalWidth = (event.currentTarget as HTMLImageElement).naturalWidth} />
+      aria-label={zoomed ? 'Fit image to screen' : 'Zoom image'} disabled={!naturalWidth}
+      style:transform={swipeOffset ? `translateX(${swipeOffset}px)` : undefined}>
+      {#key index}
+        {#if current.svg}
+          <span class="svg-image" class:zoomed role="img" aria-label={current.alt} bind:this={image}
+            style:width={zoomed && naturalWidth ? `${naturalWidth * scale}px` : undefined}>{@html current.svg}</span>
+        {:else}
+          <img src={current.src} alt={current.alt} class:zoomed bind:this={image} draggable="false"
+            style:width={zoomed && naturalWidth ? `${naturalWidth * scale}px` : undefined}
+            on:load={(event) => {
+              const loaded = event.currentTarget as HTMLImageElement;
+              // An SVG image without intrinsic size reports none; use the size it fits to.
+              naturalWidth = loaded.naturalWidth || loaded.getBoundingClientRect().width;
+            }} />
+        {/if}
+      {/key}
     </button>
   </div>
+  {#if multiple}
+    <Button variant="ghost" size="inline" class="viewer-control image-step previous" onclick={() => go(-1)} aria-label="Previous image" title="Previous image">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="m15 5-7 7 7 7" /></svg>
+    </Button>
+    <Button variant="ghost" size="inline" class="viewer-control image-step next" onclick={() => go(1)} aria-label="Next image" title="Next image">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
+    </Button>
+  {/if}
+  {#if hasCaption}
+    <footer class="image-caption">
+      {#if multiple}<span class="image-count" aria-live="polite">{index + 1} / {images.length}</span>{/if}
+      {#if current.caption}<span class="image-caption-text">{current.caption}</span>{/if}
+      {#if current.credit || current.sourceUrl}
+        <span class="image-credit">{current.credit ?? ''}{#if current.sourceUrl}{current.credit ? ' · ' : ''}<a href={current.sourceUrl} target="_blank" rel="noreferrer">Source ↗</a>{/if}</span>
+      {/if}
+    </footer>
+  {/if}
 </dialog>
 
 <style>
@@ -272,11 +340,37 @@
     display: grid; place-items: center;
   }
   .image-toggle { display: block; max-width: 100%; min-width: 0; cursor: zoom-in; }
-  img { display: block; max-width: 100%; max-height: calc(100dvh - 120px - env(safe-area-inset-top) - var(--app-safe-area-bottom, 0px)); object-fit: contain; }
+  img { display: block; max-width: 100%; max-height: calc(100dvh - 120px - var(--image-caption-space, 0px) - env(safe-area-inset-top) - var(--app-safe-area-bottom, 0px)); object-fit: contain; }
+  .has-caption { --image-caption-space: 4.5rem; }
+  .has-caption .image-canvas { padding-bottom: calc(var(--image-caption-space) + max(12px, var(--app-safe-area-bottom, 0px))); }
+  .image-viewer :global(.viewer-control) {
+    display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%;
+    background: rgb(var(--color-canvas) / .55); color: inherit; cursor: pointer; touch-action: manipulation;
+  }
+  .image-viewer :global(.viewer-control:hover) { background: rgb(var(--color-canvas) / .8); }
+  .image-viewer :global(.viewer-control svg) { width: 24px; height: 24px; }
+  .image-viewer :global(.viewer-control:focus-visible) { outline: 2px solid var(--rich-accent, currentColor); outline-offset: 2px; }
+  .image-viewer :global(.image-step) { position: absolute; z-index: 1; top: 50%; translate: 0 -50%; }
+  .image-viewer :global(.image-step.previous) { left: max(12px, env(safe-area-inset-left)); }
+  .image-viewer :global(.image-step.next) { right: max(12px, env(safe-area-inset-right)); }
+  .image-caption {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 1;
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: .25rem .75rem;
+    max-height: var(--image-caption-space); overflow: hidden; box-sizing: border-box;
+    padding: .5rem max(16px, env(safe-area-inset-right)) max(.75rem, var(--app-safe-area-bottom, 0px)) max(16px, env(safe-area-inset-left));
+    font-size: .875rem; line-height: 1.35; text-align: center;
+  }
+  .image-count { font-variant-numeric: tabular-nums; opacity: .8; }
+  .image-credit { opacity: .8; font-size: .75rem; }
+  .image-credit a { color: inherit; text-decoration: underline; text-underline-offset: .15em; }
   .image-canvas::-webkit-scrollbar { display: none; }
   .image-canvas.zoomed { display: flex; align-items: safe center; justify-content: safe center; }
   .zoomed .image-toggle { flex: none; width: max-content; max-width: none; cursor: zoom-out; }
   img.zoomed { max-width: none; max-height: none; }
+  .svg-image { display: block; width: 100%; max-width: 100%; }
+  .svg-image :global(svg) { display: block; width: 100%; height: auto; max-height: calc(100dvh - 120px - var(--image-caption-space, 0px) - env(safe-area-inset-top) - var(--app-safe-area-bottom, 0px)); }
+  .svg-image.zoomed { max-width: none; }
+  .svg-image.zoomed :global(svg) { max-height: none; }
   @media (hover: none) { .image-toggle, .zoomed .image-toggle { cursor: default; } }
   @media (max-width: 600px) {
     .image-canvas { padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }

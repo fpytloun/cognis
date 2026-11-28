@@ -10,6 +10,7 @@ import pytest
 
 from cognis.api import executor_runtime
 from cognis.executor.runner import ExecutorRunner
+from cognis.executor.runtime_capability_probe import collect_runtime_capabilities
 from cognis.models.executor_calls import (
     EXECUTOR_CALL_SNAPSHOT_MAX_ACTIVE,
     normalize_executor_call_snapshot,
@@ -71,7 +72,7 @@ def test_registry_lifecycle_sequence_redaction_ttl_and_capacity() -> None:
 def test_ready_snapshot_uses_process_instance_and_monotonic_sequence() -> None:
     runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="token"))
 
-    ready = runner._build_ready_params(None)
+    ready = runner._build_ready_params(None, collect_runtime_capabilities())
     heartbeat = runner._build_call_snapshot()
 
     assert ready["call_snapshot"]["executor_instance_id"] == runner.executor_instance_id

@@ -10,21 +10,28 @@
   import { formatCompactDecimalMoney, moneyTitle } from '$lib/usage/decimal';
   // Charts load only when the Usage tab renders, keeping them off the chat critical path.
   const breakdownModule = () => import('./ConversationUsageBreakdown.svelte');
+  import UsageScopeControl from './UsageScopeControl.svelte';
   import {
     ConversationUsageController,
+    usageActor,
     usageTarget,
     type UsageInclusion,
     type UsageSource,
     type UsageState,
   } from './conversation-usage';
 
-  let { scope, active = true, visible = true, source = loadConversationUsage } = $props<{
+  let { scope, active = true, visible = true, source = loadConversationUsage, frame = true, inclusion = $bindable('direct') } = $props<{
     scope: TimelineScope;
     active?: boolean;
     visible?: boolean;
     source?: UsageSource | null;
+    /**
+     * Render the section, analytics notice and scope switch. Without it the caller renders them
+     * and passes the selected `inclusion`; the panel renders only the usage itself.
+     */
+    frame?: boolean;
+    inclusion?: UsageInclusion;
   }>();
-  let inclusion = $state<UsageInclusion>('direct');
   let documentVisible = $state(false);
   let readState = $state<UsageState>({ status: 'idle' });
   /** Each completed total refresh also refreshes the breakdown. */
@@ -32,8 +39,10 @@
   let lastSummary: unknown = null;
   $effect(() => { if (readState.status === 'ready' && readState.summary !== lastSummary) { lastSummary = readState.summary; breakdownVersion++; } });
   const target = $derived(usageTarget(scope));
-  const actor = $derived($auth.initialized && $auth.status === 'authenticated' && !$auth.offline
-    ? $auth.user ? `${$auth.user.email}:${$auth.user.role}` : null : null);
+  // Parents rebuild equal scopes on every Work invalidation; a primitive keeps
+  // the breakdown from reloading for an unchanged conversation.
+  const breakdownConversationId = $derived(target?.kind === 'conversation' ? target.id : null);
+  const actor = $derived(usageActor($auth));
   const controller = new ConversationUsageController((next) => { readState = next; });
 
   const compactNumber = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
@@ -85,21 +94,7 @@
   });
 </script>
 
-<section class="usage-panel min-w-0 space-y-4 text-sm" aria-label="Usage accounting">
-  {#if !$usageAnalyticsEnabled}
-    <p class="text-secondary">Usage analytics is disabled in Cognis Settings.</p>
-  {:else}
-  <fieldset class="segmented" disabled={!target}
-    title={target?.kind === 'conversation' ? 'Whole conversation history, including compaction rotations' : 'Selected execution and its continuation lane'}>
-    <legend class="sr-only">Usage scope</legend>
-    <label class:selected={inclusion === 'direct'} style:min-height="44px">
-      <input class="sr-only" type="radio" bind:group={inclusion} value="direct" />
-      {target?.kind === 'conversation' ? 'Conversation only' : 'Session only'}
-    </label>
-    <label class:selected={inclusion === 'inclusive'} style:min-height="44px">
-      <input class="sr-only" type="radio" bind:group={inclusion} value="inclusive" />Including children
-    </label>
-  </fieldset>
+{#snippet usage()}
   {#if !actor}
     <p class="text-secondary">Usage requires a verified online sign-in.</p>
   {:else if readState.status === 'loading'}
@@ -149,19 +144,27 @@
         {[summary.attempts.failed ? `${exact(summary.attempts.failed)} failed` : '', summary.unpricedAttempts ? `${exact(summary.unpricedAttempts)} not priced` : ''].filter(Boolean).join(' · ')}
       </p>
     {/if}
-    {#if target?.kind === 'conversation'}
+    {#if breakdownConversationId}
       {#await breakdownModule() then module}
-        <module.default conversationId={target.id} {inclusion} version={breakdownVersion}/>
+        <module.default conversationId={breakdownConversationId} {inclusion} version={breakdownVersion}/>
       {/await}
     {/if}
   {/if}
+{/snippet}
+
+{#if frame}
+<section class="usage-panel min-w-0 space-y-4 text-sm" aria-label="Usage accounting">
+  {#if !$usageAnalyticsEnabled}
+    <p class="text-secondary">Usage analytics is disabled in Cognis Settings.</p>
+  {:else}
+  <UsageScopeControl {target} bind:inclusion />
+  {@render usage()}
   {/if}
 </section>
+{:else}
+  {@render usage()}
+{/if}
 <style>
-  .segmented { display: inline-flex; gap: 2px; padding: 2px; border-radius: 9999px; background: rgb(var(--color-raised)); border: 1px solid rgb(var(--color-separator)); }
-  .segmented label { display: inline-flex; align-items: center; min-height: 32px; padding: 0 0.85rem; border-radius: 9999px; font-size: 0.8125rem; color: rgb(var(--color-secondary)); cursor: pointer; white-space: nowrap; }
-  .segmented label.selected { background: rgb(var(--color-surface)); color: rgb(var(--color-foreground)); font-weight: 600; box-shadow: 0 1px 2px rgb(0 0 0 / 0.2); }
-  .segmented label:focus-within { outline: 2px solid rgb(var(--color-accent)); outline-offset: 1px; }
   .hero { padding: 0.25rem 0; }
   .hero-label { font-size: 0.75rem; letter-spacing: 0.06em; text-transform: uppercase; color: rgb(var(--color-quiet)); }
   .hero-value { font-size: 2rem; line-height: 2.4rem; font-weight: 600; color: rgb(var(--color-foreground)); }
@@ -180,7 +183,6 @@
   .dot { display: inline-block; width: 0.5rem; height: 0.5rem; border-radius: 9999px; margin-right: 0.35rem; vertical-align: middle; }
   @media (max-width: 420px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 767px), (pointer: coarse) {
-    .segmented label, button { min-height: 44px; }
-    button { min-width: 44px; }
+    button { min-height: 44px; min-width: 44px; }
   }
 </style>

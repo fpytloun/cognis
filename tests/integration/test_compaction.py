@@ -1,8 +1,4 @@
-"""Integration test: compaction triggers on long conversations.
-
-Lowers the compaction threshold so that a modest number of turns can cross
-the threshold, then verifies compaction events appear in the event stream.
-"""
+"""Integration test: a multi-turn conversation with few preserved turns completes."""
 
 from __future__ import annotations
 
@@ -20,15 +16,13 @@ from tests.integration.conftest import (
 
 @pytest.mark.integration
 @pytest.mark.live_server
-def test_compaction_triggers_after_threshold_crossed(live_stack: LiveStack, run_id: str) -> None:
-    """Lower compaction threshold, chat several turns, verify compaction occurs."""
+def test_multi_turn_chat_completes_with_few_preserved_turns(
+    live_stack: LiveStack, run_id: str
+) -> None:
+    """Chat several turns with a low preserved-turn count; every turn completes."""
     live = live_stack
 
-    # Step 1: Lower settings to trigger compaction sooner
-    live.put(
-        "/api/v1/settings/session.compaction_threshold",
-        json={"value": 0.3},
-    )
+    # Step 1: Preserve few turns when compaction runs
     live.put(
         "/api/v1/settings/session.compaction_preserve_turns",
         json={"value": 2},

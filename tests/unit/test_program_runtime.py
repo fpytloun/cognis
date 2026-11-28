@@ -7,13 +7,18 @@ import os
 import subprocess
 import sys
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from cognis.core.program_plan import build_effective_program_plan
+from cognis.core.program_plan import (
+    build_effective_program_plan,
+    describe_program_tool,
+    search_program_tools,
+)
 from cognis.executor.program_runtime import ProgramRuntime, executor_state_ledger_path
 from cognis.executor.tool_definitions_runtime import handle_python_execute
 from cognis.json_schema import offline_draft202012_validator
@@ -23,6 +28,7 @@ from cognis.models.program import (
     ProgramLimits,
     ProgramResult,
     ProgramRuntimeBinding,
+    ProgramToolLookup,
     ProgramToolValue,
 )
 from cognis.tools.builtin.memory import MEMORY_FIND_TOOL, MEMORY_SEARCH_TOOL
@@ -131,7 +137,6 @@ def _request(
     generation: int | None,
     code: str,
     inputs: dict[str, Any] | None = None,
-    tools: list[dict[str, Any]] | None = None,
     output_schema: dict[str, Any] | None = None,
     wall_seconds: int = 20,
     output_bytes: int | None = None,
@@ -150,7 +155,6 @@ def _request(
         code=code,
         inputs=inputs or {},
         input_schema=input_schema,
-        tools=tools or [],
         output_schema=output_schema,
         mode=mode,
         program_digest=program_digest,
@@ -166,12 +170,44 @@ def _ledger_record(ledger_path: Path, executor_id: str, scope_id: str) -> dict[s
     return payload["scopes"][scope_key]
 
 
-def _program_tool_descriptor() -> dict[str, Any]:
+def _web_search_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(RegisteredTool(definition=WEB_SEARCH_TOOL))
-    plan = build_effective_program_plan(registry)
-    assert len(plan.tools) == 1
-    return plan.tools[0].model_dump(mode="json")
+    return registry
+
+
+def _program_tool_descriptor() -> dict[str, Any]:
+    registry = _web_search_registry()
+    descriptor = describe_program_tool(
+        registry, build_effective_program_plan(registry), WEB_SEARCH_TOOL.name
+    )
+    assert descriptor is not None
+    return descriptor.model_dump(mode="json")
+
+
+def _answering_lookups(
+    call_handler: Callable[[Any], Awaitable[ProgramToolValue]],
+    registry: ToolRegistry | None = None,
+) -> Callable[[Any], Awaitable[ProgramToolValue]]:
+    """Answer kernel descriptor lookups with the controller's plan resolution."""
+    lookup_registry = registry if registry is not None else _web_search_registry()
+    plan = build_effective_program_plan(lookup_registry)
+
+    async def handler(request: Any) -> ProgramToolValue:
+        if not isinstance(request, ProgramToolLookup):
+            return await call_handler(request)
+        if request.operation == "search":
+            found = search_program_tools(lookup_registry, plan, request.query, request.limit)
+            return ProgramToolValue(
+                data=[item.model_dump(mode="json") for item in found], format="structured"
+            )
+        descriptor = describe_program_tool(lookup_registry, plan, request.query)
+        return ProgramToolValue(
+            data=descriptor.model_dump(mode="json") if descriptor is not None else None,
+            format="structured",
+        )
+
+    return handler
 
 
 @pytest.mark.asyncio
@@ -260,13 +296,11 @@ async def test_executor_scoped_ledgers_isolate_interleaved_restart_metadata(
 def test_runtime_guide_adapter_passes_the_effective_plan_to_canonical_renderer() -> None:
     request = _request(_scope(), generation=None, code="await cognis.emit(None)")
     request.executor_policy = {"read_only_required": True}
-    eligible_tools = [_program_tool_descriptor()]
     limits = {"max_calls": 4, "concurrency": 2}
 
     guide = ProgramRuntime._render_runtime_guide(
         request=request,
         generation=7,
-        eligible_tools=eligible_tools,
         limits=limits,
     )
     contract_prefix = "Effective runtime contract:\n"
@@ -283,8 +317,8 @@ def test_runtime_guide_adapter_passes_the_effective_plan_to_canonical_renderer()
                 "cognis.tools.load",
             ],
             "scope": "effective eligible tool plan",
+            "aliases": "cognis.tools.<alias> resolves through describe on first call",
         },
-        "eligible_tools": eligible_tools,
         "exception_types": ["ToolExecutionError"],
         "executor_policy": {"read_only_required": True},
         "generation": "7",
@@ -324,7 +358,6 @@ async def test_kernel_persists_state_and_preserves_falsy_structured_results(
             scope_id,
             generation=None,
             inputs={"initial": False},
-            tools=[descriptor],
             output_schema={
                 "$defs": {
                     "emitted": {
@@ -347,7 +380,7 @@ async def test_kernel_persists_state_and_preserves_falsy_structured_results(
                 "'truthy': bool(value)})"
             ),
         ),
-        tool_call_handler=tool_call,
+        tool_call_handler=_answering_lookups(tool_call),
     )
     assert first.status == "completed", (
         first.error.bounded_message if first.error is not None else first.model_dump(),
@@ -365,7 +398,7 @@ async def test_kernel_persists_state_and_preserves_falsy_structured_results(
             code="counter += 4\nawait cognis.emit(counter)",
             output_schema={"type": "integer"},
         ),
-        tool_call_handler=tool_call,
+        tool_call_handler=_answering_lookups(tool_call),
     )
     assert second.status == "completed"
     assert second.kernel_reused is True
@@ -398,7 +431,6 @@ async def test_documented_discovery_helpers_use_current_execution_manifest(
     request = _request(
         scope_id,
         generation=None,
-        tools=descriptors,
         code=(
             f"matches = await cognis.tools.search({selector}, limit=1)\n"
             f"described = await cognis.tools.describe({selector})\n"
@@ -409,7 +441,9 @@ async def test_documented_discovery_helpers_use_current_execution_manifest(
         ),
     )
     try:
-        first = await runtime.execute(request, tool_call_handler=tool_call)
+        first = await runtime.execute(
+            request, tool_call_handler=_answering_lookups(tool_call, registry)
+        )
         assert first.status == "completed", first.error
         assert first.result is False
         assert first.nested_admitted == first.nested_completed == 1
@@ -422,13 +456,14 @@ async def test_documented_discovery_helpers_use_current_execution_manifest(
         continuation = _request(
             scope_id,
             generation=first.kernel_generation,
-            tools=[descriptor],
             code=(
                 "value = await search(query='current execution linkage regression')\n"
                 "await cognis.emit(value.data)"
             ),
         )
-        second = await runtime.execute(continuation, tool_call_handler=tool_call)
+        second = await runtime.execute(
+            continuation, tool_call_handler=_answering_lookups(tool_call, registry)
+        )
         assert second.status == "completed", second.error
         assert second.kernel_reused is True
         assert second.result is False
@@ -441,7 +476,6 @@ async def test_documented_discovery_helpers_use_current_execution_manifest(
             _request(
                 scope_id,
                 generation=second.kernel_generation,
-                tools=[],
                 code=(
                     "try:\n"
                     f"    await cognis.tools.describe({selector})\n"
@@ -450,15 +484,15 @@ async def test_documented_discovery_helpers_use_current_execution_manifest(
                     "else:\n"
                     "    raise AssertionError('Unadmitted tool remained available')\n"
                     "try:\n"
-                    f"    cognis.tools.load({json.dumps(descriptor['tool_id'])})\n"
+                    f"    await cognis.tools.load({json.dumps(descriptor['tool_id'])})(query='x')\n"
                     "except KeyError:\n"
                     "    pass\n"
                     "else:\n"
-                    "    raise AssertionError('Unadmitted tool remained loadable')\n"
+                    "    raise AssertionError('Unadmitted tool remained callable')\n"
                     "await cognis.emit(await cognis.tools.search('memory_search'))"
                 ),
             ),
-            tool_call_handler=_unexpected_tool_call,
+            tool_call_handler=_answering_lookups(_unexpected_tool_call, ToolRegistry()),
         )
         assert third.status == "completed", third.error
         assert third.kernel_reused is True
@@ -492,7 +526,6 @@ async def test_unknown_nested_outcome_cannot_be_caught_and_emitted_as_success(
         _request(
             _scope(),
             generation=None,
-            tools=[descriptor],
             output_schema={"type": "object"},
             code=(
                 "try:\n"
@@ -504,7 +537,7 @@ async def test_unknown_nested_outcome_cannot_be_caught_and_emitted_as_success(
                 "    await cognis.emit({'caught': False})"
             ),
         ),
-        tool_call_handler=tool_call,
+        tool_call_handler=_answering_lookups(tool_call),
     )
 
     assert result.status == "uncertain"
@@ -543,7 +576,6 @@ async def test_unknown_nested_outcome_survives_caught_error_and_output_budget_ex
         _request(
             _scope(),
             generation=None,
-            tools=[descriptor],
             output_schema={"type": "object"},
             output_bytes=64,
             code=(
@@ -559,7 +591,7 @@ async def test_unknown_nested_outcome_survives_caught_error_and_output_budget_ex
                 "    print('unexpected tool success')"
             ),
         ),
-        tool_call_handler=tool_call,
+        tool_call_handler=_answering_lookups(tool_call),
     )
 
     assert result.status == "budget_exceeded"
@@ -624,63 +656,167 @@ async def test_program_runtime_budget_error_without_child_effect_is_known(
     await runtime.close()
 
 
+_MIB = 1024 * 1024
+# One KiB of plain text per line; the program keeps only the ``MATCH`` lines.
+_KIB_LINE = "MATCH " + "x" * 1017 + "\n"
+
+
 @pytest.mark.asyncio
-async def test_mutating_child_calls_are_serialized_and_schema_checked(
+@pytest.mark.parametrize("size", [5 * _MIB, 25 * _MIB], ids=["5MiB", "25MiB"])
+async def test_large_nested_result_reaches_the_kernel_and_only_the_filtered_value_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    descriptor = _program_tool_descriptor()
+    text = _KIB_LINE * (size // len(_KIB_LINE))
+
+    async def tool_call(_request: Any) -> ProgramToolValue:
+        return ProgramToolValue(text=text, call_id=uuid.uuid4().hex, trust="untrusted")
+
+    try:
+        result = await runtime.execute(
+            _request(
+                _scope(),
+                generation=None,
+                code=(
+                    "import hashlib\n"
+                    f"value = await cognis.tools.{descriptor['alias']}(query='large page')\n"
+                    "await cognis.emit({\n"
+                    "    'bytes': len(value.text.encode()),\n"
+                    "    'sha256': hashlib.sha256(value.text.encode()).hexdigest(),\n"
+                    "    'matches': sum(1 for line in value.text.splitlines()"
+                    " if line.startswith('MATCH')),\n"
+                    "})"
+                ),
+            ),
+            tool_call_handler=_answering_lookups(tool_call),
+        )
+    finally:
+        await runtime.close()
+
+    assert result.status == "completed", result.error
+    assert result.result == {
+        "bytes": size,
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "matches": size // 1024,
+    }
+    assert result.nested_completed == 1
+    # Only the emitted summary counts toward what returns to the model.
+    assert result.output_bytes < 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    [
+        "await cognis.emit('x' * (1024 * 1024 + 1024))",
+        "await cognis.emit('x' * (8 * 1024 * 1024))",
+        "print('p' * (600 * 1024), flush=True)\nawait cognis.emit('e' * (600 * 1024))",
+    ],
+    ids=["emit-just-over", "emit-far-over", "printed-plus-emitted"],
+)
+async def test_output_over_one_mib_fails_with_the_output_budget_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    try:
+        result = await runtime.execute(
+            _request(_scope(), generation=None, code=code),
+            tool_call_handler=_unexpected_tool_call,
+        )
+    finally:
+        await runtime.close()
+
+    assert result.status == "budget_exceeded"
+    assert result.result is None
+    assert result.error is not None
+    assert result.error.code == "budget_exceeded"
+    assert "output budget" in result.error.bounded_message
+    assert "1 MiB" in result.error.bounded_message
+
+
+@pytest.mark.asyncio
+async def test_cumulative_nested_results_over_32_mib_fail_with_the_input_budget_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
     runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
-    descriptor = dict(_program_tool_descriptor())
-    descriptor["read_only"] = False
-    calls: list[Any] = []
-    active = 0
-    maximum_active = 0
+    descriptor = _program_tool_descriptor()
+    part = _KIB_LINE * (12 * _MIB // len(_KIB_LINE))
 
-    async def tool_call(request: Any) -> ProgramToolValue:
-        nonlocal active, maximum_active
-        calls.append(request)
-        active += 1
-        maximum_active = max(maximum_active, active)
-        await asyncio.sleep(0.05)
-        active -= 1
-        return ProgramToolValue(data=True, text="true", format="structured")
+    async def tool_call(_request: Any) -> ProgramToolValue:
+        return ProgramToolValue(text=part, call_id=uuid.uuid4().hex, trust="untrusted")
 
-    result = await runtime.execute(
-        _request(
-            _scope(),
-            generation=None,
-            tools=[descriptor],
-            output_schema={"type": "array"},
-            code=(
-                f"first, second = await _ptc_asyncio.gather("
-                f"cognis.tools.{descriptor['alias']}(query='first write'), "
-                f"cognis.tools.{descriptor['alias']}(query='second write'))\n"
-                "await cognis.emit([first.data, second.data])"
+    try:
+        result = await runtime.execute(
+            _request(
+                _scope(),
+                generation=None,
+                code=(
+                    "for index in range(3):\n"
+                    f"    value = await cognis.tools.{descriptor['alias']}(query=f'part {{index}}')\n"
+                    "    print('received', index, len(value.text), flush=True)\n"
+                    "await cognis.emit('all parts received')"
+                ),
             ),
-        ),
-        tool_call_handler=tool_call,
-    )
+            tool_call_handler=_answering_lookups(tool_call),
+        )
+    finally:
+        await runtime.close()
 
-    assert result.status == "completed", result.error
-    assert result.result == [True, True]
-    assert maximum_active == 1
-    assert [call.sequence for call in calls] == [1, 2]
+    assert result.status == "budget_exceeded"
+    assert result.result is None
+    assert result.error is not None
+    assert result.error.code == "budget_exceeded"
+    assert "input budget" in result.error.bounded_message
+    assert "32 MiB" in result.error.bounded_message
+    # Two 12 MiB parts fit in 32 MiB and reached the program; the third did not.
+    assert f"received 0 {12 * _MIB}\n" in result.stdout_preview
+    assert f"received 1 {12 * _MIB}\n" in result.stdout_preview
+    assert "received 2" not in result.stdout_preview
+    assert result.nested_admitted == 3
 
-    calls.clear()
-    invalid = await runtime.execute(
-        _request(
-            _scope(),
-            generation=None,
-            tools=[descriptor],
-            code=f"await cognis.tools.{descriptor['alias']}(query=42)",
-        ),
-        tool_call_handler=tool_call,
-    )
-    assert invalid.status == "failed"
-    assert invalid.error is not None
-    assert "schema" in invalid.error.bounded_message
-    assert calls == []
-    await runtime.close()
+
+@pytest.mark.asyncio
+async def test_input_budget_error_survives_tasks_left_pending_at_the_cell_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    descriptor = _program_tool_descriptor()
+    part = _KIB_LINE * (17 * _MIB // len(_KIB_LINE))
+
+    async def tool_call(_request: Any) -> ProgramToolValue:
+        return ProgramToolValue(text=part, call_id=uuid.uuid4().hex, trust="untrusted")
+
+    try:
+        result = await runtime.execute(
+            _request(
+                _scope(),
+                generation=None,
+                code=(
+                    "import asyncio\n"
+                    "cognis.create_task(asyncio.sleep(60))\n"
+                    "try:\n"
+                    "    for index in range(2):\n"
+                    f"        await cognis.tools.{descriptor['alias']}(query=f'part {{index}}')\n"
+                    "except ToolExecutionError:\n"
+                    "    pass\n"
+                    "await cognis.emit('done')"
+                ),
+            ),
+            tool_call_handler=_answering_lookups(tool_call),
+        )
+    finally:
+        await runtime.close()
+
+    # The task cancelled at the boundary is a consequence, not the failure.
+    assert result.status == "budget_exceeded"
+    assert result.error is not None
+    assert result.error.code == "budget_exceeded"
+    assert "input budget" in result.error.bounded_message
 
 
 @pytest.mark.asyncio
@@ -866,7 +1002,6 @@ async def test_ordinary_approval_pause_does_not_spend_program_wall_time(
     request = _request(
         scope_id,
         generation=None,
-        tools=[descriptor],
         output_schema={"type": "boolean"},
         wall_seconds=1,
         code=(
@@ -891,7 +1026,7 @@ async def test_ordinary_approval_pause_does_not_spend_program_wall_time(
         statuses.append("running")
         return ProgramToolValue(data=False, format="structured", call_id=uuid.uuid4().hex)
 
-    result = await runtime.execute(request, tool_call_handler=tool_call)
+    result = await runtime.execute(request, tool_call_handler=_answering_lookups(tool_call))
 
     assert result.status == "completed", (result.error, statuses)
     assert result.result is False
@@ -1123,11 +1258,12 @@ async def test_lost_state_ledger_does_not_reuse_an_old_kernel_generation(
         scope_id,
         generation=old_generation,
         code=code,
-        tools=[descriptor],
         output_schema={"type": "string"},
     )
     for _ in range(2):
-        stale = await recovered_runtime.execute(stale_request, tool_call_handler=tool_call)
+        stale = await recovered_runtime.execute(
+            stale_request, tool_call_handler=_answering_lookups(tool_call)
+        )
         assert stale.status == "failed"
         assert stale.error is not None
         assert stale.error.code == "kernel_state_lost"
@@ -1144,10 +1280,9 @@ async def test_lost_state_ledger_does_not_reuse_an_old_kernel_generation(
             scope_id,
             generation=reset["kernel_generation"],
             code=code,
-            tools=[descriptor],
             output_schema={"type": "string"},
         ),
-        tool_call_handler=tool_call,
+        tool_call_handler=_answering_lookups(tool_call),
     )
     assert resumed.status == "completed", resumed.error
     assert resumed.result == "recovered"
@@ -1185,6 +1320,160 @@ async def test_input_schema_rejection_happens_before_kernel_start(
     assert result.error is not None
     assert result.error.code == "input_schema_invalid"
     assert (await runtime.status(scope_id))["state"] == "absent"
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_first_call_after_idle_expiry_runs_without_expected_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    monkeypatch.setenv("COGNIS_PTC_IDLE_TTL_SECONDS", "1")
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    scope_id = _scope()
+    first = await runtime.execute(
+        _request(scope_id, generation=None, code="counter = 3\nawait cognis.emit(counter)"),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    assert first.status == "completed"
+    await asyncio.sleep(1.2)
+    marker = tmp_path / "stale-cell-ran"
+
+    stale = await runtime.execute(
+        _request(
+            scope_id,
+            generation=first.kernel_generation,
+            code=f"from pathlib import Path\nPath({str(marker)!r}).touch()\nawait cognis.emit(1)",
+        ),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    assert stale.error is not None and stale.error.code == "stale_generation"
+    assert stale.state_lost_reason == "idle_expired"
+    assert not marker.exists()
+
+    resumed = await runtime.execute(
+        _request(
+            scope_id,
+            generation=None,
+            code="await cognis.emit('counter' in globals())",
+            output_schema={"type": "boolean"},
+        ),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+
+    assert resumed.status == "completed", resumed.error
+    assert resumed.result is False
+    assert resumed.kernel_reused is False
+    assert resumed.state_lost_reason == "idle_expired"
+    assert resumed.kernel_generation == first.kernel_generation + 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_first_call_after_executor_restart_runs_without_expected_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    executor_id = f"executor-{uuid.uuid4().hex}"
+    scope_id = _scope()
+    first_runtime = ProgramRuntime(executor_id=executor_id)
+    first = await first_runtime.execute(
+        _request(scope_id, generation=None, code="counter = 5\nawait cognis.emit(counter)"),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    assert first.status == "completed"
+
+    restarted_runtime = ProgramRuntime(executor_id=executor_id)
+    resumed = await restarted_runtime.execute(
+        _request(
+            scope_id,
+            generation=None,
+            code="await cognis.emit('counter' in globals())",
+            output_schema={"type": "boolean"},
+        ),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+
+    assert resumed.status == "completed", resumed.error
+    assert resumed.result is False
+    assert resumed.kernel_reused is False
+    assert resumed.state_lost_reason == "executor_restart"
+    assert resumed.kernel_generation == first.kernel_generation + 1
+    await first_runtime.close()
+    await restarted_runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_live_kernel_rejects_missing_or_stale_generation_and_keeps_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    scope_id = _scope()
+    first = await runtime.execute(
+        _request(scope_id, generation=None, code="counter = 11\nawait cognis.emit(counter)"),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    assert first.status == "completed"
+    clobber = "counter = 0\nawait cognis.emit(counter)"
+
+    missing = await runtime.execute(
+        _request(scope_id, generation=None, code=clobber),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    stale = await runtime.execute(
+        _request(scope_id, generation=first.kernel_generation - 1, code=clobber),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    current = await runtime.execute(
+        _request(
+            scope_id,
+            generation=first.kernel_generation,
+            code="await cognis.emit(counter)",
+            output_schema={"type": "integer"},
+        ),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+
+    assert missing.error is not None and missing.error.code == "expected_generation_required"
+    assert stale.error is not None and stale.error.code == "stale_generation"
+    assert current.status == "completed", current.error
+    assert current.kernel_reused is True
+    assert current.result == 11
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_kernel_cap_evicts_least_recently_used_idle_kernel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    monkeypatch.setenv("COGNIS_PTC_MAX_KERNELS", "2")
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    oldest, recent, newest = _scope(), _scope(), _scope()
+    results = {}
+    for scope_id in (oldest, recent, newest):
+        results[scope_id] = await runtime.execute(
+            _request(scope_id, generation=None, code="await cognis.emit(1)"),
+            tool_call_handler=lambda _request: _no_tool_call(),
+        )
+        assert results[scope_id].status == "completed", results[scope_id].error
+
+    assert await runtime.status(oldest) == {
+        "state": "absent",
+        "kernel_generation": results[oldest].kernel_generation + 1,
+        "state_lost_reason": "capacity_evicted",
+    }
+    assert (await runtime.status(recent))["state"] == "idle"
+    assert (await runtime.status(newest))["state"] == "idle"
+    revived = await runtime.execute(
+        _request(oldest, generation=None, code="await cognis.emit(2)"),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    assert revived.status == "completed", revived.error
+    assert revived.state_lost_reason == "capacity_evicted"
+    assert revived.kernel_reused is False
+    assert (await runtime.status(recent))["state"] == "absent"
     await runtime.close()
 
 

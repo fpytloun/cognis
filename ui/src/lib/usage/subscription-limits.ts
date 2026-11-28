@@ -12,7 +12,17 @@ export interface LimitWindow {
   used: number | null;
   limit: number | null;
   resetsAt: string | null;
+  /** Rolling window length when the provider reports it. */
+  durationMs: number | null;
   points: LimitPoint[];
+}
+export interface LimitOutlook {
+  /** Utilization points per hour at the recent pace; never negative. */
+  ratePerHour: number;
+  /** Utilization projected at reset, not capped at 100; null without a reset time. */
+  atReset: number | null;
+  /** When the pace reaches 100 % before the reset; null when it does not. */
+  exhaustsAt: number | null;
 }
 export interface ProviderLimits {
   providerId: string;
@@ -100,6 +110,43 @@ export function pointsByWindow(samples: QuotaResponse['samples']): Map<string, L
   return groups;
 }
 
+const HOUR = 3_600_000;
+const MIN_PACE_SPAN = 15 * 60_000;
+
+/**
+ * Where a limit window is heading at the recent pace. The pace is the change
+ * from the oldest stored observation in the current window (after the last
+ * reset, within the lookback) to the live value. Without enough history the
+ * average since the window opened is used. Returns null when neither is known.
+ */
+export function limitOutlook(window: Pick<LimitWindow, 'current' | 'resetsAt' | 'durationMs' | 'points'>, now = Date.now()): LimitOutlook | null {
+  const current = window.current;
+  if (current === null) return null;
+  const reset = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
+  // A past reset means the live value describes a window that already ended.
+  if (reset <= now) return null;
+  const opened = Number.isFinite(reset) && window.durationMs ? reset - window.durationMs : null;
+  const lookback = window.durationMs ? Math.min(window.durationMs / 2, 24 * HOUR) : 6 * HOUR;
+  // Keep only observations of the current window: a drop marks a reset.
+  let segment: LimitPoint[] = [];
+  for (const point of window.points) {
+    if (point.at > now || (opened !== null && point.at < opened)) continue;
+    if (segment.length && point.percent < segment.at(-1)!.percent - 1) segment = [];
+    segment.push(point);
+  }
+  if (segment.length && current < segment.at(-1)!.percent - 1) segment = [];
+  const first = segment.find((point) => point.at >= now - lookback);
+  let perMs: number | null = null;
+  if (first && now - first.at >= MIN_PACE_SPAN) perMs = (current - first.percent) / (now - first.at);
+  else if (opened !== null && now - opened >= MIN_PACE_SPAN) perMs = current / (now - opened);
+  if (perMs === null) return null;
+  perMs = Math.max(0, perMs);
+  const atReset = Number.isFinite(reset) ? current + perMs * (reset - now) : null;
+  let exhaustsAt: number | null = current >= 100 ? now : perMs > 0 ? now + (100 - current) / perMs : null;
+  if (exhaustsAt !== null && Number.isFinite(reset) && exhaustsAt >= reset) exhaustsAt = null;
+  return { ratePerHour: perMs * HOUR, atReset, exhaustsAt };
+}
+
 export async function providerLimits(monitor: ProviderMonitor, samples: QuotaResponse['samples']): Promise<ProviderLimits | null> {
   const live = await liveWindows(monitor);
   if (!live.length) return null;
@@ -108,7 +155,7 @@ export async function providerLimits(monitor: ProviderMonitor, samples: QuotaRes
     const limit = window.limit ?? null;
     const used = limit !== null && window.remaining != null ? Math.max(0, limit - window.remaining) : null;
     return { key, label, current: Number.isFinite(window.used_percent) ? window.used_percent : null, used, limit,
-      resetsAt: window.resets_at, points: history.get(key) ?? [] };
+      resetsAt: window.resets_at, durationMs: window.window_duration_mins ? window.window_duration_mins * 60_000 : null, points: history.get(key) ?? [] };
   });
   const known = windows.map((item) => item.current).filter((value): value is number => value !== null);
   return { providerId: monitor.provider_id, name: monitor.display_name || monitor.provider_id,

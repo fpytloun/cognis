@@ -33,7 +33,7 @@ describe('raw conversation accounting transport', () => {
     vi.mocked(request).mockResolvedValue(response);
     expect(await fetchUsageSummaries(body, { signal: controller.signal })).toBe(response);
     expect(request).toHaveBeenCalledExactlyOnceWith('/api/v1/usage/session-summaries', {
-      method: 'POST', body: JSON.stringify(body), signal: controller.signal,
+      method: 'POST', readOnly: true, body: JSON.stringify(body), signal: controller.signal,
     });
     expect(body.items[0].kind).toBe('conversation');
   });

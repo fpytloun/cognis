@@ -22,6 +22,8 @@ export interface AgentRuntimeProfileFormState {
   model: string;
   reasoningEffort: string;
   fastMode: 'inherit' | 'enabled' | 'disabled';
+  /** Context window limit in tokens; null inherits the agent value. */
+  contextWindowLimit?: number | null;
   systemPromptExtra: string;
   memoryAvailability: 'inherit' | 'enabled' | 'disabled';
   memoryMode: string;
@@ -73,6 +75,8 @@ export interface AgentFormState {
   model: string;
   temperature: string;
   maxTokens: string;
+  /** Context window limit in tokens; null uses the model maximum. */
+  contextWindowLimit: number | null;
   reasoningEffort: string;
   fastMode: 'inherit' | 'enabled' | 'disabled';
   voice: string;
@@ -111,6 +115,8 @@ export interface AgentFormState {
   additionalExecutors: AdditionalExecutorEntry[];
   disabledCategories: string[];
   disabledTools: string[];
+  /** Agent-level step profile (`tools.step_profile_id`); empty means none. */
+  stepProfileId: string;
   disabledMcpServers: string[];
   optInBuiltinTools: string[];
   selectedSkillIds: string[];
@@ -229,6 +235,8 @@ function profileFormStateFromAgentProfiles(
       fastMode: (
         profile.fast_mode === true ? 'enabled' : profile.fast_mode === false ? 'disabled' : 'inherit'
       ) as AgentRuntimeProfileFormState['fastMode'],
+      contextWindowLimit:
+        typeof profile.context_window_limit === 'number' ? profile.context_window_limit : null,
       systemPromptExtra:
         typeof profile.system_prompt_extra === 'string' ? profile.system_prompt_extra : '',
       memoryAvailability: (
@@ -272,6 +280,7 @@ function serializeAgentProfiles(
       reasoning_effort: profile.reasoningEffort.trim() || null,
       fast_mode:
         profile.fastMode === 'enabled' ? true : profile.fastMode === 'disabled' ? false : null,
+      context_window_limit: profile.contextWindowLimit ?? null,
       system_prompt_extra: profile.systemPromptExtra.trim() || null,
       memory_enabled:
         profile.memoryAvailability === 'enabled'
@@ -320,6 +329,7 @@ export function createEmptyAgentForm(): AgentFormState {
     model: '',
     temperature: '',
     maxTokens: '',
+    contextWindowLimit: null,
     reasoningEffort: '',
     fastMode: 'inherit',
     voice: '',
@@ -352,6 +362,7 @@ export function createEmptyAgentForm(): AgentFormState {
     additionalExecutors: [],
     disabledCategories: [],
     disabledTools: [],
+    stepProfileId: '',
     disabledMcpServers: [],
     optInBuiltinTools: [],
     selectedSkillIds: [],
@@ -434,6 +445,8 @@ export function agentToFormState(agent: Agent): AgentFormState {
     temperature:
       typeof llmConfig.temperature === 'number' ? String(llmConfig.temperature) : '',
     maxTokens: typeof llmConfig.max_tokens === 'number' ? String(llmConfig.max_tokens) : '',
+    contextWindowLimit:
+      typeof llmConfig.context_window_limit === 'number' ? llmConfig.context_window_limit : null,
     reasoningEffort:
       typeof llmConfig.reasoning_effort === 'string' ? llmConfig.reasoning_effort : '',
     fastMode: (
@@ -524,6 +537,7 @@ export function agentToFormState(agent: Agent): AgentFormState {
     disabledTools: Array.isArray(tools.disabled_tools)
       ? tools.disabled_tools.filter((value): value is string => typeof value === 'string')
       : [],
+    stepProfileId: typeof tools.step_profile_id === 'string' ? tools.step_profile_id : '',
     disabledMcpServers: Array.isArray(tools.disabled_mcp_servers)
       ? tools.disabled_mcp_servers.filter((value): value is string => typeof value === 'string')
       : [],
@@ -636,6 +650,7 @@ export function formStateToPayload(form: AgentFormState): Record<string, unknown
     opt_in_builtin_tools: _legacyOptInBuiltinTools,
     intaris_mcp_servers: _legacyIntarisMcpServers,
     mcp_servers: _legacyMcpServers,
+    step_profile_id: _legacyStepProfileId,
     ...preservedTools
   } = (form.originalTools ?? {}) as Record<string, unknown>;
 
@@ -688,6 +703,7 @@ export function formStateToPayload(form: AgentFormState): Record<string, unknown
     tools: {
       ...preservedTools,
       delegation_tools: form.delegationEnabled,
+      ...(form.stepProfileId ? { step_profile_id: form.stepProfileId } : {}),
       ...(disabledCategories.length > 0
         ? { disabled_categories: disabledCategories }
         : {}),
@@ -730,6 +746,7 @@ export function formStateToPayload(form: AgentFormState): Record<string, unknown
       model: form.model || undefined,
       temperature: form.temperature ? Number(form.temperature) : undefined,
       max_tokens: form.maxTokens ? Number(form.maxTokens) : undefined,
+      context_window_limit: form.contextWindowLimit ?? undefined,
       reasoning_effort: form.reasoningEffort || undefined,
       fast_mode:
         form.fastMode === 'enabled' ? true : form.fastMode === 'disabled' ? false : undefined,
@@ -836,6 +853,7 @@ export function formStateToSystemOverridePayload(form: AgentFormState): Record<s
       model: form.model || undefined,
       temperature: form.temperature ? Number(form.temperature) : undefined,
       max_tokens: form.maxTokens ? Number(form.maxTokens) : undefined,
+      context_window_limit: form.contextWindowLimit ?? undefined,
       reasoning_effort: form.reasoningEffort || undefined,
       fast_mode:
         form.fastMode === 'enabled' ? true : form.fastMode === 'disabled' ? false : undefined,

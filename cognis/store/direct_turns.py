@@ -329,6 +329,7 @@ class DurableAttachmentRefV1(BaseModel):
     filename: str
     size_bytes: int
     url: str | None = Field(default=None, exclude=True)
+    app_delivery_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class DirectTurnPayloadV1(BaseModel):
@@ -1761,6 +1762,7 @@ class DirectTurnStore:
         executor_id: str,
         executor_instance_id: str | None,
         dispatch_state: Literal["dispatching", "sent"],
+        executor_retry_attempt: int = 0,
     ) -> ToolDispatchMergeResult:
         """Merge one physical dispatch binding under the live direct-turn fence.
 
@@ -1811,6 +1813,8 @@ class DirectTurnStore:
                             "dispatch_state": dispatch_state,
                         }
                     )
+                    if executor_retry_attempt:
+                        descriptor["executor_retry_attempt"] = executor_retry_attempt
                     matched = True
                 merged_descriptors.append(descriptor)
             if not matched:

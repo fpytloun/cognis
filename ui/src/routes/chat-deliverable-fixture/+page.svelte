@@ -11,9 +11,13 @@
   import ChatV2Composer from '$lib/components/chat-v2/ChatV2Composer.svelte';
   import AttachmentSaveButton from '$lib/components/AttachmentSaveButton.svelte';
   import { messageMarkdown } from '../../../e2e/fixtures/chat-markdown';
+  import { pagesFixtures, type PagesFixtureName } from '../../../e2e/fixtures/rich-pages-fixtures';
   import ToastViewport from '$lib/components/ToastViewport.svelte';
   import { addToast } from '$lib/stores/toasts';
   import Button from '$lib/components/ui/Button.svelte';
+  import { provideDocumentChatV2 } from '$lib/document-sharing-context';
+  // As the app layout does, which this fixture route sits outside of.
+  provideDocumentChatV2(() => import('$lib/components/rich/document-chat-v2-entry').then(entry => entry.loadDocumentChatV2()));
 
   let hydrated = $state(false);
   let revealed = $state(false);
@@ -23,8 +27,9 @@
   });
 
   const taskList = '- [ ] Pending task\n- [x] Completed task\n  - Ordinary child\n  - [ ] Nested task\n- Ordinary parent\n  - [x] Nested completed task\n\n- [ ] Loose task\n\n  Extra paragraph.\n\n- Ordinary loose item';
+  const pagesFixture = pagesFixtures[page.url.searchParams.get('fixture') as PagesFixtureName];
   const deliverable: Deliverable = {
-    deliverable_id: 'chat-flow-review',
+    deliverable_id: page.url.searchParams.get('ref') ?? 'chat-flow-review',
     title: 'Release readiness',
     format: 'rich',
     step_run_id: null, version: 2, attempt_number: 1, target: null,
@@ -33,7 +38,7 @@
     content: 'The release is ready for staging. Verify recovery before production.',
     revision: 2, latest_revision: 2, is_latest: true,
     lineage_id: 'chat-flow-review', latest_deliverable_id: 'chat-flow-review',
-    rich_payload: {
+    rich_payload: pagesFixture ?? {
       blocks: [
         ...(page.url.searchParams.has('tasks') ? [{ type: 'markdown', content: taskList }] : []),
         { type: 'hero', title: 'Release readiness', subtitle: 'The implementation is ready for staging. Recovery remains the production gate.',
@@ -45,11 +50,32 @@
           ['Recovery', 'Staging restart exercise', 'Pending'],
         ] },
         { type: 'callout', tone: 'warning', title: 'Before production', content: 'Run the recovery exercise in staging and confirm that pending messages survive a restart.' },
+        ...(page.url.searchParams.has('sources') ? [
+          { type: 'section', title: 'Requests & follow-ups', children: [
+            { type: 'table', columns: ['Group', 'Signal'], rows: [['Your action', 'Mimir #1019: review the recommendation.'], ['Waiting', 'Importer #6772 gates the rollout.']] },
+            { type: 'source_list' },
+          ] },
+          { type: 'section', title: 'Deeper context', children: [{ type: 'markdown', content: 'More detail follows here.' }] },
+        ] : []),
         ...(page.url.searchParams.has('tones') ? ['neutral', 'info', 'success', 'danger'].map(tone => ({
           type: 'callout', tone, title: `${tone} status`, content: 'Semantic status with readable text and a subdued surface.',
         })) : []),
       ],
-      metadata: { toc: { enabled: true } },
+      ...(page.url.searchParams.has('sources') ? {
+        sources: [
+          { id: 'mimir', title: 'Mimir ask', url: 'https://github.com/acme/mimir/issues/1019', description: 'Jambu asks for a recommendation review.' },
+          { id: 'importer', title: 'Importer #6772', url: 'https://github.com/acme/importer/pull/6772', description: 'Mapping and encoding fix.' },
+          { id: 'mail', title: 'Config answer', type: 'email', url: 'https://mail.google.com/mail/u/0/#inbox/abc' },
+          { id: 'thread', title: 'BLR/SJC', url: 'https://acme.slack.com/archives/C1/p1', date: '2026-11-14' },
+          { id: 'plain', title: 'Plain link', url: 'https://example.org/report' },
+        ],
+      } : {}),
+      metadata: {
+        toc: { enabled: true },
+        // ?icon declares an image identity icon served by the fixture's media route.
+        ...(page.url.searchParams.has('icon') ? { viewer_identity: { icon: { key: 'media_c0ffee000000000000000000', alt: 'Coffee cup' } } } : {}),
+      },
+      ...(page.url.searchParams.has('icon') ? { media_manifest: { media_c0ffee000000000000000000: { mime_type: 'image/svg+xml' } } } : {}),
     },
   };
   const introductionText = page.url.searchParams.has('markdown') ? messageMarkdown : page.url.searchParams.has('tasks') ? taskList : 'The reconnect change is complete. Here is the release assessment and the one remaining check.';
@@ -72,7 +98,7 @@
   {#if page.url.searchParams.has('save-error')}
     <div class="p-4"><AttachmentSaveButton filename="preview.txt" resolveUrl={async () => null} /></div>
   {/if}
-  <section class="mx-auto w-full px-4 py-8 sm:px-8" class:max-w-5xl={!page.url.searchParams.has('wide')} data-testid="chat-deliverable-preview">
+  <section class="mx-auto w-full px-4 py-8 sm:px-8" class:max-w-5xl={!page.url.searchParams.has('wide') && !page.url.searchParams.has('narrow')} class:max-w-3xl={page.url.searchParams.has('narrow')} data-testid="chat-deliverable-preview">
     <ChatMessage item={introduction} />
     {#if page.url.searchParams.has('markdown')}
       <ChatMessage item={{ ...introduction, id: 'chat-markdown-user', role: 'user' }} />

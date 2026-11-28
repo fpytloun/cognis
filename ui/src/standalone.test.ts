@@ -77,6 +77,28 @@ describe('standalone client', () => {
     expect(link.target).toBe('_self');
   });
 
+  it.each([
+    ['a signed-in reader reads media from the shown revision, keeping the chat scope',
+      '/api/v1/deliverables/dlv_opened/media', '/api/v1/deliverables/dlv_head/media/media_new?accessor_conversation_id=conv_1'],
+    ['a share link reads media through its own path, which resolves to the head',
+      '/api/v1/deliverables/share/tok/media', '/api/v1/deliverables/share/tok/media/media_new?accessor_conversation_id=conv_1'],
+  ])('%s', async (_name, mediaBase, followed) => {
+    const template = document.createElement('template');
+    template.id = 'cognis-deliverable-payload';
+    template.dataset.mediaBase = mediaBase;
+    template.dataset.mediaQuery = 'accessor_conversation_id=conv_1';
+    template.content.textContent = JSON.stringify({ content: '', instanceId: 'dlv_opened', payload: {}, title: 'Report' });
+    const root = document.createElement('div');
+    root.id = 'cognis-deliverable-root';
+    document.body.append(template, root);
+
+    await import('./standalone');
+
+    const { mediaUrlFor } = mount.mock.calls[0][1].props.viewerProps;
+    expect(mediaUrlFor('media_old')).toBe(`${mediaBase}/media_old?accessor_conversation_id=conv_1`);
+    expect(mediaUrlFor('media_new', 'dlv_head')).toBe(followed);
+  });
+
   it('uses the full available width for the standalone deliverable root', async () => {
     const stylesheet = await readFile(path.resolve(process.cwd(), 'src', 'standalone.css'), 'utf8');
 

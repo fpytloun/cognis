@@ -68,6 +68,7 @@ class JWTAuthProvider:
         role: str,
         *,
         auth_version: int = 0,
+        expires_in: int | None = None,
     ) -> str:
         return self._sign(
             {
@@ -78,7 +79,7 @@ class JWTAuthProvider:
                 "typ": "access",
                 "authv": auth_version,
             },
-            self.token_ttl_seconds,
+            self.token_ttl_seconds if expires_in is None else expires_in,
         )
 
     def sign_refresh_token(self, subject: str) -> str:

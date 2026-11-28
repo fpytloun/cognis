@@ -25,6 +25,12 @@
 
 <section class="rounded-2xl border border-separator bg-surface/60 p-4 sm:p-5" data-testid="task-brief">
   <p class="text-xs font-semibold uppercase tracking-[0.25em] text-accent">Task brief</p>
+  {#if task.workflow_state?.action_context}
+    {@const trigger = task.workflow_state.action_context}
+    <p class="mt-3 text-sm text-secondary">Triggered by {trigger.triggered_by.replace(/^user:/, '')} · {trigger.surface}
+      · <a class="text-accent underline" href={`/library/deliverable/${trigger.deliverable_id}`}>{trigger.action}</a>
+    </p>
+  {/if}
   <div class={`mt-4 grid gap-5 lg:grid-cols-2 ${long && !expanded ? 'max-h-40 overflow-hidden [mask-image:linear-gradient(to_bottom,black_60%,transparent)]' : ''}`} data-testid="task-brief-body" data-collapsed={long && !expanded}>
     <div>
       <h2 class="text-xs font-medium uppercase tracking-[0.2em] text-quiet">Input and context</h2>

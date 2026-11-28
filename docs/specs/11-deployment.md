@@ -442,6 +442,14 @@ cleanup uses S3 object `LastModified` timestamps. The `read_tool_output`
 and `search_tool_output` built-in tools load the full object into memory
 for line-based read/search — acceptable for ephemeral tool outputs.
 
+`COGNIS_ARTIFACT_COMPRESSION` (`none` by default, or `zstd`) sets the storage
+encoding of new artifact writes. Text-like objects of at least 4 KiB that zstd
+shrinks by at least 20% are stored as `{namespace}/{object_id}/{filename}~zst`;
+everything else stays raw. Readers always resolve both forms and return the
+original bytes; recorded sizes, digests and HTTP ranges refer to the original
+bytes. See the [deployment guide](../guide/deployment.md#artifact-compression)
+for the rollout order. The tool-output store is not compressed.
+
 #### Rollout Order
 
 1. Deploy Cognis manifests. Wait for `/api/health` to return healthy.
@@ -510,9 +518,8 @@ The SvelteKit UI reads browser-visible environment variables:
 
 | Category | Key | Default | Description |
 |----------|-----|---------|-------------|
-| session | `session.compaction_threshold` | 0.85 | Trigger compaction at this ratio (valid 0.3-0.99) |
 | session | `session.compaction_preserve_turns` | 10 | Maximum user turns to keep uncompacted; actual tail is also token-budgeted |
-| session | `session.compaction_max_input_tokens` | 0 | Override compaction-model input budget; `0` uses provider metadata |
+| session | `session.compaction_max_input_tokens` | 0 | Input budget of the `summarize_conversation` tool's text summary on the compaction route; `0` uses provider metadata. Session compaction uses the conversation's own request and ignores it |
 | session | `session.compaction_llm_max_attempts` | 2 | Attempts for transient compaction LLM failures, including 429/5xx/timeouts |
 | session | `session.compaction_max_recursion` | 2 | Maximum compact-and-retry depth before classified failure/cooldown |
 | session | `session.compaction_fallback_enabled` | true | Enable last-resort mechanical compaction fallback |
@@ -533,6 +540,7 @@ The SvelteKit UI reads browser-visible environment variables:
 | session | `session.escalation_timeout_seconds` | 300 | 5 min escalation timeout |
 | session | `session.step_request_questions_timeout_seconds` | 3600 | Default wait for workflow `step_request_questions` answers before returning a timeout tool result with prescribed next action |
 | evaluator | `evaluator.timeout_ms` | 180000 | Step evaluator LLM timeout |
+| goal | `goal.default_max_turns` | 20 | Turns a `/goal` may run before it stops as not met when the command has no `--max N` (1–200) |
 | decision_engine | `decision_engine.inline_max_length` | 200 | Short messages → inline |
 | security | `security.non_bypassable_tools` | ["shell","bash","write_file","delete_file"] | Always go through guardrails |
 | security | `security.token_ttl_seconds` | 3600 | JWT TTL |

@@ -59,6 +59,7 @@ type NavigatorWithWakeLock = Navigator & {
 export class ScreenWakeLock {
   private sentinel: WakeLockSentinelLike | null = null;
   private active = false;
+  private generation = 0;
   private visibilityHandler: (() => void) | null = null;
 
   async acquire(): Promise<void> {
@@ -79,6 +80,7 @@ export class ScreenWakeLock {
 
   async release(): Promise<void> {
     this.active = false;
+    this.generation += 1;
     if (typeof document !== 'undefined' && this.visibilityHandler) {
       document.removeEventListener('visibilitychange', this.visibilityHandler);
       this.visibilityHandler = null;
@@ -95,8 +97,15 @@ export class ScreenWakeLock {
     if (document.visibilityState !== 'visible') return;
     const wakeLock = (navigator as NavigatorWithWakeLock).wakeLock;
     if (!wakeLock || this.sentinel) return;
+    const generation = this.generation;
     try {
-      this.sentinel = await wakeLock.request('screen');
+      const sentinel = await wakeLock.request('screen');
+      // Released while the request was pending: do not keep the screen on.
+      if (!this.active || generation !== this.generation) {
+        await sentinel.release().catch(() => {});
+        return;
+      }
+      this.sentinel = sentinel;
       this.sentinel.addEventListener?.('release', () => {
         this.sentinel = null;
       });

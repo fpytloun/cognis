@@ -5,11 +5,15 @@ export class MetadataReadInvalidatedError extends Error {
 export type MetadataInvalidationOwner = 'transport' | 'refresh';
 
 /** In-flight metadata reads only: no settled values or authorization decisions. */
+type Flight = {
+  controller: AbortController; promise: Promise<unknown>; users: number;
+  invalidationOwner: MetadataInvalidationOwner;
+};
+
 export class ReadFlights {
-  private flights = new Map<string, {
-    controller: AbortController; promise: Promise<unknown>; users: number;
-    invalidationOwner: MetadataInvalidationOwner;
-  }>();
+  private flights = new Map<string, Flight>();
+  /** Pending flights new reads no longer join; invalidation still fences them. */
+  private sealed = new Set<Flight>();
 
   invalidate(options: { preserveRefreshOwned?: boolean } = {}): void {
     for (const [key, flight] of this.flights) {
@@ -18,6 +22,25 @@ export class ReadFlights {
       if (options.preserveRefreshOwned && flight.invalidationOwner === 'refresh') continue;
       this.flights.delete(key);
       flight.controller.abort(new MetadataReadInvalidatedError());
+    }
+    for (const flight of this.sealed) {
+      this.sealed.delete(flight);
+      flight.controller.abort(new MetadataReadInvalidatedError());
+    }
+  }
+
+  /**
+   * Keeps pending reads running for their current consumers, but makes later
+   * identical reads start a new request. A realtime hint means the server state
+   * may have changed after those requests read it, so a refresh caused by the
+   * hint must not join one of them. Refresh-owned flights keep their own
+   * trailing read.
+   */
+  seal(): void {
+    for (const [key, flight] of this.flights) {
+      if (flight.invalidationOwner === 'refresh') continue;
+      this.flights.delete(key);
+      this.sealed.add(flight);
     }
   }
 
@@ -37,6 +60,7 @@ export class ReadFlights {
       const current = flight;
       const remove = () => {
         if (this.flights.get(key) === current) this.flights.delete(key);
+        this.sealed.delete(current);
       };
       void flight.promise.then(remove, remove);
     }
@@ -51,6 +75,7 @@ export class ReadFlights {
         current.users--;
         if (!current.users) {
           if (this.flights.get(key) === current) this.flights.delete(key);
+          this.sealed.delete(current);
           current.controller.abort();
         }
         if (error !== undefined) reject(error);

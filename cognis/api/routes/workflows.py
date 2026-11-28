@@ -19,6 +19,7 @@ from cognis.api.models import (
     WorkflowUpdateRequest,
 )
 from cognis.api.serializers import workflow_to_response
+from cognis.core.step_profile_management import response as step_profile_response
 from cognis.core.workflow_management import (
     create_user_workflow,
     delete_user_workflow,
@@ -41,17 +42,8 @@ router = APIRouter(prefix="/api/v1/workflows", tags=["workflows"])
 async def workflow_step_profiles(request: Request) -> list[StepProfileResponse]:
     require_current_user(request)
     registry = request.app.state.step_profile_registry
-    return [
-        StepProfileResponse(
-            profile_id=definition.profile_id,
-            name=definition.name,
-            mode=str(definition.mode),
-            config=definition.config.model_dump(mode="json"),
-            has_override=registry.has_override(definition.profile_id),
-            is_custom=registry.is_custom(definition.profile_id),
-        )
-        for definition in registry.list_definitions()
-    ]
+    await registry.ensure_current()
+    return [step_profile_response(definition) for definition in registry.list_definitions()]
 
 
 def _validate_workflow_payload(definition: dict[str, object]) -> None:

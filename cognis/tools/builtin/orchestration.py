@@ -544,7 +544,8 @@ LIST_TASKS_TOOL = ToolDefinition(
     name="list_tasks",
     description=(
         "List tasks for the current agent. Shows task ID, title, status, "
-        "priority, and workflow progress."
+        "priority, and workflow progress. Action tasks are hidden unless filtering "
+        "by deliverable_id or action; use get_task to debug a run."
     ),
     parameters={
         "type": "object",
@@ -568,6 +569,14 @@ LIST_TASKS_TOOL = ToolDefinition(
             "project_id": {
                 "type": "string",
                 "description": "Optional project ID filter.",
+            },
+            "deliverable_id": {
+                "type": "string",
+                "description": "List action tasks for this deliverable's lineage.",
+            },
+            "action": {
+                "type": "string",
+                "description": "List action tasks with this declared action name.",
             },
         },
     },
@@ -892,8 +901,13 @@ GET_TASK_STEP_LOGS_TOOL = ToolDefinition(
 RETRY_TASK_TOOL = ToolDefinition(
     name="retry_task",
     description=(
-        "Retry a failed or paused task. Re-runs the current workflow step "
-        "that failed or is waiting for input. The attempt counter is reset."
+        "Retry a failed task or a task paused at a workflow gate that offers Retry. "
+        "For a failed task whose cause is known, add an instruction, optionally with "
+        "from_step naming the failed step or an earlier step, to continue the same task "
+        "with that instruction; earlier step outputs and history are kept. "
+        "For a pause without a pending gate, question, or escalation, use resume_task "
+        "with task_id and expected_attempt from the owner's primary chat or the task's "
+        "control chat. Resolve pending user input or approvals through their own controls."
     ),
     parameters={
         "type": "object",
@@ -901,6 +915,21 @@ RETRY_TASK_TOOL = ToolDefinition(
             "task_id": {
                 "type": "string",
                 "description": "ID of the task to retry.",
+            },
+            "instruction": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Failed tasks only: one-shot operator instruction for the resumed step."
+                ),
+            },
+            "from_step": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Failed tasks only: workflow step to resume from, either the failed "
+                    "step or an earlier one. Requires instruction. Defaults to the failed step."
+                ),
             },
         },
         "required": ["task_id"],
@@ -991,6 +1020,13 @@ _CHAT_MODE_PROPERTY = {
         "or when explicitly safe, or default for normal behavior."
     ),
     "default": "default",
+}
+
+_MANAGED_CONVERSATION_ID_PROPERTY = {
+    "type": "string",
+    "description": (
+        "Agent work conversation: its conversation_id (conv_...) or link_id (mconv_...)."
+    ),
 }
 
 AGENT_CONVERSATION_CREATE_TOOL = ToolDefinition(
@@ -1173,7 +1209,7 @@ AGENT_CONVERSATION_SEND_TOOL = ToolDefinition(
         "type": "object",
         "properties": {
             **FEEDBACK_CHILD_PROPERTIES,
-            "conversation_id": {"type": "string", "description": "Agent work conversation ID."},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "message": {
                 "type": "string",
                 "description": (
@@ -1213,7 +1249,7 @@ AGENT_CONVERSATION_WAIT_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "conversation_id": {"type": "string", "description": "Agent work conversation ID."},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "timeout_seconds": {
                 "type": "integer",
                 "description": "Optional wait timeout in seconds (default 3600).",
@@ -1237,7 +1273,7 @@ AGENT_CONVERSATION_SET_PROFILE_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "conversation_id": {"type": "string", "description": "Agent work conversation ID."},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "agent_profile_id": {
                 "type": "string",
                 "description": "Agent-switchable runtime profile ID for the target agent.",
@@ -1260,7 +1296,7 @@ AGENT_CONVERSATION_INTERRUPT_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "conversation_id": {"type": "string", "description": "Agent work conversation ID."},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "reason": {"type": "string", "description": "Optional interrupt reason."},
         },
         "required": ["conversation_id"],
@@ -1279,7 +1315,7 @@ AGENT_CONVERSATION_RETRY_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "conversation_id": {"type": "string", "description": "Agent work conversation ID."},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "wait": {
                 "type": "boolean",
                 "description": (
@@ -1313,7 +1349,7 @@ AGENT_CONVERSATION_FORK_TOOL = ToolDefinition(
         "type": "object",
         "properties": {
             **FEEDBACK_CHILD_PROPERTIES,
-            "conversation_id": {"type": "string", "description": "Agent work conversation ID."},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "message": {"type": "string", "description": "Optional first message in the fork."},
             "wait": {"type": "boolean", "default": False},
             "chat_mode": _CHAT_MODE_PROPERTY,
@@ -1331,7 +1367,7 @@ AGENT_CONVERSATION_CLOSE_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "conversation_id": {"type": "string", "description": "Agent work conversation ID."},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "reason": {"type": "string", "description": "Optional close reason."},
         },
         "required": ["conversation_id"],
@@ -1367,7 +1403,7 @@ AGENT_CONVERSATION_GET_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "conversation_id": {"type": "string", "description": "Agent work conversation ID."},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
         },
         "required": ["conversation_id"],
     },
@@ -1385,7 +1421,7 @@ AGENT_CONVERSATION_TAKE_OWNERSHIP_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "conversation_id": {"type": "string"},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "expected_owner_epoch": {"type": "integer", "minimum": 1},
         },
         "required": ["conversation_id", "expected_owner_epoch"],
@@ -1409,7 +1445,7 @@ AGENT_CONVERSATION_RECOVER_CHANNEL_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "conversation_id": {"type": "string"},
+            "conversation_id": _MANAGED_CONVERSATION_ID_PROPERTY,
             "delivery_id": {"type": "string"},
             "reconciliation_evidence": {
                 "type": "string",

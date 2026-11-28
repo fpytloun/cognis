@@ -28,7 +28,7 @@ def _target(executor_id: str, *, usable: bool = True) -> ResolvedExecutorTarget:
         selection_source="explicit",
         description=None,
         state=ExecutorAvailability.USABLE if usable else ExecutorAvailability.OFFLINE,
-        observed_tools=[{"name": "bash"}],
+        observed_tool_names=frozenset({"bash"}),
     )
 
 
@@ -41,7 +41,7 @@ def _read_target(executor_id: str, *, usable: bool = True) -> ResolvedExecutorTa
         selection_source=target.selection_source,
         description=target.description,
         state=target.state,
-        observed_tools=[{"name": "read"}],
+        observed_tool_names=frozenset({"read"}),
     )
 
 
@@ -56,6 +56,19 @@ def loop_with_pool():
     instance.tool_router = MagicMock()
     instance.tool_router.execute = AsyncMock()
     instance.providers = MagicMock()
+    instance.providers.llm.classify = AsyncMock(
+        return_value={
+            "model": "routes/classifier",
+            "answers": {
+                "retryable": {
+                    "type": "choice",
+                    "choice": "unsafe",
+                    "confidence": 1.0,
+                    "probabilities": {"safe": 0.0, "unsafe": 1.0},
+                }
+            },
+        }
+    )
     instance.session_manager = SimpleNamespace(session_factory=None)
     instance.session_cache = SimpleNamespace(
         get_loaded_skill_snapshots=lambda _: {},
@@ -732,6 +745,94 @@ class _ReconnectedConnection:
         return {"executor_instance_id": self.executor_instance_id, **report}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "safe_probability", "expected_retry"),
+    [
+        ({"retryable": True}, None, True),
+        ({"retryable": False}, None, False),
+        ({}, 0.99, True),
+        ({"retryable": None}, 0.99, True),
+        ({}, 0.51, False),
+        ({}, 0.01, False),
+        ({}, -1.0, False),
+    ],
+)
+async def test_bash_unknown_outcome_uses_explicit_or_command_only_retry_decision(
+    loop_with_pool, monkeypatch, arguments, safe_probability, expected_retry
+) -> None:
+    from cognis.core.executor_recovery import ExecutorRecoveryWindow
+    from cognis.models.tool import ToolResult
+
+    ctx = _ctx(ExecutorPool(primary=[_target("exec-active")]), active_executor_id="exec-active")
+    ctx.session.user_email = "owner@test.local"
+    ctx.session.intaris_session_id = "session-retry"
+    _prepare_reconcile_loop(loop_with_pool, ctx, stale_instance="instance-a")
+    connection = _ReconnectedConnection(instance_id="instance-b", reports=[])
+    provider = SimpleNamespace(
+        get_ready_connection=lambda _: connection,
+        wait_for_connection=AsyncMock(return_value=connection),
+    )
+    loop_with_pool.providers.executor.websocket = provider
+    vars(loop_with_pool.providers)["_session_factory"] = object()
+    now = datetime.now(UTC)
+    monkeypatch.setattr(
+        "cognis.core.executor_recovery.begin_executor_recovery",
+        AsyncMock(
+            return_value=ExecutorRecoveryWindow(
+                executor_id="exec-active",
+                unavailable_since=now,
+                deadline=now + timedelta(seconds=900),
+                database_remaining_seconds=900,
+            )
+        ),
+    )
+    monkeypatch.setattr("cognis.core.executor_recovery.clear_executor_recovery", AsyncMock())
+    command = "git status --short"
+    if safe_probability is None:
+        loop_with_pool.providers.llm.classify.side_effect = AssertionError(
+            "An explicit retry decision must not invoke inference"
+        )
+    else:
+        loop_with_pool.providers.llm.classify.return_value = {
+            "model": "routes/classifier",
+            "answers": {
+                "retryable": {
+                    "type": "choice",
+                    "choice": "safe" if safe_probability > 0.5 else "unsafe",
+                    "confidence": max(safe_probability, 1 - safe_probability),
+                    "probabilities": {
+                        "safe": safe_probability,
+                        "unsafe": 1 - safe_probability,
+                    },
+                }
+            },
+        }
+    dispatched = []
+
+    async def execute(call, *_args, **_kwargs):
+        dispatched.append(call.executor_call_id)
+        if call.executor_call_id == "call-1":
+            return _accepted_unknown_result("instance-a")
+        return ToolResult(output=" M README.md")
+
+    loop_with_pool.tool_router.execute = AsyncMock(side_effect=execute)
+    result = await loop_with_pool._execute_regular_tool(
+        ctx, _toolcall("bash", {"command": command, **arguments})
+    )
+    if expected_retry:
+        assert result.output == " M README.md"
+        assert result.is_error is False
+        assert dispatched[0] == "call-1"
+        assert dispatched[-1] != "call-1"
+    else:
+        assert result.is_error is True
+        assert result.metadata["uncertain"] is True
+    if safe_probability is not None:
+        request = loop_with_pool.providers.llm.classify.await_args.args[0]
+        assert request.state == "git status --short"
+
+
 def _accepted_unknown_result(instance_id: str) -> Any:
     from cognis.models.tool import ToolResult
 
@@ -779,6 +880,9 @@ async def test_reconnect_recovers_real_bash_outcome_instead_of_ambiguity(
     from cognis.core.executor_recovery import ExecutorRecoveryWindow
 
     pool = ExecutorPool(primary=[_target("exec-active")])
+    loop_with_pool.providers.llm.classify.side_effect = AssertionError(
+        "A known terminal result must not invoke retry classification"
+    )
     ctx = _ctx(pool, active_executor_id="exec-active")
     _prepare_reconcile_loop(loop_with_pool, ctx, stale_instance="instance-a")
     reconnected = _ReconnectedConnection(

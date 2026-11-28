@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { conversationTimelineScope, type WorkProjectionResponse } from '$lib/chat-v2/types';
@@ -574,8 +574,8 @@ describe('WorkView', () => {
     await fireEvent.input(screen.getByLabelText('Search'), { target: { value: '04' } });
     expect(screen.queryByText('notes.md')).toBeNull();
     expect(screen.getByText('report-04.csv')).toBeTruthy();
-    await fireEvent.click(screen.getByTestId('work-time-range-picker'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Last 1h' }));
+    await fireEvent.click(within(screen.getByTestId('work-time-range-picker')).getByLabelText(/^Work time range: /));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Last 1h' }));
     await waitFor(() => expect(screen.getByTestId('work-tab-artifacts').getAttribute('aria-selected')).toBe('true'));
     expect(loadWork.mock.lastCall?.[3]).toMatchObject({ category: 'artifacts', from: expect.any(String) });
     await fireEvent.click(screen.getByTestId('work-tab-results'));
@@ -1083,8 +1083,8 @@ describe('WorkView', () => {
     await waitFor(() => expect(loadWork).toHaveBeenCalledTimes(1));
     await fireEvent.click(screen.getByTestId('work-tab-commands'));
     await waitFor(() => expect(loadWork).toHaveBeenCalledTimes(2));
-    await fireEvent.click(screen.getByTestId('work-time-range-picker'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Last 1h' }));
+    await fireEvent.click(within(screen.getByTestId('work-time-range-picker')).getByLabelText(/^Work time range: /));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Last 1h' }));
     await waitFor(() => expect(loadWork).toHaveBeenCalledTimes(3));
     expect(loadWork.mock.calls[2][3]).toMatchObject({ category: 'commands' });
     expect(loadWork.mock.calls[2][3].from).toMatch(/Z$/);
@@ -1164,8 +1164,8 @@ describe('WorkView', () => {
     await screen.findByTestId('work-scroll-sentinel');
     intersectSentinel();
     await waitFor(() => expect(loadWork).toHaveBeenCalledTimes(2));
-    await fireEvent.click(screen.getByTestId('work-time-range-picker'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Last 1h' }));
+    await fireEvent.click(within(screen.getByTestId('work-time-range-picker')).getByLabelText(/^Work time range: /));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Last 1h' }));
     await waitFor(() => expect(loadWork).toHaveBeenCalledTimes(3));
     const older = projection();
     older.mutations[0].file_diffs = [{ path: 'old-range-only.ts', diff: '+old' }];
@@ -1253,8 +1253,8 @@ describe('WorkView', () => {
     });
     render(WorkView, { scope: conversationTimelineScope('conversation-1'), loadWork, refreshIntervalMs: 0 });
     await screen.findByTestId('work-file-explorer');
-    await fireEvent.click(screen.getByTestId('work-time-range-picker'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Last 1h' }));
+    await fireEvent.click(within(screen.getByTestId('work-time-range-picker')).getByLabelText(/^Work time range: /));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Last 1h' }));
     expect(screen.getByTestId('work-tab-files')).toBeTruthy();
     expect(screen.getByTestId('work-panel-loading')).toBeTruthy();
     expect(screen.queryByTestId('work-file-explorer')).toBeNull();

@@ -62,7 +62,6 @@ async def test_python_execution_nested_activity_reconciles_after_approval(
         expected_generation=None,
         description="Read a reference and report its summary.",
         tool_manifest_digest=plan.plan_hash,
-        tools=plan.tools,
         executor_id=executor_id,
         executor_instance_id=executor_instance_id,
     )
@@ -255,7 +254,6 @@ async def test_python_execution_nested_activity_reconciles_after_approval(
             f"value = await cognis.tools.{descriptor.alias}(query='approval-gated reference')\n"
             "await cognis.emit(value.text)"
         ),
-        tools=[descriptor.model_dump(mode="json")],
         output_schema={"type": "string"},
         limits=ProgramLimits(wall_seconds=10, max_calls=1, concurrency=1),
     )

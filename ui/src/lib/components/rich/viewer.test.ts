@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import RichViewerChrome from './RichViewerChrome.svelte';
+import DocumentToolbar from '../document/DocumentToolbar.svelte';
 import RichDeliverable from './RichDeliverable.svelte';
 import ViewerIcon from './ViewerIcon.svelte';
 import { heroBadges } from './hero-badges';
@@ -20,9 +20,9 @@ describe('viewer chrome', () => {
     document.documentElement.removeAttribute('data-theme-family');
   });
   it('omits theme controls from in-app viewer chrome', () => {
-    render(RichViewerChrome, { surface: 'embedded', onCopy: vi.fn() });
+    render(DocumentToolbar, {});
     expect(screen.queryByRole('button', { name: /^Theme:/ })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Copy document' })).toBeTruthy();
+    expect(screen.getByRole('toolbar', { name: 'Document toolbar' })).toBeTruthy();
   });
   it('keeps embedded and fullscreen documents on live app appearance despite saved reader overrides', async () => {
     setViewerTheme('light');
@@ -43,34 +43,18 @@ describe('viewer chrome', () => {
     setViewerTheme('dark');
     await waitFor(() => expect(root).toHaveAttribute('data-viewer-theme', 'light'));
     expect(full).toHaveAttribute('data-viewer-theme', 'light');
-    await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Close' }));
   });
-  it.each([undefined, {}, { icon: { name: 'not-registered', alt: 'Unknown' } }])('omits absent identity %j', (identity) => {
-    render(RichViewerChrome, { identity, onCopy: vi.fn() });
-    expect(screen.queryByTestId('rich-viewer-identity')).toBeNull();
-  });
-  it.each([
-    { label: 'Engineering' },
-    { icon: { name: 'activity', alt: 'Engineering' } },
-    { label: 'Engineering', icon: { name: 'activity' } },
-  ])('renders authored identity %j', (identity) => {
-    render(RichViewerChrome, { identity, onCopy: vi.fn() });
-    expect(screen.getByTestId('rich-viewer-identity')).toBeTruthy();
-  });
-  it('preserves long title and persists an explicit theme', async () => {
+  it('keeps a long title whole and persists an explicit theme', async () => {
     const title = 'A long document title '.repeat(40);
-    render(RichViewerChrome, { title, onCopy: vi.fn() });
-    expect(screen.getByTitle(title.trim())).toHaveTextContent(title.trim());
-    await fireEvent.click(screen.getByRole('button', { name: 'Theme: system. Switch to light theme' }));
+    render(DocumentToolbar, { title, titleAlways: true, themeToggle: true });
+    expect(await screen.findByTitle(title.trim())).toHaveTextContent(title.trim());
+    await fireEvent.click(await screen.findByRole('button', { name: 'Theme: system. Switch to light theme' }));
     expect(localStorage.getItem('cognis-rich-viewer-theme')).toBe('light');
   });
-  it('uses trusted SVG controls in reference order and exposes selection', async () => {
-    const { container } = render(RichViewerChrome, { title: 'Report', onCopy: vi.fn(), pdfUrl: '/report.pdf', htmlUrl: '/report.html', markdownUrl: '/report.md' });
-    await screen.findByTitle('Download document');
-    expect(Array.from(container.querySelectorAll('nav[aria-label="Viewer controls"] button, nav[aria-label="Viewer controls"] summary')).map(el => el.getAttribute('aria-label')))
-      .toEqual(['Theme: system. Switch to light theme', 'Download document', 'Copy document']);
-    expect(screen.getByTitle('Download document').querySelector('svg')).toHaveClass('lucide-download');
-    expect(container.querySelector('select')).toBeNull();
+  it('cycles the theme control through light, dark and system', async () => {
+    const { container } = render(DocumentToolbar, { themeToggle: true });
+    await screen.findByRole('button', { name: /^Theme:/ });
     const theme = container.querySelector('.theme-control') as HTMLButtonElement;
     expect(theme).toHaveAttribute('data-theme-mode', 'system');
     await fireEvent.click(theme);
@@ -78,16 +62,47 @@ describe('viewer chrome', () => {
     expect(theme.querySelector('svg')).toHaveAttribute('data-viewer-icon', 'light');
     await fireEvent.click(theme);
     expect(theme).toHaveAttribute('data-theme-mode', 'dark');
-    expect(theme.querySelector('svg')).toHaveAttribute('data-viewer-icon', 'dark');
     await fireEvent.click(theme);
     expect(theme).toHaveAttribute('data-theme-mode', 'system');
-    expect(theme.querySelector('svg')).toHaveAttribute('data-viewer-icon', 'system');
-    await fireEvent.click(screen.getByTitle('Download document'));
-    expect(screen.getByRole('link', { name: 'PDF' })).toHaveAttribute('href', '/report.pdf');
-    expect(screen.getByRole('link', { name: 'Single HTML' })).toHaveAttribute('href', '/report.html');
-    expect(screen.getByRole('link', { name: 'Markdown' })).toHaveAttribute('href', '/report.md');
-    await fireEvent.keyDown(screen.getByTitle('Download document'), { key: 'Escape' });
-    expect(container.querySelector('.download-menu')).not.toHaveAttribute('open');
+  });
+  it('puts the contents toggle first and reports its state', async () => {
+    const onToggleToc = vi.fn();
+    const { container } = render(DocumentToolbar, { toc: true, tocOpen: true, onToggleToc, themeToggle: true });
+    const toggle = await screen.findByRole('button', { name: 'Open table of contents' });
+    const controls = Array.from(container.querySelectorAll('[role="toolbar"] button')).map(el => el.getAttribute('aria-label'));
+    expect(controls[0]).toBe('Open table of contents');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await fireEvent.click(toggle);
+    expect(onToggleToc).toHaveBeenCalledOnce();
+  });
+  it('renders no bar when it has nothing to hold', async () => {
+    render(DocumentToolbar, { hasActions: false });
+    expect(screen.queryByRole('toolbar', { name: 'Document toolbar' })).toBeNull();
+  });
+  it('opens the contents from the title, closes on Escape and jumps on choice', async () => {
+    const block = { type: 'markdown' };
+    const item = (anchor: string, label: string) => ({ anchor, requestedAnchor: anchor, label, level: 2 as const, block });
+    const onNavigateContents = vi.fn();
+    render(DocumentToolbar, { title: 'Report', titleAlways: true, contents: [item('a', 'Alpha'), item('b', 'Beta')], onNavigateContents });
+    const title = await screen.findByRole('button', { name: 'Report' });
+    await fireEvent.click(title);
+    const list = await screen.findByRole('navigation', { name: 'Document contents' });
+    expect(Array.from(list.querySelectorAll('button')).map(button => button.textContent?.trim())).toEqual(['Top', 'Alpha', 'Beta']);
+    await fireEvent.keyDown(list, { key: 'Escape' });
+    expect(screen.queryByRole('navigation', { name: 'Document contents' })).toBeNull();
+    expect(title).toHaveFocus();
+    await fireEvent.click(title);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Beta' }));
+    expect(onNavigateContents).toHaveBeenCalledWith(expect.objectContaining({ anchor: 'b' }));
+    expect(screen.queryByRole('navigation', { name: 'Document contents' })).toBeNull();
+  });
+  it('closes the contents list when focus leaves it, so Escape then belongs to the surrounding dialog', async () => {
+    const block = { type: 'markdown' };
+    render(DocumentToolbar, { title: 'Report', titleAlways: true, contents: [{ anchor: 'a', requestedAnchor: 'a', label: 'Alpha', level: 2 as const, block }] });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Report' }));
+    const list = await screen.findByRole('navigation', { name: 'Document contents' });
+    await fireEvent.focusOut(list, { relatedTarget: document.body });
+    expect(screen.queryByRole('navigation', { name: 'Document contents' })).toBeNull();
   });
   it('normalizes typed badges without rendering unknown objects', () => {
     expect(heroBadges([{ label: 'Approved', tone: 'success' }, { label: 'Pending', tone: 'unknown' }, {}, 'Legacy']))
@@ -106,7 +121,7 @@ describe('viewer chrome', () => {
     });
     expect(container.querySelector('.rich-kv-summary')).toHaveTextContent('Verified');
     expect(container.querySelector('.rich-hero-badges .tone-success')).toHaveTextContent('Approved');
-    await fireEvent.click(screen.getByRole('button', { name: 'Copy document' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Copy document' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not copy');
     expect(screen.queryByRole('button', { name: 'Copied' })).toBeNull();
   });

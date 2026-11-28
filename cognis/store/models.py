@@ -432,6 +432,7 @@ class User(Base):
     auth_version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    avatar_image_id: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class UserUiState(Base):
@@ -938,6 +939,8 @@ class Conversation(Base):
     user_email: Mapped[str] = mapped_column(String, ForeignKey("users.email"), nullable=False)
     agent_id: Mapped[str] = mapped_column(String, ForeignKey("agents.agent_id"), nullable=False)
     agent_profile_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Conversation-level step profile for interactive turns (stage 5).
+    step_profile_id: Mapped[str | None] = mapped_column(String, nullable=True)
     title: Mapped[str | None] = mapped_column(String, nullable=True)
     title_source: Mapped[str] = mapped_column(String, nullable=False, default="unset")
     title_generation_retry_at: Mapped[datetime | None] = mapped_column(
@@ -1000,6 +1003,82 @@ class ConversationReadState(Base):
     )
     last_read_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class ConversationDriverRow(Base):
+    """A timer that starts ordinary turns in one conversation (``kind='loop'``).
+
+    Metadata only: the instruction is user configuration, iteration transcripts stay
+    in Intaris, and ``last_outcome_reason`` is a short content-free reason.
+    ``core/conversation_drivers.py`` owns every transition.
+    """
+
+    __tablename__ = "conversation_drivers"
+
+    driver_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String, ForeignKey("conversations.conversation_id", ondelete="CASCADE"), nullable=False
+    )
+    owner_email: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="loop")
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    # Fixed loops: the requested interval. Self-paced loops: the last delay the agent chose.
+    interval_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The interval actually scheduled after cache-TTL snapping, shown to the user.
+    effective_interval_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    # When the next fire or re-check is due. NULL while an iteration runs or once the
+    # driver is no longer active.
+    next_fire_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    # A fire is owed since this time and waits for the conversation to become idle;
+    # ``next_fire_at`` is then the next slot, where the owed fire counts as skipped.
+    deferred_since: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    fire_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Set from admission of fire ``fire_seq`` until that iteration's turns settle.
+    iteration_started_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    # Outcome of the running iteration's latest turn (``<outcome>:<error code>``), written
+    # by the replica that ran the turn so every replica settles it the same way.
+    iteration_outcome: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # loop_next of the running iteration; consumed when the iteration ends.
+    pending_delay_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    notify_next: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    claim_owner: Mapped[str | None] = mapped_column(String, nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    consecutive_errors: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    iterations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_iterations: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    last_outcome: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_outcome_reason: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    last_outcome_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+    __table_args__ = (
+        Index("ix_conversation_drivers_due", "status", "next_fire_at"),
+        Index("ix_conversation_drivers_conversation", "conversation_id"),
+        CheckConstraint("kind IN ('loop')", name="ck_conversation_drivers_kind"),
+        CheckConstraint(
+            "trigger IN ('interval', 'self_paced')", name="ck_conversation_drivers_trigger"
+        ),
+        CheckConstraint(
+            "status IN ('active', 'stopped', 'completed', 'expired', 'failed')",
+            name="ck_conversation_drivers_status",
+        ),
     )
 
 
@@ -1662,6 +1741,9 @@ class SessionTodo(Base):
     )
 
 
+MANAGED_CONVERSATION_LINK_ID_PREFIX = "mconv_"
+
+
 class ManagedConversationLink(Base):
     """Control-plane link for an agent-managed normal conversation.
 
@@ -1707,7 +1789,7 @@ class ManagedConversationLink(Base):
     link_id: Mapped[str] = mapped_column(
         String,
         primary_key=True,
-        default=lambda: f"mconv_{uuid.uuid4().hex[:24]}",
+        default=lambda: f"{MANAGED_CONVERSATION_LINK_ID_PREFIX}{uuid.uuid4().hex[:24]}",
     )
     user_email: Mapped[str] = mapped_column(String, ForeignKey("users.email"), nullable=False)
     controller_agent_id: Mapped[str] = mapped_column(
@@ -2017,6 +2099,9 @@ class DocumentUserGrant(Base):
     allow_comments: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()
     )
+    allow_actions: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     revoked: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()
@@ -2025,6 +2110,39 @@ class DocumentUserGrant(Base):
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
     __table_args__ = (Index("ix_document_user_grants_principal", "principal_email", "revoked"),)
+
+
+class DeliverableActionRun(Base):
+    """Small retained audit record, independent of execution history retention."""
+
+    __tablename__ = "deliverable_action_runs"
+    run_id: Mapped[str] = mapped_column(String, primary_key=True)
+    lineage_id: Mapped[str] = mapped_column(String, nullable=False)
+    deliverable_id: Mapped[str] = mapped_column(String, nullable=False)
+    action: Mapped[str] = mapped_column(String, nullable=False)
+    triggered_by: Mapped[str] = mapped_column(String, nullable=False)
+    surface: Mapped[str] = mapped_column(String, nullable=False)
+    share_id: Mapped[str | None] = mapped_column(String)
+    guest_label: Mapped[str | None] = mapped_column(String)
+    inputs: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    params: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
+    outcome_summary: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    task_id: Mapped[str | None] = mapped_column(
+        ForeignKey("tasks.task_id", ondelete="SET NULL"), unique=True
+    )
+    submission_id: Mapped[str | None] = mapped_column(
+        ForeignKey("feedback_submissions.submission_id", ondelete="SET NULL"), unique=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    __table_args__ = (
+        Index("ix_deliverable_action_runs_lineage_created", "lineage_id", "created_at"),
+        Index("ix_deliverable_action_runs_actor_created", "triggered_by", "created_at"),
+    )
 
 
 class Setting(Base):
@@ -2319,6 +2437,8 @@ class Task(Base):
         Boolean, nullable=False, default=False, server_default=false()
     )
     interaction_mode_override: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Task-level step profile, below the workflow step in precedence.
+    step_profile_id: Mapped[str | None] = mapped_column(String, nullable=True)
     on_finish_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     escalation_timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     session_policy: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
@@ -2487,6 +2607,33 @@ class WorkflowRow(Base):
     )
 
 
+class StepProfileRow(Base):
+    """Stored step profile: the rule set that owns a step's tool exposure."""
+
+    __tablename__ = "step_profiles"
+
+    profile_id: Mapped[str] = mapped_column(String, primary_key=True)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    mode: Mapped[str] = mapped_column(String, nullable=False)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    is_system: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    # A system row differs from its code seed and is never re-synced by bootstrap.
+    customized: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    updated_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
 class SystemWorkflowOverride(Base):
     """Per-user runtime tuning overlay for shipped system workflows."""
 
@@ -2584,6 +2731,187 @@ class AudioJobRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+RECORDING_FAMILY_PURPOSES = (
+    "recording",
+    "recording_segment",
+    "recording_playback",
+    "recording_transcript",
+    "recording_transcript_chunk",
+)
+RECORDING_CHILD_PURPOSES = RECORDING_FAMILY_PURPOSES[1:]
+
+
+class RecordingRow(Base):
+    """Processing state of one recording artifact; audio and text stay in object storage."""
+
+    __tablename__ = "recordings"
+    __table_args__ = (
+        UniqueConstraint("owner_email", "client_recording_id", name="uq_recording_client_id"),
+        Index("ix_recordings_activity", "status", "last_activity_at"),
+    )
+
+    recording_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_email: Mapped[str] = mapped_column(String, nullable=False)
+    client_recording_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    uploader_key_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="awaiting_audio")
+    title: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    title_source: Mapped[str] = mapped_column(String(16), nullable=False, default="unset")
+    source_client: Mapped[str] = mapped_column(String(16), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    context: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    transcript_artifact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_activity_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class RecordingSegmentRow(Base):
+    """Upload state of one immutable segment artifact (segment_id is its artifact id)."""
+
+    __tablename__ = "recording_segments"
+    __table_args__ = (
+        UniqueConstraint("recording_id", "sequence", name="uq_recording_segment_sequence"),
+        Index("ix_recording_segments_state", "upload_state", "claim_updated_at"),
+    )
+
+    segment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    recording_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    offset_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    duration_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    part_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    upload_state: Mapped[str] = mapped_column(String(16), nullable=False, default="initiating")
+    upload_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    upload_id: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_updated_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    parts_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    playback_artifact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class RecordingSegmentPartRow(Base):
+    """A part number and its hash, reserved before any storage I/O for one generation."""
+
+    __tablename__ = "recording_segment_parts"
+
+    segment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    upload_generation: Mapped[int] = mapped_column(Integer, primary_key=True)
+    part_number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="receiving")
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_updated_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    etag: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class RecordingTranscriptionRow(Base):
+    """One transcription attempt with content-free provenance and progress."""
+
+    __tablename__ = "recording_transcriptions"
+    __table_args__ = (
+        UniqueConstraint("owner_email", "idempotency_key", name="uq_recording_transcription_key"),
+        Index("ix_recording_transcription_queue", "status", "next_attempt_at"),
+        Index("ix_recording_transcription_recording", "recording_id", "created_at"),
+    )
+
+    transcription_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    recording_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_email: Mapped[str] = mapped_column(String, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="queued")
+    route_role: Mapped[str] = mapped_column(String(64), nullable=False)
+    resend_uncertain: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Audio at risk of double billing when ``resend_uncertain`` was given (Q5).
+    consented_audio_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    provider_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    executor_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    plan_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    auto_retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    total_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class RecordingTranscriptionChunkRow(Base):
+    """Per-chunk progress and the dispatch ledger written before each provider call."""
+
+    __tablename__ = "recording_transcription_chunks"
+    __table_args__ = (
+        Index("ix_recording_chunk_reuse", "recording_id", "plan_digest", "chunk_key", "state"),
+    )
+
+    transcription_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    chunk_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    recording_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    plan_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    track_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    owned_start_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    owned_end_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Extent of the audio the chunk sends, overlaps included (recording time).
+    sent_start_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sent_end_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    dispatch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    dispatch_attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    provider_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sent_audio_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Speech this chunk would send that an earlier attempt already transcribed; a
+    # plan that cannot reuse it sends it again only with confirmation (Q5).
+    rebill_audio_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    encoded_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    result_artifact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    dispatched_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
@@ -2760,6 +3088,8 @@ class Schedule(Base):
     interaction_mode_override: Mapped[str | None] = mapped_column(
         String, nullable=True, default="none", server_default="none"
     )
+    # Copied to every task the schedule creates.
+    step_profile_id: Mapped[str | None] = mapped_column(String, nullable=True)
     on_finish_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_fired_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
     next_fire_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
@@ -2938,6 +3268,14 @@ class ExecutorRow(Base):
     desired_config_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     applied_config_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     observed_tools: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    # ``executor_observed_tool_names(observed_tools)``. Catalog writers set it and
+    # bump the revision in the same UPDATE; a trigger clears it when a writer
+    # that does not know it rewrites the catalog. NULL means "read the catalog"
+    # (see store/executor_tool_names_schema.py).
+    observed_tool_names: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    observed_tool_names_revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     runtime_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     last_observed_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
@@ -2968,6 +3306,28 @@ def executor_observed_tools_deferred() -> Any:
     """
 
     return defer(ExecutorRow.observed_tools, raiseload=True)
+
+
+def executor_observed_tool_names(observed_tools: Any) -> list[str] | None:
+    """Return the distinct tool names of an executor catalog, in catalog order.
+
+    An entry's name is the entry itself when it is a string, otherwise its
+    non-empty ``name``, falling back to ``tool_name``. ``None`` means no catalog
+    was reported (missing or empty); a reported catalog always yields a list.
+    """
+
+    entries = list(observed_tools or [])
+    if not entries:
+        return None
+    names: dict[str, None] = {}
+    for entry in entries:
+        if isinstance(entry, str):
+            names.setdefault(entry, None)
+        elif isinstance(entry, dict):
+            name = entry.get("name") or entry.get("tool_name")
+            if isinstance(name, str) and name:
+                names.setdefault(name, None)
+    return list(names)
 
 
 class LocalModelDeployment(Base):
@@ -4152,6 +4512,35 @@ class ChannelPairingRequest(Base):
         Index("ix_channel_pairing_owner_status", "owner_email", "status"),
         Index("ix_channel_pairing_sender_status", "channel_type", "sender_id", "status"),
     )
+
+
+class DocumentDraftRow(Base):
+    """Private mutable working document; never a published content record."""
+
+    __tablename__ = "document_drafts"
+    __table_args__ = (
+        Index("ix_document_drafts_owner", "owner_email", "agent_id", "conversation_id"),
+        Index("ix_document_drafts_expires", "expires_at"),
+        CheckConstraint("version >= 1", name="ck_document_drafts_version"),
+        CheckConstraint("kind IN ('artifact', 'deliverable')", name="ck_document_drafts_kind"),
+    )
+
+    draft_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    owner_email: Mapped[str] = mapped_column(String(254), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.conversation_id", ondelete="CASCADE"), nullable=False
+    )
+    base_lineage_id: Mapped[str | None] = mapped_column(String(64))
+    base_revision_id: Mapped[str | None] = mapped_column(String(64))
+    project_id: Mapped[str | None] = mapped_column(String(64))
+    filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(255), nullable=False)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
 
 
 class ArtifactRecordRow(Base):

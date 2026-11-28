@@ -1,4 +1,17 @@
 import { namespaceMermaidSvg } from './namespace-svg';
+import type { LightboxImage } from './lightbox';
+
+/** The rendered diagram as a lightbox image, without the width limits that suit the inline layout. */
+export function diagramLightboxImage(wrapper: Element): LightboxImage | null {
+  const svg = wrapper.querySelector('svg');
+  if (!svg) return null;
+  const copy = svg.cloneNode(true) as SVGSVGElement;
+  for (const attribute of ['style', 'width', 'height']) copy.removeAttribute(attribute);
+  const title = wrapper.closest('[data-rich-block-type="mermaid"]')?.querySelector('h4')?.textContent?.trim();
+  // The inline diagram stays mounted, so the copy gets its own ID namespace.
+  const markup = namespaceMermaidSvg(copy.outerHTML, `${(wrapper as HTMLElement).dataset.mermaidId ?? 'diagram'}-viewer`);
+  return { src: '', svg: markup, alt: title || 'Diagram' };
+}
 
 /** Resolve the live viewer tokens used by Mermaid's inline SVG styles. */
 function resolveMermaidTheme(el: Element | undefined) {
@@ -63,6 +76,7 @@ export async function renderMermaidPresentation(
   instanceNamespace: string,
   isCurrent: (node: HTMLElement) => boolean,
   publish: (node: HTMLElement, presentation: HTMLDivElement) => void,
+  open: (wrapper: HTMLElement) => void = () => {},
 ): Promise<void> {
   if (!nodes.some(isCurrent)) return;
   // Keep Mermaid's preload catalog behind this presentation boundary too.
@@ -92,6 +106,13 @@ export async function renderMermaidPresentation(
       wrapper.dataset.mermaidSource = source;
       wrapper.dataset.mermaidId = renderId;
       wrapper.innerHTML = namespaceMermaidSvg(result.svg, renderId);
+      // A native button over the diagram, so keyboard activation works wherever the document is shown.
+      const enlarge = document.createElement('button');
+      enlarge.type = 'button';
+      enlarge.className = 'rich-mermaid-open';
+      enlarge.setAttribute('aria-label', 'Enlarge diagram');
+      enlarge.addEventListener('click', () => open(wrapper));
+      wrapper.append(enlarge);
       publish(node, wrapper);
     } catch {
       // Keep escaped source fallback.

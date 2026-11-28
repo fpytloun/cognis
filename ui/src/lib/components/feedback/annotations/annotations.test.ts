@@ -9,7 +9,7 @@ function page(text: string, start = 0): ScopedCanonicalFeedbackText {
 function binding(): FeedbackSurfaceBinding {
   return { source: { subject_id: 'subject-document', source_token: 'resolved-document-token', source: { kind: 'document', content_ref: 'art_document' }, content_digest: 'source-digest',
     availability: 'available', permitted_locator_kinds: ['text', 'image'], context: { kind: 'chat', conversation_id: 'origin-conversation' }, lineage_id: null, revision: 1, latest_content_ref: null,
-    capabilities: { read: true, comment: true, moderate: false, dispatch: false, disclose: false }, title: 'Document', format: 'text', canonical_text: null },
+    capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: false, disclose: false }, title: 'Document', format: 'text', canonical_text: null },
     context: { kind: 'chat', conversation_id: 'origin-conversation' }, mode: 'comment', supported_locator_kinds: ['text', 'image'], completeness: 'available', highlights: [], selected_thread_id: null,
     resolveTextScope: vi.fn(async () => page('First 😀 last', 100)), onAnchorCandidate: vi.fn(), onSelectThread: vi.fn(), onInteractionChange: vi.fn(), registerAdapter: vi.fn(() => () => {}) };
 }

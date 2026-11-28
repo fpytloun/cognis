@@ -22,6 +22,7 @@ from cognis.api.models import (
 )
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.step_profile_management import require_step_profile
 from cognis.core.workflow_management import (
     get_attached_skill_workflow_source,
 )
@@ -164,6 +165,7 @@ def _row_to_response(
         retry_failed_tasks=bool(getattr(row, "retry_failed_tasks", False)),
         fail_paused_task_on_next_fire=bool(getattr(row, "fail_paused_task_on_next_fire", True)),
         interaction_mode_override=getattr(row, "interaction_mode_override", "none"),
+        step_profile_id=getattr(row, "step_profile_id", None),
         last_fired_at=row.last_fired_at,
         next_fire_at=row.next_fire_at,
         last_run_status=_coerce_schedule_run_status(row.last_run_status),
@@ -197,6 +199,7 @@ def _row_to_response(
         allow_silent_completion=bool(getattr(row, "allow_silent_completion", False)),
         on_finish_instructions=getattr(row, "on_finish_instructions", None),
         interaction_mode_override=getattr(row, "interaction_mode_override", "none"),
+        step_profile_id=getattr(row, "step_profile_id", None),
         session_policy=(row.task_template or {}).get("session_policy") or {},
         last_fired_at=row.last_fired_at,
         next_fire_at=row.next_fire_at,
@@ -395,6 +398,7 @@ async def create_schedule_route(
         )
     except ValueError as exc:
         raise api_exception(400, "validation_error", str(exc)) from exc
+    await require_step_profile(request.app.state.step_profile_registry, body.step_profile_id)
     task_template = dict(body.task_template)
     task_template.pop("workflow_id", None)
     task_template.pop("skill_id", None)
@@ -426,6 +430,7 @@ async def create_schedule_route(
             allow_silent_completion=body.allow_silent_completion,
             on_finish_instructions=body.on_finish_instructions,
             interaction_mode_override=body.interaction_mode_override,
+            step_profile_id=body.step_profile_id,
             next_fire_at=next_fire,
             created_by=user.email,
             creation_origin="owner_configured",
@@ -476,6 +481,7 @@ async def update_schedule_route(
     """Update a schedule."""
     user = require_current_user(request)
     forbid_mutation_for_viewer(request)
+    await require_step_profile(request.app.state.step_profile_registry, body.step_profile_id)
     if body.workflow_id is not None and body.skill_id is not None:
         raise api_exception(
             400,

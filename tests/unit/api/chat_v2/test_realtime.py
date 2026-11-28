@@ -484,7 +484,11 @@ def test_runtime_frame_can_carry_context_usage_without_timeline_items() -> None:
             "percentage": 32.8,
             "model": "test-model",
             "reasoning_effort": None,
-            "projection_policy": {"phase": "within_turn", "pressure_mode": "normal"},
+            "context_projection_policy": {
+                "trigger_tokens": 92_000,
+                "cross_turn_target_tokens": 27_000,
+                "within_turn_target_tokens": 37_000,
+            },
         },
         generated_at="2026-01-01T00:00:00+00:00",
     )
@@ -503,7 +507,4 @@ def test_runtime_frame_can_carry_context_usage_without_timeline_items() -> None:
     assert frame.runtime.volatile_items == []
     assert frame.runtime.context_usage is not None
     assert frame.runtime.context_usage["prompt_tokens"] == 42_000
-    assert frame.runtime.context_usage["projection_policy"] == {
-        "phase": "within_turn",
-        "pressure_mode": "normal",
-    }
+    assert frame.runtime.context_usage["context_projection_policy"]["trigger_tokens"] == 92_000

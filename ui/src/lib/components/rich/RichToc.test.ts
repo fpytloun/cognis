@@ -139,4 +139,13 @@ describe('RichToc', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole('dialog', { name: 'Table of contents' })).toBeNull();
   });
+
+  it('opens the sheet from the left, and from the right only for the chat card rail', async () => {
+    stubMobile();
+    const left = render(RichToc, { items, onNavigate: vi.fn(), open: true, side: 'left' });
+    expect(await screen.findByRole('dialog', { name: 'Table of contents' })).not.toHaveClass('right');
+    left.unmount();
+    render(RichToc, { items, onNavigate: vi.fn(), open: true, side: 'right' });
+    expect(await screen.findByRole('dialog', { name: 'Table of contents' })).toHaveClass('right');
+  });
 });

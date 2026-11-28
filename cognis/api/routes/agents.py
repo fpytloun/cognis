@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,14 +35,27 @@ from cognis.api.models import (
     AgentResponse,
     AgentSkillUsageResponse,
     AgentUpdateRequest,
+    ContextWindowOptionResponse,
+    ContextWindowPreviewRequest,
+    ContextWindowPreviewResponse,
     CursorPage,
 )
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_management import live_agent_profile_references
 from cognis.core.agent_profiles import resolve_agent_profile, validate_agent_profile_configuration
 from cognis.core.agent_registry import SYSTEM_AGENTS, validate_agent_id
+from cognis.core.avatar_access import delete_removed_agent_avatar
+from cognis.core.context_window_preview import (
+    CONTEXT_WINDOW_LIMIT_ANCHORS,
+    CONTEXT_WINDOW_SLIDER_MIN_TOKENS,
+    CONTEXT_WINDOW_SLIDER_STEP_TOKENS,
+    context_window_options,
+    no_effect_from_limit,
+)
+from cognis.core.image_variants import avatar_image_url
 from cognis.core.json_utils import extract_text_from_response
 from cognis.core.project_access import resolve_project_role
+from cognis.core.step_profile_management import require_agent_tools_step_profile
 from cognis.core.system_agent_overrides import (
     SystemAgentOverrideError,
     require_overridable_system_agent,
@@ -51,7 +65,7 @@ from cognis.core.system_agent_overrides import (
     update_system_agent_override,
 )
 from cognis.logging import get_logger
-from cognis.models.agent import AgentDefinition
+from cognis.models.agent import MIN_CONTEXT_WINDOW_LIMIT, AgentDefinition
 from cognis.ownership import normalize_executor_scope
 from cognis.providers.backends import get_backend
 from cognis.providers.memory.policy import memory_backend_descriptors
@@ -64,11 +78,12 @@ from cognis.store.queries import (
     add_secondary_binding,
     create_agent,
     create_agent_grant,
+    disabled_user_emails,
+    get_active_user,
     get_agent,
     get_agent_grant,
     get_agent_grant_for_user,
     get_executor_row,
-    get_user,
     list_agent_grants,
     list_secondary_bindings,
     remove_secondary_binding,
@@ -134,8 +149,11 @@ def _validate_agent_definition_payload(
     return definition
 
 
-def _grant_to_response(row: object, *, include_overrides: bool = False) -> AgentGrantResponse:
+def _grant_to_response(
+    row: object, *, include_overrides: bool = False, disabled: Collection[str] = ()
+) -> AgentGrantResponse:
     return AgentGrantResponse(
+        grantee_disabled=getattr(row, "grantee_user_email", None) in disabled,
         grant_id=row.grant_id,  # type: ignore[attr-defined]
         agent_id=row.agent_id,  # type: ignore[attr-defined]
         grantee_type=row.grantee_type,  # type: ignore[attr-defined]
@@ -327,6 +345,7 @@ async def create_agent_route(request: Request, payload: AgentCreateRequest) -> A
 
     # Stage 36: validate execution.additional_executors structure (if any)
     _validate_agent_execution(payload.execution)
+    await require_agent_tools_step_profile(request.app.state.step_profile_registry, payload.tools)
 
     # Use display_name as alias for name (backward compat)
     name = payload.name or payload.display_name or agent_id
@@ -467,7 +486,7 @@ async def agent_projects(request: Request, agent_id: str) -> list[AgentProjectAs
                     project_id=project.project_id,
                     project_name=project.name,
                     project_avatar_url=(
-                        f"/api/v1/images/{project.avatar_image_id}"
+                        avatar_image_url(project.avatar_image_id)
                         if project.avatar_image_id
                         else project.avatar_url
                     ),
@@ -507,6 +526,10 @@ async def update_agent_route(
     # Stage 36: validate execution.additional_executors structure (if any)
     if "execution" in payload.model_fields_set:
         _validate_agent_execution(payload.execution)
+    if "tools" in payload.model_fields_set:
+        await require_agent_tools_step_profile(
+            request.app.state.step_profile_registry, payload.tools
+        )
     async with request.app.state.session_factory() as session:
         row = await get_agent(session, agent_id)
         if row is None:
@@ -641,6 +664,10 @@ async def _update_system_agent_route(
     payload: AgentUpdateRequest,
 ) -> AgentResponse:
     user = require_current_user(request)
+    if "tools" in payload.model_fields_set:
+        await require_agent_tools_step_profile(
+            request.app.state.step_profile_registry, payload.tools
+        )
     try:
         base = require_overridable_system_agent(agent_id)
         async with request.app.state.session_factory() as session:
@@ -914,7 +941,12 @@ async def delete_agent_avatar(request: Request, agent_id: str) -> dict[str, bool
     # Clean up old artifact
     if old_image_id and hasattr(request.app.state, "artifact_store"):
         try:
-            await request.app.state.artifact_store.async_delete_object("avatars", old_image_id)
+            await delete_removed_agent_avatar(
+                request.app.state.session_factory,
+                request.app.state.artifact_store,
+                old_image_id,
+                row.owner_email,
+            )
         except Exception:
             logger.warning("Failed to delete avatar artifact", exc_info=True)
     return {"ok": ok}
@@ -952,6 +984,49 @@ _FIELD_INSTRUCTIONS: dict[str, str] = {
         "Match the agent's purpose and personality."
     ),
 }
+
+
+@router.post("/context-window-preview", response_model=ContextWindowPreviewResponse)
+async def preview_context_window(
+    request: Request, payload: ContextWindowPreviewRequest
+) -> ContextWindowPreviewResponse:
+    """Return the budget each offered context window limit yields for a model."""
+
+    user = require_current_user(request)
+    llm = request.app.state.providers.llm
+    model, provider_id = await llm.resolve_model_target(
+        explicit_model=payload.model,
+        task_type="default",
+        explicit_provider_id=payload.provider_id,
+        acting_user_email=user.email,
+    )
+    model_info = await llm.get_model_info(
+        model, provider_id=provider_id, acting_user_email=user.email
+    )
+    options = context_window_options(
+        model_info,
+        model_id=model,
+        agent_max_tokens=payload.max_tokens,
+        include_limits=payload.include_limits,
+    )
+    window = int(model_info.context_window or 0)
+    return ContextWindowPreviewResponse(
+        provider_id=provider_id,
+        model=model,
+        catalog_context_window=window,
+        catalog_max_input_tokens=model_info.max_input_tokens,
+        minimum_context_window_limit=MIN_CONTEXT_WINDOW_LIMIT,
+        slider_min_tokens=CONTEXT_WINDOW_SLIDER_MIN_TOKENS,
+        slider_step_tokens=CONTEXT_WINDOW_SLIDER_STEP_TOKENS,
+        anchors=[anchor for anchor in CONTEXT_WINDOW_LIMIT_ANCHORS if anchor < window],
+        no_effect_from_limit=no_effect_from_limit(
+            model_info,
+            model_id=model,
+            agent_max_tokens=payload.max_tokens,
+            minimum_limit=MIN_CONTEXT_WINDOW_LIMIT,
+        ),
+        options=[ContextWindowOptionResponse(**option.as_dict()) for option in options],
+    )
 
 
 class GenerateFieldRequest(BaseModel):
@@ -1133,7 +1208,10 @@ async def list_agent_shares(request: Request, agent_id: str) -> list[AgentGrantR
             raise api_exception(404, "not_found", "Agent not found")
         require_resource_owner(request, row.owner_email)
         grants = await list_agent_grants(session, agent_id)
-    return [_grant_to_response(grant) for grant in grants]
+        disabled = await disabled_user_emails(
+            session, (grant.grantee_user_email for grant in grants)
+        )
+    return [_grant_to_response(grant, disabled=disabled) for grant in grants]
 
 
 @router.get("/{agent_id}/my-share", response_model=AgentGrantResponse)
@@ -1222,7 +1300,7 @@ async def create_agent_share(
             raise api_exception(
                 400, "validation_error", "Agent owner cannot be granted their own agent"
             )
-        grantee = await get_user(session, str(payload.grantee_email))
+        grantee = await get_active_user(session, str(payload.grantee_email))
         if grantee is None:
             raise api_exception(404, "not_found", "Grantee user not found")
         existing = await get_agent_grant_for_user(session, agent_id, str(payload.grantee_email))
@@ -1295,6 +1373,10 @@ async def update_agent_share(
         row = await get_agent_grant(session, grant_id)
         if row is None or row.agent_id != agent_id or row.revoked_at is not None:
             raise api_exception(404, "not_found", "Grant not found")
+        if row.grantee_user_email and not await get_active_user(session, row.grantee_user_email):
+            raise api_exception(
+                409, "grantee_disabled", "Grantee user is disabled; the grant can only be revoked"
+            )
         changed = (
             payload.executor_scope is not None and row.executor_scope != payload.executor_scope
         )

@@ -78,7 +78,7 @@ export function conversationActivityState(
     || (!waiting && !finalError && attention);
   const finalActive = !finalError && !finalAttention && active;
   const finalBackground = !finalError && !finalAttention && !finalActive && background;
-  const finalUnread = !finalActive && !finalBackground && !finalError && !finalAttention && unread;
+  const finalUnread = !finalError && !finalAttention && unread;
 
   let label = 'No new activity';
   if (waiting) label = waiting.label;
@@ -87,6 +87,7 @@ export function conversationActivityState(
   else if (finalActive) label = 'Control chat is working';
   else if (finalBackground) label = 'Background work active';
   else if (finalUnread) label = 'Unread control chat activity';
+  if (finalUnread && (finalActive || finalBackground)) label += ' · Unread control chat activity';
 
   return {
     active: finalActive,

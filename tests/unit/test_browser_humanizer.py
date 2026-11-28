@@ -136,6 +136,8 @@ class _FakeLocator:
         self.clicked = 0
         self.fill_calls: list[str] = []
         self.type_calls: list[str] = []
+        self.presses: list[str] = []
+        self.sequential_keys: list[str] = []
         self.focused = 0
 
     async def bounding_box(self) -> dict[str, float]:
@@ -153,6 +155,15 @@ class _FakeLocator:
 
     async def focus(self) -> None:
         self.focused += 1
+
+    async def evaluate(self, expression: str) -> bool:
+        return True
+
+    async def press(self, key: str) -> None:
+        self.presses.append(key)
+
+    async def press_sequentially(self, text: str) -> None:
+        self.sequential_keys.extend(text)
 
 
 class _FakePage:
@@ -231,9 +242,8 @@ async def test_humanize_fill_low_clears_then_types_per_key() -> None:
     page = _FakePage()
     locator = _FakeLocator()
     await humanizer.humanize_fill(page, locator, "abc", intensity="low", rng=random.Random(5))
-    # Clear via Delete, then per-key type.
-    assert "Delete" in page.keyboard.presses
-    assert page.keyboard.keys == ["a", "b", "c"]
+    assert locator.presses == ["ControlOrMeta+a", "Delete"]
+    assert locator.sequential_keys == ["a", "b", "c"]
 
 
 # ---------------------------------------------------------------------------

@@ -5,15 +5,15 @@
   import Link from 'lucide-svelte/icons/link';
   import UsersRound from 'lucide-svelte/icons/users-round';
   import Copy from 'lucide-svelte/icons/copy';
-  import { captureSharingLease, getDocumentSharing } from '$lib/document-sharing-context';
+  import { captureSharingLease, getDocumentSharing, notifyDocumentAccessChanged } from '$lib/document-sharing-context';
   const sharing = getDocumentSharing();
   import type { ShareLinkOptions } from './share-options';
   import { untrack } from 'svelte';
   import type { ResolvedFeedbackSource } from '$lib/feedback/types';
-  let { createLink, internalUrl = '', onClose, allowModeChoice = true, defaultMode = 'view', onCopied, feedbackSource = null, permissionsError = '' }: {
+  let { createLink, internalUrl = '', onClose, allowModeChoice = true, defaultMode = 'view', onCopied, feedbackSource = null, permissionsError = '', returnFocus }: {
     createLink?: ((options: ShareLinkOptions) => Promise<string>) | null; internalUrl?: string; onClose: () => void;
     allowModeChoice?: boolean; defaultMode?: 'view' | 'download'; onCopied?: () => void;
-    feedbackSource?: ResolvedFeedbackSource | null; permissionsError?: string;
+    feedbackSource?: ResolvedFeedbackSource | null; permissionsError?: string; returnFocus?: HTMLElement;
   } = $props();
   let mode = $state<'view' | 'download'>('view');
   $effect(() => { mode = defaultMode; });
@@ -29,12 +29,13 @@
   let error = $state('');
   let copied = $state(false);
   let comments = $state(false);
+  let actions = $state(false);
   let accessVersion = $state(0);
   let Access = $state<typeof import('../feedback/FeedbackAccess.svelte').default | null>(null);
   const canShareComments = $derived(!!sharing?.canManage && !!createLink && feedbackSource?.source.kind === 'document' && feedbackSource.capabilities.disclose);
   const isPrivate = $derived(!canSharePeople && expiration === 'private');
   $effect(() => { if (canSharePeople && expiration === 'private') expiration = '7'; });
-  $effect(() => { void internalUrl; void expiration; void mode; void comments; void tab; void feedbackSource?.source_token; void canSharePeople; url = ''; error = ''; copied = false; });
+  $effect(() => { void internalUrl; void expiration; void mode; void comments; void actions; void tab; void feedbackSource?.source_token; void canSharePeople; url = ''; error = ''; copied = false; });
   $effect(() => {
     if (!canSharePeople) return;
     try {
@@ -47,6 +48,7 @@
   });
   $effect(() => { if (!canSharePeople && tab === 'people') tab = 'links'; });
   $effect(() => { if (isPrivate || mode === 'download' || !canShareComments) comments = false; });
+  $effect(() => { if (isPrivate || mode === 'download' || !canShareComments) actions = false; });
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   function close() { if (!busy) onClose(); }
   async function copy() {
@@ -75,19 +77,21 @@
       }
       options = { expires_at: date.toISOString() };
     } else options = { ttl_seconds: Number(expiration) * 86400 };
-    if (allowModeChoice || comments) options.mode = mode;
+    if (allowModeChoice || comments || actions) options.mode = mode;
     if (canShareComments) options.allow_comments = comments;
+    if (canShareComments) options.allow_actions = actions;
     busy = true; error = ''; url = ''; copied = false;
-    try { url = await createLink(options); accessVersion++; await copy(); }
+    try { url = await createLink(options); accessVersion++; notifyDocumentAccessChanged(); await copy(); }
     catch (caught) { error = caught instanceof Error ? caught.message : 'Could not create a public link.'; }
     finally { busy = false; }
   }
 </script>
 
-<BlockingDialog label="Share document" onClose={close} dismissible={!busy} class="z-[2147483100]" panelClass="max-w-lg" bodyClass="space-y-5">
+<BlockingDialog label="Share document" {returnFocus} onClose={close} dismissible={!busy} class="z-[2147483100]" panelClass="max-w-lg" bodyClass="space-y-5">
   {#snippet header()}
     <div class="flex items-center justify-between gap-4"><h2 class="text-lg font-semibold text-strong">Share document</h2>
-      <Button variant="ghost" size="icon" aria-label="Close share link" onclick={close} disabled={busy}><X size={18} /></Button>
+      <!-- aria-disabled, not disabled: the people panel sets busy while it loads, and a disabled button drops the dialog's focus. -->
+      <Button variant="ghost" size="icon" class="aria-disabled:opacity-60" aria-label="Close share link" onclick={close} aria-disabled={busy}><X size={18} /></Button>
     </div>
   {/snippet}
   {#if contentRef}
@@ -143,6 +147,9 @@
     <label class="flex min-h-11 items-center gap-3 text-sm text-secondary" title={isPrivate ? 'Available for public viewer links' : undefined}>
       <input type="checkbox" bind:checked={comments} disabled={busy || isPrivate} onchange={event => { if (event.currentTarget.checked) mode = 'view'; }} />Allow comments
     </label>
+    <label class="flex min-h-11 items-center gap-3 text-sm text-secondary">
+      <input type="checkbox" bind:checked={actions} disabled={busy || isPrivate} onchange={event => { if (event.currentTarget.checked) mode = 'view'; }} />Allow actions
+    </label>
   {/if}
   {#if url}
     <div class="space-y-2 border-t border-separator pt-4">
@@ -169,7 +176,7 @@
   {/if}
   {#snippet footer()}
     <div class="flex justify-end gap-2">
-      <Button variant="ghost" onclick={close} disabled={busy}>Done</Button>
+      <Button variant="ghost" class="aria-disabled:opacity-60" onclick={close} aria-disabled={busy}>Done</Button>
       {#if tab === 'links' && (isPrivate || canCreatePublic)}<Button onclick={create} disabled={busy}>{isPrivate ? 'Copy private link' : busy ? 'Creating…' : url ? 'Create another link' : 'Create public link'}</Button>{/if}
     </div>
   {/snippet}

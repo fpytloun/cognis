@@ -23,11 +23,11 @@ from cognis.core.feedback.primitives import (
     identifier,
     source_actor,
 )
-from cognis.core.feedback.sources import CONTEXT_ADAPTER, Sources
+from cognis.core.feedback.sources import CONTEXT_ADAPTER, SOURCE_ADAPTER, Sources
 from cognis.core.feedback.staging import delivered_versions, stage_entry
 from cognis.models import feedback as dto
 from cognis.store import feedback_models as rows
-from cognis.store.models import ArtifactRecordRow, DeliverableRow
+from cognis.store.models import Agent, ArtifactRecordRow, DeliverableRow, User
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,54 @@ async def insert_absent(
         insert(model).values(**values).on_conflict_do_nothing(index_elements=keys)
     )
     return affected(result) == 1
+
+
+_AVATAR_URL_WINDOW = timedelta(hours=12)
+
+
+async def _author_avatar(db: AsyncSession, entry: rows.FeedbackEntryRow) -> tuple[str, str] | None:
+    """The current avatar image of a verified user or agent author and its expected storage owner.
+
+    Guests have none.
+    """
+    if entry.author_kind == "verified_user":
+        user = await db.get(User, entry.author_id)
+        if user is not None and user.is_active and user.avatar_image_id:
+            return user.avatar_image_id, user.email
+    elif entry.author_kind == "agent":
+        agent = await db.get(Agent, entry.author_id.removeprefix("agent:"))
+        if agent is not None and agent.avatar_image_id:
+            return agent.avatar_image_id, agent.owner_email
+    return None
+
+
+async def packet_subjects(db: AsyncSession, submission_id: str) -> list[str]:
+    """Every revision a packet discloses: the revisions it targets and where its comments live.
+
+    A comment written on an earlier revision is sent on the current head, so both revisions
+    must stay readable and disclosable for the packet to be read.
+    """
+    targeted = select(rows.FeedbackSubmissionItemRow.subject_id).where(
+        rows.FeedbackSubmissionItemRow.submission_id == submission_id
+    )
+    written = (
+        select(rows.FeedbackThreadRow.subject_id)
+        .join(
+            rows.FeedbackEntryRow,
+            rows.FeedbackEntryRow.thread_id == rows.FeedbackThreadRow.thread_id,
+        )
+        .join(
+            rows.FeedbackEntryVersionRow,
+            rows.FeedbackEntryVersionRow.entry_id == rows.FeedbackEntryRow.entry_id,
+        )
+        .join(
+            rows.FeedbackSubmissionItemRow,
+            rows.FeedbackSubmissionItemRow.entry_version_id
+            == rows.FeedbackEntryVersionRow.entry_version_id,
+        )
+        .where(rows.FeedbackSubmissionItemRow.submission_id == submission_id)
+    )
+    return sorted(set((await db.scalars(union(targeted, written))).all()))
 
 
 class Threads:
@@ -92,8 +140,20 @@ class Threads:
             raise FeedbackError(404, "not_found", "Feedback thread is unavailable")
 
     async def entry(
-        self, actor: Actor, entry_version_id: str, *, include_delivery: bool = True
+        self,
+        actor: Actor,
+        entry_version_id: str,
+        *,
+        include_delivery: bool = True,
+        include_avatar: bool = True,
     ) -> dto.EntryVersion:
+        """One entry version as the actor may see it.
+
+        ``include_avatar=False`` keeps the result deterministic for submission manifests,
+        which must never carry time-limited avatar URLs.
+        """
+        avatar: tuple[str, str] | None = None
+        author_disabled = False
         async with self.factory() as db:
             version = await db.get(rows.FeedbackEntryVersionRow, entry_version_id)
             entry = await db.get(rows.FeedbackEntryRow, version.entry_id) if version else None
@@ -127,6 +187,11 @@ class Threads:
                     for result in results
                     if result.sender_email == actor.user_email
                 ]
+            if include_avatar:
+                avatar = await _author_avatar(db, entry)
+                if entry.author_kind == "verified_user" and not actor.share_id:
+                    author = await db.get(User, entry.author_id)
+                    author_disabled = author is not None and not author.is_active
         payload = await self.payloads.get(version.payload_id)
         return dto.EntryVersion(
             entry_id=entry.entry_id,
@@ -138,11 +203,42 @@ class Threads:
                 kind=entry.author_kind,
                 label=entry.author_label,
                 is_self=entry.author_id == actor.identity,
+                avatar_url=await self._avatar_url(*avatar) if avatar else None,
+                disabled=author_disabled,
             ),
             audience="public" if actor.share_id else entry.audience,
             reply_to_entry_id=entry.reply_to_entry_id,
             created_at=version.created_at,
             delivery=deliveries,
+        )
+
+    async def _avatar_url(self, image_id: str, owner_email: str) -> str | None:
+        """Signed so public-link guests can load it; reading the comment is the authorization.
+
+        Only an image stored as the author's own copy is signed, so an agent linked to
+        someone else's image cannot expose it. The expiry is aligned to a 12-hour window
+        so repeated reads return the same, cacheable URL, valid for at least 12 hours.
+        """
+        store = self.sources.store
+        try:
+            meta = await store.async_load_metadata("avatars", image_id, "image")
+        except ValueError:
+            # Agent avatar IDs are free-form; an unsafe one simply has no image.
+            return None
+        if meta is None or meta.owner_email != owner_email:
+            return None
+        window = int(_AVATAR_URL_WINDOW.total_seconds())
+        now = int(datetime.now(UTC).timestamp())
+        expires_at = datetime.fromtimestamp((now // window + 2) * window, UTC)
+        return str(
+            await store.async_get_public_url(
+                "avatars",
+                image_id,
+                "image",
+                ttl_seconds=3 * window,
+                mode="view",
+                expires_at=expires_at,
+            )
         )
 
     async def thread(self, actor: Actor, thread_id: str) -> dto.FeedbackThread:
@@ -172,6 +268,96 @@ class Threads:
             entries=[await self.entry(actor, head) for head in heads],
         )
 
+    async def lineage_subjects(
+        self, db: AsyncSession, actor: Actor, subject: rows.FeedbackSubjectRow
+    ) -> list[rows.FeedbackSubjectRow]:
+        """The viewed subject and the other revisions of its document this actor may read.
+
+        Comments belong to the document, but each one stays visible only where it already was:
+        a revision's comments join the list only when the actor is authorized for that revision.
+        """
+        if subject.lineage_id is None or subject.source.get("kind") != "document":
+            return [subject]
+        found = [subject]
+        others = await db.scalars(
+            select(rows.FeedbackSubjectRow).where(
+                rows.FeedbackSubjectRow.lineage_id == subject.lineage_id,
+                rows.FeedbackSubjectRow.subject_id != subject.subject_id,
+            )
+        )
+        for other in others.all():
+            if other.source.get("kind") != "document":
+                continue
+            try:
+                await self.sources.authorize(db, actor, other.subject_id)
+            except FeedbackError:
+                continue
+            found.append(other)
+        return found
+
+    async def place(
+        self, target: rows.FeedbackSubjectRow, threads: list[dto.FeedbackThread]
+    ) -> list[dto.FeedbackThread]:
+        """Attach each comment's placement in the target revision of its document."""
+        from cognis.core.feedback.placement import Placer
+
+        moved = [thread for thread in threads if thread.subject_id != target.subject_id]
+        if not moved:
+            return threads
+        async with self.factory() as db:
+            revisions: dict[str, int | None] = {}
+            for subject_id in {thread.subject_id for thread in moved}:
+                subject = await db.get(rows.FeedbackSubjectRow, subject_id)
+                ref = subject.source.get("content_ref") if subject else None
+                document: DeliverableRow | ArtifactRecordRow | None = None
+                if ref:
+                    document = await db.get(
+                        DeliverableRow if str(ref).startswith("dlv_") else ArtifactRecordRow, ref
+                    )
+                revisions[subject_id] = document.revision if document else None
+            explicit = {
+                mapping.original_anchor_id: mapping.mapped_anchor_id
+                for mapping in await db.scalars(
+                    select(rows.FeedbackAnchorMappingRow).where(
+                        rows.FeedbackAnchorMappingRow.target_subject_id == target.subject_id,
+                        rows.FeedbackAnchorMappingRow.original_anchor_id.in_(
+                            [thread.anchor.anchor_id for thread in moved]
+                        ),
+                    )
+                )
+            }
+            mapped_payloads = {
+                anchor.anchor_id: anchor.payload_id
+                for anchor in await db.scalars(
+                    select(rows.FeedbackAnchorRow).where(
+                        rows.FeedbackAnchorRow.anchor_id.in_(list(explicit.values()))
+                    )
+                )
+            }
+        # The caller already authorized the target revision; its content is the same for all.
+        evidence = await self.sources.load(
+            target.owner_email, SOURCE_ADAPTER.validate_python(target.source)
+        )
+        placer = Placer(evidence)
+        result = []
+        for thread in threads:
+            if thread.subject_id == target.subject_id:
+                result.append(thread)
+                continue
+            mapped = mapped_payloads.get(explicit.get(thread.anchor.anchor_id, ""))
+            anchor = (
+                dto.FeedbackAnchor.model_validate(await self.payloads.get(mapped))
+                if mapped
+                else placer.place(thread.anchor)
+            )
+            placement = dto.CommentPlacement(
+                status="anchored" if anchor else "outdated",
+                anchor=anchor,
+                revision=revisions.get(thread.subject_id),
+            )
+            result.append(thread.model_copy(update={"placement": placement}))
+        return result
+
     async def list(
         self, actor: Actor, subject_id: str, *, cursor: str | None = None, limit: int = 30
     ) -> dto.ThreadPage:
@@ -184,9 +370,10 @@ class Threads:
                 )
             after = token["after"]
         async with self.factory() as db:
-            _, caps = await self.sources.authorize(db, actor, subject_id)
+            subject, _ = await self.sources.authorize(db, actor, subject_id)
+            subjects = await self.lineage_subjects(db, actor, subject)
             query = select(rows.FeedbackThreadRow.thread_id).where(
-                rows.FeedbackThreadRow.subject_id == subject_id
+                rows.FeedbackThreadRow.subject_id.in_([value.subject_id for value in subjects])
             )
             if actor.share_id:
                 share = await db.get(rows.FeedbackShareRow, actor.share_id)
@@ -216,10 +403,8 @@ class Threads:
                     "exp": (datetime.now(UTC) + timedelta(hours=1)).timestamp(),
                 }
             )
-        return dto.ThreadPage(
-            items=[await self.thread(actor, item) for item in ids[:limit]],
-            next_cursor=next_cursor,
-        )
+        threads = [await self.thread(actor, item) for item in ids[:limit]]
+        return dto.ThreadPage(items=await self.place(subject, threads), next_cursor=next_cursor)
 
     async def create(self, actor: Actor, request: dto.ThreadCreateRequest) -> dto.FeedbackThread:
         request_hash = digest(encode(request.model_dump(mode="json")))

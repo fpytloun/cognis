@@ -6,12 +6,15 @@ from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import InstrumentedAttribute, aliased
+from sqlalchemy.sql.functions import FunctionElement
 
 from cognis.store.document_people import user_grant_clause
 from cognis.store.document_visibility import unmanaged_deliverable_clause
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
+    RECORDING_CHILD_PURPOSES,
     Agent,
     ArtifactRecordRow,
     Conversation,
@@ -19,10 +22,31 @@ from cognis.store.models import (
     ManagedConversationLink,
     ProjectGrantRow,
     ProjectRow,
+    RecordingRow,
     Session,
     StepRun,
     Task,
 )
+
+
+class _key_digest(FunctionElement[str]):  # noqa: N801 - SQL function name
+    """First 32 hex characters of the SHA-256 of a text value, equal on every dialect."""
+
+    type = sa.String()
+    name = "library_key_digest"
+    inherit_cache = True
+
+
+@compiles(_key_digest)
+def _key_digest_default(element: _key_digest, compiler: Any, **kw: Any) -> str:
+    # SQLite: the connection registers this function (cognis.store.database.create_engine).
+    return f"cognis_sha256_hex({compiler.process(element.clauses, **kw)})"
+
+
+@compiles(_key_digest, "postgresql")
+def _key_digest_postgresql(element: _key_digest, compiler: Any, **kw: Any) -> str:
+    value = compiler.process(element.clauses, **kw)
+    return f"substr(encode(sha256(convert_to({value}, 'UTF8')), 'hex'), 1, 32)"
 
 
 def readable_projects(user_email: str) -> Any:
@@ -87,6 +111,8 @@ def discoverable_content_clause(model: Any, *, exact: bool = False) -> Any:
             row.deleted_at.is_(None),
             sa.or_(row.expires_at.is_(None), row.expires_at > datetime.now(UTC)),
             row.purpose != "conversation_deliverable",
+            # Derived recording content is reachable only through its recording.
+            row.purpose.not_in(RECORDING_CHILD_PURPOSES),
             row.namespace.not_in(("avatars", "tool_outputs")),
         )
 
@@ -250,14 +276,42 @@ def library_items(
         ),
         else_=Conversation.title,
     )
+    # Runs of one schedule share a folder; unscheduled tasks fold by project and title.
+    schedule_ref = sa.case(
+        (
+            sa.and_(
+                Task.task_id.is_not(None),
+                Task.source_type == "scheduler",
+                Task.source_ref.is_not(None),
+            ),
+            Task.source_ref,
+        )
+    )
+    # Keys travel in URLs and cursors, so folded groups use a bounded digest of the full value.
+    group_id = sa.case(
+        (schedule_ref.is_not(None), sa.literal("schedule:") + _key_digest(schedule_ref)),
+        (
+            Task.task_id.is_not(None),
+            sa.literal("title:")
+            + _key_digest(sa.func.coalesce(Task.project_id, "") + "\x1f" + Task.title),
+        ),
+        else_=Conversation.conversation_id,
+    )
+    group_kind = sa.case(
+        (schedule_ref.is_not(None), "schedule"),
+        (Task.task_id.is_not(None), "title"),
+        (Conversation.conversation_id.is_not(None), "conversation"),
+    )
     # Only readable provenance is joined: document access alone does not expose
     # a private source's title, task ID, or project metadata.
     fields: list[sa.ColumnElement[Any] | InstrumentedAttribute[Any]] = [
         ref.label("id"),
         sa.literal(kind).label("kind"),
-        (DeliverableRow.title if kind == "deliverable" else ArtifactRecordRow.filename).label(
-            "title"
-        ),
+        (
+            DeliverableRow.title
+            if kind == "deliverable"
+            else sa.func.coalesce(RecordingRow.title, ArtifactRecordRow.filename)
+        ).label("title"),
         (DeliverableRow.format if kind == "deliverable" else ArtifactRecordRow.mime_type).label(
             "format"
         ),
@@ -266,14 +320,38 @@ def library_items(
         model.author_agent_id,
         model.owner_agent_id.label("agent_id"),
         sa.func.coalesce(Agent.display_name, Agent.name).label("agent_name"),
+        Agent.avatar_image_id.label("agent_avatar_image_id"),
+        Agent.avatar_url.label("agent_avatar_raw_url"),
         project_id.label("project_id"),
+        # Mirrors human_content_clause: project readers reach content through its own project,
+        # a project-visible source chat, or (deliverables only) a project-visible step-run task.
+        sa.case(
+            (
+                sa.or_(
+                    model.project_id.is_not(None),
+                    Conversation.visibility == "project",
+                    sa.and_(StepRun.task_id.is_not(None), Task.visibility == "project")
+                    if kind == "deliverable"
+                    else sa.false(),
+                ),
+                True,
+            ),
+            else_=False,
+        ).label("project_visible"),
         ProjectRow.name.label("project_name"),
+        ProjectRow.avatar_image_id.label("project_avatar_image_id"),
+        ProjectRow.avatar_url.label("project_avatar_raw_url"),
+        ProjectRow.metadata_json["icon"].label("project_icon_raw"),
+        ProjectRow.metadata_json["color"].label("project_color_raw"),
         Conversation.conversation_id,
         Conversation.title.label("conversation_title"),
         Task.task_id,
         Task.title.label("task_title"),
         source_id.label("source_id"),
         source_title.label("source_title"),
+        group_id.label("group_id"),
+        group_kind.label("group_kind"),
+        Task.created_at.label("run_at"),
         model.lineage_id,
         model.revision,
         model.created_at,
@@ -284,6 +362,16 @@ def library_items(
         model.status,
         content_origin_clause(model).label("origin"),
     ]
+    if kind == "deliverable":
+        fields.append(DeliverableRow.render_metadata["viewer_identity"].label("viewer_identity"))
+    else:
+        fields += [
+            RecordingRow.status.label("recording_status"),
+            RecordingRow.duration_ms.label("recording_duration_ms"),
+            RecordingRow.started_at.label("recording_started_at"),
+            RecordingRow.source_client.label("recording_source_client"),
+            RecordingRow.title_source.label("recording_title_source"),
+        ]
     stmt = (
         sa.select(*fields)
         .select_from(model)
@@ -308,7 +396,9 @@ def library_items(
             ),
         )
     else:
-        stmt = stmt.outerjoin(Task, sa.and_(Task.task_id == session_task_id, task_readable))
+        stmt = stmt.outerjoin(
+            Task, sa.and_(Task.task_id == session_task_id, task_readable)
+        ).outerjoin(RecordingRow, RecordingRow.recording_id == ArtifactRecordRow.artifact_id)
     stmt = (
         stmt.outerjoin(
             ProjectRow,

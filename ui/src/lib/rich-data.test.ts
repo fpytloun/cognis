@@ -8,6 +8,8 @@ import {
   fillEmptyTimeBuckets,
   neutralChartConfig,
   normalizeChartData,
+  chartCategoryColors,
+  DEFAULT_CHART_THEME,
 } from './rich-data';
 
 function chart(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -90,13 +92,14 @@ describe('canonical rich chart data', () => {
     expect(config?.type).toBe(renderedType);
     expect(config?.options?.plugins?.legend?.position).toBe('right');
     expect(config?.options?.animation).toMatchObject({ duration: canonicalType === 'sparkline' ? 0 : 240 });
-    expect(config?.data.datasets[0].borderColor).toBe('#fb7185');
+    // Colours are computed from the theme, never fixed.
+    expect(config?.data.datasets[0].borderColor).toMatch(/^rgb\(/);
     expect(typeof config?.data.datasets[0].backgroundColor).toBe(
-      canonicalType === 'donut' ? 'object' : 'function',
+      renderedType === 'doughnut' ? 'object' : renderedType === 'bar' ? 'string' : 'function',
     );
     const dataset = config?.data.datasets[0] as Record<string, unknown> | undefined;
     if (canonicalType === 'area') expect(dataset?.fill).toBe(true);
-    if (canonicalType === 'sparkline') expect(dataset?.pointRadius).toBe(0);
+    if (canonicalType === 'sparkline') expect(dataset?.pointRadius).toEqual([0]);
     if (canonicalType === 'progress') expect(config?.options?.indexAxis).toBe('y');
     if (canonicalType === 'range') expect(config?.data.datasets[0].data).toEqual([[2, 7]]);
     if (canonicalType === 'stacked_bar') {
@@ -144,7 +147,8 @@ describe('canonical rich chart data', () => {
     expect(config?.options?.scales?.y).toMatchObject({
       min: 0,
       max: 100,
-      title: { display: true, text: 'Requests (req/s)' },
+      // The value axis carries its unit in every tick, not in the title.
+      title: { display: true, text: 'Requests' },
     });
   });
 
@@ -190,6 +194,7 @@ describe('canonical rich chart data', () => {
       unit: 'UTC',
       min: null,
       max: null,
+      decimals: null,
     });
     expect(normalized.yAxis).toEqual({
       type: 'linear',
@@ -197,6 +202,7 @@ describe('canonical rich chart data', () => {
       unit: 'req/s',
       min: 0,
       max: 100,
+      decimals: null,
     });
     expect(normalized.series[0].stack).toBe('traffic');
   });
@@ -255,17 +261,89 @@ describe('canonical rich chart data', () => {
     expect(config?.data.datasets[1].data).toEqual([null, [3, 8]]);
   });
 
-  it('formats doughnut tooltip values from the native parsed number', () => {
+  it('names donut slices by category with full value and share, hit-testing the slice under the pointer', () => {
     const config = neutralChartConfig(chart({
       chart_type: 'donut',
       x_axis: { type: 'category' },
-      y_axis: { type: 'linear', unit: 'ms' },
-    }));
+      y_axis: { type: 'linear' },
+      series: [{
+        id: 'series-1',
+        unit: 'currencyCZK',
+        points: [{ x: 'Stavba', y: 9349277 }, { x: 'Projekt', y: 350000 }, { x: 'Ostatní', y: 300723 }],
+      }],
+    }), 'all', new Set(), undefined, false, { locale: 'cs-CZ', grouping: '.' });
     const tooltip = config?.options?.plugins?.tooltip as unknown as {
-      callbacks: { label: (context: { dataset: { label: string }; parsed: number }) => string };
+      mode: string;
+      intersect: boolean;
+      callbacks: { label: (context: { dataset: { label: string }; datasetIndex: number; label: string; parsed: number }) => string };
     };
 
-    expect(tooltip.callbacks.label({ dataset: { label: 'Value' }, parsed: 42 })).toBe('Value: 42 ms');
+    expect(config?.options?.interaction).toEqual({ mode: 'point', intersect: true });
+    expect([tooltip.mode, tooltip.intersect]).toEqual(['point', true]);
+    // 9 349 277 / 10 000 000 = 93.49 %; shares of 10 % and more are whole percent.
+    expect(tooltip.callbacks.label({ dataset: { label: 'series-1' }, datasetIndex: 0, label: 'Stavba', parsed: 9349277 }))
+      .toBe('Stavba: 9.349.277\u00a0Kč (93\u00a0%)');
+    // 300 723 / 10 000 000 = 3.0 %; small shares keep one decimal.
+    expect(tooltip.callbacks.label({ dataset: { label: 'series-1' }, datasetIndex: 0, label: 'Ostatní', parsed: 300723 }))
+      .toBe('Ostatní: 300.723\u00a0Kč (3\u00a0%)');
+  });
+
+  it('names multi-series donut slices by category with the share within the hovered ring', () => {
+    const config = neutralChartConfig(chart({
+      chart_type: 'donut',
+      x_axis: { type: 'category' },
+      y_axis: { type: 'linear' },
+      series: [
+        { points: [{ x: 'North', y: 25 }, { x: 'South', y: 75 }] },
+        { id: 'plan', label: 'Plan', points: [{ x: 'North', y: 40 }, { x: 'South', y: 60 }] },
+      ],
+    }), 'all', new Set(), undefined, false, { locale: 'en-US' });
+    const label = (config?.options?.plugins?.tooltip as unknown as {
+      callbacks: { label: (context: { dataset: { label: string }; datasetIndex: number; label: string; parsed: number }) => string };
+    }).callbacks.label;
+
+    // 25 of 100 in the unlabelled ring; 40 of 100 in the "Plan" ring.
+    expect(label({ dataset: { label: 'series-1' }, datasetIndex: 0, label: 'North', parsed: 25 })).toBe('North: 25 (25%)');
+    expect(label({ dataset: { label: 'Plan' }, datasetIndex: 1, label: 'North', parsed: 40 })).toBe('North · Plan: 40 (40%)');
+  });
+
+  it('computes donut shares from the same last point per label that the slice plots', () => {
+    const config = neutralChartConfig(chart({
+      chart_type: 'donut',
+      x_axis: { type: 'category' },
+      y_axis: { type: 'linear' },
+      series: [
+        { points: [{ x: 'North', y: 10 }, { x: 'North', y: 30 }, { x: 'South', y: 70 }] },
+        { id: 'plan', label: 'Plan', points: [{ x: 'North', y: 50 }, { x: 'South', y: 50 }] },
+      ],
+    }), 'all', new Set(), undefined, false, { locale: 'en-US' });
+    const label = (config?.options?.plugins?.tooltip as unknown as {
+      callbacks: { label: (context: { dataset: { label: string }; datasetIndex: number; label: string; parsed: number }) => string };
+    }).callbacks.label;
+
+    expect(config?.data.datasets[0].data).toEqual([30, 70]);
+    // The plotted North slice is 30 of 100.
+    expect(label({ dataset: { label: 'series-1' }, datasetIndex: 0, label: 'North', parsed: 30 })).toBe('North: 30 (30%)');
+  });
+
+  it('keeps cartesian charts on index hover and formats compact axis ticks with the unit', () => {
+    const config = neutralChartConfig(chart({
+      x_axis: { type: 'category' },
+      y_axis: { type: 'linear', unit: 'currencyCZK' },
+    }), 'all', new Set(), undefined, false, { locale: 'cs-CZ', grouping: '.' });
+    const y = config?.options?.scales?.y as unknown as { ticks: { callback: (this: unknown, value: number) => string } };
+
+    expect(config?.options?.interaction).toMatchObject({ mode: 'index', intersect: false });
+    expect(y.ticks.callback.call({}, 9349277)).toBe('9,3\u00a0mil.\u00a0Kč');
+  });
+
+
+  it('never lets adjacent or wrapped first/last slices share a colour and mutes a trailing Other slice', () => {
+    const theme = { ...DEFAULT_CHART_THEME, mutedColor: 'muted' };
+    const seven = chartCategoryColors(['1', '2', '3', '4', '5', '6', '7'], 'default', theme);
+    expect(new Set(seven).size).toBe(7);
+    expect(chartCategoryColors(['A', 'B', 'Other'], 'default', theme)[2]).toBe('muted');
+    expect(chartCategoryColors(['A', 'B', 'Ostatní'], 'default', theme)[2]).toBe('muted');
   });
 
   it('rejects legacy and degraded canonical input without throwing', () => {
@@ -277,6 +355,7 @@ describe('canonical rich chart data', () => {
       unit: null,
       min: null,
       max: null,
+      decimals: null,
     });
     expect(degraded.yAxis).toEqual({
       type: 'linear',
@@ -284,6 +363,7 @@ describe('canonical rich chart data', () => {
       unit: null,
       min: null,
       max: null,
+      decimals: null,
     });
     expect(normalizeChartData(chart({ spec_version: 'future', series: [] })).series).toEqual([]);
     expect(normalizeChartData(chart({ chart_type: 'line', series: [{ points: [{ x: 'bad', y: Number.NaN }] }] })).series).toEqual([]);
@@ -384,6 +464,9 @@ describe('canonical rich chart data', () => {
         id: 'errors',
         label: 'Errors',
         stack: null,
+        unit: null,
+        decimals: null,
+        named: true,
         points: [
           { x: '2026-07-01', y: 3, label: null },
           { x: '2026-07-03', y: 1, label: null },

@@ -145,7 +145,7 @@ describe('ToolCallBlock write_deliverable rendering', () => {
     await waitFor(() => expect(screen.getByTestId('rich-deliverable-full-view')).toHaveTextContent('Stored content'));
     expect(load).toHaveBeenCalledTimes(1);
     expect(screen.queryByTitle('Deliverable preview')).toBeNull();
-    await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.queryByTestId('rich-deliverable-full-view')).toBeNull());
     expect(document.activeElement).toBe(opener);
     load.mockRestore();

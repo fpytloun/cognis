@@ -20,6 +20,7 @@ from cognis.core.executor_pool import (
     resolve_executor_pool,
     tool_observed_on,
 )
+from cognis.store.models import executor_observed_tool_names
 
 
 @dataclass
@@ -36,7 +37,8 @@ class FakeExecutorRow:
     runtime_state: str = "active"
     desired_config_version: int = 0
     applied_config_version: int = 0
-    observed_tools: list[dict[str, Any]] = field(default_factory=list)
+    observed_tools: list[Any] = field(default_factory=list)
+    observed_tool_names: list[str] | None = None
     config: dict[str, Any] | None = None
     last_observed_at: Any | None = None
 
@@ -84,6 +86,9 @@ class _FakeSession:
     async def __aexit__(self, *args: Any) -> None:
         return None
 
+    async def commit(self) -> None:
+        return None
+
 
 class _FakeSessionFactory:
     def __init__(self, rows: list[FakeExecutorRow]) -> None:
@@ -113,9 +118,24 @@ async def _patched_queries(rows: list[FakeExecutorRow]):
                 return r
         return None
 
+    async def _with_catalogs(_session, executor_ids):
+        return {
+            row.executor_id
+            for row in rows
+            if row.executor_id in executor_ids and row.observed_tools
+        }
+
+    async def _repair(_session, executor_id, *, owner_email, include_shared):
+        row = next(row for row in rows if row.executor_id == executor_id)
+        if row.observed_tool_names is None:
+            row.observed_tool_names = executor_observed_tool_names(row.observed_tools)
+        return row.observed_tool_names
+
     with (
         patch("cognis.store.queries.list_executors", _list_executors),
         patch("cognis.store.queries.get_executor_row", _get_executor_row),
+        patch("cognis.store.queries.executor_ids_with_observed_tools", _with_catalogs),
+        patch("cognis.store.queries.repair_executor_observed_tool_names", _repair),
     ):
         yield
 
@@ -262,8 +282,8 @@ async def test_pool_additional_explicit() -> None:
 @pytest.mark.asyncio
 async def test_pool_reuses_visible_catalog_rows_without_reloading() -> None:
     rows = [
-        FakeExecutorRow(executor_id="exec-primary", observed_tools=[{"name": "bash"}]),
-        FakeExecutorRow(executor_id="exec-extra", observed_tools=[{"name": "read"}]),
+        FakeExecutorRow(executor_id="exec-primary", observed_tool_names=["bash"]),
+        FakeExecutorRow(executor_id="exec-extra", observed_tool_names=["read"]),
     ]
     async with _patched_queries(rows):
         with patch(
@@ -282,6 +302,43 @@ async def test_pool_reuses_visible_catalog_rows_without_reloading() -> None:
             )
     assert pool.primary[0].observed_tool_names == {"bash"}
     assert pool.additional[0].observed_tool_names == {"read"}
+
+
+@pytest.mark.asyncio
+async def test_pool_tells_an_unreported_catalog_from_one_without_names() -> None:
+    rows = [
+        FakeExecutorRow(executor_id="reported", observed_tool_names=["bash", "read"]),
+        FakeExecutorRow(executor_id="nameless", observed_tool_names=[]),
+        FakeExecutorRow(executor_id="unreported", observed_tool_names=None),
+        # Names cleared by a release that does not maintain them: the catalog decides.
+        FakeExecutorRow(
+            executor_id="cleared", observed_tool_names=None, observed_tools=[{"name": "grep"}]
+        ),
+    ]
+    async with _patched_queries(rows):
+        pool = await resolve_executor_pool(
+            session_factory=_FakeSessionFactory(rows),
+            agent_execution={
+                "executor_id": "reported",
+                "additional_executors": [
+                    {"executor_id": "nameless"},
+                    {"executor_id": "unreported"},
+                    {"executor_id": "cleared"},
+                ],
+            },
+            user_email="user@example.com",
+            executor_owner_email="user@example.com",
+            policy=ExecutorPolicy(),
+        )
+    reported, nameless, unreported, cleared = pool.all
+    assert tool_observed_on(cleared, "grep") is True
+    assert tool_observed_on(cleared, "read") is False
+    assert tool_observed_on(reported, "read") is True
+    assert tool_observed_on(reported, "write") is False
+    # A reported catalog whose entries carry no names offers nothing.
+    assert tool_observed_on(nameless, "read") is False
+    # No catalog yet: the executor's own list_tools stays the gate.
+    assert tool_observed_on(unreported, "read") is True
 
 
 @pytest.mark.asyncio
@@ -422,7 +479,7 @@ class TestToolObservedOn:
             description=None,
             state=ExecutorAvailability.USABLE,
             enabled_tools=["*"],
-            observed_tools=[{"name": "bash"}],
+            observed_tool_names=frozenset({"bash"}),
         )
         assert tool_observed_on(target, "bash") is True
         assert tool_observed_on(target, "missing") is False
@@ -436,7 +493,6 @@ class TestToolObservedOn:
             description=None,
             state=ExecutorAvailability.USABLE,
             enabled_tools=["*"],
-            observed_tools=[],
         )
         assert tool_observed_on(target, "bash") is True
 
@@ -449,7 +505,7 @@ class TestToolObservedOn:
             description=None,
             state=ExecutorAvailability.USABLE,
             enabled_tools=["read"],
-            observed_tools=[{"name": "bash"}, {"name": "read"}],
+            observed_tool_names=frozenset({"bash", "read"}),
         )
         assert tool_observed_on(target, "bash") is False
         assert tool_observed_on(target, "read") is True

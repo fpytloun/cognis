@@ -26,6 +26,86 @@ async def source_session_authority(
     )
 
 
+def native_tool_input(data: dict[str, Any], call_id: str) -> tuple[Any, str] | None:
+    """Return the exact provider input of ``call_id`` stored in an event's native items."""
+
+    envelope = data.get("anthropic_native_envelope")
+    blocks = envelope.get("native_blocks") if isinstance(envelope, dict) else None
+    for block in blocks if isinstance(blocks, list) else []:
+        if (
+            isinstance(block, dict)
+            and block.get("type") == "tool_use"
+            and block.get("id") == call_id
+            and "input" in block
+        ):
+            return block["input"], "anthropic_native_envelope"
+    items = data.get("responses_output_items")
+    for item in items if isinstance(items, list) else []:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "function_call"
+            and item.get("call_id") == call_id
+            and isinstance(item.get("arguments"), str)
+        ):
+            return item["arguments"], "responses_output_items"
+    return None
+
+
+def exact_tool_arguments(events: list[dict[str, Any]], call_id: str) -> tuple[Any, str] | None:
+    """Return the most exact recorded arguments of ``call_id`` across its events."""
+
+    for data in events:
+        native = native_tool_input(data, call_id)
+        if native is not None:
+            return native
+    for data in events:
+        if data.get("call_id") != call_id:
+            continue
+        if isinstance(data.get("provider_arguments_json"), str):
+            return data["provider_arguments_json"], "provider_arguments_json"
+        if isinstance(data.get("recovery_arguments"), dict):
+            return data["recovery_arguments"], "recovery_arguments"
+    return None
+
+
+async def read_owned_session_events(
+    *,
+    conversation_id: str,
+    session_id: str,
+    seqs: list[int],
+    user_email: str,
+    session_factory: Any,
+    registry: Any,
+    intaris: Any,
+) -> list[dict[str, Any]]:
+    """Read exact events of one session after ownership and membership verification."""
+
+    async with session_factory() as db:
+        conversation = await get_conversation(db, conversation_id)
+        if (
+            conversation is None
+            or conversation.user_email != user_email
+            or conversation.status == "deleted"
+        ):
+            raise ValueError("Historical event not found or unavailable")
+        row = await get_session_row(db, session_id)
+        if row is None or row.user_email != user_email or row.conversation_id != conversation_id:
+            raise ValueError("Historical event not found or unavailable")
+    authority = await source_session_authority(registry, row, user_email=user_email)
+    with scoped_runtime_context(
+        user_email=authority.user_email,
+        agent_id=authority.agent_id,
+        agent_owner_email=authority.agent_owner_email,
+    ):
+        result = await intaris.read_events(
+            row.intaris_session_id or row.session_id,
+            seqs=seqs,
+            limit=len(seqs),
+            allow_missing_stream=True,
+        )
+    return [event for event in result.events if event.get("seq") in seqs]
+
+
 def tool_event_storage_id(data: dict[str, Any], call_id: str) -> str | None:
     """Bind a requested handle to a persisted tool event before store access."""
     event_call_id = data.get("call_id")
@@ -69,34 +149,16 @@ async def resolve_historical_tool_event(
         or reference["call_id"] != call_id
     ):
         raise ValueError("Invalid historical reference")
-    async with session_factory() as db:
-        conversation = await get_conversation(db, reference["conversation_id"])
-        if (
-            conversation is None
-            or conversation.user_email != user_email
-            or conversation.status == "deleted"
-        ):
-            raise ValueError("Historical event not found or unavailable")
-        row = await get_session_row(db, reference["session_id"])
-        if (
-            row is None
-            or row.user_email != user_email
-            or row.conversation_id != reference["conversation_id"]
-        ):
-            raise ValueError("Historical event not found or unavailable")
-    authority = await source_session_authority(registry, row, user_email=user_email)
-    with scoped_runtime_context(
-        user_email=authority.user_email,
-        agent_id=authority.agent_id,
-        agent_owner_email=authority.agent_owner_email,
-    ):
-        result = await intaris.read_events(
-            row.intaris_session_id or row.session_id,
-            seqs=[seq],
-            limit=1,
-            allow_missing_stream=True,
-        )
-    for event in result.events:
+    events = await read_owned_session_events(
+        conversation_id=reference["conversation_id"],
+        session_id=reference["session_id"],
+        seqs=[seq],
+        user_email=user_email,
+        session_factory=session_factory,
+        registry=registry,
+        intaris=intaris,
+    )
+    for event in events:
         data = event.get("data")
         if (
             event.get("seq") == seq

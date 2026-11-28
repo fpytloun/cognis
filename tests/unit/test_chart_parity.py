@@ -23,6 +23,7 @@ def _axis_semantics(axis: Any) -> dict[str, Any]:
         "unit": axis.unit,
         "min": axis.min,
         "max": axis.max,
+        "decimals": axis.decimals,
     }
 
 

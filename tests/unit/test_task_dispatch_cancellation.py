@@ -12,6 +12,7 @@ from cognis.core.events import EventBus
 from cognis.core.invariants.task_dispatches import reconcile_cancelled_dispatches
 from cognis.core.task_queue import TaskQueue
 from cognis.core.workflow_registry import WorkflowRegistry
+from cognis.models.tool import ToolCall
 from cognis.store.database import create_session_factory
 from cognis.store.models import Base, Task
 from cognis.store.queries import (
@@ -180,6 +181,44 @@ async def test_cancel_deferred_call_retries_after_reconnect_without_workflow_wor
     async with factory() as db:
         assert not (await db.get(Task, task_id)).result_data["execution_recovery"]
     assert await reconcile_cancelled_dispatches(factory, provider, task_id=task_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_retry_targets_live_attempt_instead_of_original_receipt(cancelled_task):
+    factory, task_id, batch = cancelled_task
+    descriptor = batch["tool_calls"][0]
+    descriptor["executor_retry_attempt"] = 1
+    retry = ToolCall(
+        call_id=descriptor["call_id"],
+        name="bash",
+        runtime_metadata={"executor_retry_attempt": 1},
+    )
+    async with factory() as db:
+        row = await db.get(Task, task_id)
+        row.result_data = {"execution_recovery": {"batch": batch}}
+        await db.commit()
+    running = {retry.executor_call_id}
+    connection = _connection(batch)
+
+    async def fetch(call_id, **_kwargs):
+        return {
+            "state": "active" if call_id in running else "terminal",
+            "accepted_executor_instance_id": descriptor["executor_instance_id"],
+        }
+
+    async def rpc(method, params, **_kwargs):
+        if method == "tool.cancel":
+            running.discard(params["call_id"])
+        return {}
+
+    connection.fetch_tool_result = fetch
+    connection.rpc_call = rpc
+    provider = SimpleNamespace(get_ready_connection=lambda _: connection)
+    assert await reconcile_cancelled_dispatches(factory, provider, task_id=task_id) == 0
+    assert not running
+    assert await reconcile_cancelled_dispatches(factory, provider, task_id=task_id) == 1
+    async with factory() as db:
+        assert not (await db.get(Task, task_id)).result_data["execution_recovery"]
 
 
 @pytest.mark.asyncio

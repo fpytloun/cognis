@@ -142,6 +142,16 @@ describe('dashboard canonical document reader', () => {
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
   });
 
+  it('publishes the deliverable icon to the window and does not stack a follow-up panel above the reader', async () => {
+    const icon = { kind: 'name', name: 'check', alt: 'Done' } as const;
+    mocks.item.mockResolvedValue({ ...item, icon });
+    const { manager } = setup();
+    await screen.findByTestId('resource-reader');
+    expect(manager.snapshot()[0].icon).toEqual(icon);
+    const root = screen.getByTestId('dashboard-document');
+    expect(root.firstElementChild).toBe(screen.getByTestId('resource-reader').closest('[data-testid="resource-reader"]'));
+  });
+
   it('fails closed on denied metadata and supports retry without loading document content', async () => {
     mocks.item.mockRejectedValueOnce(new Error('Access denied'));
     setup();

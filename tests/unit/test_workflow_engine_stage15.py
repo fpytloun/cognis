@@ -504,7 +504,8 @@ async def test_deliver_task_result_direct_sends_channel_message_without_follow_u
     assert len(channel_delivery.calls) == 1
     assert channel_delivery.calls[0][0] == conversation.conversation_id
     assert "Final direct reply" in channel_delivery.calls[0][1]
-    assert "/tasks/task-direct-1" in channel_delivery.calls[0][1]
+    # Channel text carries no relative web link; a phone cannot open it.
+    assert "/tasks/task-direct-1" not in channel_delivery.calls[0][1]
     assert EventType.FOLLOW_UP_TURN_REQUESTED not in seen
     assert EventType.TASK_COMPLETED in seen
     await engine.dispose()
@@ -1245,7 +1246,7 @@ async def test_deliver_task_result_creates_channel_follow_up_outbox(tmp_path: ob
         assert row.account_id == "acct-1"
         assert "Task completed: Background task" in row.fallback_text
         assert "Done" in row.fallback_text
-        assert "/tasks/task-chan-1" in row.fallback_text
+        assert "/tasks/task-chan-1" not in row.fallback_text
 
     await engine.dispose()
 
@@ -1435,7 +1436,7 @@ async def test_deliver_failed_task_channel_fallback_identifies_task(tmp_path: ob
         assert "Task failed: Build and rollout restart Cognis" in row.fallback_text
         assert "Failed to resolve step runtime." in row.fallback_text
         assert "partial" in row.fallback_text
-        assert "/tasks/task-failed-1" in row.fallback_text
+        assert "/tasks/task-failed-1" not in row.fallback_text
 
     await engine.dispose()
 

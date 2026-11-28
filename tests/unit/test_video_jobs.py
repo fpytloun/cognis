@@ -16,6 +16,7 @@ from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.core.video import VideoService
 from cognis.models.usage import UsageAttemptFinalized, UsageAttemptStarted
 from cognis.models.video import (
+    VideoAnalysis,
     VideoJobCreate,
     VideoMutation,
     VideoOutput,
@@ -27,7 +28,7 @@ from cognis.providers.llm.usage_capture import UsageCapture
 from cognis.providers.llm.usage_scope import UsageExecutionBinding, current_usage_execution
 from cognis.providers.video import VideoConnection, VideoHTTPAdapter, VideoProviderError
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import Base, VideoBudgetRow
+from cognis.store.models import ArtifactRecordRow, Base, VideoBudgetRow
 from cognis.store.video_jobs import job_view
 from tests.unit.test_usage_capture_runtime import Sink
 
@@ -1209,3 +1210,46 @@ async def test_old_request_hash_and_new_diagnostic_opt_in_are_idempotent(service
                 }
             ),
         )
+
+
+async def test_video_analysis_sends_the_video_inline_not_as_a_url(service, monkeypatch):
+    # LiteLLM downloads media URLs with a blocking client, which froze the controller.
+    await service.artifacts.async_save(
+        "chat", "clip", "cats.mp4", b"video-bytes", "video/mp4", owner_email="owner@test"
+    )
+    async with service.sessions() as session:
+        session.add(
+            ArtifactRecordRow(
+                artifact_id="art_cats",
+                namespace="chat",
+                object_id="clip",
+                filename="cats.mp4",
+                owner_email="owner@test",
+                conversation_id="video-conversation",
+                kind="video",
+                mime_type="video/mp4",
+                size_bytes=len(b"video-bytes"),
+            )
+        )
+        await session.commit()
+    monkeypatch.setattr(
+        "cognis.core.video.readable_artifact_ids", AsyncMock(return_value={"art_cats"})
+    )
+    service.llm = SimpleNamespace(
+        resolve_video_analysis=AsyncMock(return_value=("gemini-4-carbon", "gemini")),
+        generate=AsyncMock(return_value={"content": "Two cats are playing."}),
+    )
+
+    result = await service.analyze(
+        "owner@test",
+        "video-conversation",
+        VideoAnalysis(source_artifact_id="art_cats", question="Playing or fighting?"),
+    )
+
+    assert result["result"] == "Two cats are playing."
+    video_part = service.llm.generate.await_args.kwargs["messages"][0]["content"][1]
+    expected = "data:video/mp4;base64," + base64.b64encode(b"video-bytes").decode()
+    assert video_part == {
+        "type": "image_url",
+        "image_url": {"url": expected, "format": "video/mp4"},
+    }

@@ -66,6 +66,22 @@
             "content": "One explicit next step: deploy snack."
           },
           {
+            "type": "actions",
+            "title": "Treat protocols",
+            "items": [
+              {
+                "run": "deploy_snack",
+                "label": "Deploy snack",
+                "icon": "play"
+              },
+              {
+                "run": "log_nap",
+                "label": "Log a nap",
+                "icon": "plus"
+              }
+            ]
+          },
+          {
             "type": "metric",
             "label": "Door-opening response",
             "value": "0.4s",
@@ -549,6 +565,81 @@
       },
       {
         "type": "section",
+        "title": "Products and custom views",
+        "blocks": [
+          {
+            "type": "product_comparison",
+            "title": "Two cat beds",
+            "locale": "en-US",
+            "cta_label": "Shop",
+            "criteria": [
+              {
+                "key": "nap",
+                "label": "Nap quality",
+                "kind": "rating"
+              },
+              {
+                "key": "price",
+                "label": "Price",
+                "kind": "price"
+              },
+              {
+                "key": "risk",
+                "label": "Watch out",
+                "kind": "text"
+              }
+            ],
+            "products": [
+              {
+                "id": "cave",
+                "title": "Felt cave",
+                "brand": "Whisker & Co",
+                "recommended": true,
+                "badge": "Pick",
+                "summary": "Enclosed and warm; most cats accept it within a day.",
+                "price": {
+                  "from": 39,
+                  "to": 49,
+                  "currency": "USD"
+                },
+                "values": {
+                  "nap": {
+                    "score": 5,
+                    "label": "Excellent"
+                  },
+                  "risk": "Needs a quiet corner"
+                }
+              },
+              {
+                "id": "box",
+                "title": "Cardboard box",
+                "brand": "Amazon",
+                "summary": "Free, instantly preferred over every purchased bed.",
+                "price": {
+                  "from": 0,
+                  "currency": "USD"
+                },
+                "values": {
+                  "nap": {
+                    "score": 4,
+                    "label": "Very good"
+                  },
+                  "risk": "Collapses when wet"
+                }
+              }
+            ]
+          },
+          {
+            "type": "custom",
+            "title": "Nap planner",
+            "source": "<div id=app>Naps planned: 3</div>",
+            "height": 120,
+            "fallback": "Nap planner. Open the live document to use it."
+          }
+        ]
+      },
+      {
+        "type": "section",
         "title": "Containers",
         "blocks": [
           {
@@ -592,8 +683,96 @@
             ]
           }
         ]
+      },
+      {
+        "type": "section",
+        "title": "Products and custom views",
+        "blocks": [
+          {
+            "type": "product_comparison",
+            "title": "Three scratching posts",
+            "locale": "en-US",
+            "cta_label": "View in shop",
+            "criteria": [
+              {
+                "key": "stability",
+                "label": "Stability",
+                "kind": "rating"
+              },
+              {
+                "key": "price",
+                "label": "Price",
+                "kind": "price"
+              },
+              {
+                "key": "risk",
+                "label": "Watch out",
+                "kind": "text"
+              }
+            ],
+            "products": [
+              {
+                "id": "tower",
+                "title": "Sisal tower",
+                "brand": "Purrfect",
+                "recommended": true,
+                "badge": "Pick",
+                "price": {
+                  "from": 79,
+                  "currency": "USD"
+                },
+                "href": "https://example.com/sisal-tower",
+                "shop": "example.com",
+                "summary": "Tall enough for a full stretch and heavy enough not to tip.",
+                "values": {
+                  "stability": {
+                    "score": 5,
+                    "label": "Excellent"
+                  },
+                  "risk": "Needs 60 cm of free floor"
+                }
+              },
+              {
+                "id": "post",
+                "title": "Cardboard ramp",
+                "brand": "Boxwise",
+                "price": {
+                  "from": 24,
+                  "currency": "USD"
+                },
+                "href": "https://example.com/cardboard-ramp",
+                "shop": "example.com",
+                "summary": "Cheap and popular, but short-lived.",
+                "values": {
+                  "stability": {
+                    "score": 3,
+                    "label": "Fair"
+                  },
+                  "risk": "Wears out within weeks"
+                }
+              }
+            ]
+          },
+          {
+            "type": "custom",
+            "title": "Treat-ration planner",
+            "source": "<div id=app>Planner</div>",
+            "height": 240,
+            "fallback": "Treat-ration planner. Open the live document to use it."
+          }
+        ]
       }
     ],
+    "actions": {
+      "deploy_snack": {
+        "label": "Deploy snack",
+        "chat": "Deploy one snack to the window perch."
+      },
+      "log_nap": {
+        "label": "Log a nap",
+        "chat": "Log a completed nap for the household cats."
+      }
+    },
     "sources": [
       {
         "id": "ref-a",

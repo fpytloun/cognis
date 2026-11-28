@@ -449,6 +449,176 @@ export function percentUsed(used: number | null | undefined, total: number | nul
   return Math.max(0, Math.min(100, (used / total) * 100));
 }
 
+/** Configuration fields that executor settings edit locally until Save. */
+export type ExecutorDraftPatch = Partial<
+  Pick<ExecutorConfig, 'enabled_tools' | 'enabled_tool_groups' | 'config'>
+>;
+
+/** Unsaved executor edits plus the configuration version they were based on. */
+export interface ExecutorDraft {
+  baseVersion: number;
+  baseUpdatedAt: string | null;
+  patch: ExecutorDraftPatch;
+}
+
+/** Merge one edit into an executor's draft, keeping the version of the first edit. */
+export function stageExecutorDraft(
+  draft: ExecutorDraft | undefined,
+  executor: ExecutorConfig,
+  patch: ExecutorDraftPatch
+): ExecutorDraft {
+  return {
+    baseVersion: draft?.baseVersion ?? executor.desired_config_version,
+    baseUpdatedAt: draft ? draft.baseUpdatedAt : (executor.updated_at ?? null),
+    patch: { ...(draft?.patch ?? {}), ...patch }
+  };
+}
+
+/** The executor as the settings page should display it, drafts applied. */
+export function applyExecutorDraft(
+  executor: ExecutorConfig,
+  draft: ExecutorDraft | undefined
+): ExecutorConfig {
+  return draft ? { ...executor, ...draft.patch } : executor;
+}
+
+/** Draft fields that differ from the saved executor; empty when nothing changed. */
+export function executorDraftChanges(
+  executor: ExecutorConfig,
+  draft: ExecutorDraft | undefined
+): ExecutorDraftPatch {
+  const changes: ExecutorDraftPatch = {};
+  for (const [key, value] of Object.entries(draft?.patch ?? {}) as [
+    keyof ExecutorDraftPatch,
+    unknown
+  ][]) {
+    if (JSON.stringify(value) !== JSON.stringify(executor[key])) {
+      (changes as Record<string, unknown>)[key] = value;
+    }
+  }
+  return changes;
+}
+
+/** Minimal tool entry the executor tool selector needs. */
+export interface ExecutorToolEntry {
+  name: string;
+  category: string;
+  description?: string;
+  read_only?: boolean;
+  non_bypassable?: boolean;
+}
+
+/**
+ * Native tools one executor can run. The controller catalog only knows the core
+ * tools; browser, document and Office tools come from optional executor
+ * components and are known only from what the executor reports. Leaving them
+ * out would make "all tools minus one" silently drop every component tool.
+ */
+export function executorNativeToolCatalog<T extends ExecutorToolEntry>(
+  executor: Pick<ExecutorConfig, 'observed_tools' | 'observed_capabilities'>,
+  catalog: T[]
+): (T | ExecutorToolEntry)[] {
+  const tools: (T | ExecutorToolEntry)[] = [...catalog];
+  const known = new Set(catalog.map((tool) => tool.name));
+  for (const raw of executor.observed_tools ?? []) {
+    const source = raw.source as { type?: unknown } | null | undefined;
+    if (source?.type !== 'executor' || typeof raw.name !== 'string' || known.has(raw.name)) continue;
+    known.add(raw.name);
+    tools.push({
+      name: raw.name,
+      category: typeof raw.category === 'string' ? raw.category : 'other',
+      description: typeof raw.description === 'string' ? raw.description : '',
+      read_only: raw.read_only === true,
+      non_bypassable: raw.non_bypassable === true
+    });
+  }
+  for (const name of executor.observed_capabilities?.supported_tools ?? []) {
+    if (known.has(name)) continue;
+    known.add(name);
+    tools.push({ name, category: 'other', description: '' });
+  }
+  return tools;
+}
+
+/**
+ * Toggle one tool. Under "all tools" (`*`), switching one tool off keeps every
+ * other known tool on instead of clearing the selection.
+ */
+export function toggleExecutorTool(
+  enabledTools: string[],
+  allToolNames: string[],
+  name: string
+): string[] {
+  if (enabledTools.includes('*')) return allToolNames.filter((tool) => tool !== name);
+  return enabledTools.includes(name)
+    ? enabledTools.filter((tool) => tool !== name)
+    : [...enabledTools, name];
+}
+
+/** Toggle one tool group; under `*`, switching a group off keeps all other tools on. */
+export function toggleExecutorToolGroup(
+  executor: Pick<ExecutorConfig, 'enabled_tools' | 'enabled_tool_groups'>,
+  tools: { name: string; category: string }[],
+  group: string
+): Pick<ExecutorConfig, 'enabled_tools' | 'enabled_tool_groups'> {
+  const enabledTools = executor.enabled_tools ?? [];
+  const groups = executor.enabled_tool_groups ?? [];
+  if (enabledTools.includes('*')) {
+    return {
+      enabled_tools: tools.filter((tool) => tool.category !== group).map((tool) => tool.name),
+      enabled_tool_groups: groups.filter((item) => item !== group)
+    };
+  }
+  return {
+    enabled_tools: enabledTools,
+    enabled_tool_groups: groups.includes(group)
+      ? groups.filter((item) => item !== group)
+      : [...groups, group]
+  };
+}
+
+/** IDs of the executors that have an MCP server assigned. */
+export function mcpServerExecutorIds(
+  executors: Pick<ExecutorConfig, 'executor_id' | 'config'>[],
+  serverId: string
+): string[] {
+  return executors
+    .filter((executor) => (executor.config?.mcp_server_ids ?? []).includes(serverId))
+    .map((executor) => executor.executor_id);
+}
+
+/**
+ * Executor updates that make exactly `selected` carry the MCP server.
+ * Executors whose assignment already matches are left out.
+ */
+export function mcpServerAssignmentUpdates<T extends Pick<ExecutorConfig, 'executor_id' | 'config'>>(
+  executors: T[],
+  serverId: string,
+  selected: Iterable<string>
+): { executor: T; mcpServerIds: string[] }[] {
+  const wanted = new Set(selected);
+  const updates: { executor: T; mcpServerIds: string[] }[] = [];
+  for (const executor of executors) {
+    const current = executor.config?.mcp_server_ids ?? [];
+    const has = current.includes(serverId);
+    if (has === wanted.has(executor.executor_id)) continue;
+    updates.push({
+      executor,
+      mcpServerIds: has ? current.filter((id) => id !== serverId) : [...current, serverId]
+    });
+  }
+  return updates;
+}
+
+/** Whether host Python program tools are on; missing configuration means on. */
+export function programRuntimeHostEnabled(executor: ExecutorConfig): boolean {
+  const runtime = (executor.config ?? {}).program_runtime;
+  if (runtime == null) return true;
+  if (typeof runtime !== 'object' || Array.isArray(runtime)) return false;
+  const values = runtime as Record<string, unknown>;
+  return values.enabled !== false && values.host_enabled !== false;
+}
+
 function addSignal(
   signals: PressureSignal[],
   label: string,

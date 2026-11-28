@@ -3,7 +3,7 @@
   import { presentationAuthority, type FeedbackPresentationPort } from '$lib/feedback/presentation';
   import type { FeedbackThread } from '$lib/feedback/types';
   import { libraryHref } from '$lib/library';
-  import { feedbackSourceState, targetSummary } from '$lib/feedback/target-summary';
+  import { feedbackSourceState, targetSummary, viewedAnchor } from '$lib/feedback/target-summary';
   import { commentStatus, sendableEntry } from '$lib/feedback/thread-status';
   import SavedFeedbackCapture from './SavedFeedbackCapture.svelte';
   import FeedbackPublicOutcome from './FeedbackPublicOutcome.svelte';
@@ -25,8 +25,10 @@
   // Lease revocation invalidates the session without replacing the snapshot.
   const authority = $derived.by(() => { $session; return presentationAuthority(port, $snapshot); });
   const binding = $derived(port.binding());
-  const sourceState = $derived(feedbackSourceState(thread.anchor, $snapshot.source));
-  const target = $derived(targetSummary({ locator: thread.anchor.locator, source: thread.anchor.source, sourceTitle: sourceState === 'current' ? $snapshot.source?.title ?? null : null }));
+  const anchor = $derived(viewedAnchor(thread));
+  const sourceState = $derived(feedbackSourceState(anchor, $snapshot.source));
+  const target = $derived(targetSummary({ locator: anchor.locator, source: anchor.source, sourceTitle: sourceState === 'current' ? $snapshot.source?.title ?? null : null }));
+  const writtenOn = $derived(thread.placement?.revision);
   const status = $derived(commentStatus(thread));
   const own = $derived(thread.entries[0]?.author.is_self ?? false);
   const canChange = $derived(!!authority && !!$snapshot.source?.capabilities.comment && ($snapshot.source.capabilities.moderate || own));
@@ -85,7 +87,7 @@
         <Button variant="ghost" size="sm" class="text-muted" onclick={() => removing = false}>Keep</Button>
       {:else}<Button variant="ghost" size="sm" class="text-muted" onclick={() => removing = true}>Remove</Button>{/if}
     {/if}
-    {#if sourceState !== 'current' && thread.anchor.source.kind === 'document'}<a class="feedback-action text-accent" href={libraryHref({ kind: thread.anchor.source.content_ref.startsWith('dlv_') ? 'deliverable' : 'artifact', id: thread.anchor.source.content_ref })}>View original revision</a>{/if}
+    {#if sourceState !== 'current' && thread.anchor.source.kind === 'document'}<a class="feedback-action text-accent" href={libraryHref({ kind: thread.anchor.source.content_ref.startsWith('dlv_') ? 'deliverable' : 'artifact', id: thread.anchor.source.content_ref })}>{writtenOn ? `On revision ${writtenOn}` : 'View original revision'}</a>{/if}
     {#if thread.anchor.locator.kind === 'html' && thread.anchor.locator.capture_id}
       <Button variant="ghost" size="sm" class="text-accent" onclick={() => observation = !observation}>{observation ? 'Hide' : 'Show'} capture</Button>
     {/if}

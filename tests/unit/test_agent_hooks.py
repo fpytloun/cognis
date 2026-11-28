@@ -438,6 +438,53 @@ async def test_cycle_condition_and_first_message_are_distinct(factory):
 
 
 @pytest.mark.asyncio
+async def test_document_chat_readers_never_trigger_owner_hooks(factory):
+    await assign(factory, {"name": "First", "trigger": "first_user_message", "prompt": "Welcome"})
+    service = runtime(factory)
+    chat = conversation()
+    chat.context = ConversationContext(
+        type="web",
+        platform_data={"kind": "document_chat", "document_chat": {"lineage_id": "dlv_x"}},
+    )
+    ctx = SimpleNamespace(
+        conversation=chat,
+        session=session(),
+        task_id=None,
+        system_initiated=False,
+        agent=SimpleNamespace(agent_id="agent-hooks", owner_email="owner@hooks.test"),
+        turn_id="turn-reader",
+    )
+    assert await service.before_cycle(ctx, 1) == []
+    assert await service.before_cycle(ctx, 10) == []
+
+    # Completed reader turns start no owner automation either.
+    await assign(
+        factory, {"name": "After", "trigger": "turn_completed", "mode": "fork", "prompt": "Ship it"}
+    )
+    async with factory() as db:
+        await db.execute(
+            update(Conversation)
+            .where(Conversation.conversation_id == "conv-hooks")
+            .values(context_data=chat.context.platform_data)
+        )
+        await db.commit()
+    await service._on_completed(
+        Event(
+            type=EventType.TURN_COMPLETED,
+            data={
+                "conversation_id": "conv-hooks",
+                "session_id": "session-hooks",
+                "turn_id": "turn-reader",
+            },
+        )
+    )
+    await service.scan()
+    async with factory() as db:
+        assert (await db.scalars(select(AgentHookRunRow))).all() == []
+    service.scheduler.submit_turn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_idle_fork_runs_once_and_returning_user_does_not_cancel(factory):
     await assign(factory, hook_id="system:memory-consolidation")
     service = runtime(factory)

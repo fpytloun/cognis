@@ -46,6 +46,35 @@ function fixture() {
 }
 
 describe('accepted admission outcomes', () => {
+  it('discards a failed local send across reload without changing accepted history', () => {
+    const { state } = fixture();
+    const store = new ChatV2Store();
+    store.restoreState({ ...state, localItems: [], admissionPlacements: {} });
+    store.addOptimisticUser({ clientMessageId: 'rejected-message', content: 'Review attachment' });
+    store.markOptimisticUserFailed('rejected-message');
+    expect(store.visibleItems.at(-1)).toMatchObject({ content: 'Review attachment' });
+    store.discardFailedUserMessage('rejected-message');
+    store.restoreState(store.serializeState());
+    expect(store.visibleItems.map(item => item.id)).toEqual(['user:next-input', 'message:next-turn:phase:4']);
+    store.discardFailedUserMessage('next-input');
+    expect(store.visibleItems.map(item => item.id)).toEqual(['user:next-input', 'message:next-turn:phase:4']);
+    const afterDiscard = store.serializeState();
+    store.restoreState({
+      ...afterDiscard,
+      timelineItems: [...afterDiscard.timelineItems, {
+        id: 'user:late-acceptance', kind: 'message', role: 'user',
+        message_id: 'canonical-late-message', client_message_id: 'rejected-message',
+        client_txn_id: 'late-transaction', turn_id: 'late-turn',
+        content: 'Review attachment', attachments: [], partial: false, status: 'complete',
+        stable: true, sort_key: '0002:000000000000101:000000:00:000000000',
+        source_refs: [{ store: 'intaris', session_id: 'rotated-session', seq: 101, event_type: 'user_message' }],
+      }],
+    });
+    expect(store.visibleItems.find(item => item.id === 'user:late-acceptance')).toMatchObject({
+      content: 'Review attachment',
+    });
+  });
+
   it.each(['cancelled', 'failed'] as const)('hides only the persisted off-window input, not its retained recovery bytes (%s)', status => {
     const { state, local, next, response } = fixture();
     const store = new ChatV2Store();
@@ -69,6 +98,39 @@ describe('accepted admission outcomes', () => {
     expect(store.visibleItems.filter(item => item.id === local.id)).toHaveLength(1);
     expect(store.visibleItems[0]).toMatchObject({ stable: true });
     expect(store.snapshot.localItems).toEqual(retained);
+  });
+
+  it('settles runtime-admitted input whose send acknowledgement never arrived', () => {
+    const { state, local, response } = fixture();
+    // The runtime assigned the turn, but the HTTP response was lost: the local
+    // copy is complete and owns the turn while its placement is still sending.
+    const admitted = { ...local, client_txn_id: null };
+    const sending = { ...local, id: 'user:sending', message_id: 'client:sending', client_message_id: 'sending',
+      client_txn_id: null, turn_id: undefined, status: 'pending' as const };
+    state.localItems = [admitted, sending];
+    state.admissionPlacements = {
+      'failed-input': { placement: 'timeline', status: 'pending' },
+      sending: { placement: 'timeline', status: 'pending' },
+    };
+    const completed = { ...response, client_txn_id: 'server-transaction', status: 'completed' as const, started: true };
+    const store = new ChatV2Store();
+    store.restoreState(state);
+    expect(store.visibleItems.map(item => item.id)).toContain(local.id);
+
+    expect(applyMessageAdmission(store.snapshot, { ...completed, turn_id: 'another-turn' })).toBe(store.snapshot);
+    expect(applyMessageAdmission(store.snapshot, {
+      ...completed, client_message_id: 'sending', client_txn_id: 'sending-transaction',
+    })).toBe(store.snapshot);
+
+    store.applyAdmissionOutcome(completed);
+    expect(store.visibleItems.map(item => item.id)).toEqual(['user:next-input', 'message:next-turn:phase:4', sending.id]);
+    expect(store.snapshot.admissionPlacements['failed-input']).toMatchObject({
+      status: 'complete', clientTxnId: 'server-transaction',
+    });
+    expect(store.snapshot.admissionPlacements.sending).toEqual({ placement: 'timeline', status: 'pending' });
+    expect(store.snapshot.localItems).toEqual([admitted, sending]);
+    store.restoreState(store.serializeState());
+    expect(store.visibleItems.some(item => item.id === local.id)).toBe(false);
   });
 
   it.each(['completed', 'absorbed'] as const)('does not replay a processed legacy input at the tail (%s)', status => {

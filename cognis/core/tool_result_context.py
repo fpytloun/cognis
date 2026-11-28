@@ -23,12 +23,18 @@ class SkillActivationResult:
 def project_context_exposure(
     message: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Keep live project-notice provenance identical to its canonical event."""
+    """Keep live project-notice provenance identical to its canonical event.
+
+    Content-free exposure fields already on the message (repository identity,
+    instruction hash, exposure kind, base root) are recorded with the event so
+    replay sees the same supersession metadata.
+    """
     audit = {
         "role": "developer",
         "source": "project_context_exposure",
         "content": message["content"],
         "metadata": {
+            **(message.get(AUDIT_METADATA) or {}),
             "context_injection": True,
             "replayable": True,
             "replay_scope": "same_session",

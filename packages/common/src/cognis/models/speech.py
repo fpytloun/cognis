@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 PCM_SAMPLE_RATE = 24_000
 MAX_SPEECH_FRAME_BYTES = 32_768
 MAX_SPEECH_INPUT_BYTES = 25 * 1024 * 1024
+# Scribe models served by the realtime WebSocket protocol.
+ELEVENLABS_REALTIME_STT_MODELS = frozenset({"scribe_v2_realtime", "scribe_v3_live"})
 
 
 class SpeechStreamEvent(BaseModel):
@@ -45,8 +47,8 @@ def speech_streaming_capabilities(
     if provider_preset == "elevenlabs":
         return SpeechStreamingCapabilities(
             tts=name.startswith("eleven_"),
-            stt=name == "scribe_v2_realtime",
-            sample_rate=16_000 if name == "scribe_v2_realtime" else PCM_SAMPLE_RATE,
+            stt=name in ELEVENLABS_REALTIME_STT_MODELS,
+            sample_rate=16_000 if name in ELEVENLABS_REALTIME_STT_MODELS else PCM_SAMPLE_RATE,
         )
     if provider_preset == "openai":
         return SpeechStreamingCapabilities(

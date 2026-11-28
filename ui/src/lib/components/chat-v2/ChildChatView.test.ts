@@ -14,7 +14,9 @@ const node: WorkstreamRef = {
 };
 
 describe('ChildChatView', () => {
-  beforeAll(() => {
+  beforeAll(async () => {
+    // The Ongoing work body loads lazily on first open.
+    await (await import('$lib/components/timeline/TimelineOngoingWorkDrawer.svelte')).loadOngoingWorkDrawerBody();
     vi.stubGlobal('ResizeObserver', class {
       observe() {}
       unobserve() {}
@@ -93,7 +95,7 @@ describe('ChildChatView', () => {
     expect(onBack).toHaveBeenCalledOnce();
     await waitFor(() => expect(screen.getByRole('button', { name: /Ongoing work/ })).toBeTruthy());
     await fireEvent.click(screen.getByRole('button', { name: /Ongoing work/ }));
-    expect(screen.getAllByText('Inspect child output')).toHaveLength(1);
+    expect(await screen.findAllByText('Inspect child output')).toHaveLength(1);
     expect(screen.getByRole('button', { name: /Ongoing work/ }).closest('footer'))
       .toBe(screen.getByTestId('child-footer'));
   });

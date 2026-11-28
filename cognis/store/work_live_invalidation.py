@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from weakref import WeakSet
 
-from sqlalchemy import Table, event, select
+from sqlalchemy import Table, event, inspect, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +16,7 @@ from cognis.store.models import (
     Agent,
     AgentGrantRow,
     Conversation,
+    ConversationDriverRow,
     ConversationTodo,
     DirectTurnRequestRow,
     ManagedConversationLink,
@@ -47,8 +48,34 @@ _WATCHED_TYPES = (
     NotificationRow,
     ProjectRow,
     SystemAgentOverride,
+    ConversationDriverRow,
 )
 _WATCHED_TABLES = {item.__tablename__ for item in _WATCHED_TYPES}
+# Loop claims and turn-outcome reports happen on every fire attempt but change
+# nothing a Work reader shows.
+_DRIVER_BOOKKEEPING = frozenset(
+    {
+        "claim_owner",
+        "claim_expires_at",
+        "iteration_outcome",
+        "pending_delay_seconds",
+        "notify_next",
+        "last_outcome_reason",
+        "updated_at",
+    }
+)
+# Direct-turn execution bookkeeping (phase checkpoints and tool-dispatch
+# descriptors in ``outcome``) changes several times per tool call but is not
+# shown by any Work reader, so it must not wake every open Work view.
+_DIRECT_TURN_BOOKKEEPING = frozenset({"outcome", "updated_at"})
+
+
+def _changes_work_view(db: OrmSession, row: object) -> bool:
+    if not isinstance(row, DirectTurnRequestRow) or row not in db.dirty:
+        return True
+    state = inspect(row)
+    changed = {attr.key for attr in state.attrs if attr.history.has_changes()}
+    return not changed <= _DIRECT_TURN_BOOKKEEPING
 
 
 def register_live_work_waker(
@@ -113,6 +140,12 @@ async def read_live_work_revision(db: AsyncSession, owner_email: str) -> int:
     )
 
 
+def forget_live_work_owner(db: AsyncSession, owner_email: str) -> None:
+    """Drop a deleted user from this transaction's pending Work revision bumps."""
+
+    db.sync_session.info.get(_WORK_OWNERS_PENDING, set()).discard(owner_email)
+
+
 def _mark(db: OrmSession, owners: set[str] | None = None) -> None:
     db.info[_WORK_WAKE_PENDING] = True
     if owners:
@@ -125,7 +158,11 @@ def invalidate_live_work_after_flush(
     _flush_context: object,
     _instances: object,
 ) -> None:
-    watched = [row for row in (*db.new, *db.dirty, *db.deleted) if isinstance(row, _WATCHED_TYPES)]
+    watched = [
+        row
+        for row in (*db.new, *db.dirty, *db.deleted)
+        if isinstance(row, _WATCHED_TYPES) and _changes_work_view(db, row)
+    ]
     if watched:
         owners = {
             owner
@@ -210,6 +247,14 @@ def invalidate_live_work_after_bulk(execute_state: object) -> object:
         or getattr(execute_state, "is_delete", False)
         or getattr(execute_state, "is_insert", False)
     )
+    if (
+        watched_bulk
+        and table_name == ConversationDriverRow.__tablename__
+        and getattr(execute_state, "is_update", False)
+        and {getattr(key, "key", str(key)) for key in (getattr(statement, "_values", {}) or {})}
+        <= _DRIVER_BOOKKEEPING
+    ):
+        watched_bulk = False
     owners: set[str] = set()
     if watched_bulk:
         session = execute_state.session  # type: ignore[attr-defined]

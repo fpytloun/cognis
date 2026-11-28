@@ -314,6 +314,38 @@ class ValidationLockTests(unittest.TestCase):
             self.assertNotIn("ready", result.stdout)
             owner.communicate("\n", timeout=5)
 
+    def test_make_lint_runs_while_heavy_validation_holds_lock(self) -> None:
+        self.hold()
+        fake_bin = self.path / "bin"
+        fake_bin.mkdir()
+        executable = fake_bin / "uv"
+        executable.write_text(
+            f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+        )
+        executable.chmod(0o700)
+        result = subprocess.run(
+            [
+                "make",
+                "--no-print-directory",
+                "-s",
+                "lint",
+                f"VALIDATION_LOCK={sys.executable} {SCRIPT} --lock-file {self.lock} --timeout 0 --",
+            ],
+            cwd=ROOT,
+            env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [json.loads(line) for line in result.stdout.splitlines()],
+            [
+                ["run", "--no-sync", "ruff", "check", "cognis/", "tests/"],
+                ["run", "--no-sync", "ruff", "format", "--check", "cognis/", "tests/"],
+            ],
+        )
+
     def test_make_custom_command_preserves_quoting(self) -> None:
         result = subprocess.run(
             [
@@ -332,7 +364,7 @@ class ValidationLockTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "quoted value")
 
-    def test_make_focused_selections_preserve_arguments_and_lock(self) -> None:
+    def fake_tools(self) -> dict[str, str]:
         fake_bin = self.path / "bin"
         fake_bin.mkdir()
         for tool in ("uv", "npm"):
@@ -341,16 +373,34 @@ class ValidationLockTests(unittest.TestCase):
                 f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n"
             )
             executable.chmod(0o700)
-        environment = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
-        cpus = (
-            len(os.sched_getaffinity(0))
-            if hasattr(os, "sched_getaffinity")
-            else os.cpu_count() or 1
+        return {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+
+    def run_make(
+        self, target: str, *variables: str, environment: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "make",
+                "--no-print-directory",
+                "-s",
+                target,
+                *variables,
+                f"VALIDATION_LOCK={sys.executable} {SCRIPT} --lock-file {self.lock} --timeout 0 --",
+            ],
+            cwd=ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
+
+    def test_make_focused_selections_run_beside_held_lock_with_two_workers(self) -> None:
+        self.hold()
+        environment = self.fake_tools()
         cases = [
             (
                 "test",
-                "PYTEST_ARGS=tests/unit/test_validation_lock.py -q -k deadline",
+                ["PYTEST_ARGS=tests/unit/test_validation_lock.py -q -k deadline"],
                 [
                     "run",
                     "pytest",
@@ -359,40 +409,132 @@ class ValidationLockTests(unittest.TestCase):
                     "-k",
                     "deadline",
                     "-n",
-                    str(max(1, cpus // 2)),
+                    "2",
                 ],
             ),
             (
+                "test",
+                ["PYTEST_ARGS=tests/unit/api/ -q", "PYTEST_XDIST_WORKERS=1"],
+                ["run", "pytest", "tests/unit/api/", "-q", "-n", "1"],
+            ),
+            (
                 "test-serial",
-                "PYTEST_ARGS=tests/unit/test_validation_lock.py -q",
+                ["PYTEST_ARGS=tests/unit/test_validation_lock.py -q"],
                 ["run", "pytest", "tests/unit/test_validation_lock.py", "-q", "-n", "0"],
             ),
             (
+                "test",
+                [
+                    "PYTEST_ARGS=-o log_cli=true --deselect tests/unit/a.py::t "
+                    "tests/unit/test_validation_lock.py::ValidationLockTests"
+                ],
+                [
+                    "run",
+                    "pytest",
+                    "-o",
+                    "log_cli=true",
+                    "--deselect",
+                    "tests/unit/a.py::t",
+                    "tests/unit/test_validation_lock.py::ValidationLockTests",
+                    "-n",
+                    "2",
+                ],
+            ),
+            (
                 "test-ui",
-                "VITEST_ARGS=src/lib/chat-v2/outbox-clone.test.ts --maxWorkers=2",
+                ["VITEST_ARGS=src/lib/chat-v2/outbox-clone.test.ts --maxWorkers=8"],
                 ["test", "--", "src/lib/chat-v2/outbox-clone.test.ts", "--maxWorkers=2"],
             ),
+            (
+                "test",
+                ["PYTEST_ARGS=-x --lf --tb=short --junit-prefix=x tests/unit/a.py"],
+                [
+                    "run",
+                    "pytest",
+                    "-x",
+                    "--lf",
+                    "--tb=short",
+                    "--junit-prefix=x",
+                    "tests/unit/a.py",
+                    "-n",
+                    "2",
+                ],
+            ),
+            (
+                "test-ui",
+                ["VITEST_ARGS=--reporter verbose src/lib/a.test.ts"],
+                ["test", "--", "--reporter", "verbose", "src/lib/a.test.ts", "--maxWorkers=2"],
+            ),
         ]
-        for target, selection, expected in cases:
-            with self.subTest(target=target):
-                result = subprocess.run(
-                    [
-                        "make",
-                        "--no-print-directory",
-                        "-s",
-                        target,
-                        selection,
-                        f"VALIDATION_LOCK={sys.executable} {SCRIPT} --lock-file {self.lock} --",
-                    ],
-                    cwd=ROOT,
-                    env=environment,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
+        for target, variables, expected in cases:
+            with self.subTest(target=target, variables=variables):
+                result = self.run_make(target, *variables, environment=environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), expected)
-                self.assertIn("Acquired validation lock", result.stderr)
+                self.assertNotIn("validation lock", result.stderr)
+
+    def test_make_full_runs_wait_for_held_lock(self) -> None:
+        self.hold()
+        environment = self.fake_tools()
+        cases = [
+            ("test", []),
+            ("test", ["PYTEST_ARGS=tests/unit/ -q"]),
+            ("test", ["PYTEST_ARGS=tests -x"]),
+            ("test", ["PYTEST_ARGS=-q"]),
+            # Option values are not selections; -k alone collects everything.
+            ("test", ["PYTEST_ARGS=-o log_cli=true -q"]),
+            ("test", ["PYTEST_ARGS=-k deadline"]),
+            ("test", ["PYTEST_ARGS=-m slow -p no:cacheprovider"]),
+            ("test", ["PYTEST_ARGS=--deselect tests/unit/a.py::t"]),
+            ("test", ["PYTEST_ARGS=-c tests/pytest.ini --rootdir tests/unit"]),
+            # A root next to a focused path still runs the whole suite.
+            ("test", ["PYTEST_ARGS=tests/unit/ tests/unit/test_validation_lock.py"]),
+            # Unknown value-taking options fail safe.
+            ("test", ["PYTEST_ARGS=--unknown-option value tests/unit/a.py"]),
+            ("test", ["PYTEST_ARGS=--junit-prefix tests/report"]),
+            ("test", ["PYTEST_ARGS=tests/unit/a.py --unknown-flag"]),
+            ("test-ui", ["VITEST_ARGS=--coverage.exclude src/lib/a.test.ts"]),
+            ("test-ui", ["VITEST_ARGS=src/lib/a.test.ts --unknown-flag"]),
+            # Quoting and escaping cannot be split reliably, so they fail safe.
+            ("test", ["PYTEST_ARGS=--junit-prefix='unit tests/report'"]),
+            ("test", ['PYTEST_ARGS=-k "a or b" tests/unit/a.py']),
+            ("test", ["PYTEST_ARGS=tests/unit/a\\ b.py"]),
+            ("test-ui", ["VITEST_ARGS=--coverage.exclude='x src/lib/a.test.ts'"]),
+            # Globs and other shell expansions can select a whole suite.
+            ("test", ["PYTEST_ARGS=tests/unit/* -q"]),
+            ("test", ["PYTEST_ARGS=tests/unit/test_?.py"]),
+            ("test", ["PYTEST_ARGS=$$HOME/tests/unit/a.py"]),
+            ("test-ui", ["VITEST_ARGS=src/lib/*.test.ts"]),
+            # Non-canonical spellings of a suite root are not selections.
+            ("test", ["PYTEST_ARGS=tests/unit/. -q"]),
+            ("test", ["PYTEST_ARGS=tests/unit/.. -q"]),
+            ("test", ["PYTEST_ARGS=tests//unit/ -q"]),
+            ("test", ["PYTEST_ARGS=tests/./unit"]),
+            ("test-ui", ["VITEST_ARGS=src/lib/../lib/a.test.ts"]),
+            # Alternate configuration can add selections the classifier cannot see.
+            ("test", ["PYTEST_ADDOPTS=tests/unit/", "PYTEST_ARGS=tests/unit/a.py"]),
+            ("test", ["PYTEST_ARGS=-c tests/alt.ini tests/unit/a.py"]),
+            ("test", ["PYTEST_ARGS=--config-file=tests/alt.ini tests/unit/a.py"]),
+            ("test", ["PYTEST_ARGS=-o addopts=tests/unit/ tests/unit/a.py"]),
+            ("test", ["PYTEST_ARGS=--rootdir=tests tests/unit/a.py"]),
+            ("test-ui", ["VITEST_ARGS=--config=alt.config.ts src/lib/a.test.ts"]),
+            ("test-ui", ["VITEST_ARGS=--dir=src src/lib/a.test.ts"]),
+            ("test-serial", []),
+            ("test-ui", []),
+            ("test-ui", ["VITEST_ARGS=--reporter=verbose"]),
+            ("test-ui", ["VITEST_ARGS=--reporter verbose"]),
+            ("test-ui", ["VITEST_ARGS=--project unit -t outbox"]),
+            ("test-ui", ["VITEST_ARGS=src/lib/a.test.ts --maxWorkers 8"]),
+            ("test-ui", ["VITEST_ARGS=outbox"]),
+            ("check-ui", []),
+            ("build-standalone", []),
+        ]
+        for target, variables in cases:
+            with self.subTest(target=target, variables=variables):
+                result = self.run_make(target, *variables, environment=environment)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Waiting for validation lock", result.stderr)
+                self.assertEqual(result.stdout, "")
 
     def test_make_worker_default_uses_half_available_cpus(self) -> None:
         python = self.path / "cpu_probe.py"

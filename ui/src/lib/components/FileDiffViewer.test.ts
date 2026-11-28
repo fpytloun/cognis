@@ -10,7 +10,7 @@ function diffSource(): ResolvedFeedbackSource {
       source_event: { store: 'intaris', session_id: crypto.randomUUID(), seq: 1, event_type: 'tool_result' } },
     context: { kind: 'chat', conversation_id: crypto.randomUUID() }, availability: 'available', format: 'diff',
     lineage_id: null, revision: null, latest_content_ref: null, title: 'src/file.ts', canonical_text: null,
-    permitted_locator_kinds: ['diff'], capabilities: { read: true, comment: true, moderate: false, dispatch: true, disclose: false },
+    permitted_locator_kinds: ['diff'], capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: true, disclose: false },
   };
 }
 
@@ -53,7 +53,7 @@ describe('FileDiffViewer', () => {
         source_event: { store: 'intaris', session_id: crypto.randomUUID(), seq: 1, event_type: 'tool_result' } },
       context: { kind: 'chat', conversation_id: crypto.randomUUID() }, availability: 'available', format: 'diff',
       lineage_id: null, revision: null, latest_content_ref: null, title: 'src/file.ts', canonical_text: null,
-      permitted_locator_kinds: ['diff'], capabilities: { read: true, comment: true, moderate: false, dispatch: true, disclose: false },
+      permitted_locator_kinds: ['diff'], capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: true, disclose: false },
     };
     const onTargetChange = vi.fn();
     const binding: FeedbackSurfaceBinding = { source, context: source.context, mode: 'view', highlights: [], selected_thread_id: null,

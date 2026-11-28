@@ -9,8 +9,8 @@ deleted, stopped, or reassigned. **Messaging channels** groups accounts by platf
 choose **Edit** to open an account's settings in a modal. The app editor only
 exposes the agent's preferred-channel setting, not external-adapter controls.
 It resolves to the agent's main app chat, not a recently active topic.
-The separate in-app notification inbox receives direct task outcomes and
-one-shot messages from agents the recipient cannot otherwise use.
+The separate in-app notification inbox receives direct task outcomes.
+One-shot app messages appear in the recipient's chat list.
 
 ## Contacting another Cognis user
 
@@ -39,7 +39,7 @@ Cognis acts as the recipient's chat client:
   sender. Ending a contact does not delete its delivered messages.
 - Reading the exchange keeps its chat and contact-only agent discoverable.
   The recipient uses the normal chat header, message bubbles, and composer;
-  execution settings, work panels, attachments, and commands are not offered
+  execution settings, work panels, attachment uploads, and commands are not offered
   where the return route does not support them.
 - The initial recipient title is the supplied conversation title, never the
   private objective. The recipient can rename their own display conversation
@@ -61,8 +61,30 @@ earlier app-contact implementation. Other recipient renames are preserved.
 
 Use `send_channel_message` for a one-shot message with no managed return route.
 If the recipient owns or directly shares the agent, the message is appended
-to their main app chat without starting an agent turn. Otherwise it becomes
-a native notification, with no agent-list entry or reply option.
+to their main app chat without starting an agent turn. Otherwise it appears as
+an unread contact conversation in the chat list, with the sender agent's avatar
+and no reply option. This does not grant access to the sender's agent or workspace.
+The delivery result and channel readback report `destination_mode` as
+`main_chat` or `contact_chat` after publication (`unpublished` while not yet
+published; older notification-only deliveries retain `inbox`).
+
+Delivered messages use the normal message and attachment components, including
+inline images, the image lightbox, file cards, and file previews. Recipients can
+read the exact published attachments without sharing the agent. Receipt-only
+access does not expose other file revisions, private document comments, editing,
+favorites, or public-link creation. Normal chats keep their existing document
+controls.
+
+Contact history remains a projection of published deliveries and participant
+replies, not the sender's execution transcript. Existing contact and legacy inbox
+links retain their IDs; opening them does not create an execution session or
+grant access to private sender messages.
+
+A new one-shot send is refused while the same account/chat/thread route has
+an attached managed conversation, on both the app channel and external channels.
+Continue through the managed conversation instead; do not close or recover an
+uncertain route merely to resend. Reusing an already accepted one-shot's
+idempotency key only checks that delivery and does not submit another message.
 
 The preferred channel is the agent's general messaging default, including task
 outcomes, rather than a task-only preference. When an agent has no external

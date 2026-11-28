@@ -1,38 +1,41 @@
-"""Model-facing projection of rich session history.
+"""Model-facing context projection over rich session history.
 
-This module keeps the durable transcript rich for audit/UI while projecting
-older tool groups into deterministic compact placeholders before they are sent
-back to the model.
+The durable transcript stays complete for audit and UI. Before a model request,
+Cognis applies one rule (see ``docs/guide/context-management.md``): when the
+prompt reaches ``PROJECTION_TRIGGER_FRACTION`` of the available prompt budget, the
+oldest tool evidence is replaced by recoverable placeholders until the prompt
+is back at the target of the current phase. If that cannot bring the prompt
+below the trigger, the caller compacts the session.
 
-Design principles
------------------
-* **Projection is a pure function** of the message list and policy.  No I/O,
-  no side-effects.  Callers own the state.
-* **Within-turn re-projection is conditional**.  The first call per turn
-  (cross-turn, from context assembly) always runs.  Subsequent within-turn
-  calls only run when real pressure exists — see ``should_reproject``.
-* **Monotonic preservation**.  Once a tool group has been sent to the model
-  in preserved form within a turn, it stays preserved unless the turn enters
-  ``critical`` pressure mode.  This prevents "the file I just read" from
-  silently becoming a placeholder mid-turn.
-* **Token-based budgets**.  All size estimates use a cached per-message token
-  count (``_TOKEN_ESTIMATE`` marker) rather than raw JSON byte counts.
+Projections are pure functions of the transcript. Their call-scoped results are
+persisted as ``context_projection`` decisions and replayed by
+``apply_projection_decisions``, so a projected prefix stays byte-identical across
+turns, replicas and cache reloads.
+
+A turn-start projection also leaves out the native thinking of every turn before
+the new user message: it rewrites the prefix anyway, and thinking after a
+rewritten point fails Anthropic's prefix check. The decision is anchored to that
+user event and covers everything recorded before it, so the oldest blocks go
+first and the kept run of thinking never has a gap.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from enum import StrEnum
 from typing import Any, Literal
 
 from cognis import json_codec as json
 from cognis.core.message_markers import (
     ANCHOR_NAMES,
+    AUDIT_METADATA,
+    AUDIT_SOURCE,
     PRESENTATION_REFERENCE,
     PRESENTATION_REFERENCE_TEXT,
     PRESENTATION_SOURCE,
+    PROJECT_CONTEXT,
     PROJECTED_COMPACTED,
     PROJECTION_EVENT_SEQS,
     PROTECTED_TOOL_OUTPUT,
@@ -44,120 +47,66 @@ from cognis.core.message_markers import (
     TOOL_NAME,
     TURN_BOUNDARY,
 )
+from cognis.core.project_context import PROJECT_CONTEXT_EXPOSURE_SOURCE, instruction_body
 from cognis.core.tool_output_presentation import (
     build_recovery_hint,
 )
 from cognis.core.tool_output_presentation import (
     lazy_artifact_refs as build_lazy_artifact_refs,
 )
-from cognis.core.tool_output_recovery import COMPACT_RESULT_RENDERING_POLICY_VERSION
+from cognis.core.tool_output_recovery import (
+    COMPACT_RESULT_RENDERING_POLICY_VERSION,
+    NO_COPY_RESULT_RENDERING_VERSION,
+    RECOVERY_KINDS,
+    format_no_copy_placeholder,
+    no_copy_recovery_kind,
+)
 from cognis.core.tool_result_context import COMPACT_ATTACHMENT_RENDERING_POLICY_VERSION
+from cognis.providers.llm.anthropic.thinking_replay import THINKING_TYPES
 
-# ── Public constants ──────────────────────────────────────────────────────────
+# ── Policy constants (the only place they are defined) ───────────────────────
 
-DEFAULT_PRESERVED_TOOL_GROUPS = 10
-DEFAULT_PRESERVED_TOOL_TOKENS = 50_000  # replaces old byte constant
-DEFAULT_MAX_HISTORICAL_TOOL_RESULT_TOKENS = 5_000  # replaces old byte constant
-# Backward-compatible alias used by existing call sites.
-DEFAULT_COMPACTED_TOOL_GROUPS = DEFAULT_PRESERVED_TOOL_GROUPS
-CROSS_TURN_TRIGGER_FRACTION = 0.75
-CROSS_TURN_TARGET_FRACTION = 0.35
+# A prompt at or above this share of the available prompt budget is projected.
+PROJECTION_TRIGGER_FRACTION = 0.85
+# Turn-start and cold turn-start projections aim for this share.
+CROSS_TURN_TARGET_FRACTION = 0.25
+# Projections between model requests of one turn aim for this share. It is kept
+# higher than the cross-turn target because mid-turn evidence may still be
+# needed for the current task; lower it once measured recovery stays low.
+WITHIN_TURN_TARGET_FRACTION = 0.35
+# A triggered projection is exhausted when it leaves the prompt above
+# target + PROJECTION_EXHAUSTION_WEIGHT x (trigger - target); the turn compacts instead.
+# 0.75 is three quarters of the way to the trigger: 72.5% within a turn, 70% at
+# turn start. It prefers projection over compaction.
+PROJECTION_EXHAUSTION_WEIGHT = 0.75
+# The newest tool results stay verbatim: at least the newest
+# PROTECTED_RECENT_TOOL_RESULTS_MIN, then further newest results while they fit
+# in PROTECTED_RECENT_TOKENS_FRACTION of the budget, up to
+# PROTECTED_RECENT_TOOL_RESULTS in total.
+PROTECTED_RECENT_TOOL_RESULTS = 10
+PROTECTED_RECENT_TOOL_RESULTS_MIN = 3
+PROTECTED_RECENT_TOKENS_FRACTION = 0.18
+# A single new tool result is truncated at ingestion (stored in full, with a
+# recovery reference) above this share of the budget, within the bounds below.
+# Characters per token is a deliberately conservative conversion.
+TOOL_RESULT_INGESTION_FRACTION = 0.05
+_TOOL_RESULT_CHARS_PER_TOKEN = 4
+TOOL_RESULT_INGESTION_MIN_CHARS = 8_000
+TOOL_RESULT_INGESTION_MAX_CHARS = 50_000
+# Tool-call arguments longer than this (characters) are cleared by a projection.
 _ARG_CLEAR_THRESHOLD = 6_000
 _ARG_STRUCTURED_PREVIEW_CHARS = 500
+# A recovery or re-read within this many model requests after a projection counts
+# as evidence the projection removed something still needed.
+RECOVERY_WINDOW_REQUESTS = 20
 
-# Pressure escalation thresholds (fraction of available_prompt_tokens).
-# normal → pressure: usage crosses this fraction for one cycle.
-PRESSURE_ESCALATE_FRACTION = 0.92
-# pressure → critical: usage crosses this fraction for one cycle, OR an
-# oversized tool result was just appended.
-CRITICAL_ESCALATE_FRACTION = 0.97
-# Demotion requires this many consecutive cycles back under the lower band.
-PRESSURE_DEMOTION_CYCLES = 2
-
-ProjectionPhase = Literal["cross_turn", "within_turn"]
-
-
-# ── Pressure mode ─────────────────────────────────────────────────────────────
-
-
-class PressureMode(StrEnum):
-    """Context-window pressure level for projection decisions."""
-
-    normal = "normal"
-    pressure = "pressure"
-    critical = "critical"
-
-
-# Keep the old Literal alias for call sites that haven't migrated yet.
-ProjectionPressureMode = Literal["normal", "pressure", "critical"]
-
-
-# ── Budget helpers ────────────────────────────────────────────────────────────
+ProjectionPhase = Literal["cross_turn", "cold_turn_start", "within_turn"]
 
 
 def default_token_estimate(text: str) -> int:
-    """Cheap heuristic: 1 token ~= 3.5 chars (slightly tighter than old 4)."""
+    """Cheap heuristic: 1 token ~= 3.5 chars."""
 
     return max(1, int(len(text) / 3.5))
-
-
-def _clamp(value: int, minimum: int, maximum: int) -> int:
-    return max(minimum, min(maximum, int(value)))
-
-
-def _steady_prompt_cap(max_context_tokens: int) -> int:
-    if max_context_tokens <= 150_000:
-        return 95_000
-    if max_context_tokens <= 300_000:
-        return 180_000
-    if max_context_tokens <= 500_000:
-        return 250_000
-    return 320_000
-
-
-def _burst_prompt_cap(max_context_tokens: int) -> int:
-    if max_context_tokens <= 150_000:
-        return 115_000
-    if max_context_tokens <= 300_000:
-        return 245_000
-    if max_context_tokens <= 500_000:
-        return 360_000
-    return 600_000
-
-
-def _historical_tool_result_tokens(
-    steady_target_tokens: int, pressure_mode: PressureMode | ProjectionPressureMode
-) -> int:
-    base = _clamp(int(steady_target_tokens * 0.08), 1_500, 8_000)
-    if pressure_mode == "pressure":
-        return max(1_000, int(base * 0.65))
-    if pressure_mode == "critical":
-        return max(500, int(base * 0.35))
-    return base
-
-
-def _prune_protect_tokens(
-    steady_target_tokens: int,
-    burst_target_tokens: int,
-    phase: ProjectionPhase,
-    pressure_mode: PressureMode | ProjectionPressureMode,
-) -> int:
-    base_tokens = burst_target_tokens if phase == "within_turn" else steady_target_tokens
-    if pressure_mode == "normal":
-        return _clamp(int(base_tokens * 0.18), 8_000, 80_000)
-    if pressure_mode == "pressure":
-        return _clamp(int(base_tokens * 0.10), 4_000, 40_000)
-    return _clamp(int(base_tokens * 0.04), 1_000, 12_000)
-
-
-def _prune_minimum_savings_tokens(
-    steady_target_tokens: int, pressure_mode: PressureMode | ProjectionPressureMode
-) -> int:
-    if pressure_mode == "normal":
-        return _clamp(int(steady_target_tokens * 0.06), 2_000, 20_000)
-    if pressure_mode == "pressure":
-        return _clamp(int(steady_target_tokens * 0.02), 1_000, 8_000)
-    return 1_000
 
 
 # ── Placeholder builders ──────────────────────────────────────────────────────
@@ -171,6 +120,12 @@ def build_compacted_tool_result_placeholder(
     """Build a deterministic placeholder for a compacted tool result."""
 
     tool_name = str(message.get(TOOL_NAME) or "tool")
+    if rendering_policy_version == NO_COPY_RESULT_RENDERING_VERSION:
+        return format_no_copy_placeholder(
+            tool_name,
+            str(message.get("tool_call_id") or "unknown"),
+            int(message.get("_compact_result_recovery_kind") or 1),
+        )
     recovery_call_id = message.get(RECOVERY_CALL_ID)
     if not isinstance(recovery_call_id, str) or not recovery_call_id.strip():
         recovery_call_id = None
@@ -240,17 +195,49 @@ def compact_tool_result(
     message: dict[str, Any],
     *,
     rendering_policy_version: int = COMPACT_RESULT_RENDERING_POLICY_VERSION,
+    recovery_kind: int | None = None,
 ) -> dict[str, Any]:
-    """Project one result while retaining its rendering version for durable replay."""
+    """Project one result while retaining its rendering version for durable replay.
 
-    return {
-        **message,
-        "content": build_compacted_tool_result_placeholder(
-            message, rendering_policy_version=rendering_policy_version
-        ),
-        PROJECTED_COMPACTED: True,
-        "_compact_result_rendering_version": rendering_policy_version,
-    }
+    Version 3 renders a result without a saved copy; its persisted
+    ``recovery_kind`` fixes the placeholder even if tool classification changes.
+    """
+
+    updated = {**message}
+    if rendering_policy_version == NO_COPY_RESULT_RENDERING_VERSION:
+        updated["_compact_result_recovery_kind"] = recovery_kind or no_copy_recovery_kind(
+            message.get(TOOL_NAME)
+        )
+    updated.update(
+        {
+            "content": build_compacted_tool_result_placeholder(
+                updated, rendering_policy_version=rendering_policy_version
+            ),
+            PROJECTED_COMPACTED: True,
+            "_compact_result_rendering_version": rendering_policy_version,
+        }
+    )
+    return updated
+
+
+def _result_rendering_version(message: dict[str, Any]) -> int | None:
+    """Return how an unprojected result can be replaced, or ``None`` when it cannot.
+
+    A saved copy is preferred. Otherwise the recorded session event holds the
+    exact model-visible text, and ``read_tool_output`` pages any recorded text
+    back in full (a long line continues by column), so a textual result
+    replayed from an event qualifies.
+    """
+
+    if _has_recovery_handle(message):
+        return COMPACT_RESULT_RENDERING_POLICY_VERSION
+    if (
+        message.get(PROJECTION_EVENT_SEQS)
+        and isinstance(message.get("tool_call_id"), str)
+        and isinstance(message.get("content"), str)
+    ):
+        return NO_COPY_RESULT_RENDERING_VERSION
+    return None
 
 
 def compaction_shrinks_tool_result(message: dict[str, Any]) -> bool:
@@ -267,7 +254,9 @@ def compaction_shrinks_tool_result(message: dict[str, Any]) -> bool:
     content = message.get("content")
     if not isinstance(content, str):
         return True
-    return len(content) >= 2 * len(build_compacted_tool_result_placeholder(message))
+    version = _result_rendering_version(message) or COMPACT_RESULT_RENDERING_POLICY_VERSION
+    placeholder = compact_tool_result(message, rendering_policy_version=version)["content"]
+    return len(content) >= 2 * len(placeholder)
 
 
 def build_compacted_tool_attachment_placeholder(
@@ -384,32 +373,99 @@ def clear_large_tool_call_arguments(
     return {**message, "tool_calls": cleared_calls}
 
 
-# ── Core result types ─────────────────────────────────────────────────────────
-
-
-@dataclass(frozen=True)
-class ProjectionResult:
-    """Projected model transcript and its mutable tail boundary."""
-
-    messages: list[dict[str, Any]]
-    mutable_start_index: int
-    decisions: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
-
-    def append_tail(self, new_tail: list[dict[str, Any]]) -> ProjectionResult:
-        """Return a new result with *new_tail* appended verbatim.
-
-        Used by the skip-reproject path to cheaply extend the projection
-        without re-running the full compaction logic.  ``mutable_start_index``
-        is unchanged — the tail is always mutable by definition.
-        """
-        return ProjectionResult(
-            messages=list(self.messages) + list(new_tail),
-            mutable_start_index=self.mutable_start_index,
-            decisions=self.decisions,
-        )
-
-
 PROJECTION_RENDERING_POLICY_VERSION = 1
+OMIT_PRIOR_THINKING = "omit_prior_thinking"
+# Decisions that name an Intaris event sequence (``event:<seq>``), not a tool call.
+EVENT_SCOPED_OPERATIONS = frozenset({"omit_event", OMIT_PRIOR_THINKING})
+
+
+def _native_thinking_block_count(message: dict[str, Any]) -> int:
+    envelope = message.get("_anthropic_native_envelope")
+    blocks = envelope.get("native_blocks") if isinstance(envelope, dict) else None
+    if not isinstance(blocks, list):
+        return 0
+    return sum(isinstance(block, dict) and block.get("type") in THINKING_TYPES for block in blocks)
+
+
+def prior_thinking_anchor(messages: list[dict[str, Any]]) -> int | None:
+    """Return the event sequence of the latest recorded user turn, if any."""
+    for message in reversed(messages):
+        if not message.get(TURN_BOUNDARY):
+            continue
+        seqs = message.get(PROJECTION_EVENT_SEQS)
+        valid = [
+            seq
+            for seq in (seqs if isinstance(seqs, list) else [])
+            if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0
+        ]
+        if valid:
+            return min(valid)
+    return None
+
+
+def omit_prior_thinking(
+    messages: list[dict[str, Any]], anchor_seq: int
+) -> tuple[list[dict[str, Any]], int]:
+    """Leave out the native thinking of messages recorded before ``anchor_seq``.
+
+    Returns the messages and the number of blocks left out. Unchanged messages
+    are returned as the same objects; messages without an event sequence (the
+    live turn) always keep their thinking.
+    """
+    removed = 0
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        seqs = message.get(PROJECTION_EVENT_SEQS)
+        count = _native_thinking_block_count(message)
+        if (
+            count
+            and isinstance(seqs, list)
+            and seqs
+            and all(isinstance(seq, int) and seq < anchor_seq for seq in seqs)
+        ):
+            envelope = dict(message["_anthropic_native_envelope"])
+            envelope["native_blocks"] = [
+                block
+                for block in envelope["native_blocks"]
+                if not (isinstance(block, dict) and block.get("type") in THINKING_TYPES)
+            ]
+            envelope.pop("thinking_prefix_fingerprints", None)
+            message = {**message, "_anthropic_native_envelope": envelope}
+            removed += count
+        result.append(message)
+    return result, removed
+
+
+def omit_prior_thinking_decision(anchor_seq: int) -> dict[str, list[dict[str, Any]]]:
+    """Return the persisted decision that leaves out thinking before ``anchor_seq``."""
+    return {
+        f"event:{anchor_seq}": [
+            {
+                "operation": OMIT_PRIOR_THINKING,
+                "rendering_policy_version": PROJECTION_RENDERING_POLICY_VERSION,
+                "parameters": {"event_seq": anchor_seq},
+            }
+        ]
+    }
+
+
+def _event_scoped_seqs(decisions: dict[str, list[dict[str, Any]]], operation: str) -> set[int]:
+    return {
+        event_seq
+        for key, call_decisions in decisions.items()
+        if key.startswith("event:")
+        for decision in call_decisions
+        if decision.get("operation") == operation
+        and decision.get("rendering_policy_version") == PROJECTION_RENDERING_POLICY_VERSION
+        and isinstance(
+            (event_seq := decision.get("parameters", {}).get("event_seq"))
+            if isinstance(decision.get("parameters"), dict)
+            else None,
+            int,
+        )
+        and not isinstance(event_seq, bool)
+        and event_seq > 0
+    }
 
 
 def projection_decision_batches(
@@ -506,10 +562,14 @@ def projection_decisions_from_diff(
         if message.get("_delegation_result_replay"):
             add(message.get("_recovery_call_id"), "compact_delegation_result")
         elif message.get("role") == "tool":
+            version = message.get("_compact_result_rendering_version", 1)
             add(
                 message.get("tool_call_id"),
                 "compact_result",
-                rendering_policy_version=message.get("_compact_result_rendering_version", 1),
+                {"recovery_kind": message["_compact_result_recovery_kind"]}
+                if version == NO_COPY_RESULT_RENDERING_VERSION
+                else None,
+                rendering_policy_version=version,
             )
         elif message.get(TOOL_ATTACHMENT_CONTEXT):
             add(
@@ -561,21 +621,7 @@ def apply_projection_decisions(
         if omitted_calls
         else set()
     )
-    omitted_event_seqs = {
-        event_seq
-        for key, call_decisions in decisions.items()
-        if key.startswith("event:")
-        for decision in call_decisions
-        if decision.get("operation") == "omit_event"
-        and isinstance(
-            (event_seq := decision.get("parameters", {}).get("event_seq"))
-            if isinstance(decision.get("parameters"), dict)
-            else None,
-            int,
-        )
-        and not isinstance(event_seq, bool)
-        and event_seq > 0
-    }
+    omitted_event_seqs = _event_scoped_seqs(decisions, "omit_event")
     projected: list[dict[str, Any]] = []
     for index, message in enumerate(messages):
         if index in omitted_indices:
@@ -597,24 +643,26 @@ def apply_projection_decisions(
                     != PROJECTION_RENDERING_POLICY_VERSION
                 ):
                     continue
-                compacted, _ = _compact_prunable_delegation_replays(
-                    [message],
-                    max_historical_tool_result_tokens=1,
-                    force=True,
-                )
-                if compacted:
-                    updated = compacted[0]
+                updated = compact_delegation_replay(message)
         elif message.get("role") == "tool":
             call_id = message.get("tool_call_id")
             for decision in decisions.get(call_id, []) if isinstance(call_id, str) else []:
-                if (
-                    decision.get("operation") == "compact_result"
-                    and decision.get("rendering_policy_version")
-                    in (1, COMPACT_RESULT_RENDERING_POLICY_VERSION)
-                    and not updated.get(PROJECTED_COMPACTED)
+                if decision.get("operation") != "compact_result" or updated.get(
+                    PROJECTED_COMPACTED
+                ):
+                    continue
+                version = decision.get("rendering_policy_version")
+                parameters = decision.get("parameters")
+                recovery_kind = (
+                    parameters.get("recovery_kind") if isinstance(parameters, dict) else None
+                )
+                if version in (1, COMPACT_RESULT_RENDERING_POLICY_VERSION):
+                    updated = compact_tool_result(message, rendering_policy_version=version)
+                elif (
+                    version == NO_COPY_RESULT_RENDERING_VERSION and recovery_kind in RECOVERY_KINDS
                 ):
                     updated = compact_tool_result(
-                        message, rendering_policy_version=decision["rendering_policy_version"]
+                        message, rendering_policy_version=version, recovery_kind=recovery_kind
                     )
         elif isinstance(message.get("tool_calls"), list):
             calls = list(message["tool_calls"])
@@ -659,7 +707,12 @@ def apply_projection_decisions(
                         message, rendering_policy_version=decision["rendering_policy_version"]
                     )
         projected.append(updated)
-    return retain_presentation_dependencies(projected)
+    projected = retain_presentation_dependencies(projected)
+    # Later anchors cover earlier ones: once left out, thinking stays out.
+    thinking_anchors = _event_scoped_seqs(decisions, OMIT_PRIOR_THINKING)
+    if thinking_anchors:
+        projected, _ = omit_prior_thinking(projected, max(thinking_anchors))
+    return projected
 
 
 def materialize_presentation_references(
@@ -727,446 +780,170 @@ def presentation_dependent_indices(
     )
 
 
-# ── Projection policy ─────────────────────────────────────────────────────────
+# ── Superseded notices ────────────────────────────────────────────────────────
 
-
-@dataclass(frozen=True)
-class ProjectionPolicy:
-    """Budget-derived policy for model-facing transcript projection.
-
-    Large context windows are treated as safety margin first. Cross-turn replay
-    remains conservative, while within-turn projection may spend more budget on
-    active evidence before falling back to recoverable placeholders.
-    """
-
-    phase: ProjectionPhase
-    pressure_mode: PressureMode | ProjectionPressureMode
-    max_context_tokens: int
-    available_prompt_tokens: int
-    steady_target_tokens: int
-    burst_target_tokens: int
-    hard_prompt_tokens: int
-    cross_turn_tool_budget_tokens: int
-    within_turn_tool_budget_tokens: int
-    preserve_recent_completed_tool_groups: int
-    preserve_recent_completed_tool_tokens: int
-    max_historical_tool_result_tokens: int
-    prune_protect_tokens: int
-    prune_minimum_savings_tokens: int
-    arg_clear_threshold: int = _ARG_CLEAR_THRESHOLD
-
-    # ── Backward-compat aliases ───────────────────────────────────────────────
-
-    @property
-    def preserve_recent_completed_tool_bytes(self) -> int:
-        """Backward-compat: token budget expressed as approximate bytes."""
-        return self.preserve_recent_completed_tool_tokens * 4
-
-    @property
-    def max_historical_tool_result_bytes(self) -> int:
-        """Backward-compat: token limit expressed as approximate bytes."""
-        return self.max_historical_tool_result_tokens * 4
-
-    # ── Factory ───────────────────────────────────────────────────────────────
-
-    @classmethod
-    def from_budget(
-        cls,
-        *,
-        max_context_tokens: int,
-        available_prompt_tokens: int | None = None,
-        effective_input_tokens: int | None = None,
-        phase: ProjectionPhase = "cross_turn",
-        pressure_mode: PressureMode | ProjectionPressureMode = PressureMode.normal,
-    ) -> ProjectionPolicy:
-        window = max(1, int(max_context_tokens or 1))
-        available = max(1, int(available_prompt_tokens or window))
-        steady_cap = _steady_prompt_cap(window)
-        steady_target = max(1, min(int(available * 0.88), steady_cap))
-        burst_cap = _burst_prompt_cap(window)
-        burst_target = max(steady_target, min(int(available * 0.95), burst_cap))
-        hard_prompt = min(
-            available,
-            max(burst_target, min(int(available * 0.98), max(int(burst_cap * 1.1), burst_target))),
-        )
-        if phase == "cross_turn":
-            steady_target = max(
-                1, int((effective_input_tokens or available) * CROSS_TURN_TARGET_FRACTION)
-            )
-
-        cross_tool_tokens = _clamp(int(steady_target * 0.18), 8_000, 70_000)
-        within_tool_tokens = _clamp(int(burst_target * 0.38), 25_000, 250_000)
-        active_tool_tokens = within_tool_tokens if phase == "within_turn" else cross_tool_tokens
-        if pressure_mode == "pressure":
-            active_tool_tokens = int(active_tool_tokens * 0.65)
-        elif pressure_mode == "critical":
-            active_tool_tokens = int(active_tool_tokens * 0.35)
-        active_tool_tokens = max(4_000, active_tool_tokens)
-
-        preserved_groups = _clamp(steady_target // 25_000, 3, 16)
-        if phase == "within_turn":
-            preserved_groups = _clamp(burst_target // 25_000, 4, 20)
-        if pressure_mode == "pressure":
-            preserved_groups = max(2, preserved_groups // 2)
-        elif pressure_mode == "critical":
-            preserved_groups = 2
-
-        historical_tokens = _historical_tool_result_tokens(steady_target, pressure_mode)
-        protect_tokens = _prune_protect_tokens(steady_target, burst_target, phase, pressure_mode)
-        minimum_savings = _prune_minimum_savings_tokens(steady_target, pressure_mode)
-
-        return cls(
-            phase=phase,
-            pressure_mode=pressure_mode,
-            max_context_tokens=window,
-            available_prompt_tokens=available,
-            steady_target_tokens=steady_target,
-            burst_target_tokens=burst_target,
-            hard_prompt_tokens=hard_prompt,
-            cross_turn_tool_budget_tokens=cross_tool_tokens,
-            within_turn_tool_budget_tokens=within_tool_tokens,
-            preserve_recent_completed_tool_groups=preserved_groups,
-            preserve_recent_completed_tool_tokens=active_tool_tokens,
-            max_historical_tool_result_tokens=historical_tokens,
-            prune_protect_tokens=protect_tokens,
-            prune_minimum_savings_tokens=minimum_savings,
-        )
-
-    def as_metadata(self) -> dict[str, Any]:
-        return {
-            "phase": self.phase,
-            "pressure_mode": str(self.pressure_mode),
-            "steady_target_tokens": self.steady_target_tokens,
-            "burst_target_tokens": self.burst_target_tokens,
-            "hard_prompt_tokens": self.hard_prompt_tokens,
-            "cross_turn_tool_budget_tokens": self.cross_turn_tool_budget_tokens,
-            "within_turn_tool_budget_tokens": self.within_turn_tool_budget_tokens,
-            "preserve_recent_tool_groups": self.preserve_recent_completed_tool_groups,
-            "preserve_recent_tool_tokens": self.preserve_recent_completed_tool_tokens,
-            "max_historical_tool_result_tokens": self.max_historical_tool_result_tokens,
-            "prune_protect_tokens": self.prune_protect_tokens,
-            "prune_minimum_savings_tokens": self.prune_minimum_savings_tokens,
-        }
-
-
-# ── Pressure snapshot & decision ─────────────────────────────────────────────
-
-
-def projection_diagnostic_fields(
-    policy: ProjectionPolicy,
-    *,
-    reason: str,
-    before_prompt_tokens: int,
-    after_prompt_tokens: int,
-    trigger_tokens: int | None,
-    entry_trigger_tokens: int | None = None,
-    savings_target_tokens: int | None = None,
-) -> dict[str, str | int | None]:
-    """Return content-free sizing evidence; pressure mode is not a trigger reason."""
-    return {
-        "projection_phase": policy.phase,
-        "projection_reason": reason,
-        "projection_pressure_mode": str(policy.pressure_mode),
-        "projection_before_prompt_tokens": before_prompt_tokens,
-        "projection_after_prompt_tokens": after_prompt_tokens,
-        "projection_trigger_tokens": trigger_tokens,
-        "projection_entry_trigger_tokens": (
-            trigger_tokens if entry_trigger_tokens is None else entry_trigger_tokens
-        ),
-        "projection_savings_target_tokens": (
-            policy.steady_target_tokens if savings_target_tokens is None else savings_target_tokens
-        ),
-        "projection_available_prompt_tokens": policy.available_prompt_tokens,
-        "projection_steady_target_tokens": policy.steady_target_tokens,
-        "projection_burst_target_tokens": policy.burst_target_tokens,
-        "projection_hard_prompt_tokens": policy.hard_prompt_tokens,
+# Transient notices that describe current state: the latest instance replaces
+# every earlier one. Query-specific evidence such as memory recall is not state:
+# only a byte-identical later notice supersedes it.
+_LATEST_STATE_NOTICE_SOURCES = frozenset(
+    {
+        "background_shell_reminder",
+        "background_work_reminder",
+        "current_policy_update",
+        "edit_tool_guidance",
+        "executor_pool_reminder",
+        "non_primary_executor_reminder",
+        "orchestration_capability_guidance",
+        "routing_reminder",
+        "todo_freshness_reminder",
+        "todos_reminder",
     }
+)
+# Notices whose position or provenance carries meaning even when a later
+# notice repeats their text.
+_POSITIONAL_NOTICE_SOURCES = frozenset(
+    {
+        "agent_hook",
+        "compaction_summary",
+        "current_turn_system_message",
+        "delegation_result",
+        "loaded_skill",
+        "protected_tool_context",
+        "workflow_prompt_contract",
+        "workflow_step_context",
+        "workflow_step_reminder",
+    }
+)
 
 
-@dataclass(slots=True)
-class PressureSnapshot:
-    """Token-budget snapshot used for pressure-mode decisions.
+def _content_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-    Replaces the old ``ContextPressureSnapshot`` in ``agent_loop.py`` as the
-    canonical type for projection-related pressure tracking.  The agent loop
-    still has its own ``ContextPressureSnapshot`` for compaction telemetry;
-    this type is purely for projection decisions.
+
+def _project_exposure_key(message: dict[str, Any]) -> str | None:
+    metadata = message.get(AUDIT_METADATA)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    repo = metadata.get("project_repo_identity")
+    if isinstance(repo, str) and repo:
+        return f"{PROJECT_CONTEXT_EXPOSURE_SOURCE}:repo:{repo}"
+    instructions_hash = metadata.get("project_instructions_hash")
+    if isinstance(instructions_hash, str) and instructions_hash:
+        return f"{PROJECT_CONTEXT_EXPOSURE_SOURCE}:body:{instructions_hash}"
+    content = message.get("content")
+    body = instruction_body(content) if isinstance(content, str) else None
+    if body is None:
+        return None
+    # Legacy exposures differ only in their root header when worktrees share a file.
+    return f"{PROJECT_CONTEXT_EXPOSURE_SOURCE}:body:{_content_digest(body)}"
+
+
+def _notice_supersession_key(message: dict[str, Any]) -> str | None:
+    """Return the key under which a later notice supersedes this one, if any."""
+
+    source = message.get(AUDIT_SOURCE)
+    if (
+        not isinstance(source, str)
+        or message.get("role") not in {"system", "developer"}
+        or source in _POSITIONAL_NOTICE_SOURCES
+        or _is_real_turn_boundary(message)
+        or message.get(TOOL_ATTACHMENT_CONTEXT)
+        or message.get("_delegation_result_replay")
+        or PRESENTATION_REFERENCE in message
+        or PRESENTATION_SOURCE in message
+    ):
+        return None
+    metadata = message.get(AUDIT_METADATA)
+    if isinstance(metadata, dict) and (
+        metadata.get("session_preamble") or metadata.get("replay_scope") == "conversation"
+    ):
+        return None
+    if source in _LATEST_STATE_NOTICE_SOURCES:
+        return source
+    if source == PROJECT_CONTEXT_EXPOSURE_SOURCE:
+        return _project_exposure_key(message)
+    content = message.get("content")
+    if not isinstance(content, str):
+        return None
+    return f"{source}:{_content_digest(content)}"
+
+
+def _full_project_exposure_hash(message: dict[str, Any]) -> str | None:
+    """Return the instruction hash of a full project exposure, notice or preamble block."""
+
+    if message.get(AUDIT_SOURCE) != PROJECT_CONTEXT_EXPOSURE_SOURCE and not message.get(
+        PROJECT_CONTEXT
+    ):
+        return None
+    metadata = message.get(AUDIT_METADATA)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if metadata.get("project_exposure_kind") not in (None, "full"):
+        return None
+    instructions_hash = metadata.get("project_instructions_hash")
+    if isinstance(instructions_hash, str) and instructions_hash:
+        return instructions_hash
+    content = message.get("content")
+    body = instruction_body(content) if isinstance(content, str) else None
+    return None if body is None else _content_digest(body)
+
+
+def _project_reference_dependencies(message: dict[str, Any]) -> list[str]:
+    """Return the instruction hashes of the full exposures this message refers to."""
+
+    metadata = message.get(AUDIT_METADATA)
+    if not isinstance(metadata, dict):
+        return []
+    hashes = metadata.get("project_reference_hashes")
+    dependencies = (
+        [item for item in hashes if isinstance(item, str)] if isinstance(hashes, list) else []
+    )
+    instructions_hash = metadata.get("project_instructions_hash")
+    if (
+        message.get(AUDIT_SOURCE) == PROJECT_CONTEXT_EXPOSURE_SOURCE
+        and metadata.get("project_exposure_kind") == "reference"
+        and isinstance(instructions_hash, str)
+    ):
+        dependencies.append(instructions_hash)
+    return dependencies
+
+
+def superseded_notice_indices(messages: list[dict[str, Any]]) -> list[int]:
+    """Return durable notices before the current turn that a later notice supersedes.
+
+    The latest notice of each kind stays, wherever it is. Only notices backed by
+    a canonical event can be omitted, because replay omits them by event sequence.
+    A full project exposure also stays while a surviving reference, notice or
+    preamble block, points to it and no other full copy before it survives.
     """
 
-    prompt_tokens: int
-    available_prompt_tokens: int
-    steady_target_tokens: int
-    hard_prompt_tokens: int
-    oversized_result_appended: bool = False
-    cycle_index: int = 0
-
-
-def decide_pressure_mode(
-    snapshot: PressureSnapshot,
-    prior_mode: PressureMode,
-    *,
-    under_threshold_cycles: int,
-) -> tuple[PressureMode, int]:
-    """Return the new pressure mode and updated under-threshold cycle count.
-
-    Hysteresis rules
-    ----------------
-    * ``normal → pressure``: usage ≥ ``PRESSURE_ESCALATE_FRACTION`` for 1 cycle.
-    * ``pressure → critical``: usage ≥ ``CRITICAL_ESCALATE_FRACTION`` for 1 cycle.
-      Oversized tool results trigger a re-projection, but do not by themselves
-      imply total prompt pressure.
-    * Demotion (any → lower): requires ``PRESSURE_DEMOTION_CYCLES`` consecutive
-      cycles back under the lower band.
-
-    Returns the new mode and the updated ``under_threshold_cycles`` counter
-    (reset to 0 on escalation, incremented on each under-threshold cycle).
-    """
-    if snapshot.available_prompt_tokens <= 0:
-        return prior_mode, under_threshold_cycles
-
-    usage = snapshot.prompt_tokens / snapshot.available_prompt_tokens
-
-    # Escalation paths (immediate, no hysteresis needed for going up).
-    if usage >= CRITICAL_ESCALATE_FRACTION:
-        return PressureMode.critical, 0
-
-    if usage >= PRESSURE_ESCALATE_FRACTION:
-        if prior_mode == PressureMode.normal:
-            return PressureMode.pressure, 0
-        # Already at pressure or critical — stay.
-        return prior_mode, 0
-
-    # Under threshold — count consecutive cycles for demotion hysteresis.
-    new_under = under_threshold_cycles + 1
-    if new_under >= PRESSURE_DEMOTION_CYCLES:
-        if prior_mode == PressureMode.critical:
-            return PressureMode.pressure, 0
-        if prior_mode == PressureMode.pressure:
-            return PressureMode.normal, 0
-    return prior_mode, new_under
-
-
-# ── Re-projection decision ────────────────────────────────────────────────────
-
-
-class ReprojectDecision(StrEnum):
-    """Whether and how to re-run ``project_messages`` for a within-turn cycle."""
-
-    skip = "skip"
-    """Reuse the previous result; append new tail messages verbatim."""
-
-    reproject = "reproject"
-    """Re-run projection; respect committed_preservations (monotonic)."""
-
-    critical_reproject = "critical_reproject"
-    """Re-run projection; may demote previously committed groups."""
-
-
-def should_reproject(
-    *,
-    new_message_count: int,
-    last_message_count: int,
-    new_token_estimate: int,
-    steady_target_tokens: int,
-    pressure_mode: PressureMode,
-    prior_pressure_mode: PressureMode,
-    oversized_appended: bool,
-    prefix_fingerprint_unchanged: bool = True,
-) -> ReprojectDecision:
-    """Decide whether within-turn re-projection is needed.
-
-    Rules (in priority order)
-    -------------------------
-    1. Critical pressure → ``critical_reproject`` only when the append is
-       oversized, the provider-sensitive prefix mutated, or the projected
-       estimate is still at/above target.
-    2. Oversized tool result just appended → ``reproject``.
-    3. Pressure mode escalated this cycle → ``reproject``.
-    4. New token estimate crosses ``steady_target_tokens`` → ``reproject``.
-    5. No new messages since last projection → ``skip``.
-    6. Otherwise → ``skip`` (new messages appended verbatim).
-    """
-    if pressure_mode == PressureMode.critical:
-        if (
-            not oversized_appended
-            and prefix_fingerprint_unchanged
-            and new_token_estimate < steady_target_tokens
-        ):
-            return ReprojectDecision.skip
-        return ReprojectDecision.critical_reproject
-
-    if oversized_appended:
-        return ReprojectDecision.reproject
-
-    if pressure_mode != prior_pressure_mode:
-        # Mode escalated (normal→pressure or pressure→critical already handled).
-        return ReprojectDecision.reproject
-
-    if new_token_estimate >= steady_target_tokens:
-        return ReprojectDecision.reproject
-
-    # No pressure, no oversized result, no mode change — skip.
-    return ReprojectDecision.skip
-
-
-# ── Per-turn projection state ─────────────────────────────────────────────────
-
-
-@dataclass
-class ProjectionTurnState:
-    """Mutable per-turn state for the conditional projection pipeline.
-
-    Owned by ``StepContext`` (one instance per step execution).  Tracks
-    committed group preservations, pressure history, and the last projection
-    result so that ``should_reproject`` can make an informed decision each
-    cycle.
-    """
-
-    turn_id: str
-    policy: ProjectionPolicy
-
-    # Pressure tracking
-    pressure_mode: PressureMode = PressureMode.normal
-    prior_pressure_mode: PressureMode = PressureMode.normal
-    under_threshold_cycles: int = 0
-
-    # Projection cache
-    last_result: ProjectionResult | None = None
-    last_message_count: int = 0
-    last_projected_token_estimate: int = 0
-    last_group_anchor: str | None = None  # hash of last tool group call_ids
-    last_prefix_fingerprint: str | None = None
-    last_source_fingerprint: str | None = None
-
-    # Monotonic preservation: anchors of groups already sent to the model.
-    # Under non-critical pressure these are never demoted.
-    committed_preservations: set[str] = field(default_factory=set)
-    # Only fully compacted groups may be reapplied as whole-group demotions.
-    # A partially pruned batch retains its per-result rendering and preservation.
-    demoted_anchors: set[str] = field(default_factory=set)
-
-    # Telemetry
-    reproject_count: int = 0
-    skip_count: int = 0
-    forced_critical_count: int = 0
-    recovery_loop_detected_count: int = 0
-    last_projected_prefix_fingerprint: str | None = None
-
-    # Recovery pinning: call_ids for same-turn recovery helper results, plus
-    # per-source recovery counts used to detect repeated recovery loops.
-    recovery_result_call_ids: set[str] = field(default_factory=set)
-    recovered_source_call_ids: set[str] = field(default_factory=set)
-    recovery_per_source_counts: dict[str, int] = field(default_factory=dict)
-
-    def update_pressure(self, snapshot: PressureSnapshot) -> None:
-        """Update pressure mode from a fresh snapshot (with hysteresis)."""
-        self.prior_pressure_mode = self.pressure_mode
-        new_mode, new_under = decide_pressure_mode(
-            snapshot,
-            self.pressure_mode,
-            under_threshold_cycles=self.under_threshold_cycles,
-        )
-        self.pressure_mode = new_mode
-        self.under_threshold_cycles = new_under
-
-    def commit_preservations(self, preserved_anchors: set[str]) -> None:
-        """Record group anchors that were sent to the model as preserved."""
-        self.committed_preservations.update(preserved_anchors)
-
-    def prune_committed_preservations(self, demoted_anchors: set[str]) -> None:
-        """Forget committed anchors that critical projection demoted."""
-        self.committed_preservations.difference_update(demoted_anchors)
-
-    def record_demotions(self, demoted_anchors: set[str]) -> None:
-        """Record group anchors projected as compact placeholders this turn."""
-        self.demoted_anchors.update(demoted_anchors)
-
-    def fork_for_projection_attempt(self) -> ProjectionTurnState:
-        """Return an isolated copy for speculative projection attempts."""
-
-        return ProjectionTurnState(
-            turn_id=self.turn_id,
-            policy=self.policy,
-            pressure_mode=self.pressure_mode,
-            prior_pressure_mode=self.prior_pressure_mode,
-            under_threshold_cycles=self.under_threshold_cycles,
-            last_result=self.last_result,
-            last_message_count=self.last_message_count,
-            last_projected_token_estimate=self.last_projected_token_estimate,
-            last_group_anchor=self.last_group_anchor,
-            last_prefix_fingerprint=self.last_prefix_fingerprint,
-            last_source_fingerprint=self.last_source_fingerprint,
-            committed_preservations=set(self.committed_preservations),
-            demoted_anchors=set(self.demoted_anchors),
-            reproject_count=self.reproject_count,
-            skip_count=self.skip_count,
-            forced_critical_count=self.forced_critical_count,
-            recovery_loop_detected_count=self.recovery_loop_detected_count,
-            last_projected_prefix_fingerprint=self.last_projected_prefix_fingerprint,
-            recovery_result_call_ids=set(self.recovery_result_call_ids),
-            recovered_source_call_ids=set(self.recovered_source_call_ids),
-            recovery_per_source_counts=dict(self.recovery_per_source_counts),
-        )
-
-    def apply_projection_attempt(self, attempt_state: ProjectionTurnState) -> None:
-        """Commit state changes from the selected speculative projection attempt."""
-
-        self.committed_preservations = set(attempt_state.committed_preservations)
-        self.demoted_anchors = set(attempt_state.demoted_anchors)
-
-    def record_recovery_result(
-        self,
-        *,
-        result_call_id: str | None,
-        source_call_id: str | None,
-    ) -> int:
-        """Record a same-turn recovery helper result.
-
-        Returns the recovery count for ``source_call_id`` after this result.
-        A count >= 2 means the source has entered a recovery loop and the
-        newest recovery result should be protected for the rest of the turn.
-        """
-
-        if isinstance(result_call_id, str) and result_call_id.strip():
-            self.recovery_result_call_ids.add(result_call_id)
-        if not isinstance(source_call_id, str) or not source_call_id.strip():
-            return 0
-        count = self.recovery_per_source_counts.get(source_call_id, 0) + 1
-        self.recovery_per_source_counts[source_call_id] = count
-        self.recovered_source_call_ids.add(source_call_id)
-        if count >= 2:
-            self.recovery_loop_detected_count += 1
-        return count
-
-    def seed_from_cross_turn_result(
-        self,
-        result: ProjectionResult,
-        messages: list[dict[str, Any]],
-        *,
-        compacted_anchors: set[str] | None = None,
-    ) -> None:
-        """Initialise state from the cross-turn projection done at assembly time."""
-        self.last_result = result
-        self.last_message_count = len(messages)
-        self.last_prefix_fingerprint = tool_transcript_prefix_fingerprint(messages)
-        self.last_source_fingerprint = projection_source_fingerprint(messages)
-        # Seed committed_preservations from the groups that were preserved in
-        # the cross-turn projection (i.e. not compacted).
-        groups = _collect_tool_groups(messages)
-        known_compacted_anchors = (
-            compacted_tool_group_anchors(result.messages)
-            if compacted_anchors is None
-            else compacted_anchors
-        )
-        for group in groups:
-            anchor = _group_anchor(group)
-            if anchor in known_compacted_anchors:
-                self.demoted_anchors.add(anchor)
-                continue
-            self.committed_preservations.add(anchor)
-        self.last_projected_prefix_fingerprint = projected_prefix_fingerprint(
-            result.messages, result.mutable_start_index
-        )
+    keys = [_notice_supersession_key(message) for message in messages]
+    latest: dict[str, int] = {}
+    for index, key in enumerate(keys):
+        if key is not None:
+            latest[key] = index
+    retained = set(latest.values())
+    current_turn_start = _latest_real_user_index(messages)
+    omitted = {
+        index
+        for index, key in enumerate(keys[:current_turn_start])
+        if key is not None and index not in retained and messages[index].get(PROJECTION_EVENT_SEQS)
+    }
+    full_exposures: dict[str, list[int]] = {}
+    for index, message in enumerate(messages):
+        instructions_hash = _full_project_exposure_hash(message)
+        if instructions_hash is not None:
+            full_exposures.setdefault(instructions_hash, []).append(index)
+    # Bases are full exposures without dependencies, so one pass is enough.
+    for index, message in enumerate(messages):
+        if index in omitted:
+            continue
+        for instructions_hash in _project_reference_dependencies(message):
+            bases = full_exposures.get(instructions_hash, [])
+            # Prefer a copy the reference follows; frozen preamble blocks
+            # render before everything else.
+            bases = [base for base in bases if base < index] or bases
+            if bases and all(base in omitted for base in bases):
+                omitted.discard(bases[-1])
+    return sorted(omitted)
 
 
 # ── Tool group helpers ────────────────────────────────────────────────────────
@@ -1179,111 +956,6 @@ class _ToolGroup:
     call_ids: frozenset[str]
     completed: bool
     protected: bool
-
-
-def _group_anchor(group: _ToolGroup) -> str:
-    """Stable hash of a tool group's call_ids — used as a preservation key."""
-    key = ",".join(sorted(group.call_ids))
-    return hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:16]
-
-
-def projection_source_fingerprint(messages: list[dict[str, Any]]) -> str:
-    """Fingerprint the complete source prefix, excluding mutable token estimates."""
-    return projected_prefix_fingerprint(
-        [
-            {key: value for key, value in message.items() if key != TOKEN_ESTIMATE}
-            for message in messages
-        ],
-        len(messages),
-    )
-
-
-def tool_transcript_prefix_fingerprint(messages: list[dict[str, Any]]) -> str:
-    """Return a stable fingerprint for provider-sensitive tool transcript shape.
-
-    Projection skip reuses a previously projected prefix and appends only the new
-    tail. The rich transcript can mutate existing assistant messages after a
-    continuation/tool-call cycle, so the skip path must verify that tool-call
-    structure in the cached prefix is still current before reusing it.
-    """
-
-    entries: list[dict[str, Any]] = []
-    for index, message in enumerate(messages):
-        role = message.get("role")
-        if role == "assistant" and isinstance(message.get("tool_calls"), list):
-            calls: list[dict[str, str]] = []
-            for tool_call in message.get("tool_calls") or []:
-                if not isinstance(tool_call, dict):
-                    continue
-                function = tool_call.get("function") or {}
-                calls.append(
-                    {
-                        "id": str(tool_call.get("id") or tool_call.get("call_id") or ""),
-                        "name": str(function.get("name") or ""),
-                        "arguments": str(function.get("arguments") or ""),
-                    }
-                )
-            entries.append({"i": index, "role": "assistant", "tool_calls": calls})
-        elif role == "tool":
-            entries.append(
-                {
-                    "i": index,
-                    "role": "tool",
-                    "tool_call_id": str(message.get("tool_call_id") or ""),
-                }
-            )
-    payload = json.dumps(entries, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha1(payload.encode(), usedforsecurity=False).hexdigest()[:16]
-
-
-def projected_prefix_fingerprint(messages: list[dict[str, Any]], mutable_start_index: int) -> str:
-    """Return a stable fingerprint of projected bytes before the mutable frontier."""
-
-    prefix_end = _clamp(mutable_start_index, 0, len(messages))
-    payload = json.dumps(
-        messages[:prefix_end],
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    return hashlib.sha1(payload.encode(), usedforsecurity=False).hexdigest()[:16]
-
-
-def compacted_tool_group_anchors(messages: list[dict[str, Any]]) -> set[str]:
-    """Return anchors for complete groups with every result already compacted."""
-
-    compacted_call_ids = {
-        str(message.get("tool_call_id") or "")
-        for message in messages
-        if message.get("role") == "tool" and message.get(PROJECTED_COMPACTED)
-    } - {""}
-    if not compacted_call_ids:
-        return set()
-    return {
-        _group_anchor(group)
-        for group in _collect_tool_groups(messages)
-        if group.completed and group.call_ids.issubset(compacted_call_ids)
-    }
-
-
-def projection_result_from_messages(messages: list[dict[str, Any]]) -> ProjectionResult:
-    """Reconstruct projection metadata from a post-prune transcript."""
-
-    compacted_anchors = compacted_tool_group_anchors(messages)
-    if not compacted_anchors:
-        return ProjectionResult(messages=list(messages), mutable_start_index=0)
-    mutable_start_index = min(
-        (
-            group.assistant_index
-            for group in _collect_tool_groups(messages)
-            if _group_anchor(group) not in compacted_anchors
-        ),
-        default=len(messages),
-    )
-    return ProjectionResult(
-        messages=list(messages),
-        mutable_start_index=mutable_start_index,
-    )
 
 
 def _collect_tool_groups(messages: list[dict[str, Any]]) -> list[_ToolGroup]:
@@ -1364,71 +1036,6 @@ def _get_message_token_estimate(
     return tokens
 
 
-def _estimated_group_tokens(
-    messages: list[dict[str, Any]],
-    group: _ToolGroup,
-    token_counter: Callable[[str], int] | None = None,
-) -> int:
-    total = 0
-    for index in group.message_indices:
-        if 0 <= index < len(messages):
-            total += _get_message_token_estimate(messages[index], token_counter)
-    return total
-
-
-def _estimated_group_compaction_savings(
-    messages: list[dict[str, Any]],
-    group: _ToolGroup,
-    *,
-    arg_clear_threshold: int,
-    token_counter: Callable[[str], int] | None = None,
-) -> int:
-    """Estimate tokens saved by projecting one complete tool group."""
-
-    original_tokens = _estimated_group_tokens(messages, group, token_counter)
-    projected_messages: list[dict[str, Any]] = []
-    for index in group.message_indices:
-        message = messages[index]
-        projected_message = dict(message)
-        if index == group.assistant_index:
-            projected_message = clear_large_tool_call_arguments(
-                message,
-                arg_clear_threshold=arg_clear_threshold,
-            )
-        elif message.get("role") == "tool":
-            if compaction_shrinks_tool_result(message):
-                projected_message = compact_tool_result(message)
-        elif message.get(TOOL_ATTACHMENT_CONTEXT):
-            projected_message["role"] = "system"
-            projected_message["content"] = build_compacted_tool_attachment_placeholder(message)
-            projected_message[PROJECTED_COMPACTED] = True
-        projected_message.pop(TOKEN_ESTIMATE, None)
-        projected_messages.append(projected_message)
-    projected_tokens = _estimated_messages_tokens(projected_messages, token_counter)
-    return max(1, original_tokens - projected_tokens)
-
-
-def _token_capped_groups(
-    messages: list[dict[str, Any]],
-    groups: list[_ToolGroup],
-    *,
-    token_budget: int,
-    token_counter: Callable[[str], int] | None = None,
-) -> list[_ToolGroup]:
-    """Return a newest-biased slice capped by tokens; oldest groups yield first."""
-
-    if not groups or token_budget <= 0:
-        return []
-    kept = list(groups)
-    while (
-        kept
-        and sum(_estimated_group_tokens(messages, group, token_counter) for group in kept)
-        > token_budget
-    ):
-        kept = kept[1:]
-    return kept
-
-
 def _estimated_messages_tokens(
     messages: list[dict[str, Any]],
     token_counter: Callable[[str], int] | None = None,
@@ -1490,586 +1097,524 @@ def _unconsumed_tool_image_indices(messages: list[dict[str, Any]]) -> set[int]:
     return indices
 
 
-# ── Oversized result detection ────────────────────────────────────────────────
-
-
 def _has_recovery_handle(message: dict[str, Any]) -> bool:
     recovery_call_id = message.get(RECOVERY_CALL_ID)
     return isinstance(recovery_call_id, str) and bool(recovery_call_id.strip())
 
 
-def _group_has_oversized_recoverable_tool_result(
-    messages: list[dict[str, Any]],
-    group: _ToolGroup,
-    *,
-    max_historical_tool_result_tokens: int,
-    token_counter: Callable[[str], int] | None = None,
-) -> bool:
-    if max_historical_tool_result_tokens <= 0:
-        return False
-    for index in group.message_indices:
-        if index < 0 or index >= len(messages):
-            continue
-        message = messages[index]
-        if message.get("role") != "tool":
-            continue
-        if message.get(PROTECTED_TOOL_OUTPUT):
-            continue
-        if not _has_recovery_handle(message):
-            continue
-        tokens = _get_message_token_estimate(message, token_counter)
-        if tokens > max_historical_tool_result_tokens:
-            return True
-    return False
+def _group_has_recoverable_tool_result(messages: list[dict[str, Any]], group: _ToolGroup) -> bool:
+    """Return true when at least one unprojected result of the group has a recovery source."""
+
+    return any(
+        messages[index].get("role") == "tool"
+        and not messages[index].get(PROJECTED_COMPACTED)
+        and _result_rendering_version(messages[index]) is not None
+        for index in group.message_indices
+    )
 
 
-def _group_has_recoverable_tool_results(
-    messages: list[dict[str, Any]],
-    group: _ToolGroup,
-) -> bool:
-    """Return true when every tool result in a group has a recovery source."""
+def compact_delegation_replay(message: dict[str, Any]) -> dict[str, Any]:
+    """Replace a delegation result replay with a placeholder and recovery guidance."""
 
-    saw_result = False
-    for index in group.message_indices:
-        message = messages[index]
-        if message.get("role") != "tool":
-            continue
-        saw_result = True
-        if not message.get(PROJECTED_COMPACTED) and not _has_recovery_handle(message):
-            return False
-    return saw_result
-
-
-# ── Newest completed tool index ───────────────────────────────────────────────
-
-
-def _newest_completed_latest_turn_tool_index(
-    messages: list[dict[str, Any]], latest_turn_start: int
-) -> int | None:
-    """Return newest same-turn tool result index to preserve under pressure."""
-    if latest_turn_start >= len(messages):
-        return None
-    completed_call_ids: set[str] = set()
-    for index in range(len(messages) - 1, latest_turn_start - 1, -1):
-        message = messages[index]
-        if message.get("role") == "tool":
-            call_id = message.get("tool_call_id")
-            if isinstance(call_id, str) and call_id:
-                completed_call_ids.add(call_id)
-            if message.get(PROTECTED_TOOL_OUTPUT):
-                continue
-            return index
-        if message.get("role") == "assistant" and isinstance(message.get("tool_calls"), list):
-            call_ids = {
-                str(tool_call.get("id") or tool_call.get("call_id") or "")
-                for tool_call in message["tool_calls"]
-                if isinstance(tool_call, dict)
-            } - {""}
-            if call_ids and not call_ids.issubset(completed_call_ids):
-                return None
-    return None
-
-
-def _compact_prunable_delegation_replays(
-    messages: list[dict[str, Any]],
-    *,
-    max_historical_tool_result_tokens: int,
-    token_counter: Callable[[str], int] | None = None,
-    force: bool = False,
-) -> tuple[list[dict[str, Any]], bool]:
-    if max_historical_tool_result_tokens <= 0:
-        return messages, False
-    projected: list[dict[str, Any]] = []
-    changed = False
-    for message in messages:
-        if not message.get("_delegation_result_replay"):
-            projected.append(message)
-            continue
-        if (
-            not force
-            and _get_message_token_estimate(message, token_counter)
-            <= max_historical_tool_result_tokens
-        ):
-            projected.append(message)
-            continue
-        call_id = message.get("_recovery_call_id")
-        session_id = message.get("_source_session_id")
+    call_id = message.get("_recovery_call_id")
+    session_id = message.get("_source_session_id")
+    if message.get("_delegation_partial_result"):
+        # Child tool evidence is not proof that the parent tool call settled.
+        guidance = "No verified recovery link is available for this partial result."
+    else:
         handle_parts: list[str] = []
         if isinstance(call_id, str) and call_id:
             handle_parts.append(f"read_tool_output(call_id={call_id!r})")
         if isinstance(session_id, str) and session_id:
             handle_parts.append(f"get_subsession(session_id={session_id!r})")
         handle = " or ".join(handle_parts) or "the original delegation event"
-        compacted = dict(message)
-        compacted["content"] = (
-            "<delegation_result_compacted>\n"
-            "Prior delegation result replay was compacted under context pressure. "
-            f"Recover the full result with {handle}.\n"
-            "</delegation_result_compacted>"
-        )
-        compacted[PROJECTED_COMPACTED] = True
-        projected.append(compacted)
-        changed = True
-    return projected, changed
+        guidance = f"Recover the full result with {handle}."
+    compacted = dict(message)
+    # Preserve the prior rendering for ordinary results. Partial recoveries also
+    # need the corrected text on replay of decisions persisted before the fix.
+    compacted["content"] = (
+        "<delegation_result_compacted>\n"
+        "Prior delegation result replay was compacted under context pressure. "
+        f"{guidance}\n"
+        "</delegation_result_compacted>"
+    )
+    compacted[PROJECTED_COMPACTED] = True
+    return compacted
 
 
-def _latest_turn_has_unresolved_tool_call(
-    messages: list[dict[str, Any]], latest_turn_start: int
-) -> bool:
-    """Return true when latest turn has assistant tool calls without all results."""
-    if latest_turn_start >= len(messages):
-        return False
-    call_ids: set[str] = set()
-    completed_call_ids: set[str] = set()
-    for index in range(latest_turn_start, len(messages)):
-        message = messages[index]
-        if message.get("role") == "assistant" and isinstance(message.get("tool_calls"), list):
-            call_ids.update(
-                str(tool_call.get("id") or tool_call.get("call_id") or "")
-                for tool_call in message["tool_calls"]
-                if isinstance(tool_call, dict)
-            )
-        elif message.get("role") == "tool":
-            call_id = message.get("tool_call_id")
-            if isinstance(call_id, str):
-                completed_call_ids.add(call_id)
-    call_ids.discard("")
-    return bool(call_ids - completed_call_ids)
+# ── Context projection policy ────────────────────────────────────────────────────────
 
 
-# ── Main projection function ──────────────────────────────────────────────────
+@dataclass(frozen=True)
+class ContextProjectionPolicy:
+    """The single context rule, in tokens of one model's available prompt budget.
 
-
-def project_messages(
-    messages: list[dict[str, Any]],
-    *,
-    preserve_recent_completed_tool_groups: int = DEFAULT_PRESERVED_TOOL_GROUPS,
-    preserve_recent_completed_tool_bytes: int | None = None,  # deprecated, ignored
-    max_historical_tool_result_bytes: int | None = None,  # deprecated, ignored
-    arg_clear_threshold: int = _ARG_CLEAR_THRESHOLD,
-    pressure_mode: PressureMode | ProjectionPressureMode = PressureMode.normal,
-    policy: ProjectionPolicy | None = None,
-    prior_state: ProjectionTurnState | None = None,
-    token_counter: Callable[[str], int] | None = None,
-    required_savings_tokens: int | None = None,
-    allow_unrecoverable_projection: bool = False,
-) -> ProjectionResult:
-    """Project a rich transcript into a compact model-facing view.
-
-    Parameters
-    ----------
-    prior_state:
-        When provided, ``committed_preservations`` from the prior cycle are
-        respected — groups already sent to the model are not demoted unless
-        ``pressure_mode == "critical"``.  On success the caller should call
-        ``prior_state.commit_preservations(preserved_anchors)`` with the
-        anchors of groups that were kept preserved in this result.
-    token_counter:
-        Optional callable ``(text: str) -> int``.  Defaults to
-        ``default_token_estimate``.  Results are cached on message dicts.
-    required_savings_tokens:
-        When provided for a non-critical projection, compact the oldest
-        eligible groups only until this savings target is met.
-    allow_unrecoverable_projection:
-        Permit savings-targeted compaction without a recovery handle. Keep
-        false for normal pressure; hard pruning remains the provider-safety
-        fallback.
+    A request at or above ``trigger_tokens`` is projected down to the target of its
+    phase. A projection that leaves the prompt above ``exhaustion_tokens`` (between
+    that target and the trigger) is exhausted; the caller compacts instead of
+    projecting again on every request.
     """
-    if policy is not None:
-        preserve_recent_completed_tool_groups = policy.preserve_recent_completed_tool_groups
-        preserve_recent_completed_tool_tokens = policy.preserve_recent_completed_tool_tokens
-        max_historical_tool_result_tokens = policy.max_historical_tool_result_tokens
-        arg_clear_threshold = policy.arg_clear_threshold
-        pressure_mode = policy.pressure_mode
+
+    available_prompt_tokens: int
+    trigger_tokens: int
+    cross_turn_target_tokens: int
+    within_turn_target_tokens: int
+
+    @classmethod
+    def from_budget(cls, available_prompt_tokens: int) -> ContextProjectionPolicy:
+        """Derive the trigger and per-phase targets from the available prompt budget."""
+
+        available = max(1, int(available_prompt_tokens))
+        return cls(
+            available_prompt_tokens=available,
+            trigger_tokens=int(available * PROJECTION_TRIGGER_FRACTION),
+            cross_turn_target_tokens=int(available * CROSS_TURN_TARGET_FRACTION),
+            within_turn_target_tokens=int(available * WITHIN_TURN_TARGET_FRACTION),
+        )
+
+    def target_tokens(self, phase: ProjectionPhase) -> int:
+        """Return the prompt size a projection in ``phase`` aims for."""
+
+        return (
+            self.within_turn_target_tokens
+            if phase == "within_turn"
+            else self.cross_turn_target_tokens
+        )
+
+    def exhaustion_tokens(self, phase: ProjectionPhase) -> int:
+        """Return the prompt size above which a triggered projection counts as exhausted."""
+
+        target = self.target_tokens(phase)
+        return target + int(PROJECTION_EXHAUSTION_WEIGHT * (self.trigger_tokens - target))
+
+    def projection_exhausted(
+        self, phase: ProjectionPhase, *, before_tokens: int, after_tokens: int
+    ) -> bool:
+        """Return true when a prompt at the trigger could not be projected far enough."""
+
+        return before_tokens >= self.trigger_tokens and after_tokens > self.exhaustion_tokens(phase)
+
+    @property
+    def protected_recent_tokens(self) -> int:
+        """Return the token share reserved for the newest verbatim tool results."""
+
+        return int(self.available_prompt_tokens * PROTECTED_RECENT_TOKENS_FRACTION)
+
+    @property
+    def tool_result_cap_chars(self) -> int:
+        """Return the size above which a new tool result is truncated at ingestion."""
+
+        scaled = int(
+            self.available_prompt_tokens
+            * TOOL_RESULT_INGESTION_FRACTION
+            * _TOOL_RESULT_CHARS_PER_TOKEN
+        )
+        return min(TOOL_RESULT_INGESTION_MAX_CHARS, max(TOOL_RESULT_INGESTION_MIN_CHARS, scaled))
+
+    def as_metadata(self) -> dict[str, int]:
+        """Return the content-free sizing reported in usage metadata."""
+
+        return {
+            "available_prompt_tokens": self.available_prompt_tokens,
+            "trigger_tokens": self.trigger_tokens,
+            "cross_turn_target_tokens": self.cross_turn_target_tokens,
+            "within_turn_target_tokens": self.within_turn_target_tokens,
+            "cross_turn_exhaustion_tokens": self.exhaustion_tokens("cross_turn"),
+            "within_turn_exhaustion_tokens": self.exhaustion_tokens("within_turn"),
+        }
+
+
+@dataclass(frozen=True)
+class ToolHistoryProjection:
+    """Result of one projection: the rendered transcript and content-free statistics."""
+
+    messages: list[dict[str, Any]]
+    cleared_call_ids: frozenset[str]
+    cleared_results: int
+    cleared_tokens: int
+    current_turn_cleared_tokens: int
+    oldest_cleared_turns_ago: int | None
+    newest_cleared_turns_ago: int | None
+    cleared_call_signatures: frozenset[str]
+    omitted_notices: int = 0
+    omitted_notice_tokens: int = 0
+    # Native thinking after the first change, which now fails the prefix check.
+    invalidated_thinking_blocks: int = 0
+
+    @property
+    def changed(self) -> bool:
+        """Whether the projection cleared anything."""
+
+        return self.cleared_results > 0 or bool(self.cleared_call_ids) or self.omitted_notices > 0
+
+
+def tool_call_signature(name: str, arguments: Any) -> str:
+    """Return a content-free identity for a tool call, used to detect re-reads."""
+
+    if not isinstance(arguments, str):
+        arguments = json.dumps(arguments, sort_keys=True, default=str)
     else:
-        # Legacy callers may pass byte-based values; convert with heuristic.
-        preserve_recent_completed_tool_tokens = (
-            DEFAULT_PRESERVED_TOOL_TOKENS
-            if preserve_recent_completed_tool_bytes is None
-            else preserve_recent_completed_tool_bytes // 4
-        )
-        max_historical_tool_result_tokens = (
-            DEFAULT_MAX_HISTORICAL_TOOL_RESULT_TOKENS
-            if max_historical_tool_result_bytes is None
-            else max_historical_tool_result_bytes // 4
-        )
+        with contextlib.suppress(ValueError):
+            arguments = json.dumps(json.loads(arguments), sort_keys=True, default=str)
+    payload = f"{name}\0{arguments}"
+    return hashlib.sha1(payload.encode(), usedforsecurity=False).hexdigest()[:16]
 
-    committed = prior_state.committed_preservations if prior_state is not None else set()
-    demoted = prior_state.demoted_anchors if prior_state is not None else set()
-    is_critical = pressure_mode == "critical" or pressure_mode == PressureMode.critical
-    savings_target = (
-        None if required_savings_tokens is None else max(0, int(required_savings_tokens))
-    )
-    if policy is None and is_critical:
-        preserve_recent_completed_tool_groups = min(preserve_recent_completed_tool_groups, 2)
 
-    messages, delegation_replays_compacted = _compact_prunable_delegation_replays(
-        list(messages),
-        max_historical_tool_result_tokens=max_historical_tool_result_tokens,
-        token_counter=token_counter,
-    )
-    groups = _collect_tool_groups(messages)
-    if not groups:
-        return ProjectionResult(messages=messages, mutable_start_index=0)
+@dataclass(frozen=True)
+class _ProjectionCandidate:
+    first_index: int
+    message_indices: tuple[int, ...]
+    group: _ToolGroup | None
+    notice: bool = False
 
-    preserve_recent_completed_tool_groups = max(0, int(preserve_recent_completed_tool_groups))
-    latest_turn_start = _latest_real_user_index(messages)
-    allow_latest_turn_compaction = pressure_mode in {"pressure", "critical"} or pressure_mode in {
-        PressureMode.pressure,
-        PressureMode.critical,
-    }
-    completed_groups = [
-        group
-        for group in groups
-        if group.completed
-        and not group.protected
-        and (group.assistant_index < latest_turn_start or allow_latest_turn_compaction)
+
+def _result_indices(messages: list[dict[str, Any]]) -> list[int]:
+    return [
+        index
+        for index, message in enumerate(messages)
+        if message.get("role") == "tool" or message.get("_delegation_result_replay")
     ]
-    latest_turn_completed_groups = [
-        group for group in completed_groups if group.assistant_index >= latest_turn_start
-    ]
-    latest_turn_preserved_indices: set[int] = set()
-    if latest_turn_completed_groups and not _latest_turn_has_unresolved_tool_call(
-        messages, latest_turn_start
-    ):
-        latest_turn_preserved_indices.add(latest_turn_completed_groups[-1].assistant_index)
-
-    preserved_slice = (
-        completed_groups[-preserve_recent_completed_tool_groups:]
-        if preserve_recent_completed_tool_groups > 0
-        else []
-    )
-    preserve_recent_completed_tool_tokens = max(0, int(preserve_recent_completed_tool_tokens))
-    while (
-        preserve_recent_completed_tool_tokens > 0
-        and len(preserved_slice) > 1
-        and sum(
-            _estimated_group_tokens(messages, group, token_counter) for group in preserved_slice
-        )
-        > preserve_recent_completed_tool_tokens
-    ):
-        preserved_slice = preserved_slice[1:]
-
-    max_historical_tool_result_tokens = max(0, int(max_historical_tool_result_tokens))
-    if savings_target is not None and not is_critical:
-        preserved_assistant_indices = {
-            group.assistant_index for group in completed_groups
-        } | latest_turn_preserved_indices
-    else:
-        oversized_preserved_indices = {
-            group.assistant_index
-            for group in preserved_slice
-            if _group_has_oversized_recoverable_tool_result(
-                messages,
-                group,
-                max_historical_tool_result_tokens=max_historical_tool_result_tokens,
-                token_counter=token_counter,
-            )
-        }
-        preserved_assistant_indices = {
-            group.assistant_index
-            for group in preserved_slice
-            if group.assistant_index not in oversized_preserved_indices
-        } | latest_turn_preserved_indices
-
-    recovery_pin_groups: list[_ToolGroup] = []
-    if prior_state is not None and prior_state.recovery_result_call_ids:
-        recovery_pin_groups = [
-            group
-            for group in completed_groups
-            if group.call_ids & prior_state.recovery_result_call_ids
-        ]
-    recovery_pin_budget_tokens = max(0, int(preserve_recent_completed_tool_tokens * 0.40))
-    recovery_pin_groups = _token_capped_groups(
-        messages,
-        recovery_pin_groups,
-        token_budget=recovery_pin_budget_tokens,
-        token_counter=token_counter,
-    )
-    recovery_pin_indices = {group.assistant_index for group in recovery_pin_groups}
-
-    if is_critical:
-        # Critical: keep token-capped same-turn recency plus recovery pins.
-        latest_turn_critical_groups: list[_ToolGroup] = []
-        if latest_turn_completed_groups and not _latest_turn_has_unresolved_tool_call(
-            messages, latest_turn_start
-        ):
-            latest_turn_critical_groups = latest_turn_completed_groups[
-                -preserve_recent_completed_tool_groups:
-            ]
-        latest_turn_critical_groups = _token_capped_groups(
-            messages,
-            latest_turn_critical_groups,
-            token_budget=preserve_recent_completed_tool_tokens,
-            token_counter=token_counter,
-        )
-        preserved_assistant_indices = {
-            group.assistant_index for group in latest_turn_critical_groups
-        } | recovery_pin_indices
-    else:
-        # Non-critical: honour committed_preservations — never demote a group
-        # that has already been sent to the model in preserved form.
-        committed_indices = {
-            group.assistant_index for group in groups if _group_anchor(group) in committed
-        }
-        preserved_assistant_indices = (
-            preserved_assistant_indices | committed_indices | recovery_pin_indices
-        )
-    if demoted:
-        demoted_indices = {
-            group.assistant_index for group in groups if _group_anchor(group) in demoted
-        }
-        preserved_assistant_indices.difference_update(demoted_indices)
-
-    if savings_target is not None and not is_critical and savings_target > 0:
-        accumulated_savings = 0
-        for group in completed_groups:
-            if accumulated_savings >= savings_target:
-                break
-            if group.assistant_index not in preserved_assistant_indices:
-                continue
-            anchor = _group_anchor(group)
-            if anchor in committed or group.assistant_index in recovery_pin_indices:
-                continue
-            if not allow_unrecoverable_projection and not _group_has_recoverable_tool_results(
-                messages, group
-            ):
-                continue
-            preserved_assistant_indices.remove(group.assistant_index)
-            accumulated_savings += _estimated_group_compaction_savings(
-                messages,
-                group,
-                arg_clear_threshold=arg_clear_threshold,
-                token_counter=token_counter,
-            )
-
-    compacted_by_index = {
-        group.assistant_index: group
-        for group in completed_groups
-        if group.assistant_index not in preserved_assistant_indices
-    }
-    if demoted:
-        # A prior placeholder must stay a placeholder even after pressure eases
-        # or latest-turn protection would otherwise remove it from the normal
-        # compaction candidate set.
-        compacted_by_index.update(
-            {
-                group.assistant_index: group
-                for group in groups
-                if group.completed and not group.protected and _group_anchor(group) in demoted
-            }
-        )
-    compacted_groups = [compacted_by_index[index] for index in sorted(compacted_by_index)]
-    if prior_state is not None and compacted_groups:
-        demoted_anchors = {_group_anchor(group) for group in compacted_groups}
-        prior_state.record_demotions(demoted_anchors)
-        if is_critical:
-            prior_state.prune_committed_preservations(demoted_anchors)
-    if not compacted_groups:
-        # Nothing to compact — record preserved anchors and return.
-        if prior_state is not None:
-            preserved_anchors = {
-                _group_anchor(g) for g in groups if g.assistant_index in preserved_assistant_indices
-            }
-            prior_state.commit_preservations(preserved_anchors)
-        return ProjectionResult(messages=list(messages), mutable_start_index=0)
-
-    compacted_assistant_indices = {group.assistant_index for group in compacted_groups}
-    compacted_call_ids = {call_id for group in compacted_groups for call_id in group.call_ids}
-    unconsumed_images = _unconsumed_tool_image_indices(messages)
-
-    projected: list[dict[str, Any]] = []
-    for index, message in enumerate(messages):
-        if index in compacted_assistant_indices:
-            projected.append(
-                clear_large_tool_call_arguments(message, arg_clear_threshold=arg_clear_threshold)
-            )
-            continue
-        if (
-            message.get("role") == "tool"
-            and message.get("tool_call_id") in compacted_call_ids
-            and compaction_shrinks_tool_result(message)
-        ):
-            projected.append(compact_tool_result(message))
-            continue
-        if (
-            index not in unconsumed_images
-            and message.get(TOOL_ATTACHMENT_CONTEXT)
-            and (
-                message.get(TOOL_CALL_ID) in compacted_call_ids
-                or message.get("tool_call_id") in compacted_call_ids
-            )
-        ):
-            projected.append(compact_tool_attachment_context(message))
-            continue
-        projected.append(dict(message))
-
-    mutable_start_index = min(
-        (
-            group.assistant_index
-            for group in groups
-            if group.assistant_index not in compacted_assistant_indices
-        ),
-        default=len(projected),
-    )
-    if mutable_start_index >= len(projected):
-        mutable_start_index = len(projected)
-
-    # Record which groups were preserved so the next cycle can honour them.
-    if prior_state is not None:
-        preserved_anchors = {
-            _group_anchor(g) for g in groups if g.assistant_index in preserved_assistant_indices
-        }
-        prior_state.commit_preservations(preserved_anchors)
-
-    return ProjectionResult(messages=projected, mutable_start_index=mutable_start_index)
 
 
-# ── Fallback pruning ──────────────────────────────────────────────────────────
+def _protected_result_indices(
+    messages: list[dict[str, Any]],
+    result_indices: list[int],
+    *,
+    cap: int,
+    token_budget: int | None,
+    token_counter: Callable[[str], int] | None,
+) -> set[int]:
+    protected: set[int] = set()
+    used = 0
+    floor = min(cap, PROTECTED_RECENT_TOOL_RESULTS_MIN)
+    for index in reversed(result_indices):
+        if len(protected) >= cap:
+            break
+        tokens = _get_message_token_estimate(dict(messages[index]), token_counter)
+        if len(protected) >= floor and token_budget is not None and used + tokens > token_budget:
+            break
+        protected.add(index)
+        used += tokens
+    return protected
 
 
-def prune_projected_messages(
+def _turns_after(boundaries: list[int], index: int) -> int:
+    return sum(1 for boundary in boundaries if boundary > index)
+
+
+def project_tool_history(
     messages: list[dict[str, Any]],
     *,
-    protect_tokens: int,
-    minimum_savings: int,
-    min_index_to_modify: int = 0,
-    arg_clear_threshold: int = _ARG_CLEAR_THRESHOLD,
+    required_savings_tokens: int,
     token_counter: Callable[[str], int] | None = None,
-    pressure_mode: PressureMode | ProjectionPressureMode = PressureMode.normal,
-    recovery_result_call_ids: set[str] | None = None,
-    recovery_pin_budget_tokens: int | None = None,
-) -> list[dict[str, Any]]:
-    """Fallback pruning for the mutable tail after normal projection."""
+    protected_recent_results: int = PROTECTED_RECENT_TOOL_RESULTS,
+    protected_recent_tokens: int | None = None,
+    arg_clear_threshold: int = _ARG_CLEAR_THRESHOLD,
+) -> ToolHistoryProjection:
+    """Clear the oldest tool evidence until ``required_savings_tokens`` are saved.
 
-    count = token_counter or default_token_estimate
-    result = list(messages)
-    latest_turn_start = _latest_real_user_index(result)
-    allow_latest_turn_pruning = pressure_mode in {
-        "pressure",
-        "critical",
-        PressureMode.pressure,
-        PressureMode.critical,
-    } and not _latest_turn_has_unresolved_tool_call(result, latest_turn_start)
-    protected_tokens = 0
-    pruneable_result_indices: list[int] = []
-    pruneable_call_ids: set[str] = set()
-    pruneable_attachment_indices: list[int] = []
+    Candidates are complete tool-call groups with a recoverable result,
+    delegation result replays and superseded notices, oldest first. Once a
+    projection changes anything, every superseded notice after its first change
+    is omitted too: that suffix is rewritten anyway, so omitting them costs no
+    extra cache write. In a cleared group each
+    recoverable result gets a placeholder that names its recovery path
+    (results without a saved output stay verbatim), call arguments above ``arg_clear_threshold`` characters are
+    replaced by a bounded preview, and attachment context is compacted. The
+    newest ``protected_recent_results`` results, protected outputs, incomplete
+    groups and images not yet seen by the model stay verbatim. Recent results
+    are protected newest first: always ``PROTECTED_RECENT_TOOL_RESULTS_MIN``,
+    then more while they fit in ``protected_recent_tokens``, up to
+    ``protected_recent_results`` in total. Savings are
+    estimated in ``token_counter`` units; the caller recounts the result.
+    """
+
+    required = max(0, int(required_savings_tokens))
+    result = [dict(message) for message in messages]
+    # Unchanged message objects let decision diffing skip a no-op projection.
+    empty = ToolHistoryProjection(
+        messages=list(messages),
+        cleared_call_ids=frozenset(),
+        cleared_results=0,
+        cleared_tokens=0,
+        current_turn_cleared_tokens=0,
+        oldest_cleared_turns_ago=None,
+        newest_cleared_turns_ago=None,
+        cleared_call_signatures=frozenset(),
+    )
+    if required <= 0:
+        return empty
+    result_indices = _result_indices(result)
+    protected_indices = _protected_result_indices(
+        result,
+        result_indices,
+        cap=protected_recent_results,
+        token_budget=protected_recent_tokens,
+        token_counter=token_counter,
+    )
     unconsumed_images = _unconsumed_tool_image_indices(result)
-    recovery_pin_ids = {call_id for call_id in (recovery_result_call_ids or set()) if call_id}
-    recovery_pin_result_indices: set[int] = set()
-    if recovery_pin_ids:
-        pin_candidates: list[tuple[int, int]] = []
-        for index, message in enumerate(result):
-            if message.get("role") != "tool" or message.get("tool_call_id") not in recovery_pin_ids:
-                continue
-            content = message.get("content", "")
-            pin_candidates.append((index, count(content) if isinstance(content, str) else 0))
-        pin_budget = (
-            max(0, int(recovery_pin_budget_tokens))
-            if recovery_pin_budget_tokens is not None
-            else max(0, int(protect_tokens * 0.40))
+    boundaries = [index for index, message in enumerate(result) if _is_real_turn_boundary(message)]
+
+    candidates: list[_ProjectionCandidate] = []
+    for group in _collect_tool_groups(result):
+        if not group.completed or group.protected:
+            continue
+        if protected_indices.intersection(group.message_indices):
+            continue
+        # A placeholder must name a recovery path; unrecoverable evidence is
+        # left to compaction, which summarizes it instead.
+        if not _group_has_recoverable_tool_result(result, group):
+            continue
+        candidates.append(
+            _ProjectionCandidate(
+                first_index=group.assistant_index,
+                message_indices=group.message_indices,
+                group=group,
+            )
         )
-        while pin_candidates and sum(tokens for _, tokens in pin_candidates) > pin_budget:
-            pin_candidates = pin_candidates[1:]
-        recovery_pin_result_indices = {index for index, _ in pin_candidates}
-    newest_latest_turn_tool_index = _newest_completed_latest_turn_tool_index(
-        result, latest_turn_start
+    for index, message in enumerate(result):
+        if (
+            message.get("_delegation_result_replay")
+            and not message.get(PROJECTED_COMPACTED)
+            and index not in protected_indices
+        ):
+            candidates.append(
+                _ProjectionCandidate(first_index=index, message_indices=(index,), group=None)
+            )
+    superseded_notices = superseded_notice_indices(result)
+    candidates.extend(
+        _ProjectionCandidate(first_index=index, message_indices=(index,), group=None, notice=True)
+        for index in superseded_notices
+    )
+    candidates.sort(key=lambda candidate: candidate.first_index)
+
+    saved = 0
+    current_turn_saved = 0
+    cleared_results = 0
+    cleared_call_ids: set[str] = set()
+    signatures: set[str] = set()
+    ages: list[int] = []
+    omitted_notices: set[int] = set()
+    omitted_notice_tokens = 0
+    first_changed_index: int | None = None
+    for candidate in candidates:
+        if saved >= required:
+            break
+        if candidate.notice:
+            tokens = _get_message_token_estimate(dict(result[candidate.first_index]), token_counter)
+            omitted_notices.add(candidate.first_index)
+            omitted_notice_tokens += tokens
+            saved += tokens
+            if first_changed_index is None:
+                first_changed_index = candidate.first_index
+            continue
+        # Count on throwaway copies so kept messages are returned unchanged.
+        before_tokens = sum(
+            _get_message_token_estimate(dict(result[index]), token_counter)
+            for index in candidate.message_indices
+        )
+        changed = False
+        for index in candidate.message_indices:
+            message = result[index]
+            if candidate.group is None:
+                updated = compact_delegation_replay(message)
+            elif index == candidate.group.assistant_index:
+                updated = clear_large_tool_call_arguments(
+                    message, arg_clear_threshold=arg_clear_threshold
+                )
+            elif message.get("role") == "tool":
+                version = _result_rendering_version(message)
+                if version is None or not compaction_shrinks_tool_result(message):
+                    continue
+                updated = compact_tool_result(message, rendering_policy_version=version)
+                cleared_results += 1
+            elif (
+                message.get(TOOL_ATTACHMENT_CONTEXT)
+                and not message.get(PROJECTED_COMPACTED)
+                and index not in unconsumed_images
+            ):
+                updated = compact_tool_attachment_context(message)
+            else:
+                continue
+            if updated == message:
+                continue
+            updated.pop(TOKEN_ESTIMATE, None)
+            result[index] = updated
+            changed = True
+        if not changed:
+            continue
+        if first_changed_index is None:
+            first_changed_index = candidate.first_index
+        if candidate.group is None:
+            cleared_results += 1
+        after_tokens = sum(
+            _get_message_token_estimate(dict(result[index]), token_counter)
+            for index in candidate.message_indices
+        )
+        savings = max(0, before_tokens - after_tokens)
+        saved += savings
+        turns_ago = _turns_after(boundaries, candidate.first_index)
+        ages.append(turns_ago)
+        if turns_ago == 0:
+            current_turn_saved += savings
+        if candidate.group is not None:
+            cleared_call_ids.update(candidate.group.call_ids)
+            for call in messages[candidate.group.assistant_index].get("tool_calls") or []:
+                function = call.get("function") if isinstance(call, dict) else None
+                if isinstance(function, dict) and isinstance(function.get("name"), str):
+                    signatures.add(
+                        tool_call_signature(function["name"], function.get("arguments", ""))
+                    )
+    if first_changed_index is None:
+        return empty
+    for index in superseded_notices:
+        if index > first_changed_index and index not in omitted_notices:
+            tokens = _get_message_token_estimate(dict(result[index]), token_counter)
+            omitted_notices.add(index)
+            omitted_notice_tokens += tokens
+            saved += tokens
+    # Thinking leads its message, so the first changed message keeps its blocks valid.
+    invalidated_thinking_blocks = sum(
+        _native_thinking_block_count(message)
+        for index, message in enumerate(result)
+        if index > first_changed_index
+    )
+    return ToolHistoryProjection(
+        messages=[message for index, message in enumerate(result) if index not in omitted_notices],
+        cleared_call_ids=frozenset(cleared_call_ids),
+        cleared_results=cleared_results,
+        cleared_tokens=saved,
+        current_turn_cleared_tokens=current_turn_saved,
+        oldest_cleared_turns_ago=max(ages) if ages else None,
+        newest_cleared_turns_ago=min(ages) if ages else None,
+        cleared_call_signatures=frozenset(signatures),
+        omitted_notices=len(omitted_notices),
+        omitted_notice_tokens=omitted_notice_tokens,
+        invalidated_thinking_blocks=invalidated_thinking_blocks,
     )
 
-    for index in range(len(result) - 1, min_index_to_modify - 1, -1):
-        if index >= latest_turn_start and not allow_latest_turn_pruning:
-            continue
-        if index == newest_latest_turn_tool_index:
-            continue
-        message = result[index]
-        if message.get("role") != "tool":
-            continue
-        if message.get(PROTECTED_TOOL_OUTPUT) or message.get(PROJECTED_COMPACTED):
-            continue
-        if index in recovery_pin_result_indices:
-            continue
-        content = message.get("content", "")
-        tokens = count(content) if isinstance(content, str) else 0
-        if protected_tokens + tokens <= protect_tokens:
-            protected_tokens += tokens
-        elif compaction_shrinks_tool_result(message):
-            pruneable_result_indices.append(index)
-            call_id = message.get("tool_call_id")
-            if isinstance(call_id, str) and call_id:
-                pruneable_call_ids.add(call_id)
 
-    pruneable_call_indices: list[int] = []
-    max_call_index = len(result) if allow_latest_turn_pruning else latest_turn_start
-    for index in range(min_index_to_modify, max_call_index):
-        message = result[index]
-        if message.get("role") != "assistant" or not isinstance(message.get("tool_calls"), list):
-            continue
-        tool_calls = message["tool_calls"]
-        if not any(
-            isinstance(tc, dict) and tc.get("id") in pruneable_call_ids for tc in tool_calls
-        ):
-            continue
-        total_arg_size = sum(
-            len(
-                json.dumps(
-                    tc.get("function", {}).get("arguments", {}),
-                    default=str,
+def context_projection_log_fields(
+    tool_projection: ToolHistoryProjection,
+    *,
+    phase: ProjectionPhase,
+    policy: ContextProjectionPolicy,
+    before_prompt_tokens: int,
+    after_prompt_tokens: int,
+    dropped_thinking_blocks: int = 0,
+) -> dict[str, Any]:
+    """Return the content-free fields of a ``context projection applied`` log record."""
+
+    return {
+        "dropped_thinking_blocks": dropped_thinking_blocks,
+        "invalidated_thinking_blocks": tool_projection.invalidated_thinking_blocks,
+        "projection_phase": phase,
+        "trigger_tokens": policy.trigger_tokens,
+        "target_tokens": policy.target_tokens(phase),
+        "available_prompt_tokens": policy.available_prompt_tokens,
+        "before_prompt_tokens": before_prompt_tokens,
+        "after_prompt_tokens": after_prompt_tokens,
+        "cleared_tokens": tool_projection.cleared_tokens,
+        "cleared_results": tool_projection.cleared_results,
+        "cleared_calls": len(tool_projection.cleared_call_ids),
+        "omitted_notices": tool_projection.omitted_notices,
+        "omitted_notice_tokens": tool_projection.omitted_notice_tokens,
+        "oldest_cleared_turns_ago": tool_projection.oldest_cleared_turns_ago,
+        "newest_cleared_turns_ago": tool_projection.newest_cleared_turns_ago,
+        "current_turn_cleared_share": (
+            round(tool_projection.current_turn_cleared_tokens / tool_projection.cleared_tokens, 3)
+            if tool_projection.cleared_tokens
+            else 0.0
+        ),
+    }
+
+
+@dataclass(frozen=True)
+class ProjectionEvidence:
+    """A tool call that recovered or repeated a call cleared by a recent projection."""
+
+    kind: Literal["recovered", "re_read"]
+    projection_id: str
+    phase: str
+    requests_since_projection: int
+    recoveries_of_source: int
+
+
+@dataclass
+class ContextProjectionTracker:
+    """Turn-owned memory of applied projections, used only to measure evidence reuse.
+
+    A recovery-tool call for a cleared call, or a call repeating the name and
+    arguments of a cleared call, within ``RECOVERY_WINDOW_REQUESTS`` model
+    requests after the projection counts as evidence the projection removed something the
+    agent still needed. Nothing here changes what a projection removes, except that a
+    source recovered twice is reported so its result can be protected.
+    """
+
+    request_index: int = 0
+    cleared_calls: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    cleared_signatures: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    recoveries: dict[str, int] = field(default_factory=dict)
+
+    def note_request(self) -> None:
+        """Count one delivered model request of the turn."""
+
+        self.request_index += 1
+
+    def record_projection(
+        self, tool_projection: ToolHistoryProjection, *, projection_id: str, phase: ProjectionPhase
+    ) -> None:
+        """Remember which calls a delivered projection cleared."""
+
+        self.record_cleared(
+            projection_id=projection_id,
+            phase=phase,
+            call_ids=tool_projection.cleared_call_ids,
+            signatures=tool_projection.cleared_call_signatures,
+        )
+
+    def record_cleared(
+        self,
+        *,
+        projection_id: str,
+        phase: str,
+        call_ids: Iterable[str],
+        signatures: Iterable[str],
+    ) -> None:
+        """Remember cleared calls of a projection applied before or during this turn."""
+
+        entry = (projection_id, phase, self.request_index)
+        for call_id in call_ids:
+            self.cleared_calls[call_id] = entry
+        for signature in signatures:
+            self.cleared_signatures[signature] = entry
+
+    def observe_tool_call(
+        self, *, signature: str, recovered_call_id: str | None
+    ) -> ProjectionEvidence | None:
+        """Return evidence when a tool call reuses evidence a recent projection cleared."""
+
+        recoveries = 0
+        if recovered_call_id:
+            recoveries = self.recoveries.get(recovered_call_id, 0) + 1
+            self.recoveries[recovered_call_id] = recoveries
+        candidates: tuple[
+            tuple[Literal["recovered", "re_read"], str | None, dict[str, tuple[str, str, int]]], ...
+        ] = (
+            ("recovered", recovered_call_id, self.cleared_calls),
+            ("re_read", signature, self.cleared_signatures),
+        )
+        for kind, key, table in candidates:
+            if not key or key not in table:
+                continue
+            projection_id, phase, projection_request = table[key]
+            elapsed = self.request_index - projection_request
+            if elapsed <= RECOVERY_WINDOW_REQUESTS:
+                return ProjectionEvidence(
+                    kind=kind,
+                    projection_id=projection_id,
+                    phase=phase,
+                    requests_since_projection=elapsed,
+                    recoveries_of_source=recoveries,
                 )
-            )
-            for tc in tool_calls
-            if isinstance(tc, dict)
-        )
-        if total_arg_size > arg_clear_threshold:
-            pruneable_call_indices.append(index)
-
-    for index in range(min_index_to_modify, max_call_index):
-        if index in unconsumed_images:
-            continue
-        message = result[index]
-        if not message.get(TOOL_ATTACHMENT_CONTEXT) or message.get(PROJECTED_COMPACTED):
-            continue
-        call_id = message.get(TOOL_CALL_ID) or message.get("tool_call_id")
-        if call_id in pruneable_call_ids:
-            pruneable_attachment_indices.append(index)
-
-    total_savings = 0
-    for index in pruneable_result_indices:
-        content = result[index].get("content", "")
-        if isinstance(content, str):
-            total_savings += max(
-                0,
-                count(content) - count(build_compacted_tool_result_placeholder(result[index])),
-            )
-    for index in pruneable_call_indices:
-        for tool_call in result[index].get("tool_calls", []):
-            if isinstance(tool_call, dict):
-                args = tool_call.get("function", {}).get("arguments", {})
-                total_savings += count(json.dumps(args, default=str))
-    for index in pruneable_attachment_indices:
-        total_savings += count(json.dumps(result[index].get("content", ""), default=str))
-    if total_savings < minimum_savings:
-        return result
-
-    # Apply oldest-first so the demotion frontier advances forward.  Candidate
-    # collection still walks newest-first to preserve the protect-token semantics
-    # (newer results spend the protected budget first).
-    for index in sorted(pruneable_result_indices):
-        message = result[index]
-        result[index] = compact_tool_result(message)
-    for index in pruneable_call_indices:
-        result[index] = clear_large_tool_call_arguments(
-            result[index], arg_clear_threshold=arg_clear_threshold
-        )
-    for index in pruneable_attachment_indices:
-        message = result[index]
-        result[index] = compact_tool_attachment_context(message)
-    return result
-
-
-# ── Legacy byte-based helpers (kept for backward compat) ─────────────────────
-
-
-def _estimated_group_bytes(messages: list[dict[str, Any]], group: _ToolGroup) -> int:
-    """Deprecated: use ``_estimated_group_tokens`` instead."""
-    return _estimated_group_tokens(messages, group) * 4
+        return None

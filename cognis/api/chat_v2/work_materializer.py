@@ -58,7 +58,7 @@ from cognis.store.models import (
 
 logger = get_logger(__name__)
 
-WORK_MATERIALIZER_VERSION = "work-v9"
+WORK_MATERIALIZER_VERSION = "work-v10"
 WORK_RECORD_MAX_BYTES = 128 * 1024
 WORK_REPAIR_PAGE_SIZE = 500
 WORK_REPAIR_CONCURRENCY = 2

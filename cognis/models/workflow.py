@@ -9,6 +9,7 @@ from typing import Any, Literal, cast
 
 from jsonschema import Draft202012Validator, SchemaError
 from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from cognis import json_codec as json
 from cognis.models.config import NORMALIZED_REASONING_LEVELS, normalize_reasoning_level
@@ -346,12 +347,33 @@ class StepToolOverrides(BaseModel):
     exclude: list[str] = Field(default_factory=list)
 
 
+_UNSET_OMITTED_PROFILE_FIELDS = ("all_tools", "deferred", "agent_group_exposure")
+
+
 class StepProfileConfig(BaseModel):
     """Inline profile matrix and tool overrides for a step."""
 
     matrix: dict[str, list[ToolCapability]] = Field(default_factory=dict)
     tool_overrides: StepToolOverrides = Field(default_factory=StepToolOverrides)
     allow_tool_search: bool = True
+    # ``all_tools`` selects every tool, ``deferred`` lists selectors that stay
+    # search-only even when selected (unset inherits ``system:default``), and
+    # ``agent_group_exposure`` exposes the agent's configured tool groups
+    # directly in soft mode. They are stored-profile rules: unset fields are
+    # omitted when serialized so stored workflow definitions and their pinned
+    # digests keep their bytes, and they stay out of the JSON schemas that
+    # model-facing workflow tools embed, so discovery output is unchanged.
+    all_tools: SkipJsonSchema[bool | None] = None
+    deferred: SkipJsonSchema[list[str] | None] = None
+    agent_group_exposure: SkipJsonSchema[list[str] | None] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optional_fields(self, handler: Any) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for name in _UNSET_OMITTED_PROFILE_FIELDS:
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
 
 
 class StepRevisionConfig(BaseModel):
@@ -608,7 +630,11 @@ class StepDefinition(BaseModel):
                 self.agent_override,
                 self.agent_profile_id,
                 self.reasoning_effort,
-                self.input,
+                self.input
+                if self.type != "tool_call"
+                or self.input is None
+                or not self.input.reuse_session_from
+                else None,
                 self.completion,
                 self.on_reject,
                 self.metadata_contract,
@@ -870,6 +896,19 @@ class StepEvaluation(BaseModel):
     evaluated_at: datetime | None = None
 
 
+class DeliverableActionContext(BaseModel):
+    """Pinned owner data and untrusted caller values for an action task."""
+
+    run_id: str
+    triggered_by: str
+    deliverable_id: str
+    action: str
+    surface: Literal["owner", "grant", "project", "link"]
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    params: dict[str, Any] = Field(default_factory=dict)
+    sources: dict[str, str] = Field(default_factory=dict)
+
+
 class WorkflowState(BaseModel):
     """Runtime workflow state persisted on the Task entity."""
 
@@ -897,6 +936,7 @@ class WorkflowState(BaseModel):
     pending_pause_payload: dict[str, Any] | None = None
     current_step_status: Literal["running", "paused"] | None = None
     resume_failed_step: bool = False
+    action_context: DeliverableActionContext | None = None
 
     @field_validator("current_step_status", mode="before")
     @classmethod

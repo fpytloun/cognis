@@ -167,7 +167,9 @@ class ToolDefinition(BaseModel):
     timeout_seconds: int = 30
     non_bypassable: bool = False
     max_result_size: int = 50_000
-    content_trust: Literal["trusted", "untrusted"] = "trusted"
+    # Every tool result is external data unless a definition explicitly opts
+    # out; the router frames untrusted results for the model.
+    content_trust: Literal["trusted", "untrusted"] = "untrusted"
     risk_level: str | None = None
     aliases: list[dict[str, Any]] = Field(default_factory=list)
     canonical_name: str | None = None
@@ -510,9 +512,11 @@ def _enum_options(schema: dict[str, Any]) -> list[ToolDynamicOption]:
     properties = schema.get("properties")
     if not isinstance(properties, dict):
         return []
+    # Sorted: the schema hash covers this list, and canonical JSON transports
+    # (the HA controller bridge) reorder property keys.
     return [
         ToolDynamicOption(path=f"$.{name}", source="schema.enum", values=list(field["enum"]))
-        for name, field in properties.items()
+        for name, field in sorted(properties.items())
         if isinstance(field, dict) and isinstance(field.get("enum"), list)
     ]
 
@@ -692,6 +696,15 @@ def _sanitize_tool_segment(value: str) -> str:
     return cleaned or "tool"
 
 
+def executor_retry_call_id(call_id: str, attempt: int = 0) -> str:
+    """Derive a stable receipt identity for a controller-authorized replay."""
+    if type(attempt) is not int or attempt < 0:
+        raise ValueError("Invalid executor retry attempt")
+    if attempt == 0:
+        return call_id
+    return f"retry_{hashlib.sha256(f'{call_id}:{attempt}'.encode()).hexdigest()}"
+
+
 class ToolCall(BaseModel):
     """Normalized tool call request."""
 
@@ -700,6 +713,14 @@ class ToolCall(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     execution_scope_id: str | None = None
     runtime_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def executor_call_id(self) -> str:
+        """Keep replay receipts distinct without changing the canonical call identity."""
+        attempt = self.runtime_metadata.get("executor_retry_attempt", 0)
+        if self.name != "bash":
+            return self.call_id
+        return executor_retry_call_id(self.call_id, attempt)
 
 
 class MCPOAuth2Config(BaseModel):
@@ -714,7 +735,9 @@ class MCPOAuth2Config(BaseModel):
     client_secret_ref: str | None = None
     redirect_uri: str | None = None
     flow: Literal["auto", "authorization_code", "device_code"] = "auto"
-    callback_mode: Literal["auto", "controller_public", "executor_loopback"] = "auto"
+    callback_mode: Literal["auto", "controller_public", "executor_loopback", "loopback_manual"] = (
+        "auto"
+    )
     oauth_executor_id: str | None = None
     dynamic_client_registration: bool = False
     client_metadata_document_url: str | None = None
@@ -737,7 +760,9 @@ class MCPAuthConfig(BaseModel):
     client_secret_ref: str | None = None
     redirect_uri: str | None = None
     flow: Literal["auto", "authorization_code", "device_code"] = "auto"
-    callback_mode: Literal["auto", "controller_public", "executor_loopback"] = "auto"
+    callback_mode: Literal["auto", "controller_public", "executor_loopback", "loopback_manual"] = (
+        "auto"
+    )
     oauth_executor_id: str | None = None
     dynamic_client_registration: bool = False
     client_metadata_document_url: str | None = None
@@ -877,6 +902,8 @@ class MCPServerConfig(BaseModel):
 # Key used in executor config JSON for MCP server ID references.
 MCP_SERVER_IDS_KEY = "mcp_server_ids"
 MCP_CREDENTIAL_BINDING_PROTOCOL = "credential-bearer-v1"
+# Executors that answer ``shell.background_stop`` advertise this at executor.ready.
+BACKGROUND_SHELL_STOP_PROTOCOL = "shell-background-stop-v1"
 
 
 class ExecutorCapabilities(BaseModel):
@@ -885,6 +912,14 @@ class ExecutorCapabilities(BaseModel):
     binary_transfers: bool = False
     durable_tool_receipts: bool = False
     mcp_credential_bindings: bool = False
+    # Accepts complete nested program results (32 MiB per run) instead of the
+    # model-facing previews; negotiated with ``PROGRAM_FULL_RESULTS_PROTOCOL``.
+    program_full_results: bool = False
+    # Owner stop of background shells; negotiated with ``BACKGROUND_SHELL_STOP_PROTOCOL``.
+    background_shell_stop: bool = False
+    # Returns timed segments, accepts measured audio duration and reports
+    # non-delivery evidence for transcription; ``STT_SEGMENTS_PROTOCOL``.
+    stt_segments_v1: bool = False
     tools: list[str] = Field(default_factory=list)
     inference: bool = False
     local_inference: bool = False

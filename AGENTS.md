@@ -161,6 +161,74 @@ precedes task descriptor retirement and receipt acknowledgment. Existing task
 fences, transactions, append idempotency and scheduler cancellation still own
 recovery; no new lock, replay permission or persisted format is introduced.
 
+Bash recovery may replay only with `retryable=true` or an on-demand affirmative
+command-only classifier decision; `false` forbids it. The existing fenced
+dispatch descriptor owns a bounded retry-attempt integer, not command content.
+Each attempt has a distinct executor receipt ID and the original canonical
+call ID. Receipt reconciliation precedes replay; canonical result persistence
+precedes acknowledgment of all terminal attempts and descriptor retirement.
+Authorization and the original task/turn cancellation owner remain unchanged.
+Classifier I/O runs outside metadata transactions. Explicit cancellation is
+never replayed; only newly marked executor-shutdown interruptions opt into
+interruption recovery. Legacy unmarked cancellation results remain terminal.
+
+Intaris admits each declared logical call once. Only task recovery that proved a
+replay safe (non-delivery, read-only, or the bash opt-in) marks the call
+`admission_replay`; the fence then reserves the next `admission_attempt` on the
+existing dispatch descriptor, under the claim and task row lock, before admission,
+and the declaration uses `<call>.aN`. Call IDs, events and receipts are unchanged.
+An unmarked re-entry keeps the admitted identity, so Intaris still rejects it.
+Descriptors without the field count attempt 0 as admitted. Deterministic replays
+use the engine's exact rendering (events hold redacted previews) and only when its
+digest matches the interrupted dispatch; a mismatch fails before the step run's
+binding changes. Retrying a failed deterministic step runs a new generation only
+when its call is settled and either read-only or never reached dispatch; any other
+failure is kept. The decision is persisted before execution. No schema, lock,
+cancellation or retry owner is added.
+
+Chat loops (`/loop`) are owned by `core/conversation_drivers.py` and its
+`conversation_drivers` rows (metadata only: instruction, cadence, CAS claim,
+`fire_seq`, outcome codes). A fire is a typed `LOOP` follow-up
+(`loop:{driver_id}:{fire_seq}`) admitted through the existing follow-up path with
+`allow_queue=False`; a rejected or failed loop admission or turn marks its intent
+failed, generic follow-up recovery skips `loop:` intents, and a rejected fire
+suppresses its channel grace delivery, so nothing replays or announces a fire the
+driver did not admit. The driver claims a row by CAS before deciding and releases
+DB sessions before admission and Intaris notice writes. It settles an iteration
+only when its claim is free, the conversation has no active or queued turn, and
+the fire's direct turn is terminal; the replica running the turn records the
+classified outcome on the row first, other replicas fall back to the durable turn
+status after a grace period. A conversation has at most one unsettled loop
+iteration, and every fire attempt re-evaluates once after releasing its claim.
+Settlement and rejection writes are fenced on `fire_seq` and status so a
+concurrent stop wins. An admission stalled beyond the stale window (5 min) can
+still start its turn after settlement; that turn runs without loop tools and the
+next fire waits for the conversation to be idle. A loop fire's turn and the
+automatic successors of that turn carry the exact `(driver_id, fire_seq)` (on
+`LoopFollowUp` and `ContinuationFollowUp.loop_*`); only they get
+`loop_next`/`loop_stop` and the `loop` usage purpose, and the driver validates
+that identity on each call. `TURN_COMPLETED`/`TURN_ERROR` carry
+`follow_up_origin_kind` (null for user turns, `loop` for a fire's successors) and
+`loop_fire`, the identity the driver records outcomes by. A loop's admission
+currency check (`is_fire_current`) drops a fire whose reservation was stopped
+before its turn started (checked at admission and again right before a queued
+request starts or is absorbed); started turns finish. Cancellation stays with the turn
+scheduler. No content store or retry framework is added.
+
+Chat goals (`/goal`) are owned by `core/conversation_goal.py`; state lives in
+`conversation.context.platform_data["goal"]`, written by row-locked key merges.
+After a non-loop turn settles, the existing `StepEvaluator` judges the condition;
+a not-met verdict commits the goal's `pending_follow_up_id` together with the
+continuation's durable follow-up intent, then publishes it and revokes the
+previous one. Loop turns are never judged or counted, though their output is
+visible evidence; loop-fire turns never absorb goal follow-ups. The goal currency
+check drops superseded, cleared, paused or expired continuations at admission and
+before a queued request starts or is absorbed. Accepted limits: a stop or clear
+that commits while an already-checked request is starting can let that one turn
+run; SQLite ignores `FOR UPDATE`, so concurrent context merges are serialized
+only on PostgreSQL; a goal continuation whose intent exhausts admission retries
+leaves the goal active until `/goal resume`.
+
 - All interactive and task execution uses the workflow execution model.
 - A normal workflow step completes only through its explicit completion
   contract. LLM silence is not completion.
@@ -255,8 +323,44 @@ Full-transcript `prompt_injections` snapshots are retired: do not write, decode,
 or replay them. Existing events remain stored in Intaris but have no effect on
 canonical history. The outgoing boundary preserves accepted tool bytes only in
 the live turn; canonical replay uses the original per-message events.
-`context_projection.py` retains the 75% trigger and 35% target, with critical/hard
-budget handling and 85% session compaction as independent safety gates.
+Context size follows one rule, owned by `context_projection.py` and documented in
+`docs/guide/context-management.md`: at 85% of the prompt budget the oldest tool
+evidence is projected to a per-phase target (25% at turn start or on a cold cache, 35%
+within a turn; the newest results stay verbatim, 3 to 10 within 18% of the
+budget); compaction runs only when a projection leaves the prompt above three quarters of the way
+from its target to the trigger. Do not add pressure modes, secondary
+thresholds or reprojection paths beside it. Cold-cache detection falls back to
+the Intaris time of the last model response when runtime metadata is missing;
+prompt-token calibration falls back to the content-free ratio recorded on the newest
+response event (`prompt_token_calibration`), estimated for the candidate that served it.
+That field is optional: it is omitted when the final event would exceed the Intaris data
+limit or no estimate matches the served request. A reset runtime metadata revision counter
+restarts at the Redis server clock; this is not a guaranteed high-water mark.
+Projectable evidence is old tool groups whose results have a saved output or a
+canonical Intaris event that `read_tool_output(call_id)` can page back in full
+(no-copy results use `compact_result` version 3 with a persisted
+`recovery_kind`), delegation replays, and superseded transient notices
+(`omit_event`; state notices are latest-wins, query-specific evidence such as
+memory recall is superseded only by an identical copy, and the current turn
+always stays). Project instructions are exposed once per repository and session:
+identical text from another worktree becomes a reference, any other text is
+exposed in full, and projection keeps the latest exposure per repository plus
+every full copy a surviving reference (notice or preamble block, the latter via
+content-free `project_references` on preamble revisions) points to. Re-exposure is decided from
+what is visible in the session's canonical events and decisions, never from
+cached discovery state alone. Exposure metadata (`repo_identity`,
+`instructions_hash`, `exposure_kind`, `base_root`) is content-free and lives on
+the existing events. The shared Redis cache key is versioned (`v5`) so replicas
+that understand newer decisions never trust state written by older replicas.
+A turn's first request may also leave out earlier turns' native thinking through
+one content-free `omit_prior_thinking` decision anchored to the new user event; it
+covers everything recorded before the anchor, never the current turn, is never
+written on retries or reentry, and is rebased on rotation like other event-scoped
+decisions. Writing it is gated by `session.prior_thinking_projection_enabled`
+(on by default; multi-replica upgrades turn it off until every replica replays
+it). Once used, rollback means
+disabling the setting only; downgrading below replay and rotation support would
+invalidate newer thinking and lose the decision on rotation.
 Cross-turn byte identity of transient notices and projected tool results is
 maintained through canonical per-message Intaris events plus small
 `context_projection` lifecycle events. These events contain only call/event
@@ -303,23 +407,46 @@ the existing native-envelope byte cap so cold/profile replay preserves their wir
 shape. Oversized text envelopes must not evict otherwise valid reasoning/call items.
 No session snapshots, content-table storage, or new external side effects are added.
 
-Whole-group projection state records only fully compacted parallel batches;
-partial pruning retains per-result markers and committed sibling preservation.
-The below-threshold loop path can reuse that accepted mixed rendering after
-pressure recovery, retaining pending decisions and its prefix-mutation guard.
-Synthetic interruption evidence is protected when reconstructed. Existing
-rendering-policy decisions remain authoritative, including for older markers.
-This uses turn-owned projection/cache state and the existing offload, cancellation,
-and delivery-commit boundaries, with no new writes, locks, or persisted format.
+Projection decisions are written back into the live transcript at delivery, so requests
+below the trigger extend the accepted rendering byte for byte; partially projected
+parallel batches keep per-result markers. Synthetic interruption evidence is
+protected when reconstructed. Existing rendering-policy decisions remain
+authoritative, including for older markers. The only turn-owned projection state is the
+evidence-recovery tracker; it never changes what a projection removes.
 
 Tool-call event builders share sanitized native replay metadata for regular and
 controller calls. Preserve original argument bytes only when sanitization leaves
 their values unchanged; signed native envelopes and the existing byte caps remain
 authoritative. These are per-event fields, not snapshots. Projection diagnostics
-are content-free logs and add no durable content or inference. Bundled hook
-startup tool hints use persisted child hook identity and the existing filtered
-inventory; they add no permissions. Existing hook fences, turn cancellation,
-event append idempotency and retry ownership are unchanged.
+are content-free logs and add no durable content or inference. Existing hook
+fences, turn cancellation, event append idempotency and retry ownership are
+unchanged.
+
+Forked internal children (fork-mode hooks, side threads) are owned by
+`core/forked_children.py`: `provision_forked_child` copies the source session's
+events exactly, rebasing same-session sequence references, and records only a
+content-free `fork_origin` in the child's delegation metadata; the child's
+`history_copy_completed` marker is its fork boundary. The child's own selection
+is pinned at provisioning to the model, provider and reasoning effort that served
+the source's last response at the boundary (assistant events and, through the
+content-free `served_by` field, tool-call events record the serving target; older
+tool-call events without it are skipped); assembly and dispatch use only that selection and never read or write
+the source's route binding. Requests use the source chat's prompt family and
+controller tools, with the tool inventory planned from the source's direct-chat
+access context, and the source's Codex cache key (`cognis_affinity_session_id`).
+Authority stays the internal child's: tool calls carry the child's access
+context, a dispatch gate rejects controller tools the internal-child exposure
+would not offer, and `read_only_required` admits only operations declared
+read-only (Bash per command). Anthropic cache breakpoints never pass the fork
+boundary, so a child writes no cache for its own turns. Accepted limits: a
+turn-start projection or `omit_prior_thinking` can make the child match the
+source's next turn instead of its last request; a compacted child caches its own
+turns; Codex caches automatically, so only routing is shared and the no-write
+guarantee does not hold there. The caller owns the fence, cancellation and
+per-child turn serialization; no schema, lock or content store is added. Hook
+reservations carry `fork_contract`; unmarked fork reservations from earlier
+releases resume with the delegated-child copy, which can be removed once none
+remain.
 
 Canonical replay regroups tool calls owned by one native provider response into
 that response's assistant message when only the batch's own results separate
@@ -361,20 +488,13 @@ Never parse the wrapped or truncated presentation as skill JSON.
 Attachment compaction policy 2 recovers canonical artifact references through
 `artifact_read`; SessionCache accepts it only for that operation and retains
 policy-1 replay. Fresh image protection is derived from canonical message order
-through the next assistant response, not a durable delivery claim. Text pruning,
-hard budgets, access checks, turn cancellation and projection commit ownership
+through the next assistant response, not a durable delivery claim. The context
+projection rule, access checks, turn cancellation and projection commit ownership
 are unchanged; no new side effect, lock, transaction or retry is introduced.
 
-Within-turn soft-target projection can reuse the accepted rendering plus new
-messages after exact counting passes the existing loop-pressure, hard, and
-available-budget gates. A complete source-prefix hash (excluding mutable token
-estimates) is turn-owned `ProjectionTurnState` metadata, copied through the
-existing offload fork and published only after cancellation/fence checks.
-Unknown or changed source hashes cannot authorize this optimization. Existing
-cheap cached retries remain compatible; they do not establish a source hash
-when source identity is unknown. Projection decisions still commit through the
-existing delivery boundary. No new side effects, locks, retries, event formats,
-durable snapshots, or cross-turn threshold changes are introduced.
+User history renders only from persisted message metadata, never from the
+Intaris event time, so every replica renders identical bytes. The prompt-prefix
+tracker logs every request it cannot verify (`no_baseline`, `head_changed`).
 
 Rotation copies content before rebasing event-scoped projection decisions to
 Intaris-assigned destination sequences. Projection-only batches use deterministic
@@ -415,6 +535,84 @@ fresh. Context identity and Intaris status reads may overlap, but prefix persist
 and event-cache refresh remain serialized; gather/cancellation owns all read tasks.
 Existing canonical write ordering, idempotency, fences, and retry ownership remain
 unchanged. MCP OAuth I/O runs after metadata sessions close.
+
+Step profiles (`cognis/core/step_profiles.py`, table `step_profiles`) own which
+inventory tools a step sees directly, which stay search-only and, in hard mode,
+which exist at all; execution-contract controller tools stay owned by
+`_build_controller_tool_exposure`. Each replica keeps an immutable registry
+snapshot and compares the `internal.step_profile_store_revision` token (a fresh
+value per mutation, written in the mutation transaction; the older integer key
+stays for pre-table controllers) before a turn; the turn
+resolves its profile once into `StepContext.tool_profile`, and exposure,
+discovery and skill activation read only that value. Resolution has no side
+effects; bootstrap seeding converges under concurrent controllers and never
+overwrites customized rows. Legacy settings documents are imported once and the
+198 downgrade restores them. Optional config fields are omitted when unset so
+pinned workflow digests do not change. `tests/unit/test_tool_exposure_parity.py`
+pins the model-facing tool bytes; regenerate its golden only for an intended
+exposure change.
+
+Precedence is step > conversation (`conversations.step_profile_id`) > task
+(`tasks.step_profile_id`, copied from schedules) > agent
+(`agent.tools.step_profile_id`) > `system:default`. On interactive chat
+surfaces (direct and task-control chats) the step only names the surface
+contract (`system:direct-default`), so it is the least specific level there:
+conversation > agent > contract; a chat forked from a task step that ran under
+a stored profile keeps it as its step level, and a document chat its
+document's declared hard profile. With no conversation or agent profile the
+resolution is exactly the previous one. Every reference (workflow step,
+conversation, task, agent, task-step chat, document chat) goes through
+`StepProfileRegistry.require_definition`: a profile that no longer exists, or a
+document chat profile that is no longer hard, raises
+`StepProfileUnavailableError` (code `step_profile_unavailable`, the profile
+and the referrer). Nothing falls back to the default rules or to no tools.
+`AgentLoop.run_step` turns it into a failed step output (message, notice,
+`error_code`) before any model call, and the turn scheduler into a
+`step_profile_unavailable` turn error; the workflow engine sends it straight to
+the exhausted handling (needs-attention gate when interactive, failure when
+unattended, so a schedule's task fails). Deterministic steps resolve before
+`dispatch_started` and fail through the same gate whatever their `on_error`. When
+calls still await settlement (a deterministic dispatch already started, or a
+model step's interrupted calls), `run_step` re-raises instead, so the task pauses
+(recovery blocked) with its pending calls and step run, and a resume settles
+them. The API maps the error to 409; document chat state/send check the declared,
+agent and conversation references, and the reader transcript shows a refused
+turn's notice (kind `step_profile_unavailable`) and no other system notice.
+System profiles resolve from their seed when the store has no row yet.
+Deletion protection counts the same references, including documents whose live
+head declares the profile (`render_metadata.chat_step_profile`) and document
+chats bound to it. A managed channel's immutable creation
+snapshot is added to every channel turn as a hard boundary (`level="channel"`,
+snapshot IDs present in the explicit allowlist; an empty snapshot admits
+nothing), so channels get the same scope enforcement while
+`external_managed_policy` keeps the memory floor and schema filtering; the
+conversation's own profile can never widen it. The most specific level shapes
+exposure and every less
+specific hard profile is an intersecting boundary. A step can harden a stored
+profile but never soften a hard one. Hard mode is enforced as an immutable,
+turn-owned `ToolScope` (`tool_router.tool_scope_for`): capability controller
+tools (orchestration, credentials, channel child controls) are filtered from
+exposure, discovery resolves only inside the scope, and the tool loop,
+`_handle_orchestration_tool` (parallel precompute and program children) and
+`ToolRouter.execute` reject an out-of-scope call with `tool_not_in_profile`
+before evidence collection, Intaris or dispatch; program plans list only
+in-scope tools. Execution-contract tools are outside profiles. The scope only
+removes authority: admitted calls keep the full Intaris evaluation. Rejections
+are synthetic results with no side effects, no new lock, transaction or retry
+path; turn cancellation and dispatch fences are unchanged. The scope judges
+the turn's classified definitions (the ones exposure used). Task-tool recovery
+and deterministic `tool_call` steps resolve the current profile (and classify
+the inventory when hard) before dispatching, so a replay never runs under an
+older snapshot. Recovery has no exemption: every replayed or rejoined
+orchestration call passes the current scope. Accepted limit: if a profile is
+tightened while a task is interrupted, a delegation whose child already
+finished reports `tool_not_in_profile` to the parent (the child session keeps
+its result) rather than delivering it. A hard
+`system:default` bounds every step. Reruns keep the task profile. Delegated
+children and a chat opened from a task step run with
+their own authority: the child agent's profiles, and for the chat the step's
+shaping profile only (a hard task-level boundary does not carry over), so keep
+`delegate` out of hard profiles meant to contain a step.
 
 - Controller-injected tool schemas have one source of truth in
   `cognis/tools/builtin/workflow.py`.
@@ -494,20 +692,31 @@ policy, or release scope requires it. Report checks not run and why.
 
 ### Shared-host validation safety
 
-Use locked Make targets for focused or full tests, type checks, and builds,
-including isolated worktrees. They share one slot per host/Unix user at
-`/tmp/cognis-validation-<uid>.lock`; direct `uv`/`npm`/`npx` bypass it.
-Focused checks remain preferred for bounded changes:
+Heavy validation shares one slot per host/Unix user at
+`/tmp/cognis-validation-<uid>.lock`, including isolated worktrees: full
+`make test`/`make test-serial` and `make test-ui`, `make check-ui`,
+`make typecheck`, UI and standalone builds, E2E and browser-matrix targets, and
+custom heavy commands such as repo-wide mypy through
+`make validate COMMAND='...'`. Full runs default to CPU/2 workers (rounded down,
+minimum one; four on an eight-CPU host). Do not raise worker counts above it.
+Direct `uv`/`npm`/`npx` bypass the lock; never use them for heavy runs.
+
+Focused test runs skip the lock and use at most two workers. `make test` is
+focused when every positional argument in `PYTEST_ARGS` is a path or test node
+below `tests/` other than `tests/` or `tests/unit/`; `make test-ui` is focused
+when every positional in `VITEST_ARGS` is a `*.test.ts`/`*.spec.ts` (or `.js`)
+file. Values of known options are skipped; anything ambiguous, such as `-k`
+without a path, takes the lock. Prefer them for bounded changes:
 
 ```bash
 make test PYTEST_ARGS='tests/unit/test_validation_lock.py -q -k deadline'
-make test-ui VITEST_ARGS='src/lib/chat-v2/outbox-clone.test.ts --maxWorkers=2'
-make validate COMMAND='uv run pytest tests/contract/ -v'
+make test-ui VITEST_ARGS='src/lib/chat-v2/outbox-clone.test.ts'
 ```
 
-Use `make check-ui`, `make build-ui`, `make build-standalone`, or the E2E targets
-for broader checks. Pytest and Vitest default to CPU/2 (rounded down, minimum one;
-four on an eight-CPU host). Do not raise worker counts above this default.
+Cheap static checks bypass the lock completely: Ruff lint/format, changelog
+generation/checks, and `git diff --check`. Run them directly or use `make lint`;
+do not wrap them in `make validate`. Prepare dependencies before running these
+checks (`make lint` uses `uv run --no-sync`).
 Waiting reports the owner PID immediately and every five minutes. The default
 wait is one hour; callers may override `VALIDATION_LOCK_TIMEOUT` in seconds.
 Never delete a live lock or nest locked Make targets. Keep launchers alive and

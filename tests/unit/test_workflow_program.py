@@ -303,26 +303,13 @@ def test_runtime_guide_uses_only_supplied_effective_plan_values() -> None:
         executor_policy={"policy": "read-only"},
         imports=["json"],
         limits={"max_calls": 3},
-        eligible_tools=[
-            {
-                "id": "builtin:read_tool_output",
-                "signature": "async def read(query: str)",
-                "input_schema": {"type": "object"},
-            },
-            {
-                "id": "builtin:memory_search",
-                "signature": "async def memory_search(query: str)",
-                "input_schema": {"type": "object"},
-            },
-        ],
         discovery={"enabled": False},
         exception_types=["ToolDenied"],
     )
 
     assert "generation-42" in guide
-    assert "builtin:read_tool_output" in guide
-    assert "builtin:memory_search" in guide
     assert "max_calls" in guide
+    assert "ToolDenied" in guide
     assert "builtin:artifact_write" not in guide
 
 

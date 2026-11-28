@@ -9,13 +9,15 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
+  import Select from '$lib/components/ui/Select.svelte';
   import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
-  import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import AvatarField from '$lib/components/AvatarField.svelte';
   import AvatarGenerateModal from '$lib/components/agents/AvatarGenerateModal.svelte';
   import AgentSpeechVoice from './AgentSpeechVoice.svelte';
+  import ContextWindowLimitControl from './ContextWindowLimitControl.svelte';
   import SkillDetailSheet from '$lib/components/skills/SkillDetailSheet.svelte';
   import ImageLightbox from '$lib/components/ImageLightbox.svelte';
-  import { api } from '$lib/api/client';
+  import { api, asApiError } from '$lib/api/client';
   import { INSTANCE_MANAGEMENT_TOOLS } from '$lib/instance-management';
   import { thinkingEffortLabel } from '$lib/thinking';
   import {
@@ -28,7 +30,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
     type AgentRuntimeProfileFormState,
     type AgentFormState
   } from '$lib/agents';
-  import type { Agent, AgentSkillUsage, CredentialMetadata, EffectiveToolItem, ExecutorConfig, IntarisMCPServer, KnowledgebaseModel, LLMProvider, MemoryBackendDescriptor, MemoryModeDescriptor, ModelEntry, SecretMetadata, Skill, ToolDefinitionSummary, Workflow } from '$lib/types/api';
+  import type { Agent, AgentSkillUsage, CredentialMetadata, EffectiveToolItem, ExecutorConfig, IntarisMCPServer, KnowledgebaseModel, LLMProvider, MemoryBackendDescriptor, MemoryModeDescriptor, ModelEntry, SecretMetadata, Skill, StepProfileDefinition, ToolDefinitionSummary, Workflow } from '$lib/types/api';
 
   type AgentToolOption = (ToolDefinitionSummary & { tool_id?: string; permission?: string }) | EffectiveToolItem;
   type McpServerToolGroup = {
@@ -139,8 +141,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   let showAvatarModal = $state(false);
   let showAvatarLightbox = $state(false);
   let skillDetailId = $state<string | null>(null);
-  let uploadingAvatar = $state(false);
-  let fileInput: HTMLInputElement | undefined = $state();
+  let avatarPending = $state(false);
   const editableFieldSet = $derived(new Set(editableFields));
   const selectedSkillDetail = $derived(skills.find((skill: Skill) => skill.skill_id === skillDetailId) ?? null);
   const selectedMemoryBackend = $derived(
@@ -158,6 +159,32 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   $effect(() => {
     localBindings = [...secondaryBindings];
   });
+
+  let stepProfiles = $state<StepProfileDefinition[] | null>(null);
+  let stepProfilesError = $state('');
+  function loadStepProfiles(): void {
+    stepProfiles = [];
+    stepProfilesError = '';
+    api.workflows.stepProfiles().then(
+      (loaded) => { stepProfiles = loaded; },
+      (caught) => { stepProfilesError = asApiError(caught).message; }
+    );
+  }
+  $effect(() => {
+    if (!visitedSections.has('tools') || stepProfiles !== null) return;
+    loadStepProfiles();
+  });
+  const stepProfileOptions = $derived([
+    { value: '', label: 'Default' },
+    ...(stepProfiles ?? []).map((profile) => ({
+      value: profile.profile_id,
+      label: `${profile.name}${profile.mode === 'hard' ? ' (hard)' : ''}`
+    })),
+    // Keep a stored selection visible while the list loads or after a profile is renamed.
+    ...(form.stepProfileId && !(stepProfiles ?? []).some((profile) => profile.profile_id === form.stepProfileId)
+      ? [{ value: form.stepProfileId, label: form.stepProfileId }]
+      : [])
+  ]);
 
   function canEditField(field: string): boolean {
     if (!isSystemAsset) return !readonly;
@@ -180,29 +207,6 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
     form.avatarImageId = imageId;
     form.avatarUrl = avatarUrl;
     showAvatarModal = false;
-  }
-
-  async function handleAvatarUpload(event: Event) {
-    const target = event.target as HTMLInputElement;
-    const file = target.files?.[0];
-    if (!file) return;
-    uploadingAvatar = true;
-    try {
-      const result = await api.images.upload(file);
-      form.avatarImageId = result.image_id;
-      form.avatarUrl = result.url;
-    } catch (e) {
-      // Show error via the form error field
-      error = e instanceof Error ? e.message : 'Failed to upload avatar';
-    } finally {
-      uploadingAvatar = false;
-      if (target) target.value = '';
-    }
-  }
-
-  function removeAvatar() {
-    form.avatarImageId = '';
-    form.avatarUrl = '';
   }
 
   let generatingField = $state<string | null>(null);
@@ -646,6 +650,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
       model: '',
       reasoningEffort: '',
       fastMode: 'inherit',
+      contextWindowLimit: null,
       systemPromptExtra: '',
       memoryAvailability: 'inherit',
       memoryMode: '',
@@ -736,52 +741,20 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
           </label>
           <div class="space-y-2 text-sm font-medium text-foreground">
             <span>Avatar</span>
-            <div class="flex items-center gap-3">
-              {#if form.avatarUrl}
-                <button type="button" class="cursor-pointer" onclick={() => { showAvatarLightbox = true; }} title="View full size">
-                  <AgentAvatar name={form.name || 'A'} avatarUrl={form.avatarUrl} class="h-14 w-14" />
-                </button>
-              {:else}
-                <AgentAvatar name={form.name || 'A'} avatarUrl={null} class="h-14 w-14" />
-              {/if}
-              <div class="flex flex-col gap-1.5">
-                {#if !readonly && !isSystemAsset}
-                  <div class="flex gap-2">
-                    <input
-                      bind:this={fileInput}
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      class="hidden"
-                      onchange={handleAvatarUpload}
-                    />
-                    <button
-                      type="button"
-                      class="rounded-lg border border-control-border bg-raised/60 px-2.5 py-1 text-xs text-secondary hover:bg-inset hover:text-foreground disabled:opacity-50"
-                      onclick={() => fileInput?.click()}
-                      disabled={uploadingAvatar}
-                    >
-                      {uploadingAvatar ? 'Uploading...' : 'Upload'}
-                    </button>
-                    <button
-                      type="button"
-                      class="rounded-lg border border-control-border bg-raised/60 px-2.5 py-1 text-xs text-accent hover:bg-inset hover:text-accent-hover"
-                      onclick={() => { showAvatarModal = true; }}
-                    >
-                      Generate
-                    </button>
-                    {#if form.avatarImageId || form.avatarUrl}
-                      <button
-                        type="button"
-                        class="rounded-lg border border-control-border bg-raised/60 px-2.5 py-1 text-xs text-danger hover:bg-inset hover:text-danger"
-                        onclick={removeAvatar}
-                      >
-                        Remove
-                      </button>
-                    {/if}
-                  </div>
-                {/if}
-              </div>
-            </div>
+            <AvatarField
+              name={form.name || 'A'}
+              avatarUrl={form.avatarUrl || null}
+              round={false}
+              editable={!readonly && !isSystemAsset}
+              bind:pending={avatarPending}
+              onPreview={() => { showAvatarLightbox = true; }}
+              onChange={(imageId, url) => { form.avatarImageId = imageId ?? ''; form.avatarUrl = url ?? ''; }}
+              onError={(message) => { error = message; }}
+            >
+              {#snippet actions()}
+                <Button variant="secondary" size="sm" onclick={() => { showAvatarModal = true; }}>Generate</Button>
+              {/snippet}
+            </AvatarField>
           </div>
         </div>
         <div class="mt-4 space-y-2 text-sm font-medium text-foreground">
@@ -1321,10 +1294,22 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
          <p role="status" class="p-5 text-sm text-muted">Loading tool catalog…</p>
        {:else if toolsError}
          <p role="alert" class="p-5 text-sm text-danger">{toolsError} <button type="button" class="underline" onclick={onRetryTools}>Retry loading tools</button></p>
-       {:else}
-      <Card class="p-5">
-        <div class="mt-4 rounded-2xl border border-warning-border bg-warning-subtle p-4">
-          <p class="text-sm font-medium text-warning">Optional built-in tools</p>
+        {:else}
+       <Card class="p-5">
+         <div class="space-y-1">
+           <p class="text-sm font-medium text-foreground">Step profile</p>
+           <Select label="Step profile" value={form.stepProfileId} options={stepProfileOptions}
+             disabled={readonly} onchange={(value) => { form.stepProfileId = value; }} />
+           {#if stepProfilesError}
+             <div class="flex flex-wrap items-center gap-2">
+               <p role="alert" class="text-xs text-danger">Unable to load step profiles: {stepProfilesError}</p>
+               <Button size="sm" variant="secondary" onclick={loadStepProfiles}>Retry</Button>
+             </div>
+           {/if}
+           <p class="text-xs text-muted">Applies to this agent's chats, tasks and delegations unless the chat, task or step sets its own profile. A hard profile also limits those.</p>
+         </div>
+         <div class="mt-4 rounded-2xl border border-warning-border bg-warning-subtle p-4">
+           <p class="text-sm font-medium text-warning">Optional built-in tools</p>
           <p class="mt-1 text-xs text-warning/70">These privileged controller tools are off by default and are not enabled by wildcard tool access.</p>
           <div class="mt-3 space-y-2">
             {#each optionalBuiltinTools as tool}
@@ -1639,6 +1624,14 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
             <span>Max tokens</span>
             <Input bind:value={form.maxTokens} type="number" placeholder="default" disabled={!canEditField('llm_config.max_tokens')} />
           </label>
+          <ContextWindowLimitControl
+            id={`${editorId}-context-window-limit`}
+            providerId={form.providerId}
+            model={form.model}
+            maxTokens={form.maxTokens ? Number(form.maxTokens) : null}
+            bind:value={form.contextWindowLimit}
+            disabled={!canEditField('llm_config.context_window_limit')}
+          />
           <label class="space-y-2 text-sm font-medium text-foreground">
             <span>Thinking effort</span>
             <select bind:value={form.reasoningEffort} aria-describedby={`${editorId}-thinking-help`} aria-invalid={invalidThinking(form.reasoningEffort, availableThinkingEfforts())} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" disabled={!canEditField('llm_config.reasoning_effort')}>
@@ -1922,6 +1915,16 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
                       </span>
                     </label>
 
+                  <ContextWindowLimitControl
+                    id={`${editorId}-profile-${index}-context-window-limit`}
+                    providerId={profile.providerId || form.providerId}
+                    model={profile.model || form.model}
+                    maxTokens={form.maxTokens ? Number(form.maxTokens) : null}
+                    bind:value={profile.contextWindowLimit}
+                    inheritedValue={form.contextWindowLimit}
+                    disabled={!canEditProfiles()}
+                  />
+
                   <label class="space-y-2 text-sm font-medium text-foreground md:col-span-2">
                     <span>System prompt extra</span>
                     <textarea
@@ -2056,7 +2059,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
               </button>
             {/each}
           </div>
-          <Button form={`${editorId}-form`} type="submit" disabled={saving || !canSubmit || !dirty}>{saving ? 'Saving…' : mode === 'create' ? 'Create agent' : isSystemAsset ? 'Save overrides' : 'Save changes'}</Button>
+          <Button form={`${editorId}-form`} type="submit" disabled={saving || avatarPending || !canSubmit || !dirty}>{saving ? 'Saving…' : mode === 'create' ? 'Create agent' : isSystemAsset ? 'Save overrides' : 'Save changes'}</Button>
         </div>
       {/if}
 </div>
@@ -2072,5 +2075,6 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
 {/if}
 
 {#if showAvatarLightbox && form.avatarUrl}
-  <ImageLightbox src={form.avatarUrl} alt="{form.name} avatar" onClose={() => { showAvatarLightbox = false; }} />
+  <!-- Avatar URLs serve a display-sized copy; the bare image URL is the original. -->
+  <ImageLightbox src={form.avatarImageId ? `/api/v1/images/${encodeURIComponent(form.avatarImageId)}` : form.avatarUrl} alt="{form.name} avatar" onClose={() => { showAvatarLightbox = false; }} />
 {/if}

@@ -8,12 +8,15 @@
     conversation,
     projects,
     busy = false,
+    compact = false,
     onchangeProject,
     onchangeVisibility,
   } = $props<{
     conversation: Conversation;
     projects: Project[];
     busy?: boolean;
+    /** Header form: only the project chip, and only when a project is set. */
+    compact?: boolean;
     onchangeProject: (projectId: string | null) => void;
     onchangeVisibility: (visibility: ResourceVisibility) => void;
   }>();
@@ -45,7 +48,7 @@
   }
 </script>
 
-{#if project || assignable}
+{#if project || (assignable && !compact)}
   <div class="relative flex min-w-0 max-w-full flex-wrap items-center gap-1.5" data-testid="conversation-project-control">
     <button
       type="button"
@@ -54,7 +57,13 @@
       onclick={() => { open = !open; }}
       aria-haspopup="listbox"
       aria-expanded={open}
-      title={assignable ? 'Change project' : 'Project'}
+      title={[
+        // A viewer of a shared project may not see its grants; then the count is unknown.
+        !project ? 'Project'
+          : project.is_shared_with_me && !(project.grants ?? []).length ? project.name
+          : `${project.name} · ${memberCount} ${memberCount === 1 ? 'member' : 'members'}`,
+        assignable ? 'Click to change project' : null,
+      ].filter(Boolean).join('\n')}
       data-testid="conversation-project-chip"
     >
       <FolderKanban class="h-3 w-3" />
@@ -62,7 +71,7 @@
     </button>
 
     <!-- Always reachable for project chats: sharing covers current and future members. -->
-    {#if project}
+    {#if project && !compact}
       {#if conversation.visibility === 'private'}
         <button
           type="button"

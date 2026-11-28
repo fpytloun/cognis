@@ -9,7 +9,9 @@ import sqlalchemy as sa
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.image_variants import avatar_image_url
 from cognis.store.models import (
+    RECORDING_CHILD_PURPOSES,
     Agent,
     ArtifactGrantRow,
     ArtifactRecordRow,
@@ -70,6 +72,8 @@ async def public_link(
 
     async with session_factory() as session:
         row = await owned_document(session, kind, ref, owner)
+    if isinstance(row, ArtifactRecordRow) and row.purpose == "recording":
+        raise LookupError("Recordings cannot be shared by public link.")
     if isinstance(row, DeliverableRow):
         effective = mode or "view"
         link = signed_deliverable_view_link(
@@ -154,6 +158,8 @@ async def owned_document(
     if isinstance(row, ArtifactRecordRow) and (
         row.deleted_at
         or row.purpose == "conversation_deliverable"
+        # Derived recording content is resolved only through its recording (D21).
+        or row.purpose in RECORDING_CHILD_PURPOSES
         or (row.expires_at and row.expires_at.replace(tzinfo=UTC) <= datetime.now(UTC))
     ):
         raise LookupError("Document not found.")
@@ -201,7 +207,7 @@ async def document_access(
             AgentAccess(
                 agent_id=a.agent_id,
                 name=a.display_name or a.name,
-                avatar_url=f"/api/v1/images/{a.avatar_image_id}"
+                avatar_url=avatar_image_url(a.avatar_image_id)
                 if a.avatar_image_id
                 else a.avatar_url,
                 explicit="explicit" in grants.get(a.agent_id, {}),

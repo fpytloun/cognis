@@ -188,7 +188,21 @@ class BinaryTransferClient:
                 size_bytes=before.st_size,
             )
             response = await http.post(self.grant.url, headers=headers, json=request.model_dump())
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                try:
+                    error = response.json()
+                except ValueError:
+                    raise exc from None
+                detail = error.get("detail") if isinstance(error, dict) else None
+                if not isinstance(detail, str):
+                    raise
+                raise httpx.HTTPStatusError(
+                    f"{exc}\nTransfer admission rejected: {detail}",
+                    request=exc.request,
+                    response=exc.response,
+                ) from exc
             descriptor = UploadDescriptor.model_validate(response.json())
             digest = hashlib.sha256()
             count = 0

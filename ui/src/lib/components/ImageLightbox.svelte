@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { getAttachmentAccess } from '$lib/attachments/access';
+  const documentAccess = getAttachmentAccess()?.documentAccess ?? true;
   import { getContext, onMount } from 'svelte';
   import { readable, type Readable } from 'svelte/store';
   import { DELIVERABLE_SHARING_CONTEXT } from '$lib/deliverable-permissions';
@@ -92,7 +94,7 @@
     revisionView = null;
     revisionError = '';
     revisions = [];
-    if (id) {
+    if (id && documentAccess) {
       void Promise.resolve().then(() => api.artifacts.revisions(id))
         .then(history => { if (!disposed) revisions = history.revisions; })
         .catch(() => {});
@@ -323,7 +325,7 @@
         {active.filename ?? active.alt ?? 'Image'}{#if canNavigate}<span class="ml-2 text-quiet">{currentIndex + 1}/{items.length}</span>{/if}
       </p>
       {#if revisionError}<p role="alert" class="text-xs text-danger">{revisionError}</p>{/if}
-      {#if favoriteId && !favoriteId.startsWith('local:')}<DocumentFavoriteButton kind="artifact" id={favoriteId} />{/if}
+      {#if documentAccess && favoriteId && !favoriteId.startsWith('local:')}<DocumentFavoriteButton kind="artifact" id={favoriteId} />{/if}
     </div>
     <div class="flex shrink-0 items-center gap-2">
       <FeedbackIndicator />
@@ -334,7 +336,7 @@
               label={`Revision ${revisions.find(revision => revision.artifact_id === active.artifact_id)?.revision ?? 1} of ${Math.max(...revisions.map(revision => revision.revision))}`}
               load={async () => revisions.map(revision => ({
                 id: revision.artifact_id, revision: revision.revision, created_at: revision.created_at, is_latest: revision.is_latest,
-                author_email: revision.author_email, author_agent_id: revision.author_agent_id,
+                author_email: revision.author_email, author_disabled: revision.author_disabled, author_agent_id: revision.author_agent_id,
               }))}
               onSelect={(revision) => void showRevision(revision.id)} />
           {/key}
@@ -350,7 +352,7 @@
             label={menu ? 'Download' : ''}
           />
           {/key}
-          {#if favoriteId && !favoriteId.startsWith('local:')}
+          {#if documentAccess && favoriteId && !favoriteId.startsWith('local:')}
             <DocumentLinkActions internalUrl={`/library/artifact/${encodeURIComponent(favoriteId)}`} createLink={$sharingPermission ? createPublicLink : undefined} allowModeChoice={false} defaultMode="download" shareLabel={menu ? 'Share link' : ''} />
           {/if}
         {/snippet}

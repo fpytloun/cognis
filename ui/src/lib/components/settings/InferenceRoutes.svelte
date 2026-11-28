@@ -1,11 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Pencil from 'lucide-svelte/icons/pencil';
+  import Trash2 from 'lucide-svelte/icons/trash-2';
   import { api } from '$lib/api/client';
   import { defaultRecovery, type InferenceRoute, type InferenceRouteConfig } from '$lib/inference-routes';
   import type { LLMProvider } from '$lib/types/api';
   import { confirmAction } from '$lib/stores/confirm';
+  import Badge from '$lib/components/ui/Badge.svelte';
+  import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
+  import Input from '$lib/components/ui/Input.svelte';
   import RouteTargetPicker from './RouteTargetPicker.svelte';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
 
@@ -16,8 +21,10 @@
   let routes = $state<InferenceRoute[]>([]);
   let editing = $state<InferenceRoute | null>(null);
   let draft = $state<InferenceRouteConfig | null>(null);
+  let draftBaseline = $state('');
   let busy = $state(false);
   let error = $state('');
+  let formError = $state('');
   // A failed route load is hidden while the global connection banner applies
   // and reloads when the connection is restored. Save/delete errors always show.
   let loadFailed = $state(false);
@@ -32,12 +39,18 @@
     }))
   ));
 
+  // Only the latest list request may replace the routes.
+  let loadRequest = 0;
   async function load() {
+    const request = ++loadRequest;
     try {
-      routes = (await api.inferenceRoutes.list()).routes;
+      const next = (await api.inferenceRoutes.list()).routes;
+      if (request !== loadRequest) return;
+      routes = next;
       onchange(routes);
       loadFailed = false;
     } catch (e) {
+      if (request !== loadRequest) return;
       loadFailed = true;
       error = e instanceof Error ? e.message : 'Unable to load routes';
     }
@@ -45,28 +58,35 @@
   onMount(load);
   function edit(route: InferenceRoute | null) {
     editing = route;
-    draft = route ? structuredClone($state.snapshot(route.config)) : {
+    const next: InferenceRouteConfig = route ? structuredClone($state.snapshot(route.config)) : {
       name: '', targets: [{ provider_id: '', model: '', priority: 0 }],
       recovery: {...defaultRecovery}
     };
-    draft.recovery ??= {...defaultRecovery};
-    error = '';
-    loadFailed = false;
+    next.recovery ??= {...defaultRecovery};
+    draft = next;
+    draftBaseline = JSON.stringify(next);
+    formError = '';
+  }
+  function close() {
+    draft = null;
+    editing = null;
   }
   async function save() {
     if (!draft) return;
     if (draft.targets.some(target => !target.provider_id || !target.model)) {
-      error = 'Choose a model for every target.';
+      formError = 'Choose a model for every target.';
       return;
     }
-    busy = true; error = ''; loadFailed = false;
+    busy = true; formError = '';
     try {
       if (editing) await api.inferenceRoutes.update(editing, draft);
       else await api.inferenceRoutes.create(draft);
-      draft = null;
-      await load();
-    } catch (e) { error = e instanceof Error ? e.message : 'Unable to save route'; }
-    finally { busy = false; }
+    } catch (e) {
+      formError = e instanceof Error ? e.message : 'Unable to save route';
+      return;
+    } finally { busy = false; }
+    close();
+    await load();
   }
   async function remove(route: InferenceRoute) {
     if (!await confirmAction({
@@ -74,34 +94,75 @@
       message: 'Agents and system roles referencing this route will stop working until reconfigured.',
       confirmLabel: 'Delete route'
     })) return;
+    error = '';
     try { await api.inferenceRoutes.remove(route); await load(); }
     catch (e) { error = e instanceof Error ? e.message : 'Unable to delete route'; }
+  }
+  function targetSummary(route: InferenceRoute): string {
+    return [...route.config.targets]
+      .sort((a, b) => a.priority - b.priority)
+      .map(target => `${target.provider_id}/${target.model}`)
+      .join(' → ');
   }
 </script>
 
 <Card class="p-5 space-y-4">
-  <div class="flex items-center justify-between gap-3">
-    <div><h2 class="text-lg font-semibold">Named inference routes</h2>
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div><h2 class="text-lg font-semibold text-strong">Named inference routes</h2>
       <p class="text-sm text-muted">Sticky LLM sessions with provider fallback. Use <code>cognis/name</code> in agents, system roles, or proxy clients.</p>
     </div>
-    <Button onclick={() => edit(null)} disabled={busy}>Add route</Button>
+    <Button size="sm" onclick={() => edit(null)} disabled={busy}>Add route</Button>
   </div>
   {#if error && !(loadFailed && net.hideErrors)}<p role="alert" class="text-sm text-danger">{error}</p>{/if}
-  {#each routes as route (route.route_id)}
-    <div class="flex items-center justify-between gap-3 border-t border-separator pt-3">
-      <div><p class="font-mono text-sm">{route.reference}</p>
-        <p class="text-xs text-muted">{route.owner_scope === 'user' ? 'Private' : 'Global'} · {route.config.targets.length} targets · revision {route.revision}</p>
-      </div>
-      <div class="flex gap-2"><Button onclick={() => edit(route)}>Edit</Button><Button onclick={() => remove(route)}>Delete</Button></div>
+  {#if routes.length === 0 && !loadFailed}
+    <p class="rounded-2xl border border-dashed border-separator px-4 py-6 text-center text-sm text-muted">No named routes yet.</p>
+  {:else}
+    <ul class="space-y-2">
+      {#each routes as route (route.route_id)}
+        <li class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <p class="font-mono text-sm text-strong">{route.reference}</p>
+              <Badge>{route.owner_scope === 'user' ? 'Private' : 'Global'}</Badge>
+            </div>
+            <p class="mt-1 truncate text-xs text-muted" title={targetSummary(route)}>{targetSummary(route)}</p>
+          </div>
+          <div class="flex shrink-0 gap-2">
+            <Button size="icon" variant="secondary" title="Edit route" aria-label={`Edit ${route.reference}`} onclick={() => edit(route)}>
+              <Pencil class="h-4 w-4" aria-hidden="true" />
+            </Button>
+            <Button size="icon" variant="danger" title="Delete route" aria-label={`Delete ${route.reference}`} onclick={() => remove(route)}>
+              <Trash2 class="h-4 w-4" aria-hidden="true" />
+            </Button>
+          </div>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</Card>
+
+{#if draft}
+  {@const title = editing ? `Edit ${editing.reference}` : 'New inference route'}
+  {#snippet header()}
+    <h2 class="text-lg font-semibold text-strong">{title}</h2>
+    {#if editing}<p class="mt-1 text-xs text-quiet">Revision {editing.revision}</p>{/if}
+  {/snippet}
+  {#snippet footer()}
+    <div class="flex justify-end gap-2">
+      <Button variant="secondary" size="sm" type="button" onclick={close} disabled={busy}>Cancel</Button>
+      <Button size="sm" type="submit" form="inference-route-form" disabled={busy}>{busy ? 'Saving…' : 'Save route'}</Button>
     </div>
-  {/each}
-  {#if draft}
-    <form onsubmit={(e) => {e.preventDefault(); void save();}} class="space-y-4 border-t border-control-border pt-4">
-      <label class="block text-sm">Route name
-        <input required pattern={'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}'} bind:value={draft.name} class="mt-1 block w-full rounded border border-control-border bg-canvas p-2" />
+  {/snippet}
+  <BlockingDialog label={title} panelClass="max-w-2xl" onClose={close} dismissible={!busy}
+    backdropDismissible={JSON.stringify(draft) === draftBaseline} {header} {footer}>
+    <form id="inference-route-form" onsubmit={(e) => {e.preventDefault(); void save();}} class="space-y-4">
+      <label class="block space-y-1 text-sm text-foreground"><span>Route name</span>
+        <Input required pattern={'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}'} bind:value={draft.name} />
       </label>
-      <p class="text-xs text-muted">Lower priority runs first. Equal priorities balance new sessions; established sessions keep their target.</p>
-      <p class="text-xs text-muted">Routes with personal providers are private. Global routes and system roles require shared providers.</p>
+      <div class="space-y-1 text-xs text-muted">
+        <p>Lower priority runs first. Equal priorities balance new sessions; established sessions keep their target.</p>
+        <p>Routes with personal providers are private. Global routes and system roles require shared providers.</p>
+      </div>
       {#each draft.targets as target, index}
         <div class="grid grid-cols-[1fr_6rem_auto] items-end gap-2">
           <RouteTargetPicker {options} value={`${target.provider_id}/${target.model}`} label={`Target ${index + 1}`} disabled={busy}
@@ -115,24 +176,24 @@
                 }
               }}
           />
-          <label class="text-sm">Priority<input type="number" min="0" max="1000" required bind:value={target.priority} class="mt-1 block w-full rounded border border-control-border bg-canvas p-2" /></label>
-          <Button type="button" disabled={draft.targets.length === 1} onclick={() => {if (draft) draft.targets.splice(index, 1);}}>Remove</Button>
+          <label class="text-sm">Priority<Input type="number" min="0" max="1000" required bind:value={target.priority} class="mt-1" /></label>
+          <Button type="button" variant="secondary" disabled={draft.targets.length === 1} onclick={() => {if (draft) draft.targets.splice(index, 1);}}>Remove</Button>
         </div>
       {/each}
-      <Button type="button" disabled={draft.targets.length >= 16} onclick={() => draft?.targets.push({provider_id:'', model:'', priority:1})}>Add target</Button>
+      <Button type="button" variant="secondary" size="sm" disabled={draft.targets.length >= 16} onclick={() => draft?.targets.push({provider_id:'', model:'', priority:1})}>Add target</Button>
       {#if draft.recovery}
-        <details><summary class="cursor-pointer text-sm">Advanced recovery</summary>
+        <details><summary class="cursor-pointer text-sm text-foreground">Advanced recovery</summary>
           <div class="mt-3 grid gap-3 sm:grid-cols-2">
             {#each Object.keys(defaultRecovery) as rawKey}
               {@const key = rawKey as keyof typeof defaultRecovery}
-              <label class="text-xs">{key.replaceAll('_', ' ')}
-                <input type="number" min={key.startsWith('max_') ? 0 : 1} required bind:value={draft.recovery[key]} class="mt-1 block w-full rounded border border-control-border bg-canvas p-2" />
+              <label class="text-xs text-foreground">{key.replaceAll('_', ' ')}
+                <Input type="number" min={key.startsWith('max_') ? 0 : 1} required bind:value={draft.recovery[key]} class="mt-1" />
               </label>
             {/each}
           </div>
         </details>
       {/if}
-      <div class="flex gap-2"><Button type="submit" disabled={busy}>Save route</Button><Button type="button" onclick={() => draft = null} disabled={busy}>Cancel</Button></div>
+      {#if formError}<p role="alert" class="text-sm text-danger">{formError}</p>{/if}
     </form>
-  {/if}
-</Card>
+  </BlockingDialog>
+{/if}

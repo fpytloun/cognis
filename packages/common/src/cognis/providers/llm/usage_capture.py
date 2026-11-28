@@ -30,6 +30,7 @@ from cognis.models.usage import (
     UsageExecutorContext,
     UsageHTTPMetadata,
     UsageId,
+    UsageInputMedia,
     UsageMetadataReduction,
     UsageModelName,
     UsageModelParameters,
@@ -175,6 +176,8 @@ class UsageCapture:
         cycle_id: str | None = None,
         requested_model: str | None = None,
         requested_parameters: UsageModelParameters | None = None,
+        parent_operation_id: str | None = None,
+        input_media: UsageInputMedia | None = None,
     ) -> UsageRequest:
         """Create a request-local attempt trail, never process-global state."""
         identity = optional_id(request_id) or uuid.uuid4().hex
@@ -185,6 +188,8 @@ class UsageCapture:
             cycle_id=optional_id(cycle_id) or identity,
             requested_model=optional_model(requested_model),
             requested_parameters=requested_parameters or UsageModelParameters(),
+            parent_operation_id=optional_id(parent_operation_id),
+            input_media=input_media,
         )
 
 
@@ -200,8 +205,12 @@ class UsageRequest:
         cycle_id: str,
         requested_model: str | None,
         requested_parameters: UsageModelParameters,
+        parent_operation_id: str | None = None,
+        input_media: UsageInputMedia | None = None,
     ) -> None:
         self.capture = capture
+        self.parent_operation_id = parent_operation_id
+        self.input_media = input_media
         self.attribution = attribution
         self.started_at = datetime.now(UTC)
         self.http_metadata: UsageHTTPMetadata | None = None
@@ -253,6 +262,7 @@ class UsageRequest:
                 fallback_from_attempt_id=previous.trace.attempt_id
                 if previous and fallback
                 else None,
+                parent_operation_id=self.parent_operation_id,
             ),
             attribution=attribution or self.attribution,
             selection=selection,
@@ -261,6 +271,7 @@ class UsageRequest:
             controller_owner_id=self.capture.controller_owner_id,
             coverage_epoch_id=self.capture.coverage_epoch_id,
             executor=executor,
+            input_media=self.input_media,
         )
         context = self._fit_context(context)
         self.previous = context

@@ -66,7 +66,7 @@ async def test_agent_choices_and_access_use_display_names_and_avatars(authoring_
     choices = (await client.get("/api/v1/library/agents", headers=headers)).json()
     choice = next(agent for agent in choices if agent["agent_id"] == "library-recipient")
     assert choice["name"] == "Library editor"
-    assert choice["avatar_url"] == "/api/v1/images/img_library_recipient"
+    assert choice["avatar_url"] == "/api/v1/images/img_library_recipient?size=256"
     created = (await _create(client, agent_ids=["library-recipient"])).json()
     access = (
         await client.get(f"/api/v1/library/items/artifact/{created['id']}/sharing", headers=headers)
@@ -183,6 +183,60 @@ async def test_upload_durable_renamed_and_shared(authoring_app):
     )
     assert result.status_code == 200, result.text
     assert result.json()["title"] == "brief.txt" and result.json()["origin"] == "user"
+
+
+@pytest.mark.parametrize("agent_ids", [None, "[]"])
+async def test_binary_upload_revision_keeps_lineage_and_enforces_owner_cas(
+    authoring_app, agent_ids
+):
+    _, client = authoring_app
+    owner = {"x-library-user": OWNER}
+    first = await client.post(
+        "/api/v1/library/artifacts/upload",
+        headers=owner,
+        files={"file": ("stock.bin", b"\x00\x01", "application/octet-stream")},
+        data={"agent_ids": '["library-recipient"]'},
+    )
+    assert first.status_code == 200, first.text
+    original = first.json()
+    target = {"supersedes": original["id"]}
+    foreign = await client.post(
+        "/api/v1/library/artifacts/upload",
+        headers={"x-library-user": OUTSIDER},
+        files={"file": ("stock.bin", b"\x02\x03", "application/octet-stream")},
+        data=target,
+    )
+    assert foreign.status_code == 404
+    link = await client.post(
+        f"/api/v1/library/items/artifact/{original['id']}/public-link",
+        headers=owner,
+        json={"mode": "download", "ttl_seconds": 600},
+    )
+    assert link.status_code == 200, link.text
+    updated = await client.post(
+        "/api/v1/library/artifacts/upload",
+        headers=owner,
+        files={"file": ("stock.bin", b"\x02\x03", "application/octet-stream")},
+        data={**target, **({"agent_ids": agent_ids} if agent_ids is not None else {})},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["lineage_id"] == original["lineage_id"]
+    assert updated.json()["revision"] == 2
+    access = (
+        await client.get(f"/api/v1/library/items/artifact/{original['id']}/sharing", headers=owner)
+    ).json()
+    assert [agent["agent_id"] for agent in access["agents"] if agent["explicit"]] == (
+        ["library-recipient"] if agent_ids is None else []
+    )
+    assert (await client.get(link.json()["url"])).content == b"\x02\x03"
+    stale = await client.post(
+        "/api/v1/library/artifacts/upload",
+        headers=owner,
+        files={"file": ("stock.bin", b"\x04\x05", "application/octet-stream")},
+        data=target,
+    )
+    assert stale.status_code == 409
+    assert (await client.get(link.json()["url"])).content == b"\x02\x03"
 
 
 @pytest.mark.parametrize("kind", ["artifact", "deliverable"])

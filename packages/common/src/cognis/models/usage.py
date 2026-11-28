@@ -468,6 +468,17 @@ class UsageMetadataReduction(UsageModel):
         return self
 
 
+class UsageInputMedia(UsageModel):
+    """Measured encoded media one attempt sends, known before it is dispatched.
+
+    It is part of the context, so the start observation already records it and
+    an attempt that never finishes still proves what it may have been billed for.
+    """
+
+    sha256: UsageDigest
+    duration_ms: UsageInteger
+
+
 class UsageAttemptContext(UsageModel):
     """Repeat in terminal observations so a lost start does not lose attribution."""
 
@@ -480,6 +491,7 @@ class UsageAttemptContext(UsageModel):
     coverage_epoch_id: UsageId
     executor: UsageExecutorContext | None = None
     metadata_reduction: UsageMetadataReduction | None = None
+    input_media: UsageInputMedia | None = None
 
 
 class UsageCount(UsageModel):

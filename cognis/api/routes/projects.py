@@ -44,6 +44,8 @@ from cognis.api.serializers import (
     project_source_to_response,
     project_to_response,
 )
+from cognis.core.deliverable_icon import deliverable_icon
+from cognis.core.image_variants import avatar_image_url
 from cognis.core.project_access import append_project_instructions
 from cognis.core.project_knowledge import project_knowledgebase_metadata, set_project_knowledgebase
 from cognis.core.project_management import ProjectManagementError
@@ -52,7 +54,7 @@ from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.project_knowledge import list_project_knowledgebases
 from cognis.store.project_queries import (
     get_project_agent,
-    latest_visible_project_activity,
+    latest_visible_projects_activity,
     list_active_project_grants,
     list_default_agent_ids_for_project,
     list_project_agents,
@@ -70,6 +72,7 @@ from cognis.store.queries import (
     create_project_source,
     delete_project_source,
     detach_project_workflow,
+    disabled_user_emails,
     get_agent,
     get_project,
     get_project_source,
@@ -117,8 +120,12 @@ async def _project_response(
                 else await list_active_project_grants(session, project.project_id)
             )
         agents = await list_project_agents(session, project.project_id)
+        disabled = await disabled_user_emails(
+            session, [project.owner_email, *(grant.grantee_user_email for grant in grants)]
+        )
     return project_to_response(
         project,
+        disabled=disabled,
         sources=sources,
         workflow_ids=workflow_ids,
         active_schedule_count=active_schedule_count,
@@ -151,14 +158,15 @@ async def list_projects(
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
         rows = await list_projects_for_user(session, user.email, status=status, query=q)
-        if order_by_activity:
+        if order_by_activity and len(rows) > 1:
             from datetime import UTC, datetime
 
+            latest_activity = await latest_visible_projects_activity(
+                session, [row.project_id for row in rows], viewer_email=user.email
+            )
             activity: dict[str, datetime] = {}
             for row in rows:
-                latest = await latest_visible_project_activity(
-                    session, row.project_id, viewer_email=user.email
-                )
+                latest = latest_activity.get(row.project_id)
                 updated = row.updated_at or row.created_at
                 if updated.tzinfo is None:
                     updated = updated.replace(tzinfo=UTC)
@@ -368,7 +376,8 @@ async def list_grants_route(request: Request, project_id: str) -> list[ProjectGr
             if project.owner_email == user.email
             else await list_active_project_grants(session, project_id)
         )
-    return [project_grant_to_response(row) for row in rows]
+        disabled = await disabled_user_emails(session, (row.grantee_user_email for row in rows))
+    return [project_grant_to_response(row, disabled=disabled) for row in rows]
 
 
 @router.post("/{project_id}/grants", response_model=ProjectGrantResponse, status_code=201)
@@ -748,6 +757,9 @@ async def project_activity_route(
                 created_at=row.created_at,
                 lineage_id=row.lineage_id or row.deliverable_id,
                 revision=int(row.revision or 1),
+                icon=deliverable_icon(
+                    row.deliverable_id, (row.render_metadata or {}).get("viewer_identity")
+                ),
             )
             for row, task_id in deliverables
         ],
@@ -801,5 +813,5 @@ async def generate_project_avatar(
         await update_project(session, project_id, avatar_image_id=image_id)
         await session.commit()
     return ProjectAvatarGenerateResponse(
-        avatar_image_id=image_id, avatar_url=f"/api/v1/images/{image_id}"
+        avatar_image_id=image_id, avatar_url=avatar_image_url(image_id)
     )

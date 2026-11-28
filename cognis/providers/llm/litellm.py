@@ -13,10 +13,10 @@ import tempfile
 import threading
 import uuid
 from collections import Counter as CollectionsCounter
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from enum import Enum
 from pathlib import Path
@@ -34,6 +34,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from cognis import json_codec as json
 from cognis.core.json_utils import extract_json_object, extract_text_from_response
 from cognis.core.observability import record_attributed_llm_request
+from cognis.core.prompt_cache_keepalive import (
+    PROMPT_CACHE_KEEPALIVE_KWARG,
+    PROMPT_CACHE_KEEPALIVE_PURPOSE,
+)
 from cognis.core.tool_exposure import LLMApiMode, ToolDiscoveryMode, ToolExposureContract
 from cognis.json_stream import merge_incremental_json_fragment
 from cognis.logging import get_logger
@@ -53,6 +57,10 @@ from cognis.models.config import (
 from cognis.models.usage_pricing import configured_untiered_model_info
 from cognis.offline_runtime import configure_offline_runtime
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.providers.llm.anthropic.contracts import (
+    CompiledAnthropicToolBundle,
+    ResolvedAnthropicRequestContext,
+)
 from cognis.providers.llm.anthropic.integration import (
     NATIVE_REQUEST_CONTEXT_KWARG,
     NATIVE_TOOL_BUNDLE_KWARG,
@@ -65,7 +73,10 @@ from cognis.providers.llm.anthropic.model_policy import (
     anthropic_model_policy,
     prepare_model_history,
 )
-from cognis.providers.llm.anthropic.transport import AnthropicMessagesClient
+from cognis.providers.llm.anthropic.transport import (
+    AnthropicMessagesClient,
+    pooled_http_client,
+)
 from cognis.providers.llm.anthropic_subscription import (
     AnthropicSubscriptionAuth,
     bundled_anthropic_model_entries,
@@ -183,11 +194,18 @@ from cognis.providers.llm.oauth_reauthorization import (
     reauthorization_required,
 )
 from cognis.providers.llm.ollama import (
+    OLLAMA_RUNTIME_CAPABILITIES,
+    OllamaToolCallSequencer,
     discover_ollama_models,
     fetch_ollama_show,
+    install_ollama_chat_tool_history,
     is_ollama_remote,
     normalize_ollama_model_info,
     ollama_base_url,
+    ollama_chat_wire_model,
+    ollama_embedding_wire_model,
+    ollama_keep_alive,
+    ollama_model_info_from_discovery,
     ollama_model_name,
 )
 from cognis.providers.llm.performance import LocalGenerationPerformanceObserver
@@ -236,6 +254,48 @@ from cognis.store.queries import get_model_routing
 
 logger = get_logger(__name__)
 
+_PROMPT_CACHE_TEMPLATE_LIMIT = 16
+
+
+@dataclass(frozen=True, slots=True)
+class _PromptCacheTemplate:
+    """A sent native request kept in memory only so its turn can refresh the cache.
+
+    Holds the credential-free wire request, never the resolved provider kwargs.
+    """
+
+    provider: LLMProviderRow
+    model: str
+    model_info: ModelInfo
+    context: ResolvedAnthropicRequestContext
+    request: dict[str, Any]
+    bundle: CompiledAnthropicToolBundle
+    actor: str | None
+    attribution: dict[str, str]
+
+
+def _accepts_zero_output_refresh(payload: Mapping[str, Any]) -> bool:
+    """Whether Anthropic accepts this request again with ``max_tokens: 0``.
+
+    Manual extended thinking, structured output and forced tool choice imply
+    output and are rejected. Changing them instead would change the cache key,
+    so such requests are not kept warm.
+    """
+
+    thinking = payload.get("thinking")
+    if isinstance(thinking, Mapping) and thinking.get("type") == "enabled":
+        return False
+    output_config = payload.get("output_config")
+    if isinstance(output_config, Mapping) and output_config.get("format") is not None:
+        return False
+    tool_choice = payload.get("tool_choice")
+    if isinstance(tool_choice, Mapping):
+        return tool_choice.get("type") not in {"any", "tool", "function"} and not (
+            "name" in tool_choice or "function" in tool_choice
+        )
+    return tool_choice != "required"
+
+
 MODEL_CACHE_TTL_SECONDS = 60.0
 PROXY_MODEL_INFO_CACHE_TTL = 300.0  # 5 minutes for successful proxy /model/info fetches
 PROXY_MODEL_INFO_NEGATIVE_TTL = 30.0  # 30 seconds negative cache for failures
@@ -258,7 +318,6 @@ _CACHE_MISS = object()
 # are recognised by litellm natively and need no prefix.
 PRESET_TO_MODEL_PREFIX: dict[str, str] = {
     "chatgpt": "chatgpt",
-    "ollama": "ollama",
     "gemini": "gemini",
     "bedrock": "bedrock",
     "elevenlabs": "elevenlabs",
@@ -441,6 +500,7 @@ _COUNT_MESSAGE_BLOCK_SIZE = 32
 _COUNT_FALLBACK_WARN_INTERVAL_SECONDS = 60.0
 # Hugging Face tokenizers are not bundled; never download them at runtime.
 litellm.disable_hf_tokenizer_download = True
+install_ollama_chat_tool_history()
 
 
 def _tokenizer_visible_message(message: Mapping[str, Any]) -> dict[str, Any]:
@@ -1519,6 +1579,13 @@ def _metadata_floor_for_model(model_id: str) -> dict[str, int] | None:
             "max_input_tokens": 922_000,
             "max_output_tokens": 128_000,
         }
+    if normalized in {"gpt-6.2-astra", "gpt-6.2-sol"}:
+        return {
+            "context_window": 1_050_000,
+            "max_context_window": 1_050_000,
+            "max_input_tokens": 922_000,
+            "max_output_tokens": 128_000,
+        }
     if normalized == "gpt-5.3-codex-spark":
         return {
             "context_window": 128_000,
@@ -2253,6 +2320,8 @@ def _looks_like_openai_apply_patch_model(model_name: str) -> bool:
             "openai/gpt-5.5",
             "gpt-6-astra",
             "openai/gpt-6-astra",
+            "gpt-6.2-astra",
+            "openai/gpt-6.2-astra",
             "gpt-6.1-sol",
             "openai/gpt-6.1-sol",
             "gpt-6.1-terra",
@@ -2261,6 +2330,8 @@ def _looks_like_openai_apply_patch_model(model_name: str) -> bool:
             "openai/gpt-6-sol",
             "gpt-6-luna",
             "openai/gpt-6-luna",
+            "gpt-6.2-sol",
+            "openai/gpt-6.2-sol",
         )
     )
 
@@ -2332,10 +2403,13 @@ class LiteLLMProvider:
         self._codex_image_cache: Any | None = None
         self._litellm_transport = LiteLLMTransport()
         self._direct_codex_transports: dict[str, DirectCodexTransport] = {}
-        self._anthropic_http_clients: dict[tuple[str, float], httpx.AsyncClient] = {}
+        self._anthropic_http_clients: dict[str, httpx.AsyncClient] = {}
         # Latest anthropic-ratelimit-* headers per provider. Replica-local by
         # design: it is a live capacity hint, not durable state.
         self._anthropic_rate_limit_snapshots: dict[str, dict[str, Any]] = {}
+        # Turn-owned keepalive templates, released by the caller; the bound
+        # only protects memory if a caller never releases.
+        self._prompt_cache_templates: OrderedDict[str, _PromptCacheTemplate] = OrderedDict()
         self._cache_lock = asyncio.Lock()
         self._oauth_env_lock = asyncio.Lock()
         self._oauth_locks_lock = asyncio.Lock()
@@ -2442,7 +2516,7 @@ class LiteLLMProvider:
             never_authorized=never_authorized,
         )
 
-    async def _prepare_native_image_messages(
+    async def _inline_attachments(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -2452,18 +2526,22 @@ class LiteLLMProvider:
         session_id: str | None = None,
         llm_request_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        # Reuse the bounded, authorized Codex normalizer. Its 2048px ceiling
-        # also satisfies Anthropic's stricter 3000px many-image request limit.
+        """Return messages whose attachments are inline and that hold no remote media URL.
+
+        Every chat request passes here for every provider: LiteLLM downloads
+        URL media with a blocking client on the event loop, and a private
+        instance's artifact URLs are unreachable for the provider anyway.
+        """
+        # The image normalizer's 2048px ceiling also satisfies Anthropic's
+        # stricter 3000px many-image request limit.
         from cognis.providers.llm.codex_artifacts import (
             CodexImageNormalizationCache,
-            materialize_codex_artifact_images,
+            materialize_artifact_inputs,
         )
 
-        if self._artifact_store is None:
-            return messages
         if self._codex_image_cache is None:
             self._codex_image_cache = CodexImageNormalizationCache()
-        return await materialize_codex_artifact_images(
+        return await materialize_artifact_inputs(
             messages,
             session_factory=self.session_factory,
             artifact_store=self._artifact_store,
@@ -2814,11 +2892,12 @@ class LiteLLMProvider:
         api_key = request_kwargs.get("api_key")
         if not is_subscription and (not isinstance(api_key, str) or not api_key):
             raise RuntimeError("Anthropic API-key provider has no configured credential")
-        client_key = (provider.provider_id, timeout)
-        http_client = self._anthropic_http_clients.get(client_key)
+        # One pooled client per provider: attempt budgets make every request's
+        # timeout distinct, so keying by timeout leaked a client per request.
+        http_client = self._anthropic_http_clients.get(provider.provider_id)
         if http_client is None or http_client.is_closed:
-            http_client = httpx.AsyncClient(timeout=timeout)
-            self._anthropic_http_clients[client_key] = http_client
+            http_client = pooled_http_client()
+            self._anthropic_http_clients[provider.provider_id] = http_client
         provider_id = provider.provider_id
 
         def record_rate_limit_headers(headers: Mapping[str, str]) -> None:
@@ -2901,6 +2980,45 @@ class LiteLLMProvider:
             usage_binding=request_kwargs.get(USAGE_BINDING_KEY),
         )
 
+    async def refresh_prompt_cache(self, llm_request_id: str) -> dict[str, Any] | None:
+        """Re-read the cached prefix of a completed native request without generating output.
+
+        Sends the exact prior request again on the same provider account with
+        ``max_tokens: 0``. Anthropic bills the cached prefix as a cache read,
+        refreshes its lifetime, and produces no output tokens. Returns the
+        response usage, or ``None`` when the request was not retained.
+        """
+
+        template = self._prompt_cache_templates.get(llm_request_id)
+        if template is None:
+            return None
+        request_kwargs = await self._inference_kwargs(
+            template.provider,
+            template.model,
+            PROMPT_CACHE_KEEPALIVE_PURPOSE,
+            {**template.attribution, "cognis_llm_request_id": f"llmr_{uuid.uuid4().hex[:12]}"},
+            actor=template.actor,
+            model_info=template.model_info,
+        )
+        client, _credential_ref = await self._native_anthropic_client(
+            template.provider, request_kwargs
+        )
+        result = await client.complete(
+            template.context,
+            {**template.request, "max_tokens": 0},
+            template.bundle,
+            provider_fingerprint=template.context.chain_id,
+            model_fingerprint=template.model,
+            usage_binding=request_kwargs.get(USAGE_BINDING_KEY),
+        )
+        usage = result.get("usage")
+        return dict(usage) if isinstance(usage, Mapping) else {}
+
+    def release_prompt_cache_template(self, llm_request_id: str) -> None:
+        """Drop the request retained for prompt-cache refreshes."""
+
+        self._prompt_cache_templates.pop(llm_request_id, None)
+
     async def _native_anthropic_stream(
         self,
         *,
@@ -2909,6 +3027,11 @@ class LiteLLMProvider:
         model_info: ModelInfo,
         messages: list[dict[str, Any]],
         request_kwargs: dict[str, Any],
+        actor: str | None = None,
+        keepalive_request_id: str | None = None,
+        keepalive_attribution: dict[str, str] | None = None,
+        prefix_session_id: str | None = None,
+        llm_request_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         client, credential_ref = await self._native_anthropic_client(provider, request_kwargs)
         try:
@@ -2932,6 +3055,16 @@ class LiteLLMProvider:
                 },
             )
             raise
+
+        def observe_prefix(wire: Mapping[str, Any]) -> None:
+            PROMPT_PREFIX_TRACKER.observe_anthropic_payload(
+                session_id=prefix_session_id,
+                provider_id=provider.provider_id,
+                model=model,
+                llm_request_id=llm_request_id,
+                payload=wire,
+            )
+
         async for chunk in client.stream(
             context,
             payload,
@@ -2939,8 +3072,22 @@ class LiteLLMProvider:
             provider_fingerprint=context.chain_id,
             model_fingerprint=model,
             usage_binding=request_kwargs.get(USAGE_BINDING_KEY),
+            on_payload=observe_prefix if prefix_session_id else None,
         ):
             yield chunk
+        if keepalive_request_id and _accepts_zero_output_refresh(payload):
+            self._prompt_cache_templates[keepalive_request_id] = _PromptCacheTemplate(
+                provider=provider,
+                model=model,
+                model_info=model_info,
+                context=context,
+                request=payload,
+                bundle=bundle,
+                actor=actor,
+                attribution=dict(keepalive_attribution or {}),
+            )
+            while len(self._prompt_cache_templates) > _PROMPT_CACHE_TEMPLATE_LIMIT:
+                self._prompt_cache_templates.popitem(last=False)
 
     async def _responses_transport(self, provider: LLMProviderRow | None) -> ResponsesTransport:
         """Resolve the controller-side Responses transport for a provider."""
@@ -3681,8 +3828,18 @@ class LiteLLMProvider:
         provider_id: str | None = None,
         timeout: float = 120,
         max_retries: int = 0,
+        segments: bool = False,
+        input_audio_ms: int | None = None,
         _cognis_usage_request: UsageRequest | None = None,
     ) -> SpeechToTextResult:
+        from cognis.providers.llm.stt_segments import (
+            AudioTooLarge,
+            openai_request_fields,
+            parse_openai_segments,
+            stt_capabilities,
+            transcription_failure_details,
+        )
+
         resolved_model, provider = await self._resolve_model_target(
             model,
             task_type=task_type,
@@ -3693,6 +3850,8 @@ class LiteLLMProvider:
             raise ValueError(f"No LLM provider found for transcription model {resolved_model!r}")
         provider_preset = str(dict(provider.config).get("preset", "")).lower()
         model_name = self._transcription_wire_model(resolved_model, provider_preset)
+        if len(audio_bytes) > stt_capabilities(resolved_model, provider_preset).max_bytes:
+            raise AudioTooLarge("Audio exceeds the transcription model's size limit")
         model_info = await self.get_model_info(
             resolved_model,
             provider.provider_id,
@@ -3731,10 +3890,15 @@ class LiteLLMProvider:
                 actor=acting_user_email,
             )
             request_kwargs["timeout"] = timeout
+            request_kwargs = self._measured_audio_binding(request_kwargs, input_audio_ms)
             request_kwargs = await self._single_executor_attempt(request_kwargs)
             return cast(
                 SpeechToTextResult,
                 await self._inference_router.route_transcribe(
+                    segments=segments,
+                    # Segment requests (recordings, whatever their route role) need an
+                    # executor that understands them; plain STT keeps legacy executors.
+                    require_segments_protocol=segments,
                     audio_bytes=audio_bytes,
                     mime_type=mime_type,
                     filename=filename,
@@ -3768,24 +3932,35 @@ class LiteLLMProvider:
         api_key = request_kwargs.get("api_key")
         extra_headers = request_kwargs.get("extra_headers")
         request_kwargs["timeout"] = timeout
+        request_kwargs = self._measured_audio_binding(request_kwargs, input_audio_ms)
         request_kwargs = await self._single_executor_attempt(request_kwargs)
         if provider_preset == "elevenlabs":
             from cognis.providers.llm.elevenlabs import transcribe
 
-            return await transcribe(
-                audio_bytes=audio_bytes,
-                mime_type=mime_type,
-                filename=filename,
-                model=model_name,
-                language=language,
-                prompt=prompt,
-                request_kwargs=request_kwargs,
-                usage_binding=take_binding(request_kwargs, model=resolved_model),
-            )
+            try:
+                return await transcribe(
+                    audio_bytes=audio_bytes,
+                    mime_type=mime_type,
+                    filename=filename,
+                    model=model_name,
+                    language=language,
+                    prompt=prompt,
+                    request_kwargs=request_kwargs,
+                    usage_binding=take_binding(request_kwargs, model=resolved_model),
+                    segments=segments,
+                )
+            except httpx.HTTPError as exc:
+                raise LLMStreamProviderError(
+                    "Speech-to-text request failed",
+                    payload={
+                        **classify_llm_exception(exc),
+                        "message": self._sanitize_error_detail(exc),
+                        "details": transcription_failure_details(exc),
+                    },
+                ) from exc
         timeout = request_kwargs["timeout"]
         data: dict[str, str] = {"model": model_name}
-        if model_name.rsplit("/", 1)[-1] == "whisper-1":
-            data["response_format"] = "verbose_json"
+        data.update(openai_request_fields(model_name, segments=segments))
         if prompt:
             data["prompt"] = prompt
         if language:
@@ -3816,18 +3991,28 @@ class LiteLLMProvider:
             detail = self._sanitize_http_error_detail(exc)
             raise LLMStreamProviderError(
                 "Speech-to-text request failed",
-                payload={**classify_llm_exception(exc), "message": detail},
+                payload={
+                    **classify_llm_exception(exc),
+                    "message": detail,
+                    "details": transcription_failure_details(exc),
+                },
             ) from exc
         except Exception as exc:
             detail = self._sanitize_error_detail(exc)
             raise LLMStreamProviderError(
                 "Speech-to-text request failed",
-                payload={**classify_llm_exception(exc), "message": detail},
+                payload={
+                    **classify_llm_exception(exc),
+                    "message": detail,
+                    "details": transcription_failure_details(exc),
+                },
             ) from exc
 
         payload = response.json()
         text = payload.get("text")
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str):
+            raise RuntimeError("Speech-to-text returned no transcript")
+        if not text.strip() and not segments:
             raise RuntimeError("Speech-to-text returned an empty transcript")
         duration = payload.get("duration")
         return SpeechToTextResult(
@@ -3835,7 +4020,18 @@ class LiteLLMProvider:
             model=resolved_model,
             language=payload.get("language") if isinstance(payload.get("language"), str) else None,
             duration_seconds=float(duration) if isinstance(duration, int | float) else None,
+            segments=parse_openai_segments(payload) if segments else None,
         )
+
+    @staticmethod
+    def _measured_audio_binding(
+        request_kwargs: dict[str, Any], input_audio_ms: int | None
+    ) -> dict[str, Any]:
+        """Pre-report the measured duration of the exact audio sent (D10)."""
+        binding = request_kwargs.get(USAGE_BINDING_KEY)
+        if input_audio_ms is not None and isinstance(binding, UsageBinding):
+            request_kwargs[USAGE_BINDING_KEY] = replace(binding, input_audio_ms=input_audio_ms)
+        return request_kwargs
 
     async def _speech_stream_binding(
         self,
@@ -4348,6 +4544,8 @@ class LiteLLMProvider:
             "gpt-6-luna",
             "gpt-6.1-sol",
             "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
         }:
             openai_catalog_info = codex_catalog_model_info(model_id)
             if openai_catalog_info is not None:
@@ -4357,41 +4555,12 @@ class LiteLLMProvider:
                     # effort; the direct OpenAI API documents efforts through "max".
                     merged["reasoning_efforts"] = ["low", "medium", "high", "xhigh", "max"]
 
-        if (
-            preset == "ollama"
-            and provider is not None
-            and getattr(provider, "location", None) != "executor"
-        ):
-            prov_config = dict(provider.config)
-            ollama_base = ollama_base_url(
-                str(prov_config.get("base_url") or prov_config.get("api_base") or "")
+        ollama_live: dict[str, Any] = {}
+        if preset == "ollama" and provider is not None:
+            ollama_live = await self._ollama_live_model_info(
+                model_id, provider, api_key_override=api_key_override
             )
-            ollama_key = api_key_override or (await self._resolve_provider_kwargs(provider)).get(
-                "api_key", ""
-            )
-            headers = {"Authorization": f"Bearer {ollama_key}"} if ollama_key else {}
-            try:
-                async with httpx.AsyncClient(timeout=15) as client:
-                    show = await fetch_ollama_show(
-                        client,
-                        ollama_url=ollama_base,
-                        model_name=ollama_model_name(model_id),
-                        headers=headers,
-                    )
-                ollama_info = normalize_ollama_model_info(model_id, show=show)
-                ollama_info["provider_metadata"]["field_sources"] = {
-                    field: "provider"
-                    for field in ollama_info
-                    if field in ModelInfo.model_fields
-                    and field not in {"model_id", "provider_metadata", "runtime_metadata"}
-                }
-                merged.update(ollama_info)
-            except Exception:
-                logger.debug(
-                    "Ollama /api/show metadata lookup failed",
-                    extra={"extra_data": {"model_id": model_id, "base_url": ollama_base}},
-                    exc_info=True,
-                )
+            merged.update(ollama_live)
 
         metadata_floor = _metadata_floor_for_model(model_id)
         if metadata_floor is not None:
@@ -4467,6 +4636,22 @@ class LiteLLMProvider:
             metadata["field_sources"] = field_sources
             merged["provider_metadata"] = metadata
         merged["model_id"] = model_id
+        if ollama_live:
+            # The installed model is authoritative for runtime facts: a saved
+            # catalog snapshot can restrict capabilities but never exceed what
+            # Ollama reports, and cannot carry a stale model maximum.
+            for field in ("max_context_window", "runtime_metadata"):
+                if field in ollama_live:
+                    merged[field] = ollama_live[field]
+            for field in OLLAMA_RUNTIME_CAPABILITIES:
+                if field in ollama_live:
+                    merged[field] = bool(merged.get(field)) and bool(ollama_live[field])
+            live_metadata = dict(ollama_live.get("provider_metadata") or {})
+            live_metadata.pop("field_sources", None)
+            merged["provider_metadata"] = {
+                **dict(merged.get("provider_metadata") or {}),
+                **live_metadata,
+            }
         if preset == "ollama":
             runtime_metadata = (
                 dict(merged["runtime_metadata"])
@@ -5447,6 +5632,7 @@ class LiteLLMProvider:
         request_kwargs = dict(request_kwargs)
         request_kwargs.pop("max_retries", None)
         request_kwargs.pop("num_retries", None)
+        context_window_limit = request_kwargs.pop("_cognis_context_window_limit", None)
         if model_info.openai_apply_patch_tool_type:
             request_kwargs.setdefault(
                 "cognis_openai_apply_patch_tool_type",
@@ -5456,9 +5642,11 @@ class LiteLLMProvider:
         if anthropic_model_policy(model_id).binds_thinking_to_prefix and (
             provider is None or not is_anthropic_native_provider(provider)
         ):
+            # LiteLLM cannot send signed thinking back inside an open tool loop,
+            # which these always-thinking models require.
             raise ValueError(
-                "Sonnet 5.5 requires the native anthropic_messages transport in Cognis "
-                "to preserve and validate signed thinking history"
+                f"{model_id} has preserved thinking and requires the native "
+                "anthropic_messages transport in Cognis to replay signed thinking"
             )
         request_kwargs = prepare_fast_mode(
             request_kwargs,
@@ -5473,12 +5661,21 @@ class LiteLLMProvider:
             ),
         )
         if provider_preset == "ollama" and "num_ctx" not in request_kwargs:
-            num_ctx = _coerce_positive_int(model_info.runtime_metadata.get("num_ctx"))
+            from cognis.core.context_budget import effective_context_window
+
+            num_ctx = effective_context_window(
+                model_info.context_window, _coerce_positive_int(context_window_limit)
+            )
             max_num_ctx = _coerce_positive_int(model_info.max_context_window)
-            if num_ctx is not None:
+            if num_ctx > 0:
                 if max_num_ctx is not None:
                     num_ctx = min(num_ctx, max_num_ctx)
                 request_kwargs["num_ctx"] = num_ctx
+        if provider_preset == "ollama" and provider is not None:
+            # Unset keeps Ollama's server default (OLLAMA_KEEP_ALIVE, normally 5m).
+            keep_alive = ollama_keep_alive(dict(provider.config).get("keep_alive"))
+            if keep_alive is not None:
+                request_kwargs.setdefault("keep_alive", keep_alive)
         prepared = apply_reasoning_config(
             request_kwargs,
             model_id=model_id,
@@ -5501,6 +5698,10 @@ class LiteLLMProvider:
 
         llm_request_id = cast(str | None, kwargs.pop("cognis_llm_request_id", None))
         cognis_session_id = cast(str | None, kwargs.pop("cognis_session_id", None))
+        # A forked child routes to its source's provider cache; usage stays its own.
+        cache_session_id = (
+            cast(str | None, kwargs.pop("cognis_affinity_session_id", None)) or cognis_session_id
+        )
         cognis_conversation_id = cast(str | None, kwargs.pop("cognis_conversation_id", None))
         cognis_agent_id = cast(str | None, kwargs.pop("cognis_agent_id", None))
         explicit_provider_id = cast(str | None, kwargs.pop("provider_id", None))
@@ -5631,7 +5832,7 @@ class LiteLLMProvider:
             request_kwargs = _apply_chatgpt_affinity_headers(
                 request_kwargs,
                 provider=provider,
-                session_id=cognis_session_id,
+                session_id=cache_session_id,
             )
             # store: omit for ChatGPT (backend forces False); set for all others.
             if not _looks_like_chatgpt_oauth_provider(provider) and "store" not in request_kwargs:
@@ -5639,17 +5840,14 @@ class LiteLLMProvider:
                 request_kwargs["store"] = (
                     configured_store if isinstance(configured_store, bool) else False
                 )
-        if (use_responses_api and _uses_direct_codex_transport(provider)) or (
-            not use_responses_api and _provider_preset(provider) == "anthropic"
-        ):
-            prepared_messages = await self._prepare_native_image_messages(
-                prepared_messages,
-                owner_email=acting_user_email,
-                conversation_id=cognis_conversation_id,
-                agent_id=cognis_agent_id,
-                session_id=cognis_session_id,
-                llm_request_id=llm_request_id,
-            )
+        prepared_messages = await self._inline_attachments(
+            prepared_messages,
+            owner_email=acting_user_email,
+            conversation_id=cognis_conversation_id,
+            agent_id=cognis_agent_id,
+            session_id=cognis_session_id,
+            llm_request_id=llm_request_id,
+        )
         logger.debug(
             "LLM generate",
             extra={
@@ -5790,7 +5988,7 @@ class LiteLLMProvider:
                 provider=provider,
                 resolved_model=resolved_model,
                 instructions=responses_instructions,
-                session_id=cognis_session_id,
+                session_id=cache_session_id,
                 prompt_cache_key_broken_keys=self._active_capability_keys(
                     self._prompt_cache_key_broken_keys,
                     marker_name="prompt_cache_key",
@@ -6059,8 +6257,13 @@ class LiteLLMProvider:
         if not llm_request_id:
             llm_request_id = f"llmr_{uuid.uuid4().hex[:12]}"
         cognis_session_id = cast(str | None, kwargs.pop("cognis_session_id", None))
+        # A forked child routes to its source's provider cache; usage stays its own.
+        cache_session_id = (
+            cast(str | None, kwargs.pop("cognis_affinity_session_id", None)) or cognis_session_id
+        )
         cognis_conversation_id = cast(str | None, kwargs.pop("cognis_conversation_id", None))
         cognis_agent_id = cast(str | None, kwargs.pop("cognis_agent_id", None))
+        retain_for_keepalive = bool(kwargs.pop(PROMPT_CACHE_KEEPALIVE_KWARG, False))
         explicit_provider_id = cast(str | None, kwargs.pop("provider_id", None))
         acting_user_email = cast(str | None, kwargs.pop("acting_user_email", None))
         resolved_model, provider = await self._resolve_model_target(
@@ -6168,6 +6371,9 @@ class LiteLLMProvider:
             provider=provider,
             model_info=model_info,
         )
+        if provider is not None and dict(provider.config).get("preset") == "ollama":
+            # LiteLLM's ollama_chat stream reports token usage only on request.
+            request_kwargs.setdefault("stream_options", {"include_usage": True})
         _observe_provider_phase(
             llm_request_id=llm_request_id,
             provider_id=provider_id,
@@ -6210,7 +6416,7 @@ class LiteLLMProvider:
             request_kwargs = _apply_chatgpt_affinity_headers(
                 request_kwargs,
                 provider=provider,
-                session_id=cognis_session_id,
+                session_id=cache_session_id,
             )
             # store: omit for ChatGPT (backend forces False); set for all others.
             if not _looks_like_chatgpt_oauth_provider(provider) and "store" not in request_kwargs:
@@ -6218,27 +6424,24 @@ class LiteLLMProvider:
                 request_kwargs["store"] = (
                     configured_store if isinstance(configured_store, bool) else False
                 )
-        if (use_responses_api and _uses_direct_codex_transport(provider)) or (
-            not use_responses_api and _provider_preset(provider) == "anthropic"
-        ):
-            phase_started_at = monotonic()
-            prepared_messages = await self._prepare_native_image_messages(
-                prepared_messages,
-                owner_email=acting_user_email,
-                conversation_id=cognis_conversation_id,
-                agent_id=cognis_agent_id,
-                session_id=cognis_session_id,
-                llm_request_id=llm_request_id,
-            )
-            _observe_provider_phase(
-                llm_request_id=llm_request_id,
-                provider_id=provider_id,
-                model=resolved_model,
-                llm_api="responses" if use_responses_api else "chat_completions",
-                location="controller",
-                phase="materialize_artifact_images",
-                duration=monotonic() - phase_started_at,
-            )
+        phase_started_at = monotonic()
+        prepared_messages = await self._inline_attachments(
+            prepared_messages,
+            owner_email=acting_user_email,
+            conversation_id=cognis_conversation_id,
+            agent_id=cognis_agent_id,
+            session_id=cognis_session_id,
+            llm_request_id=llm_request_id,
+        )
+        _observe_provider_phase(
+            llm_request_id=llm_request_id,
+            provider_id=provider_id,
+            model=resolved_model,
+            llm_api="responses" if use_responses_api else "chat_completions",
+            location="controller",
+            phase="materialize_artifact_images",
+            duration=monotonic() - phase_started_at,
+        )
         projection_diagnostics: dict[str, Any] = {}
         phase_started_at = monotonic()
         projection = project_messages_for_provider(
@@ -6284,15 +6487,17 @@ class LiteLLMProvider:
             else "chat_completions_request",
         )
         request_diagnostics.update(projection_diagnostics)
-        PROMPT_PREFIX_TRACKER.observe(
-            session_id=cognis_session_id,
-            channel="messages",
-            provider_id=provider_id,
-            model=resolved_model,
-            llm_request_id=llm_request_id,
-            head=request_diagnostics.get("tool_schema_hash"),
-            items=prepared_messages,
-        )
+        if use_responses_api or not is_anthropic_native_provider(provider):
+            # The native Anthropic transport observes its final request body.
+            PROMPT_PREFIX_TRACKER.observe(
+                session_id=cognis_session_id,
+                channel="messages",
+                provider_id=provider_id,
+                model=resolved_model,
+                llm_request_id=llm_request_id,
+                head=request_diagnostics.get("tool_schema_hash"),
+                items=prepared_messages,
+            )
         llm_api_label = "responses" if use_responses_api else "chat_completions"
         _observe_provider_phase(
             llm_request_id=llm_request_id,
@@ -6399,6 +6604,19 @@ class LiteLLMProvider:
                         model_info=model_info,
                         messages=prepared_messages,
                         request_kwargs=request_kwargs,
+                        actor=acting_user_email,
+                        keepalive_request_id=llm_request_id if retain_for_keepalive else None,
+                        keepalive_attribution={
+                            key: value
+                            for key, value in (
+                                ("cognis_session_id", cognis_session_id),
+                                ("cognis_conversation_id", cognis_conversation_id),
+                                ("cognis_agent_id", cognis_agent_id),
+                            )
+                            if isinstance(value, str)
+                        },
+                        prefix_session_id=cognis_session_id,
+                        llm_request_id=llm_request_id,
                     ):
                         observe_chunk(chunk)
                         yield chunk
@@ -6464,7 +6682,7 @@ class LiteLLMProvider:
                     provider=provider,
                     resolved_model=resolved_model,
                     instructions=responses_instructions,
-                    session_id=cognis_session_id,
+                    session_id=cache_session_id,
                     prompt_cache_key_broken_keys=active_prompt_cache_key_broken_keys,
                 )
                 responses_input_bytes, responses_input_hash = _payload_size_hash(responses_input)
@@ -6858,6 +7076,9 @@ class LiteLLMProvider:
                 started_at=stream_request_started_at,
             ) as observe_chunk:
                 chat_first_normalized_chunk_at: float | None = None
+                tool_call_sequencer = (
+                    OllamaToolCallSequencer() if provider_preset == "ollama" else None
+                )
                 try:
                     async for chunk in stream:
                         if chat_first_normalized_chunk_at is None:
@@ -6876,6 +7097,8 @@ class LiteLLMProvider:
                         if local_performance is not None:
                             local_performance.observe_raw(chunk)
                         chunk_dict = _model_dump(chunk)
+                        if tool_call_sequencer is not None:
+                            tool_call_sequencer.apply(chunk_dict)
                         if local_performance is not None:
                             local_performance.observe_chunk(chunk_dict)
                         observe_chunk(chunk_dict)
@@ -7048,8 +7271,14 @@ class LiteLLMProvider:
             if cached is not None:
                 self._record_tokenizer_backend(model, family, "litellm_native")
                 return cached
+            # use_default_image_token_count: LiteLLM otherwise GETs ``detail=high``
+            # image URLs with a blocking client to measure them.
             if len(messages) <= _COUNT_MESSAGE_BLOCK_SIZE:
-                count = int(litellm.token_counter(model=model, messages=messages))
+                count = int(
+                    litellm.token_counter(
+                        model=model, messages=messages, use_default_image_token_count=True
+                    )
+                )
             else:
                 # Native message counts are additive without response priming.
                 # Count that once, and reuse unchanged blocks as the tail grows.
@@ -7068,6 +7297,7 @@ class LiteLLMProvider:
                                 model=model,
                                 messages=messages[start:end],
                                 count_response_tokens=True,
+                                use_default_image_token_count=True,
                             )
                         )
                         pending.append((block_key, block_count))
@@ -7166,6 +7396,8 @@ class LiteLLMProvider:
                     if config.get(key)
                 },
             )
+            if preset == "ollama":
+                entries = self._align_ollama_discovery(entries, provider)
             self._discovery_metadata_cache[self._discovery_metadata_key(provider)] = (
                 {entry["model_id"]: entry for entry in entries},
                 monotonic() + MODEL_CACHE_TTL_SECONDS,
@@ -7192,6 +7424,8 @@ class LiteLLMProvider:
                 },
             )
         ]
+        if preset == "ollama":
+            entries = self._align_ollama_discovery(entries, provider)
         self._discovery_metadata_cache[self._discovery_metadata_key(provider)] = (
             {entry["model_id"]: entry for entry in entries},
             monotonic() + MODEL_CACHE_TTL_SECONDS,
@@ -7360,6 +7594,110 @@ class LiteLLMProvider:
                 if isinstance(record, dict) and record.get("model_id")
             ]
         return [cast(dict[str, Any], item) for item in models if isinstance(item, dict)]
+
+    @staticmethod
+    def _align_ollama_discovery(
+        entries: list[dict[str, Any]], provider: LLMProviderRow
+    ) -> list[dict[str, Any]]:
+        """Key installed Ollama models by the catalog ID that already names them.
+
+        Managed deployments register bare runtime names while discovery reports
+        ``ollama/<name>``; both name the same installed model.  Entries are
+        normalized again by the controller so older executors report current
+        capability and context-window policy.
+        """
+        saved_ids = {
+            ollama_model_name(entry["model_id"]): entry["model_id"]
+            for entry in dict(provider.config).get("models") or []
+            if isinstance(entry, dict) and isinstance(entry.get("model_id"), str)
+        }
+        aligned: list[dict[str, Any]] = []
+        for entry in entries:
+            entry_id = entry.get("model_id")
+            if not isinstance(entry_id, str):
+                continue
+            model_id = saved_ids.get(ollama_model_name(entry_id), entry_id)
+            normalized = ollama_model_info_from_discovery(model_id, [entry])
+            aligned.append({**entry, **(normalized or {}), "model_id": model_id})
+        return aligned
+
+    async def _ollama_live_model_info(
+        self,
+        model_id: str,
+        provider: LLMProviderRow,
+        *,
+        api_key_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Read installed-model metadata from the Ollama runtime that serves it.
+
+        Executor-located providers reuse read-only executor discovery, cached
+        per provider revision.  Failures leave the catalog values in place.
+        """
+        config = dict(provider.config)
+        base_url = str(config.get("base_url") or config.get("api_base") or "")
+        try:
+            if provider.location == "executor":
+                cache_key = self._discovery_metadata_key(provider)
+                cached = self._discovery_metadata_cache.get(cache_key)
+                if cached is not None and monotonic() < cached[1]:
+                    entries = list(cached[0].values())
+                else:
+                    entries = await self._discover_models_via_executor(
+                        preset="ollama",
+                        base_url=base_url,
+                        api_key=api_key_override
+                        or str(
+                            (await self._resolve_provider_kwargs(provider)).get("api_key") or ""
+                        ),
+                        executor_id=config.get("executor_id")
+                        if isinstance(config.get("executor_id"), str)
+                        else None,
+                        executor_labels=config.get("executor_labels")
+                        if isinstance(config.get("executor_labels"), dict)
+                        else None,
+                        provider_id=provider.provider_id,
+                        owner_email=provider.owner_email,
+                    )
+                    self._discovery_metadata_cache[cache_key] = (
+                        {entry["model_id"]: entry for entry in entries if entry.get("model_id")},
+                        monotonic() + MODEL_CACHE_TTL_SECONDS,
+                    )
+                info = ollama_model_info_from_discovery(model_id, entries)
+            else:
+                api_key = api_key_override or (await self._resolve_provider_kwargs(provider)).get(
+                    "api_key", ""
+                )
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                async with httpx.AsyncClient(timeout=15) as client:
+                    show = await fetch_ollama_show(
+                        client,
+                        ollama_url=ollama_base_url(base_url),
+                        model_name=ollama_model_name(model_id),
+                        headers=headers,
+                    )
+                info = normalize_ollama_model_info(model_id, show=show)
+        except Exception:
+            logger.debug(
+                "Ollama live model metadata lookup failed",
+                extra={
+                    "extra_data": {
+                        "model_id": model_id,
+                        "provider_id": provider.provider_id,
+                        "location": provider.location,
+                    }
+                },
+                exc_info=True,
+            )
+            return {}
+        if info is None:
+            return {}
+        info["provider_metadata"]["field_sources"] = {
+            field: "provider"
+            for field in info
+            if field in ModelInfo.model_fields
+            and field not in {"model_id", "provider_metadata", "runtime_metadata"}
+        }
+        return info
 
     async def _discover_codex_models(self, provider: LLMProviderRow) -> list[dict[str, Any]]:
         fallback_entries = bundled_codex_model_entries()
@@ -7906,11 +8244,11 @@ class LiteLLMProvider:
         LiteLLM proxies, a prefix is required so litellm routes correctly:
         ``openai/model`` or ``litellm_proxy/model``.
 
-        Models that already contain a provider prefix (e.g. ``ollama/llama3``)
-        are returned unchanged to avoid double-prefixing.  Ollama model names
-        may themselves contain slashes (for example ``hf.co/...``), so the
-        Ollama preset only skips prefixing when the model already starts with
-        ``ollama/``.
+        Models that already contain a provider prefix are returned unchanged
+        to avoid double-prefixing.  Ollama catalog IDs (``ollama/<name>`` or a
+        bare runtime name, which may contain slashes such as ``hf.co/...``)
+        always map to LiteLLM's native ``ollama_chat/`` route (``/api/chat``,
+        native tools and thinking).  Embeddings use :meth:`_embedding_wire_model`.
         """
         if provider is None:
             return model
@@ -7918,14 +8256,23 @@ class LiteLLMProvider:
         if wire_model is not None:
             return wire_model
         preset = dict(provider.config).get("preset", "")
+        if preset == "ollama":
+            return ollama_chat_wire_model(model)
         prefix = PRESET_TO_MODEL_PREFIX.get(preset)
         if prefix:
             if model.startswith(f"{prefix}/"):
                 return model
-            if preset not in {"ollama", "gemini", "bedrock"} and "/" in model:
+            if preset not in {"gemini", "bedrock"} and "/" in model:
                 return model
             return f"{prefix}/{model}"
         return model
+
+    @classmethod
+    def _embedding_wire_model(cls, model: str, provider: LLMProviderRow) -> str:
+        """LiteLLM embeds Ollama models only through the ``ollama/`` route."""
+        if dict(provider.config).get("preset") == "ollama":
+            return ollama_embedding_wire_model(model)
+        return cls._apply_model_prefix(model, provider)
 
     @staticmethod
     def _transcription_wire_model(model: str, provider_preset: str) -> str:
@@ -8095,7 +8442,7 @@ class LiteLLMProvider:
                 media_operation="image_generate"
                 if purpose == "image_generation"
                 else "transcribe"
-                if purpose == "speech_to_text"
+                if purpose in {"speech_to_text", "recording_transcription"}
                 else "synthesize"
                 if purpose == "text_to_speech"
                 else None,
@@ -8544,7 +8891,7 @@ class LiteLLMProvider:
         )
         if provider is None:
             raise ValueError(f"No LLM provider found for embedding model {resolved_model!r}")
-        prefixed_model = self._apply_model_prefix(resolved_model, provider)
+        prefixed_model = self._embedding_wire_model(resolved_model, provider)
         request_kwargs = await self._inference_kwargs(
             provider,
             resolved_model,

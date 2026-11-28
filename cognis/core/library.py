@@ -5,15 +5,20 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import sqlalchemy as sa
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.deliverable_icon import DeliverableIcon, deliverable_icon
+from cognis.core.image_variants import avatar_image_url
+from cognis.core.project_identity import project_color
+from cognis.models.recordings import RecordingSummary
 from cognis.store.document_favorites import favorite_expression
 from cognis.store.library_queries import library_items
+from cognis.store.queries import disabled_user_emails
 
 
 class LibraryFilters(BaseModel):
@@ -24,6 +29,7 @@ class LibraryFilters(BaseModel):
     project_id: str | None = None
     conversation_id: str | None = None
     source_id: str | None = None
+    group_id: str | None = None
     agent_id: str | None = None
     origin: Literal["all", "user", "agent", "other"] = "all"
     ownership: Literal["all", "mine", "shared"] = "all"
@@ -42,7 +48,10 @@ class LibraryItem(BaseModel):
     title: str | None = None
     format: str
     owner_email: str | None = None
+    # Set on exact item reads only; list pages leave both false.
+    owner_disabled: bool = False
     author_email: str | None = None
+    author_disabled: bool = False
     author_agent_id: str | None = None
     agent_id: str | None = None
     agent_name: str | None = None
@@ -54,6 +63,8 @@ class LibraryItem(BaseModel):
     task_title: str | None = None
     source_id: str | None = None
     source_title: str | None = None
+    # When the producing task run started; null for content without a readable task.
+    run_at: datetime | None = None
     lineage_id: str | None = None
     revision: int = 1
     created_at: datetime
@@ -65,6 +76,16 @@ class LibraryItem(BaseModel):
     is_favorite: bool = False
     # Open, visible comments on any revision of the document; owner-only.
     open_comments: int = 0
+    # How the owner shares the document; empty for private and for others' items.
+    sharing: list[Literal["project", "people", "link"]] = Field(default_factory=list)
+    agent_avatar_url: str | None = None
+    project_avatar_url: str | None = None
+    project_icon: str | None = None
+    project_color: str | None = None
+    recording: RecordingSummary | None = None
+    # The deliverable's identity icon; replaces the type icon or thumbnail when set.
+    icon: DeliverableIcon | None = None
+    project_visible: bool = Field(default=False, exclude=True)
 
 
 class LibraryPage(BaseModel):
@@ -80,6 +101,11 @@ class LibraryGroup(BaseModel):
     id: str
     label: str
     count: int
+    # Conversation folders only: a schedule or same-title task group folds repeated runs.
+    kind: Literal["conversation", "schedule", "title"] | None = None
+    runs: int | None = None
+    # Last activity of the folder; the start of the run for run folders.
+    at: datetime | None = None
 
 
 class LibraryGroupsPage(BaseModel):
@@ -87,6 +113,60 @@ class LibraryGroupsPage(BaseModel):
 
     groups: list[LibraryGroup]
     next_cursor: str | None = None
+
+
+def _to_item(row: Any, user_email: str) -> LibraryItem:
+    """Map a projection row; avatar URLs follow the palette and conversation identity rules."""
+    values = dict(row)
+    values.pop("group_id", None)
+    values.pop("group_kind", None)
+    agent_image = values.pop("agent_avatar_image_id", None)
+    agent_url = values.pop("agent_avatar_raw_url", None)
+    project_image = values.pop("project_avatar_image_id", None)
+    project_url = values.pop("project_avatar_raw_url", None)
+    icon = values.pop("project_icon_raw", None)
+    color = values.pop("project_color_raw", None)
+    recording_status = values.pop("recording_status", None)
+    viewer_identity = values.pop("viewer_identity", None)
+    recording = (
+        RecordingSummary(
+            status=recording_status,
+            duration_ms=values.pop("recording_duration_ms"),
+            started_at=values.pop("recording_started_at"),
+            source_client=values.pop("recording_source_client"),
+            title_source=values.pop("recording_title_source"),
+        )
+        if recording_status is not None
+        else None
+    )
+    for key in (
+        "recording_duration_ms",
+        "recording_started_at",
+        "recording_source_client",
+        "recording_title_source",
+    ):
+        values.pop(key, None)
+    project_id = values.get("project_id")
+    conversation_id = values.get("conversation_id")
+    conversation_id = values.get("conversation_id")
+    has_project = project_id is not None and bool(values.get("project_name"))
+    return LibraryItem(
+        **values,
+        recording=recording,
+        icon=deliverable_icon(values["id"], viewer_identity) if viewer_identity else None,
+        is_readonly=row["owner_email"] != user_email,
+        # Readers without an agent grant reach the avatar through the readable source conversation.
+        agent_avatar_url=avatar_image_url(agent_image, conversation_id=conversation_id)
+        if agent_image
+        else agent_url,
+        project_avatar_url=(avatar_image_url(project_image) if project_image else project_url)
+        if has_project
+        else None,
+        project_icon=icon if has_project and isinstance(icon, str) and len(icon) <= 64 else None,
+        project_color=project_color(project_id, {"color": color})
+        if project_id and has_project
+        else None,
+    )
 
 
 def _scope(user_email: str, filters: LibraryFilters, group_by: str = "") -> str:
@@ -123,7 +203,7 @@ def _filtered(user_email: str, filters: LibraryFilters) -> Any:
     stmt = sa.select(rows, favorite.label("is_favorite"))
     if filters.favorites:
         stmt = stmt.where(favorite)
-    for name in ("project_id", "conversation_id", "source_id"):
+    for name in ("project_id", "conversation_id", "source_id", "group_id"):
         value = getattr(filters, name)
         if value is not None:
             stmt = stmt.where(rows.c[name].is_(None) if value == "" else rows.c[name] == value)
@@ -156,6 +236,63 @@ async def _attach_open_comments(
     for item in items:
         if not item.is_readonly:
             item.open_comments = counts.get(item.lineage_id or item.id, 0)
+
+
+async def _attach_sharing(session: AsyncSession, user_email: str, items: list[LibraryItem]) -> None:
+    """Describe the owner's sharing for a page in three batched queries."""
+    from cognis.store.feedback_models import FeedbackShareRow, FeedbackSubjectRow
+    from cognis.store.models import DocumentUserGrant, ProjectGrantRow
+
+    owned = [item for item in items if not item.is_readonly]
+    if not owned:
+        return
+    lineages = {item.lineage_id or item.id for item in owned}
+    projects = {item.project_id for item in owned if item.project_id}
+    people = set(
+        await session.scalars(
+            sa.select(DocumentUserGrant.lineage_id).where(
+                DocumentUserGrant.owner_email == user_email,
+                DocumentUserGrant.lineage_id.in_(lineages),
+                DocumentUserGrant.revoked.is_(False),
+            )
+        )
+    )
+    links = set(
+        await session.scalars(
+            sa.select(FeedbackSubjectRow.lineage_id)
+            .join(FeedbackShareRow, FeedbackShareRow.subject_id == FeedbackSubjectRow.subject_id)
+            .where(
+                FeedbackSubjectRow.owner_email == user_email,
+                FeedbackSubjectRow.lineage_id.in_(lineages),
+                FeedbackShareRow.revoked.is_(False),
+                FeedbackShareRow.expires_at > datetime.now(UTC),
+            )
+        )
+    )
+    shared_projects = (
+        set(
+            await session.scalars(
+                sa.select(ProjectGrantRow.project_id)
+                .where(
+                    ProjectGrantRow.project_id.in_(projects),
+                    ProjectGrantRow.revoked_at.is_(None),
+                )
+                .distinct()
+            )
+        )
+        if projects
+        else set()
+    )
+    for item in owned:
+        lineage = item.lineage_id or item.id
+        sharing: list[Literal["project", "people", "link"]] = []
+        if item.project_visible and item.project_id in shared_projects:
+            sharing.append("project")
+        if lineage in people:
+            sharing.append("people")
+        if lineage in links:
+            sharing.append("link")
+        item.sharing = sharing
 
 
 async def _open_comments_by_lineage(
@@ -239,6 +376,11 @@ async def browse(
     """List authorized metadata with access applied before pagination."""
     rows = _filtered(user_email, filters)
     timestamp = rows.c.updated_at if filters.sort == "updated" else rows.c.created_at
+    # A folder of task runs lists newest run first, whatever its files' own times; inside one
+    # run the selected sort applies.
+    by_run = bool(filters.group_id) and filters.source_id is None
+    if by_run:
+        timestamp = sa.func.coalesce(rows.c.run_at, timestamp)
     scope = _scope(user_email, filters)
     stmt = sa.select(rows)
     if values := _decode(cursor, scope):
@@ -253,15 +395,15 @@ async def browse(
         .mappings()
         .all()
     )
-    items = [
-        LibraryItem(**dict(row), is_readonly=row["owner_email"] != user_email)
-        for row in records[:limit]
-    ]
+    items = [_to_item(row, user_email) for row in records[:limit]]
     await _attach_open_comments(session, user_email, items)
+    await _attach_sharing(session, user_email, items)
     next_cursor = None
     if len(records) > limit and items:
         last = items[-1]
         date = last.updated_at if filters.sort == "updated" else last.created_at
+        if by_run and last.run_at:
+            date = last.run_at
         next_cursor = _cursor(scope, [date.isoformat(), last.id])
     return LibraryPage(items=items, next_cursor=next_cursor)
 
@@ -271,34 +413,47 @@ async def groups(
     user_email: str,
     filters: LibraryFilters,
     *,
-    group_by: Literal["project", "conversation", "agent", "format"],
+    group_by: Literal["project", "conversation", "run", "agent", "format"],
     cursor: str | None = None,
     limit: int = 40,
 ) -> LibraryGroupsPage:
     """List lazy folder nodes over all matching readable items."""
     rows = _filtered(user_email, filters)
     key = sa.func.coalesce(
-        rows.c.source_id
+        rows.c.group_id
         if group_by == "conversation"
+        else rows.c.source_id
+        if group_by == "run"
         else rows.c.format
         if group_by == "format"
         else rows.c[f"{group_by}_id"],
         "",
     )
+    folded = rows.c.group_kind.in_(("schedule", "title"))
     label_column = {
         "project": rows.c.project_name,
-        "conversation": rows.c.source_title,
+        "conversation": sa.case((folded, rows.c.task_title), else_=rows.c.source_title),
+        "run": rows.c.source_title,
         "agent": rows.c.agent_name,
         "format": rows.c.format,
     }[group_by]
     label = sa.func.coalesce(sa.func.max(label_column), f"No {group_by}")
-    timestamp = sa.func.max(rows.c.updated_at if filters.sort == "updated" else rows.c.created_at)
-    stmt = sa.select(
+    activity = rows.c.updated_at if filters.sort == "updated" else rows.c.created_at
+    timestamp = sa.func.max(
+        sa.func.coalesce(rows.c.run_at, activity) if group_by == "run" else activity
+    )
+    columns = [
         key.label("id"),
         label.label("label"),
         sa.func.count().label("count"),
-        timestamp.label("sort_at"),
-    ).group_by(key)
+        timestamp.label("at"),
+    ]
+    if group_by == "conversation":
+        columns += [
+            sa.func.max(rows.c.group_kind).label("kind"),
+            sa.func.count(sa.distinct(rows.c.source_id)).label("runs"),
+        ]
+    stmt = sa.select(*columns).group_by(key)
     scope = _scope(user_email, filters, group_by)
     if values := _decode(cursor, scope):
         if len(values) != 2:
@@ -313,7 +468,7 @@ async def groups(
     result = [LibraryGroup(**dict(row)) for row in records[:limit]]
     return LibraryGroupsPage(
         groups=result,
-        next_cursor=_cursor(scope, [records[limit - 1]["sort_at"].isoformat(), result[-1].id])
+        next_cursor=_cursor(scope, [records[limit - 1]["at"].isoformat(), result[-1].id])
         if len(records) > limit and result
         else None,
     )
@@ -337,4 +492,11 @@ async def item(
         .mappings()
         .first()
     )
-    return LibraryItem(**dict(row), is_readonly=row["owner_email"] != user_email) if row else None
+    if row is None:
+        return None
+    result = _to_item(row, user_email)
+    await _attach_sharing(session, user_email, [result])
+    disabled = await disabled_user_emails(session, [result.owner_email, result.author_email])
+    result.owner_disabled = result.owner_email in disabled
+    result.author_disabled = result.author_email in disabled
+    return result

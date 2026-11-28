@@ -21,6 +21,8 @@
     WorkstreamRef,
     WorkCategory,
   } from '$lib/chat-v2/types';
+  import TimeRangePicker from '$lib/components/ui/TimeRangePicker.svelte';
+  import { browserTimeRangeLocale } from '$lib/time-range';
   import { ALL_TIME_RANGE, fromUtcIso, quickWorkRange, toUtcIso, workRangeOverlaps } from '$lib/work/workTimeRange';
   import type { AttachmentRef } from '$lib/types/api';
   import { formatAbsoluteTime, formatRelativeTime } from '$lib/time';
@@ -198,10 +200,19 @@
   let followUpLatestRequired = false;
   const followUpLatestWaiters: Array<() => void> = [];
   let timeRange = $state(ALL_TIME_RANGE);
-  let timeRangeOpen = $state(false);
-  let rangeFromInput = $state('');
-  let rangeToInput = $state('');
-  let rangeError = $state<string | null>(null);
+  // Calendar presets only when they overlap the history this scope has.
+  const workRangeLocale = browserTimeRangeLocale();
+  const WORK_RANGE_CS: Record<string, string> = {
+    'All time': 'Kdykoli', Today: 'Dnes', Yesterday: 'Včera', 'This week': 'Tento týden',
+    'Last 1h': 'Poslední hodina', 'Last 6h': 'Posledních 6 hodin', 'Last 24h': 'Posledních 24 hodin', 'Last 7d': 'Posledních 7 dní',
+  };
+  function workRangeFor(preset: string) {
+    return preset === 'All time' ? ALL_TIME_RANGE : preset === 'Last 7d'
+      ? { ...quickWorkRange('Last 168h'), label: preset } : quickWorkRange(preset);
+  }
+  const workQuickRanges = $derived(['All time', 'Today', 'Yesterday', 'This week', 'Last 1h', 'Last 6h', 'Last 24h', 'Last 7d']
+    .filter(preset => !['Today', 'Yesterday', 'This week'].includes(preset) || workRangeOverlaps(workRangeFor(preset), rawProjection?.available_range))
+    .map(preset => ({ id: preset, label: workRangeLocale === 'cs' ? WORK_RANGE_CS[preset] : preset })));
   let commandLabelMode = $state<'command' | 'description'>('command');
   let reportedSummaryFingerprint = '';
 
@@ -986,26 +997,18 @@
     sentinelVisible = false;
     loadingOlder = false;
     timeRange = next;
-    rangeFromInput = fromUtcIso(next.from);
-    rangeToInput = fromUtcIso(next.to);
-    rangeError = null;
     categoryStates.clear();
     clearWorkResponseCache(scope.key, sessionId ?? null);
     staleCategories.clear();
     workState = null;
     latestError = null;
     olderError = null;
-    timeRangeOpen = false;
     void loadLatest();
   }
 
-  function applyAbsoluteTimeRange(): void {
-    const from = rangeFromInput ? toUtcIso(rangeFromInput) : null;
-    const to = rangeToInput ? toUtcIso(rangeToInput) : null;
-    if ((rangeFromInput && !from) || (rangeToInput && !to) || (from && to && from > to)) {
-      rangeError = 'The From value must be before the To value.';
-      return;
-    }
+  function applyAbsoluteTimeRange(start: string, end: string): void {
+    const from = start ? toUtcIso(start) : null;
+    const to = end ? toUtcIso(end) : null;
     applyTimeRange({ from, to, label: from || to ? 'Custom range' : 'All time' });
   }
 
@@ -1080,8 +1083,6 @@
       initialized = true;
       loading = false;
     }
-    rangeFromInput = fromUtcIso(timeRange.from);
-    rangeToInput = fromUtcIso(timeRange.to);
     latestError = null;
     olderError = null;
     hydrating = false;
@@ -1213,31 +1214,13 @@
           <span>Filters{activeFilterCount ? ` (${activeFilterCount} active)` : ''}</span>
         </button>
       {/if}
-      <button
-        type="button"
-        class="h-9 rounded-lg border border-control-border px-2 text-xs text-secondary hover:bg-raised"
-        aria-label="Choose Work time range"
-        aria-expanded={timeRangeOpen}
-        data-testid="work-time-range-picker"
-        onclick={() => { timeRangeOpen = !timeRangeOpen; }}
-      >{timeRange.label}</button>
-      {#if timeRangeOpen}
-        <div class="absolute right-0 top-11 z-30 w-72 rounded-xl border border-control-border bg-canvas p-3 shadow-xl" data-testid="work-time-range-popover">
-          <div class="mb-2 grid grid-cols-2 gap-1">
-            {#each ['All time', 'Today', 'Yesterday', 'This week', 'Last 1h', 'Last 6h', 'Last 24h', 'Last 7d'] as preset}
-              {@const next = preset === 'All time' ? ALL_TIME_RANGE : preset === 'Last 7d'
-                ? { ...quickWorkRange('Last 168h'), label: preset } : quickWorkRange(preset)}
-              {#if !['Today', 'Yesterday', 'This week'].includes(preset) || workRangeOverlaps(next, rawProjection?.available_range)}
-                <button type="button" class="rounded border border-control-border px-2 py-1 text-left text-[11px] text-secondary hover:bg-raised" onclick={() => applyTimeRange(next)}>{preset}</button>
-              {/if}
-            {/each}
-          </div>
-          <label class="block text-[11px] text-muted">From<input aria-label="Work range from" type="datetime-local" bind:value={rangeFromInput} class="mt-1 h-8 w-full rounded border border-control-border bg-surface px-2 text-xs" /></label>
-          <label class="mt-2 block text-[11px] text-muted">To<input aria-label="Work range to" type="datetime-local" bind:value={rangeToInput} class="mt-1 h-8 w-full rounded border border-control-border bg-surface px-2 text-xs" /></label>
-          {#if rangeError}<p class="mt-2 text-xs text-danger" role="alert">{rangeError}</p>{/if}
-          <button type="button" class="mt-3 w-full rounded bg-accent px-2 py-1.5 text-xs font-medium text-on-accent" onclick={applyAbsoluteTimeRange}>Apply range</button>
-        </div>
-      {/if}
+      <span data-testid="work-time-range-picker">
+        <TimeRangePicker label="Work time range" locale={workRangeLocale} withTime required={false} quickRanges={workQuickRanges}
+          selected={timeRange.from || timeRange.to ? (workQuickRanges.some(item => item.id === timeRange.label) ? timeRange.label : null) : ALL_TIME_RANGE.label}
+          from={fromUtcIso(timeRange.from)} to={fromUtcIso(timeRange.to)}
+          onquick={id => applyTimeRange(workRangeFor(id))}
+          onapply={applyAbsoluteTimeRange} />
+      </span>
        <button type="button" class="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-control-border text-secondary hover:bg-raised" disabled={refreshing || hydrating || recoveryPromise !== null} onclick={() => void refreshExplicitly()} aria-label="Refresh work" title="Refresh work">
         <RefreshCw class={`h-3.5 w-3.5 ${refreshing || hydrating ? 'animate-spin' : ''}`} />
       </button>

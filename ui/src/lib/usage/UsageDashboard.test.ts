@@ -33,7 +33,8 @@ describe('focused Usage workspace', () => {
   it('applies a date preset as one typed range change', async () => {
     const onquery = vi.fn();
     render(UsageDashboard, { query: fixtureQuery, result: { state: 'ready', view: fixtureScreen(fixtureQuery) }, onquery, onrefresh: vi.fn() });
-    await fireEvent.click(screen.getByRole('radio', { name: '7 days' }));
+    await fireEvent.click(screen.getByLabelText(/^Date range: /));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Last 7 days' }));
     const { start, end } = onquery.mock.calls[0][0].filters;
     expect((Date.parse(end) - Date.parse(start)) / 86_400_000).toBe(6);
     expect(onquery.mock.calls[0][0].filters.provider).toBe(fixtureQuery.filters.provider);

@@ -23,8 +23,12 @@ MIGRATIONS = (
     "177_task_revision_receipts",
     "178_feedback_capabilities",
     "180_document_sharing",
+    "192_deliverable_actions",
 )
-TABLES = (DocumentUserGrant.metadata.tables["document_user_grants"],) + tuple(
+TABLES = (
+    DocumentUserGrant.metadata.tables["document_user_grants"],
+    DocumentUserGrant.metadata.tables["deliverable_action_runs"],
+) + tuple(
     row.__table__ for row in rows.FOUNDATION_TABLES + rows.RECEIPT_TABLES + rows.CAPABILITY_TABLES
 )
 
@@ -144,4 +148,7 @@ async def test_bootstrap_upgrades_previous_schema_idempotently(engine: AsyncEngi
     await run_schema_bootstrap(engine)
     await run_schema_bootstrap(engine)
     async with engine.begin() as connection:
+        await connection.run_sync(assert_schema)
+        # A bootstrapped database must still accept the formal upgrade path.
+        await connection.run_sync(migrate)
         await connection.run_sync(assert_schema)

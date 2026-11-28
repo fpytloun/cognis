@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.artifact_revisions import ContentActor, write_artifact_document
 from cognis.core.content_projects import content_project_ids
-from cognis.models.deliverable import ArtifactRevisionError
+from cognis.models.deliverable import PULSE_DAILY_SKELETON, ArtifactRevisionError
 from cognis.store.content_revision_schema import ensure_content_revision_schema
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import ArtifactRecordRow
@@ -40,6 +41,138 @@ OWNER = "owner@example.com"
 WIFE = "wife@example.com"
 VIEWER = "viewer@example.com"
 OUTSIDER = "outsider@example.com"
+
+
+@pytest.mark.parametrize("rich", [False, True])
+async def test_private_draft_ten_edits_publish_once_and_replay(env, rich):
+    factory, store = env
+
+    async def tool(name, args, agent="butler", conv="conv_plain"):
+        return await _tool(factory, store, name, args, user=OWNER, agent=agent, conv=conv)
+
+    payload = {
+        "title": "Working",
+        "blocks": [{"type": "markdown", "content": "Evidence"}],
+        "count": 0,
+    }
+    # Rich has a closed top-level schema; use its title as the mutable field.
+    if rich:
+        payload.pop("count")
+    made = await tool(
+        "artifact_write",
+        {
+            "filename": "work.json",
+            "content": json.dumps(payload),
+            "draft": True,
+            "mime_type": "application/vnd.cognis.rich+json" if rich else "application/json",
+        },
+    )
+    assert not made.is_error, made.output
+    draft = made.metadata["artifact_id"]
+    assert draft.startswith("drf_")
+    for n in range(10):
+        edited = await tool(
+            "artifact_write",
+            {
+                "supersedes": draft,
+                "expected_version": n + 1,
+                "patch": [{"op": "replace", "path": "/title", "value": f"Working {n}"}],
+            },
+        )
+        assert not edited.is_error, edited.output
+        assert edited.metadata["draft_version"] == n + 2
+    read = await tool("artifact_get_content", {"artifact_id": draft})
+    assert not read.is_error, read.output
+    assert read.metadata["content"]["title"] == "Working 9"
+    assert read.metadata["draft_version"] == 11
+    other = await tool("artifact_read", {"artifact_id": draft}, "private-bot", "conv_bot")
+    assert other.is_error
+    for name in ("artifact_get_url",):
+        assert (await tool(name, {"artifact_id": draft})).is_error
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(ArtifactRecordRow)) == 0
+    published = await tool("artifact_write", {"supersedes": draft, "publish": True})
+    assert not published.is_error, published.output
+    assert published.metadata["revision"] == 1
+    replay = await tool("artifact_write", {"supersedes": draft, "publish": True})
+    assert not replay.is_error, replay.output
+    assert replay.metadata["artifact_id"] == published.metadata["artifact_id"]
+    assert (await tool("artifact_get_content", {"artifact_id": draft})).is_error
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(ArtifactRecordRow)) == 1
+    advanced = await tool(
+        "artifact_write",
+        {
+            "supersedes": published.metadata["artifact_id"],
+            "filename": "work.json",
+            "mime_type": "application/vnd.cognis.rich+json" if rich else "application/json",
+            "content": json.dumps(payload),
+        },
+    )
+    assert not advanced.is_error, advanced.output
+    replay = await tool("artifact_write", {"supersedes": draft, "publish": True})
+    assert not replay.is_error, replay.output
+    assert replay.metadata["artifact_id"] == published.metadata["artifact_id"]
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(ArtifactRecordRow)) == 2
+
+
+@pytest.mark.parametrize("rich", [False, True])
+async def test_draft_invalid_stale_and_explicit_rebase(env, rich):
+    factory, store = env
+
+    async def tool(name, args):
+        return await _tool(
+            factory, store, name, args, user=OWNER, agent="butler", conv="conv_plain"
+        )
+
+    source = {
+        "filename": "work.json",
+        "content": json.dumps(
+            {"title": "Start", "blocks": [{"type": "markdown", "content": "Evidence"}]}
+        ),
+        "mime_type": "application/vnd.cognis.rich+json" if rich else "application/json",
+    }
+    base = await tool("artifact_write", source)
+    assert not base.is_error, base.output
+    base_id = base.metadata["artifact_id"]
+    made = await tool("artifact_write", {**source, "draft": True, "supersedes": base_id})
+    assert not made.is_error, made.output
+    draft = made.metadata["artifact_id"]
+    invalid = await tool("artifact_write", {"supersedes": draft, "content": "{"})
+    assert not invalid.is_error, invalid.output
+    assert invalid.metadata["validation_errors"][0]["path"]
+    assert (await tool("artifact_write", {"supersedes": draft, "publish": True})).is_error
+    if rich:
+        invalid_shape = await tool(
+            "artifact_write",
+            {
+                "supersedes": draft,
+                "content": json.dumps({"title": "Invalid", "blocks": "not an array"}),
+            },
+        )
+        assert not invalid_shape.is_error, invalid_shape.output
+        assert invalid_shape.metadata["validation_errors"]
+        rejected = await tool("artifact_write", {"supersedes": draft, "publish": True})
+        assert rejected.is_error
+        assert rejected.metadata["path"]
+    head = await tool("artifact_write", {**source, "supersedes": base_id})
+    assert not head.is_error, head.output
+    edited = await tool("artifact_write", {"supersedes": draft, "content": source["content"]})
+    assert not edited.is_error, edited.output
+    assert edited.metadata["base_is_head"] is False
+    assert edited.metadata["head_id"] == head.metadata["artifact_id"]
+    stale = await tool("artifact_write", {"supersedes": draft, "publish": True})
+    assert stale.is_error
+    assert (await tool("artifact_get_content", {"artifact_id": draft})).is_error is False
+    rebased = await tool(
+        "artifact_write", {"supersedes": draft, "rebase_to": head.metadata["artifact_id"]}
+    )
+    assert not rebased.is_error, rebased.output
+    assert rebased.metadata["base_is_head"] is True
+    published = await tool("artifact_write", {"supersedes": draft, "publish": True})
+    assert not published.is_error, published.output
+    assert published.metadata["revision"] == 3
 
 
 async def _seed(session: Any) -> None:
@@ -121,6 +254,535 @@ async def _tool(factory, store, name: str, args: dict, *, user: str, agent: str,
         user_email=user,
         runtime_metadata={"conversation_id": conv, "agent_id": agent},
     )
+
+
+@pytest.mark.parametrize("mode", ["content", "patch", "draft", "override", "draft_override"])
+async def test_revision_inherits_metadata_through_tool(env, mode):
+    factory, store = env
+
+    async def tool(args):
+        return await _tool(
+            factory, store, "artifact_write", args, user=OWNER, agent="butler", conv="conv_shared"
+        )
+
+    first = await tool(
+        {"filename": "metrics", "mime_type": "application/json", "content": '{"value": 1}'}
+    )
+    assert not first.is_error, first.output
+    args = {"supersedes": first.metadata["artifact_id"]}
+    if mode == "patch":
+        args["patch"] = [{"op": "replace", "path": "/value", "value": 2}]
+    else:
+        args["content"] = '{"value": 2}'
+    if mode.startswith("draft"):
+        args["draft"] = True
+    if mode.endswith("override"):
+        args.update(filename="changed.txt", mime_type="text/plain")
+    result = await tool(args)
+    assert not result.is_error, result.output
+    if mode.startswith("draft"):
+        result = await tool({"supersedes": result.metadata["artifact_id"], "publish": True})
+        assert not result.is_error, result.output
+    assert result.metadata["filename"] == (
+        "changed.txt" if mode.endswith("override") else "metrics"
+    )
+    assert result.metadata["mime_type"] == (
+        "text/plain" if mode.endswith("override") else "application/json"
+    )
+    assert result.metadata["project_id"] == "proj_home"
+    read = await _tool(
+        factory,
+        store,
+        "artifact_get_content",
+        {"artifact_id": result.metadata["artifact_id"]},
+        user=OWNER,
+        agent="butler",
+        conv="conv_shared",
+    )
+    assert not read.is_error, read.output
+    assert read.metadata["content"] == (
+        '{"value": 2}' if mode.endswith("override") else {"value": 2}
+    )
+    async with factory() as db:
+        row = await db.get(ArtifactRecordRow, result.metadata["artifact_id"])
+        assert row.kind == "file"
+
+
+async def test_text_edits_preserve_metadata_and_accept_explicit_override(env):
+    factory, store = env
+
+    async def tool(args):
+        return await _tool(
+            factory, store, "artifact_write", args, user=OWNER, agent="butler", conv="conv_plain"
+        )
+
+    first = await tool({"filename": "notes", "mime_type": "text/markdown", "content": "before"})
+    assert not first.is_error, first.output
+    edited = await tool(
+        {
+            "supersedes": first.metadata["artifact_id"],
+            "edits": [{"old_string": "before", "new_string": "after"}],
+            "mime_type": "text/plain",
+        }
+    )
+    assert not edited.is_error, edited.output
+    assert edited.metadata["filename"] == "notes"
+    assert edited.metadata["mime_type"] == "text/plain"
+
+
+async def test_normalized_pulse_can_be_validated_inline_for_revision(env) -> None:
+    factory, store = env
+    payload = deepcopy(PULSE_DAILY_SKELETON)
+    payload["type"] = "pulse"
+    payload["title"] = "Daily pulse"
+    original = await _tool(
+        factory,
+        store,
+        "artifact_write",
+        {
+            "filename": "pulse.json",
+            "mime_type": "application/vnd.cognis.rich+json",
+            "content": json.dumps(payload),
+        },
+        user=OWNER,
+        agent="butler",
+        conv="conv_plain",
+    )
+    assert not original.is_error, original.output
+    source = await _tool(
+        factory,
+        store,
+        "artifact_get_content",
+        {"artifact_id": original.metadata["artifact_id"]},
+        user=OWNER,
+        agent="butler",
+        conv="conv_plain",
+    )
+    assert not source.is_error, source.output
+    validation = await validate_available_tool_call_with_context(
+        [WRITE_DELIVERABLE_TOOL],
+        "write_deliverable",
+        {
+            "action": "rich",
+            "supersedes": original.metadata["artifact_id"],
+            "payload": source.metadata["content"],
+        },
+        NativeValidationContext(
+            session_factory=factory,
+            artifact_store=store,
+            actor_email=OWNER,
+            conversation_id="conv_plain",
+            conversation_agent_id="butler",
+        ),
+    )
+    assert validation["valid"], validation
+
+
+@pytest.mark.parametrize("rich", [False, True])
+async def test_batched_json_patch_is_atomic_and_cas_guarded(env, rich) -> None:
+    factory, store = env
+
+    async def tool(name, args):
+        return await _tool(
+            factory, store, name, args, user=OWNER, agent="butler", conv="conv_plain"
+        )
+
+    payload = {"title": "Before", "blocks": [{"type": "markdown", "content": "Evidence"}]}
+    created = await tool(
+        "artifact_write",
+        {
+            "filename": "source.json",
+            "content": json.dumps(payload),
+            "mime_type": "application/vnd.cognis.rich+json" if rich else "application/json",
+        },
+    )
+    assert not created.is_error, created.output
+    base = created.metadata["artifact_id"]
+    failed = await tool(
+        "artifact_write",
+        {
+            "supersedes": base,
+            "patch": [
+                {"op": "replace", "path": "/title", "value": "Discarded"},
+                {"op": "test", "path": "/title", "value": "Wrong"},
+            ],
+        },
+    )
+    assert failed.is_error
+    assert failed.metadata["path"] == "$.patch[1]"
+    unchanged = await tool("artifact_get_content", {"artifact_id": base, "latest": True})
+    assert unchanged.metadata["revision"] == 1
+    assert unchanged.metadata["content"]["title"] == "Before"
+    revised = await tool(
+        "artifact_write",
+        {
+            "supersedes": base,
+            "patch": [
+                {"op": "test", "path": "/title", "value": "Before"},
+                {"op": "replace", "path": "/title", "value": "After"},
+                {
+                    "op": "add",
+                    "path": "/blocks/-",
+                    "value": {"type": "markdown", "content": "Next step"},
+                },
+            ],
+        },
+    )
+    assert not revised.is_error, revised.output
+    assert revised.metadata["revision"] == 2
+    read = await tool("artifact_get_content", {"artifact_id": base, "latest": True})
+    assert read.metadata["content"]["title"] == "After"
+    assert len(read.metadata["content"]["blocks"]) == 2
+    stale = await tool(
+        "artifact_write",
+        {
+            "supersedes": base,
+            "patch": [
+                {"op": "replace", "path": "/title", "value": "Stale"},
+            ],
+        },
+    )
+    assert stale.is_error
+    assert stale.metadata["reason"] == "supersedes_not_latest"
+
+
+async def test_rich_composition_hints_are_advisory_and_separate(env) -> None:
+    factory, store = env
+    payload = {
+        "type": "report",
+        "title": "Composition review",
+        "blocks": [
+            {"type": "markdown", "content": "Unbroken narrative. " * 130},
+            {
+                "type": "chart",
+                "spec_version": "cognis.chart.v1",
+                "chart_type": "line",
+                "series": [{"points": [{"x": "one", "y": 1}, {"x": "two", "y": 2}]}],
+            },
+            {"type": "callout", "content": "First decision"},
+            {"type": "callout", "content": "Competing decision"},
+            {
+                "type": "table",
+                "columns": [{"key": "a", "label": "A"}, {"key": "b", "label": "B"}],
+                "rows": [{"a": i, "b": i + 1} for i in range(8)],
+            },
+        ],
+    }
+    result = await _tool(
+        factory,
+        store,
+        "artifact_write",
+        {
+            "filename": "composition.rich.json",
+            "mime_type": "application/vnd.cognis.rich+json",
+            "content": json.dumps(payload),
+        },
+        user=OWNER,
+        agent="butler",
+        conv="conv_plain",
+    )
+    assert not result.is_error, result.output
+    hints = result.metadata["composition_hints"]
+    assert {hint["code"] for hint in hints} == {
+        "markdown_dominant",
+        "long_prose",
+        "short_chart",
+        "unsourced_chart",
+        "numeric_table",
+        "multiple_callouts",
+        "missing_slot",
+    }
+    assert all(set(hint) == {"code", "path", "message"} for hint in hints)
+
+
+async def test_rich_write_rejects_manifest_without_media_blocks(env) -> None:
+    factory, store = env
+    payload = {
+        "type": "report",
+        "title": "Untrusted manifest",
+        "blocks": [{"type": "markdown", "content": "No media blocks yet"}],
+        "media_manifest": {"foreign": {"artifact_id": "foreign", "mime_type": "image/png"}},
+    }
+    result = await _tool(
+        factory,
+        store,
+        "artifact_write",
+        {
+            "filename": "untrusted.rich.json",
+            "content": json.dumps(payload),
+            "mime_type": "application/vnd.cognis.rich+json",
+        },
+        user=OWNER,
+        agent="butler",
+        conv="conv_plain",
+    )
+    assert result.is_error
+    assert result.metadata["reason"] == "reserved_rich_media_manifest"
+
+
+@pytest.mark.parametrize("current_vision", [False, True])
+@pytest.mark.parametrize("draft", [False, True])
+async def test_rich_read_sends_bounded_rendered_pages_to_vision(
+    env, monkeypatch, current_vision, draft, tmp_path
+) -> None:
+    import base64
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cognis.tools.builtin import artifact_tools
+
+    factory, store = env
+    # Enough prose to exceed the four-page inspection budget.
+    payload = {
+        "type": "report",
+        "title": "Long rendered report",
+        "blocks": [
+            {
+                "type": "markdown",
+                "content": "## Evidence\n\n"
+                + ("A readable paragraph with evidence and implications. " * 55),
+            }
+            for _ in range(12)
+        ],
+    }
+    written = await _tool(
+        factory,
+        store,
+        "artifact_write",
+        {
+            "filename": "long.rich.json",
+            "draft": draft,
+            "content": json.dumps(payload),
+            "mime_type": "application/vnd.cognis.rich+json",
+        },
+        user=OWNER,
+        agent="butler",
+        conv="conv_plain",
+    )
+    assert not written.is_error, written.output
+    monkeypatch.setattr(
+        artifact_tools,
+        "_get_attachment_analysis_route",
+        AsyncMock(return_value=("fallback-vision", None)),
+    )
+
+    class Vision:
+        async def get_model_info(self, model, **kwargs):
+            return SimpleNamespace(supports_vision=current_vision or model == "fallback-vision")
+
+        async def generate(self, *, messages, model, **kwargs):
+            images = [
+                block
+                for message in messages
+                for block in message.get("content", [])
+                if isinstance(block, dict) and block.get("type") == "image_url"
+            ]
+            assert len(images) == 4
+            for block in images:
+                encoded = block["image_url"]["url"].split(",", 1)[1]
+                raw = base64.b64decode(encoded)
+                assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+                with Image.open(BytesIO(raw)) as page:
+                    assert page.width <= 1280 and page.height <= 1800
+            return {"choices": [{"message": {"content": f"Visual assessment by {model}"}}]}
+
+    result = await handle_artifact_tool(
+        "artifact_read",
+        {"artifact_id": written.metadata["artifact_id"], "rendered": True},
+        llm=Vision(),
+        artifact_store=store,
+        session_factory=factory,
+        user_email=OWNER,
+        current_model="current",
+        runtime_metadata={"conversation_id": "conv_plain", "agent_id": "butler"},
+    )
+    assert not result.is_error, result.output
+    assert result.metadata["rendered_preview"] is True
+    assert result.metadata["rendered_pages"] == 4
+    if draft:
+        assert not (tmp_path / "artifacts" / "deliverable_previews").exists()
+    assert result.metadata["total_pages"] > 4
+    assert result.metadata["omitted_pages"] == result.metadata["total_pages"] - 4
+    assert (
+        f"Visual assessment by {'current' if current_vision else 'fallback-vision'}"
+        in result.output
+    )
+
+
+async def test_literal_text_edits_do_not_use_fuzzy_matching(env) -> None:
+    factory, store = env
+
+    async def tool(name, args):
+        return await _tool(
+            factory, store, name, args, user=OWNER, agent="butler", conv="conv_plain"
+        )
+
+    created = await tool(
+        "artifact_write",
+        {
+            "filename": "notes.txt",
+            "content": "Keep  spaces. Same. Same.",
+        },
+    )
+    base = created.metadata["artifact_id"]
+    for old in ("Keep spaces.", "Same."):
+        failed = await tool(
+            "artifact_write",
+            {
+                "supersedes": base,
+                "patch": {
+                    "edits": [
+                        {"old_string": old, "new_string": "Changed"},
+                    ]
+                },
+            },
+        )
+        assert failed.is_error
+    edited = await tool(
+        "artifact_write",
+        {
+            "supersedes": base,
+            "patch": {
+                "edits": [
+                    {"old_string": "Same.", "new_string": "Done.", "replace_all": True},
+                    {"old_string": "Keep  spaces.", "new_string": "Exact."},
+                ]
+            },
+        },
+    )
+    assert not edited.is_error, edited.output
+    assert edited.metadata["revision"] == 2
+    read = await tool("artifact_get_content", {"artifact_id": base, "latest": True})
+    assert read.metadata["content"] == "Exact. Done. Done."
+
+
+@pytest.mark.parametrize("json_document", [False, True])
+async def test_patch_growth_is_bounded_without_persisting_a_revision(env, json_document) -> None:
+    factory, store = env
+
+    async def tool(name, args):
+        return await _tool(
+            factory, store, name, args, user=OWNER, agent="butler", conv="conv_plain"
+        )
+
+    content = '{"copies":[]}' if json_document else "a" * 100_000
+    created = await tool(
+        "artifact_write",
+        {
+            "filename": "bounded.json" if json_document else "bounded.txt",
+            "mime_type": "application/json" if json_document else "text/plain",
+            "content": content,
+        },
+    )
+    base = created.metadata["artifact_id"]
+    patch = (
+        [{"op": "copy", "from": "", "path": "/copies/-"} for _ in range(32)]
+        if json_document
+        else {
+            "edits": [
+                {"old_string": "a", "new_string": "b" * 100_000, "replace_all": True},
+            ]
+        }
+    )
+    rejected = await tool("artifact_write", {"supersedes": base, "patch": patch})
+    assert rejected.is_error
+    assert rejected.metadata["reason"] == "patch_failed"
+    assert rejected.metadata["path"].startswith("$.patch")
+    unchanged = await tool("artifact_get_content", {"artifact_id": base, "latest": True})
+    assert unchanged.metadata["revision"] == 1
+    assert unchanged.metadata["content"] == ({"copies": []} if json_document else content)
+
+
+async def test_plain_rich_read_preserves_excerpt_without_a_model(env) -> None:
+    factory, store = env
+    created = await _tool(
+        factory,
+        store,
+        "artifact_write",
+        {
+            "filename": "report.rich.json",
+            "mime_type": "application/vnd.cognis.rich+json",
+            "content": json.dumps(
+                {
+                    "title": "Text read",
+                    "blocks": [
+                        {"type": "markdown", "content": "First paragraph.\n\nSecond paragraph."},
+                    ],
+                }
+            ),
+        },
+        user=OWNER,
+        agent="butler",
+        conv="conv_plain",
+    )
+    read = await _tool(
+        factory,
+        store,
+        "artifact_read",
+        {"artifact_id": created.metadata["artifact_id"], "offset": 1, "limit": 3},
+        user=OWNER,
+        agent="butler",
+        conv="conv_plain",
+    )
+    assert not read.is_error, read.output
+    assert "Text read" in read.output
+    assert "Rendered preview" not in read.output
+
+
+@pytest.mark.parametrize("presentation", ["report", "dashboard"])
+async def test_rich_artifact_writes_are_silent_revisioned_deliverables(env, presentation) -> None:
+    from copy import deepcopy
+
+    from cognis.models.deliverable import DASHBOARD_SKELETON
+    from cognis.store.deliverable_storage import hydrate_deliverable_payload
+    from cognis.store.queries import get_deliverable
+
+    factory, store = env
+    payload = {
+        "type": "report",
+        "title": "Editable report",
+        "blocks": [{"type": "markdown", "content": "First version"}],
+    }
+    if presentation == "dashboard":
+        payload = {**deepcopy(DASHBOARD_SKELETON), "type": "dashboard"}
+
+    async def write(content, supersedes=None):
+        return await _tool(
+            factory,
+            store,
+            "artifact_write",
+            {
+                "filename": "report.rich.json",
+                "mime_type": "application/vnd.cognis.rich+json",
+                "content": json.dumps(content),
+                **({"supersedes": supersedes} if supersedes else {}),
+            },
+            user=OWNER,
+            agent="butler",
+            conv="conv_plain",
+        )
+
+    first = await write(payload)
+    assert not first.is_error, first.output
+    first_id = first.metadata["deliverable_id"]
+    assert first_id.startswith("dlv_")
+    assert not first.attachments
+    revision_payload = {k: v for k, v in payload.items() if k not in {"type", "metadata"}}
+    second = await write({**revision_payload, "title": "Revised report"}, first_id)
+    assert not second.is_error, second.output
+    assert second.metadata["revision"] == 2
+    assert second.metadata["lineage_id"] == first_id
+    async with factory() as db:
+        row = await get_deliverable(db, second.metadata["deliverable_id"])
+        await hydrate_deliverable_payload(row, store)
+        assert row.rich_payload["type"] == presentation
+        assert row.status == "buffered"
+        assert row.step_run_id is None
+        assert row.owner_email == OWNER
+        assert row.owner_agent_id == "butler"
+    stale = await write(payload, first_id)
+    assert stale.is_error
+    assert stale.metadata["latest_deliverable_id"] == second.metadata["deliverable_id"]
 
 
 async def _write(factory, store, *, user=OWNER, agent="butler", conv="conv_plain", **kw):
@@ -369,6 +1031,7 @@ async def test_unassigned_publisher_reuses_own_project_content_across_chats(env)
             session,
             conversation_id="conv_bot_home",
             turn_id="publication-regression",
+            published_owner_email=OWNER,
             content="Report",
             format="rich",
             rich=payload,
@@ -378,6 +1041,98 @@ async def test_unassigned_publisher_reuses_own_project_content_across_chats(env)
         assert report.project_id == "proj_home"
         await session.commit()
         report_id = report.deliverable_id
+    source = await _tool(
+        factory,
+        store,
+        "artifact_get_content",
+        {"artifact_id": report_id},
+        user=OWNER,
+        agent="private-bot",
+        conv="conv_bot_home",
+    )
+    assert not source.is_error, source.output
+    source_payload = source.metadata["content"]
+    assert source.metadata["mime_type"] == "application/vnd.cognis.rich+json"
+    assert source.metadata["filename"].endswith(".rich.json")
+    assert "media_manifest" not in source_payload
+    arguments = {"action": "rich", "supersedes": report_id, "payload": source_payload}
+    context = NativeValidationContext(
+        session_factory=factory,
+        artifact_store=store,
+        actor_email=OWNER,
+        conversation_id="conv_shared",
+        conversation_agent_id="butler",
+    )
+    validated = await validate_available_tool_call_with_context(
+        [WRITE_DELIVERABLE_TOOL],
+        "write_deliverable",
+        arguments,
+        context,
+    )
+    assert validated["valid"], validated
+    async with factory() as session:
+        revised = await create_deliverable(
+            session,
+            conversation_id="conv_bot_home",
+            turn_id="round-trip",
+            published_owner_email=OWNER,
+            media_owner_email=OWNER,
+            media_accessor_conversation_id="conv_shared",
+            media_accessor_agent_id="butler",
+            content="Report",
+            format="rich",
+            rich=source_payload,
+            artifact_store=store,
+            supersedes_deliverable_id=report_id,
+        )
+        await session.commit()
+        assert revised.rich_payload["media_manifest"] == report.rich_payload["media_manifest"]
+    bad = json.loads(json.dumps(source_payload))
+    bad["blocks"][0]["media"]["key"] = "media_unknown"
+    denied = await validate_available_tool_call_with_context(
+        [WRITE_DELIVERABLE_TOOL],
+        "write_deliverable",
+        {"action": "rich", "payload": bad, "supersedes": revised.deliverable_id},
+        context,
+    )
+    assert denied["valid"] is False
+    assert any(error["code"] == "unknown_rich_media_key" for error in denied["errors"])
+    patched = await _tool(
+        factory,
+        store,
+        "artifact_write",
+        {
+            "supersedes": revised.deliverable_id,
+            "patch": [
+                {
+                    "op": "replace",
+                    "path": "/blocks/0/media/alt",
+                    "value": "Updated photo description",
+                }
+            ],
+        },
+        user=OWNER,
+        agent="butler",
+        conv="conv_shared",
+    )
+    assert not patched.is_error, patched.output
+    patched_source = await _tool(
+        factory,
+        store,
+        "artifact_get_content",
+        {"artifact_id": patched.metadata["artifact_id"]},
+        user=OWNER,
+        agent="butler",
+        conv="conv_shared",
+    )
+    assert (
+        patched_source.metadata["content"]["blocks"][0]["media"]["alt"]
+        == "Updated photo description"
+    )
+    assert (
+        patched_source.metadata["content"]["blocks"][0]["media"]["key"]
+        == source_payload["blocks"][0]["media"]["key"]
+    )
     for ref in (document.artifact_id, photo.artifact_id, report_id):
         for conv in ("conv_bot", "conv_bot_work"):
             result = await _tool(
@@ -554,7 +1309,8 @@ async def test_project_document_access_matrix(env) -> None:
         conv="conv_work",
     )
     assert not other_project_read.is_error
-    denied, _ = await _write(
+    # The owner agent revises its own document from work in another project too.
+    by_owner_elsewhere, revision = await _write(
         factory,
         store,
         conv="conv_work",
@@ -562,7 +1318,8 @@ async def test_project_document_access_matrix(env) -> None:
         content="{}",
         supersedes=by_wife["artifact_id"],
     )
-    assert denied.is_error
+    assert not by_owner_elsewhere.is_error, by_owner_elsewhere.output
+    assert (revision["project_id"], revision["revision"]) == ("proj_home", 3)
     # A private document of the owner is not reachable by the member.
     assert (
         await _tool(
@@ -587,7 +1344,9 @@ async def test_project_document_access_matrix(env) -> None:
         conv="conv_wife",
     )
     found_ids = [item["artifact_id"] for item in found.metadata["items"]]
-    assert by_wife["artifact_id"] in found_ids and doc["artifact_id"] not in found_ids
+    # Discovery lists the lineage head (the owner's third revision), not older ones.
+    assert revision["artifact_id"] in found_ids
+    assert by_wife["artifact_id"] not in found_ids and doc["artifact_id"] not in found_ids
     # A non-readable project yields nothing, never existence.
     hidden = await _tool(
         factory,
@@ -788,7 +1547,7 @@ async def test_schema_upgrade_backfills_and_guards(tmp_path, backend) -> None:
             await admin.dispose()
 
 
-async def test_owner_agent_reads_but_cannot_revise_from_other_project(env) -> None:
+async def test_owner_agent_reads_and_revises_from_other_project(env) -> None:
     factory, store = env
     _, doc = await _write(factory, store, conv="conv_shared", filename="cfg.json", content="{}")
     read = await _tool(
@@ -801,19 +1560,21 @@ async def test_owner_agent_reads_but_cannot_revise_from_other_project(env) -> No
         conv="conv_work",
     )
     assert not read.is_error
-    revised, _ = await _write(
+    revised, revision = await _write(
         factory,
         store,
         conv="conv_work",
         filename="cfg.json",
-        content="{}",
+        content='{"v": 2}',
         supersedes=doc["artifact_id"],
     )
-    assert revised.is_error
+    assert not revised.is_error, revised.output
+    # The revision keeps its document's project, not the acting work's.
+    assert (revision["project_id"], revision["revision"]) == ("proj_home", 2)
     found = await _tool(
         factory, store, "artifact_list_recent", {}, user=OWNER, agent="butler", conv="conv_work"
     )
-    assert doc["artifact_id"] in [item["artifact_id"] for item in found.metadata["items"]]
+    assert revision["artifact_id"] in [item["artifact_id"] for item in found.metadata["items"]]
     # Outside any project context the owner's assigned agent still reaches it.
     plain = await _tool(
         factory,
@@ -960,6 +1721,15 @@ async def test_documents_follow_chat_project_and_visibility(env) -> None:
         content='{"v":2}',
         supersedes=config["artifact_id"],
     )
+    # A document stored under an agent-chosen purpose follows like any other.
+    _, labelled = await _write(
+        factory,
+        store,
+        conv="conv_plain",
+        filename="coffee.json",
+        content="{}",
+        purpose="coffee_inventory_state",
+    )
     # Explicitly placed in another project: never follows the chat.
     _, placed = await _write(
         factory, store, conv="conv_plain", filename="x.json", content="{}", project_id="proj_work"
@@ -985,6 +1755,7 @@ async def test_documents_follow_chat_project_and_visibility(env) -> None:
         assert (await get_conversation(session, "conv_plain")).visibility == "project"
     scopes = await _projects(factory)
     assert scopes[config["artifact_id"]] == scopes[config_v2["artifact_id"]] == "proj_home"
+    assert scopes[labelled["artifact_id"]] == "proj_home"
     assert scopes[report.deliverable_id] == scopes[f"row:{report.deliverable_id}"] == "proj_home"
     assert scopes[placed["artifact_id"]] == "proj_work"
     assert scopes[foreign["artifact_id"]] is None
@@ -1003,6 +1774,7 @@ async def test_documents_follow_chat_project_and_visibility(env) -> None:
     await _change_visibility(factory, "conv_plain", "private")
     scopes = await _projects(factory)
     assert scopes[config["artifact_id"]] is None and scopes[config_v2["artifact_id"]] is None
+    assert scopes[labelled["artifact_id"]] is None
     assert scopes[report.deliverable_id] is None and scopes[f"row:{report.deliverable_id}"] is None
     assert scopes[placed["artifact_id"]] == "proj_work"
     assert (
@@ -1022,6 +1794,7 @@ async def test_documents_follow_chat_project_and_visibility(env) -> None:
     await _change_project(factory, "conv_plain", "proj_work")
     scopes = await _projects(factory)
     assert scopes[config_v2["artifact_id"]] == "proj_work"
+    assert scopes[labelled["artifact_id"]] == "proj_work"
     assert scopes[report.deliverable_id] == "proj_work"
 
     # Removing the project makes them private again.

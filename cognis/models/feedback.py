@@ -339,6 +339,7 @@ class FeedbackAnchor(FeedbackModel):
 class FeedbackCapabilities(FeedbackModel):
     read: bool = False
     comment: bool = False
+    act: bool = False
     moderate: bool = False
     dispatch: bool = False
     disclose: bool = False
@@ -505,6 +506,11 @@ class Attribution(FeedbackModel):
     kind: Literal["verified_user", "guest_unverified", "agent"]
     label: str
     is_self: bool = False
+    # Time-limited signed image URL. Omitted when absent so submission manifests,
+    # which never carry it, keep their persisted bytes and hashes.
+    avatar_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The author's account is disabled. Display-only and omitted when false, like avatar_url.
+    disabled: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class EntryVersion(FeedbackModel):
@@ -520,6 +526,17 @@ class EntryVersion(FeedbackModel):
     delivery: list[EntryDelivery] = Field(default_factory=list)
 
 
+class CommentPlacement(FeedbackModel):
+    """Where a comment written on another revision of the document sits in the viewed one.
+
+    Computed on read from the original anchor; `anchor` is absent when it is outdated.
+    """
+
+    status: Literal["anchored", "outdated"]
+    anchor: FeedbackAnchor | None = None
+    revision: Positive | None = None
+
+
 class FeedbackThread(FeedbackModel):
     thread_id: Id
     subject_id: Id
@@ -529,6 +546,16 @@ class FeedbackThread(FeedbackModel):
     audience: str
     anchor: FeedbackAnchor
     entries: list[EntryVersion]
+    # Absent when the comment was written on the viewed revision.
+    placement: CommentPlacement | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_thread(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Threads on the viewed revision keep their existing shape."""
+        result: dict[str, Any] = handler(self)
+        if self.placement is None:
+            result.pop("placement", None)
+        return result
 
 
 class ThreadPage(FeedbackModel):
@@ -641,6 +668,20 @@ class ManifestEntry(FeedbackModel):
     entry: EntryVersion
     anchor: FeedbackAnchor
     role: Literal["instruction", "context"]
+    # A comment written on an earlier revision is sent on the current head: `anchor` is its
+    # placement there (the whole document when outdated) and this is where it was written.
+    written_on: FeedbackAnchor | None = None
+    outdated: bool = False
+
+    @model_serializer(mode="wrap")
+    def serialize_entry(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Preserve persisted manifest hashes for comments sent on their own revision."""
+        result: dict[str, Any] = handler(self)
+        if self.written_on is None:
+            result.pop("written_on", None)
+            if not self.outdated:
+                result.pop("outdated", None)
+        return result
 
 
 class FeedbackPreflight(FeedbackModel):
@@ -665,6 +706,7 @@ class SubmissionManifest(FeedbackModel):
     update_mode: UpdateMode
     overall_message: str | None = None
     task_consequences: TaskConsequences | None = None
+    action_context: dict[str, Any] | None = None
 
 
 class ManifestSource(FeedbackModel):
@@ -831,6 +873,7 @@ class ShareRequest(FeedbackModel):
     source: DocumentSourceRef
     expected_content_digest: Digest
     allow_comments: bool = False
+    allow_actions: bool = False
     discussion: Literal["own_only", "shared"] = "own_only"
     expires_at: datetime
 
@@ -842,6 +885,7 @@ class ShareResponse(FeedbackModel):
     share_token: str | None = None
     version: Positive
     allow_comments: bool
+    allow_actions: bool = False
     discussion: Literal["own_only", "shared"]
     expires_at: datetime
     revoked: bool
@@ -854,6 +898,7 @@ class ShareListResponse(FeedbackModel):
 class ShareUpdateRequest(FeedbackModel):
     expected_version: Positive
     allow_comments: bool | None = None
+    allow_actions: bool | None = None
     discussion: Literal["own_only", "shared"] | None = None
     expires_at: datetime | None = None
     revoked: bool | None = None
@@ -881,6 +926,7 @@ class PublicExchangeResponse(FeedbackModel):
     expires_at: datetime
     source: PublicSource
     allow_comments: bool
+    allow_actions: bool = False
     discussion: Literal["own_only", "shared"]
     permitted_locator_kinds: list[str]
     guest_session: GuestSessionResponse | None = None

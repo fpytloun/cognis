@@ -44,6 +44,7 @@
       status: 'running',
       started_at: '2026-09-10T07:50:00Z',
       updated_at: '2026-09-10T07:51:00Z',
+      actions: [],
       todos: [],
     }]);
   });

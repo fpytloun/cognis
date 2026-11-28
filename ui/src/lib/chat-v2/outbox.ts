@@ -352,6 +352,16 @@ export class CoordinatedOutbox implements ChatV2Outbox {
   }
   // Per-view cleanup cannot prove that no sibling retains this transaction.
   delete(_id: string) { this.lease.assertCurrent(); return Promise.resolve(); }
+  /** Explicit user discard; caller holds the conversation send lock. */
+  discardFailed(id: string) {
+    return this.access(async () => {
+      const entry = await this.inner.get(id);
+      await this.lease.validate();
+      if (entry && entry.owner === this.lease.owner && entry.status === 'failed' && !entry.admitted) {
+        await this.inner.delete(id);
+      }
+    });
+  }
   // Receipts must remain while another document may be waiting for admission.
   clearAcked() { this.lease.assertCurrent(); return Promise.resolve(); }
 }

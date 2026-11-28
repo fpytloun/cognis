@@ -17,10 +17,38 @@ from cognis.models.usage import (
 )
 from cognis.models.usage_pricing import UsageExecutorPriceCandidate, usage_pricing_fingerprint
 from cognis.providers.llm.usage_binding import UsageBinding
+from cognis.providers.llm.usage_capture import UsageAttempt
 
 _OBSERVATION: TypeAdapter[UsageObservation] = TypeAdapter(UsageObservation)
 CONTEXT_KEY = "cognis_usage_context"
 OBSERVATIONS_KEY = "cognis_usage_observations"
+
+
+def record_unobserved(
+    binding: UsageBinding | None, context: UsageAttemptContext | None, error: BaseException
+) -> None:
+    """Record a media dispatch the executor may have sent but never reported back.
+
+    Only for calls that returned no result (disconnect, timeout, cancellation), so
+    no executor observation of this attempt can arrive afterwards.
+    """
+    if binding is None or context is None:
+        return
+    try:
+        attempt = UsageAttempt(
+            capture=binding.request.capture,
+            context=context,
+            clock_domain="controller",
+            semantic_profile="unknown",
+            emit_start=False,
+        )
+        if binding.input_audio_ms is not None:
+            attempt.accumulator.report_extra(
+                "input_audio_duration_ms", binding.input_audio_ms, source="adapter", derived=True
+            )
+        attempt.finish(error=error)
+    except Exception:
+        binding.request.capture.failed_events += 1
 
 
 def executor_metadata(
@@ -100,6 +128,8 @@ def executor_metadata(
         if binding.media_operation is not None:
             result["cognis_media_usage_version"] = 1
             result["cognis_media_operation"] = binding.media_operation
+            if binding.input_audio_ms is not None:
+                result["cognis_input_audio_ms"] = binding.input_audio_ms
             selected = binding.request.selection(
                 provider_id=binding.provider_id,
                 model=binding.model,

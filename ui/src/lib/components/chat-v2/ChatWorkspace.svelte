@@ -13,6 +13,7 @@
     conversationTimelineScope,
     sessionTimelineScope,
     type CommandV2Response,
+    type RuntimeOverlaySnapshot,
     type WorkstreamRef,
     type TimelineScope,
     type WorkCategory,
@@ -21,6 +22,7 @@
     activeRootSessionLineageIds,
   } from '$lib/ongoing-work';
   import {
+    diagnosticsFreshness,
     FocusedSessionDiagnosticsController,
     type FocusedSessionDiagnosticsState,
   } from '$lib/focusedSessionDiagnostics';
@@ -31,7 +33,7 @@
     INSPECTOR_MAX_WIDTH,
     INSPECTOR_MIN_WIDTH,
   } from '$lib/stores/conversationInfo.svelte';
-  import type { Agent, Session, StepRun, Conversation, TaskDeliverableFreshness } from '$lib/types/api';
+  import type { Agent, ContextUsage, Session, StepRun, Conversation, TaskDeliverableFreshness } from '$lib/types/api';
   import type { ConversationInfoTab } from '$lib/stores/conversationInfo.svelte';
 
   let {
@@ -93,6 +95,7 @@
   let navigationGeneration = 0;
   let inspectorTab = $state<ConversationInfoTab>('overview');
   let inspector: SharedInspectorTabs | undefined = $state();
+  let chat: CompactConversationChat | undefined = $state();
   let displayedRoot = $state<WorkstreamRef | null>(null);
   let displayedRootScopeKey = $state('');
   let graphRequest = 0;
@@ -115,11 +118,19 @@
   let rootSessions = $state<Session[]>([]);
   let rootSessionsConversationId = $state('');
   let rootSessionsRequest = 0;
-  let focusedDiagnostics = $state<FocusedSessionDiagnosticsState>({
+  let sessionDiagnostics = $state<FocusedSessionDiagnosticsState>({
     sessionId: null,
     contextUsage: null,
     freshness: 'unavailable',
   });
+  // The root view's timeline already carries the active session's context
+  // usage in its runtime overlay. It is shown when the measured session is the
+  // displayed one; a selected child session, or a displayed session other than
+  // the measured active one, uses the session-scoped diagnostics instead.
+  let rootRuntimeScopeKey = $state<string | null>(null);
+  let rootRuntimeLoadedScopeKey = $state<string | null>(null);
+  let rootContextUsage = $state<{ scopeKey: string; usage: ContextUsage } | null>(null);
+  const socketState = wsClient.state;
   let resizeCleanup: (() => void) | null = null;
   let resizeFrame: number | null = null;
   const scope = $derived(selectedSession
@@ -224,8 +235,54 @@
   const focusedDiagnosticsController = new FocusedSessionDiagnosticsController(
     wsClient,
     (selectedScope, options) => chatV2Api.snapshot(selectedScope, options),
-    (state) => { focusedDiagnostics = state; },
+    (state) => { sessionDiagnostics = state; },
   );
+
+  const timelineContextUsage = $derived(
+    !selectedSession
+      && rootContextUsage
+      && rootContextUsage.scopeKey === scope.key
+      && Boolean(displayedSessionId)
+      && rootContextUsage.usage.session_id === displayedSessionId
+      ? rootContextUsage.usage
+      : null,
+  );
+  // The root runtime measures the conversation's active session. Without a
+  // measurement it is still authoritative for that session: the session
+  // snapshot reads the same runtime metadata, at the cost of a second full
+  // timeline download.
+  const rootRuntimeCoversDisplayedSession = $derived(
+    !selectedSession
+      && rootRuntimeLoadedScopeKey === scope.key
+      && Boolean(displayedSessionId)
+      && (rootContextUsage?.scopeKey === scope.key
+        ? Boolean(timelineContextUsage)
+        : displayedSessionId === (effectiveSessionId || conversation?.active_session_id || '')),
+  );
+  // Until the timeline's first load settles the inspector waits for it rather
+  // than loading the same session separately.
+  const sessionDiagnosticsNeeded = $derived(
+    Boolean(selectedSession) || (rootRuntimeScopeKey === scope.key && !rootRuntimeCoversDisplayedSession),
+  );
+
+  const focusedDiagnostics = $derived.by((): FocusedSessionDiagnosticsState => {
+    if (sessionDiagnosticsNeeded) return sessionDiagnostics;
+    return {
+      sessionId: displayedSessionId || null,
+      contextUsage: timelineContextUsage,
+      freshness: diagnosticsFreshness(timelineContextUsage, null, $socketState.status === 'connected'),
+    };
+  });
+
+  function handleRootRuntime(runtime: RuntimeOverlaySnapshot | null): void {
+    if (selectedSession) return;
+    rootRuntimeScopeKey = scope.key;
+    rootRuntimeLoadedScopeKey = runtime ? scope.key : null;
+    // A failed or cleared timeline drops its measurement; an overlay without
+    // usage keeps the last one, as the timeline's own merge does.
+    if (!runtime) rootContextUsage = null;
+    else if (runtime.context_usage) rootContextUsage = { scopeKey: scope.key, usage: runtime.context_usage };
+  }
 
   $effect(() => {
     effectiveConversationId = conversationId;
@@ -266,7 +323,7 @@
 
   $effect(() => {
     focusedDiagnosticsController.select(
-      diagnosticsScope,
+      sessionDiagnosticsNeeded ? diagnosticsScope : null,
       selectedSession?.node ?? null,
       inspectorVisible,
     );
@@ -413,6 +470,14 @@
     }
   }
 
+  /**
+   * True when unmounting this view loses no in-flight send or input. A selected
+   * managed session keeps its unsaved instruction form only in component state.
+   */
+  export function canPark(): boolean {
+    return !selectedSession && (chat?.canPark() ?? true);
+  }
+
   export function handleEscape(): boolean {
     if (!narrowLayout || !inspectorVisible) return false;
     void toggleInspector(false, false);
@@ -551,6 +616,8 @@
       {/if}
       <div class="min-h-0 flex-1">
       <CompactConversationChat
+        bind:this={chat}
+        onRuntimeChange={handleRootRuntime}
         {composerFocusRequest}
         conversationId={scope.conversation_id ?? effectiveConversationId}
         timelineScope={scope}

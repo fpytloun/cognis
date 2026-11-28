@@ -16,12 +16,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
-from cognis.core.usage.access import (
-    AuthorizedUsageScope,
-    UsageAccessError,
-    UsageInvocation,
-    authorize_usage,
-)
+from cognis.core.usage import query_limits
+from cognis.core.usage.access import AuthorizedUsageScope, UsageAccessError, authorize_usage
 from cognis.core.usage.availability import check_query_availability
 from cognis.core.usage.forecast import forecast_usage
 from cognis.core.usage.query_adapters import attempt_detail
@@ -80,6 +76,10 @@ from cognis.store.usage_queries import (
     scope_predicate,
 )
 
+# Grouped rows are group x currency/basis x record kind, per bucket for trends.
+# A trend's natural size grows with its bucket count, so its budget does too.
+MAX_TREND_STRATA_PER_BUCKET = 100
+
 
 class UsageQueryService:
     """No polling, inference, upstream quota refresh or foreground rebuilds."""
@@ -98,7 +98,7 @@ class UsageQueryService:
 
     @asynccontextmanager
     async def _request(
-        self, actor: str, query: Any, invocation: UsageInvocation | None, role: str | None
+        self, actor: str, query: Any, role: str | None
     ) -> AsyncIterator[tuple[AsyncSession, AuthorizedUsageScope]]:
         async with self.session_factory() as session:
             try:
@@ -122,7 +122,8 @@ class UsageQueryService:
                     # JIT compilation can exhaust the budget before these bounded reads execute.
                     await session.execute(
                         text(
-                            "SELECT set_config('statement_timeout', '1000ms', true), "
+                            "SELECT set_config('statement_timeout', "
+                            f"'{query_limits.STATEMENT_TIMEOUT}', true), "
                             "set_config('jit', 'off', true)"
                         )
                     )
@@ -130,7 +131,6 @@ class UsageQueryService:
                     session,
                     actor=actor,
                     requested=query.scope,
-                    invocation=invocation,
                     actor_role=role,
                 )
                 if hasattr(query, "filters"):
@@ -162,7 +162,6 @@ class UsageQueryService:
         actor: str,
         query: UsageQuery,
         *,
-        invocation: UsageInvocation | None = None,
         actor_role: str | None = None,
     ) -> UsageQueryResponse:
         """One bounded grouped data set supplies related charts and breakdowns."""
@@ -171,7 +170,7 @@ class UsageQueryService:
             if query.view == "ranking"
             else None
         )
-        async with self._request(actor, query, invocation, actor_role) as (session, scope):
+        async with self._request(actor, query, actor_role) as (session, scope):
             population = self._population()
             resource_filters = query.group_by in (
                 "project",
@@ -199,7 +198,6 @@ class UsageQueryService:
                     or scope.project_id is not None
                     or query.bucket == "hour"
                     or resource_filters
-                    or invocation is not None
                 )
                 else UsageDailyTotalRow
             )
@@ -369,6 +367,12 @@ class UsageQueryService:
                         UsageProjectionStateRow.building_generation.is_(None),
                     ),
                 )
+            budget = query_limits.MAX_RESULT_ROWS
+            if query.view == "trend":
+                hourly = source is UsageHourlyTotalRow and query.bucket == "hour"
+                step = timedelta(hours=1) if hourly else timedelta(days=1)
+                buckets_in_range = -(-(query.end - query.start) // step)
+                budget = max(budget, buckets_in_range * MAX_TREND_STRATA_PER_BUCKET)
             statement = (
                 select(
                     group.label("group_key"),
@@ -386,11 +390,13 @@ class UsageQueryService:
                     UsageProjectionStateRow.capture_only.is_(False),
                 )
                 .group_by(group, day, hour, source.currency, source.basis, kind)
-                .limit(1001)
+                .limit(budget + 1)
             )
             rows = list((await session.execute(statement)).mappings())
-            if len(rows) > 1000:
-                raise UsageQueryError("query_budget_exceeded", "Grouped series exceeds 1000 strata")
+            if len(rows) > budget:
+                raise UsageQueryError(
+                    "query_budget_exceeded", f"Grouped series exceeds {budget} strata"
+                )
             if any(row["record_kind"] not in {"attempt", "request"} for row in rows):
                 raise UsageQueryError(
                     "usage_population_mismatch", "Unknown summary record population", 503
@@ -480,8 +486,10 @@ class UsageQueryService:
                     )
                 public_groups = public_groups[: query.limit]
             series = []
+            now = datetime.now(UTC)
             for (bucket_day, bucket_hour), values in sorted(buckets.items()):
                 start = datetime.combine(bucket_day, time(hour=bucket_hour or 0), UTC)
+                end = start + (timedelta(hours=1) if query.bucket == "hour" else timedelta(days=1))
                 group_rows: dict[str | None, list[Any]] = defaultdict(list)
                 logical_group_rows: dict[str | None, list[Any]] = defaultdict(list)
                 for row in values:
@@ -492,9 +500,10 @@ class UsageQueryService:
                 series.append(
                     UsageBucket(
                         start=start,
-                        end=start
-                        + (timedelta(hours=1) if query.bucket == "hour" else timedelta(days=1)),
-                        complete=False,
+                        end=end,
+                        # Closed and projected: late observations can still
+                        # arrive, which capture coverage reports separately.
+                        complete=end <= now and meta.projection.state == "ready",
                         metrics=combined_metrics(
                             values,
                             request_buckets.get((bucket_day, bucket_hour), []),
@@ -528,9 +537,7 @@ class UsageQueryService:
                 ]
             )
             prediction = (
-                forecast_usage(
-                    series, bucket=query.bucket, options=query.forecast, now=datetime.now(UTC)
-                )
+                forecast_usage(series, bucket=query.bucket, options=query.forecast, now=now)
                 if query.forecast
                 else None
             )
@@ -548,11 +555,10 @@ class UsageQueryService:
         actor: str,
         query: UsageAttemptQuery,
         *,
-        invocation: UsageInvocation | None = None,
         actor_role: str | None = None,
     ) -> UsageAttemptPage:
         """Indexed physical-attempt page with current authority and safe provenance."""
-        async with self._request(actor, query, invocation, actor_role) as (session, scope):
+        async with self._request(actor, query, actor_role) as (session, scope):
             self.indexes.require_admin(scope, "usage_attempts")
             row, state, valuation, stats = (
                 UsageAttemptRow,
@@ -682,7 +688,6 @@ class UsageQueryService:
         actor: str,
         query: Any,
         *,
-        invocation: UsageInvocation | None = None,
         actor_role: str | None = None,
     ) -> Any:
         """Fresh scope-specific catalog; unsupported shapes never trigger scans."""
@@ -691,7 +696,7 @@ class UsageQueryService:
         from cognis.core.usage.query_models import UsageCatalog, UsageDimension, UsageScope
         from cognis.store.usage_queries import FILTER_COLUMNS
 
-        async with self._request(actor, query, invocation, actor_role) as (_session, scope):
+        async with self._request(actor, query, actor_role) as (_session, scope):
             return UsageCatalog(
                 scope=UsageScope(mode=scope.mode, project_id=scope.project_id),
                 grouping_dimensions=list(get_args(UsageDimension)),
@@ -736,7 +741,6 @@ class UsageQueryService:
         actor: str,
         query: UsageAttemptQuery,
         *,
-        invocation: UsageInvocation | None = None,
         actor_role: str | None = None,
     ) -> UsageRequestPage:
         """Page physical request observations with optional logical evidence."""
@@ -745,11 +749,9 @@ class UsageQueryService:
         if getattr(query, "pagination_unit", "attempt") == "request":
             from cognis.core.usage.request_logs import request_logs
 
-            return await request_logs(
-                self, actor, query, invocation=invocation, actor_role=actor_role
-            )
+            return await request_logs(self, actor, query, actor_role=actor_role)
 
-        async with self._request(actor, query, invocation, actor_role) as (session, scope):
+        async with self._request(actor, query, actor_role) as (session, scope):
             return await list_requests(
                 session, scope, query, indexes=self.indexes, cursors=self.cursors
             )
@@ -765,13 +767,12 @@ class UsageQueryService:
         actor: str,
         query: UsageSessionQuery,
         *,
-        invocation: UsageInvocation | None = None,
         actor_role: str | None = None,
     ) -> UsageSessionPage:
         """Page content-free Cognis sessions, never invent companion sessions."""
         from cognis.core.usage.query_explorer import list_sessions
 
-        async with self._request(actor, query, invocation, actor_role) as (session, scope):
+        async with self._request(actor, query, actor_role) as (session, scope):
             return await list_sessions(
                 session,
                 scope,
@@ -786,13 +787,12 @@ class UsageQueryService:
         actor: str,
         query: UsageSummaryRequest,
         *,
-        invocation: UsageInvocation | None = None,
         actor_role: str | None = None,
     ) -> UsageSummaryResponse:
         """Bulk sidebar operation: one bounded summary fetch, no per-session queries."""
         from cognis.core.usage.query_explorer import sidebar_summaries
 
-        async with self._request(actor, query, invocation, actor_role) as (session, scope):
+        async with self._request(actor, query, actor_role) as (session, scope):
             return await sidebar_summaries(
                 session,
                 scope,
@@ -807,13 +807,12 @@ class UsageQueryService:
         provider_id: str,
         query: ProviderQuotaHistoryQuery,
         *,
-        invocation: UsageInvocation | None = None,
         actor_role: str | None = None,
     ) -> ProviderQuotaHistory:
         """Stored owner/admin observations, with no quota refresh side effect."""
         from cognis.core.usage.query_quota import provider_history
 
-        async with self._request(actor, query, invocation, actor_role) as (session, scope):
+        async with self._request(actor, query, actor_role) as (session, scope):
             return await provider_history(session, scope, provider_id, query, cursors=self.cursors)
 
     async def facets(

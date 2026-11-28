@@ -262,6 +262,10 @@ async def test_real_registry_sdk_untiered_price_durable_repricing_and_archive(
             assert event.performance.clock_domain == "executor"
         expected = Decimal("0.000022" if embedding else "0.000026")
         booked = expected if warm_prices else None
+        if runtime == "executor" and not warm_prices:
+            # The newer revision published during the call is the model's first
+            # price, so the price backfill binds the unpriced attempt to it.
+            booked = expected * current_multiplier
         expected_status = "complete" if embedding else "partial"
         if not embedding:
             assert any(extra.name == "output_image_count" for extra in event.usage.extras)
@@ -277,7 +281,7 @@ async def test_real_registry_sdk_untiered_price_durable_repricing_and_archive(
             ).one()
             assert receipt.historical_cost == booked
             assert receipt.current_cost == expected * current_multiplier
-            assert receipt.historical_status == (expected_status if warm_prices else "unpriced")
+            assert receipt.historical_status == (expected_status if booked else "unpriced")
             assert receipt.current_status == expected_status
             scope = UsageMaintenanceScope(owner_key=row.owner_key, bucket_day=row.bucket_day)
         configured_model["input_cost_per_mtok"] = 4.0 * current_multiplier

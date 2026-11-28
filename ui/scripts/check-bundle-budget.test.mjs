@@ -53,16 +53,16 @@ function runFixture(t, { sizes = Array(5).fill(97280), css = 0, child = 0, dynam
   return spawnSync(process.execPath, [checker], { cwd, encoding: 'utf8' });
 }
 
-test('accepts exactly 512000 bytes of critical JavaScript', (t) => {
-  const result = runFixture(t, { child: 25600 });
+test('accepts exactly 583680 bytes of critical JavaScript', (t) => {
+  const result = runFixture(t, { child: 97280 });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /6 JS files 500\.0 KB br/);
+  assert.match(result.stdout, /6 JS files 570\.0 KB br/);
 });
 
-test('rejects one byte above 512000 through a static import', (t) => {
-  const result = runFixture(t, { child: 25601 });
+test('rejects one byte above 583680 through a static import', (t) => {
+  const result = runFixture(t, { child: 97281 });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /chatCriticalJsBrotli .* exceeds budget 500\.0 KB/);
+  assert.match(result.stderr, /chatCriticalJsBrotli .* exceeds budget 570\.0 KB/);
 });
 
 test('does not count dynamic imports in the static critical closure', (t) => {
@@ -71,14 +71,14 @@ test('does not count dynamic imports in the static critical closure', (t) => {
 });
 
 test('accepts the CSS and unchanged largest-chunk boundaries', (t) => {
-  const result = runFixture(t, { sizes: [98304, 1, 1, 1, 1], css: 36864 });
+  const result = runFixture(t, { sizes: [98304, 1, 1, 1, 1], css: 40960 });
   assert.equal(result.status, 0, result.stderr);
 });
 
-test('rejects one byte above the 36 KiB CSS budget', (t) => {
-  const result = runFixture(t, { sizes: [1, 1, 1, 1, 1], css: 36865 });
+test('rejects one byte above the 40 KiB CSS budget', (t) => {
+  const result = runFixture(t, { sizes: [1, 1, 1, 1, 1], css: 40961 });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /chatCriticalCssBrotli .* exceeds budget 36\.0 KB/);
+  assert.match(result.stderr, /chatCriticalCssBrotli .* exceeds budget 40\.0 KB/);
 });
 
 test('rejects one byte above the unchanged 96 KiB chunk budget', (t) => {

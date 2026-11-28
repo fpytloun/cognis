@@ -128,7 +128,7 @@ def test_work_materializer_counts_header_like_content_inside_hunks() -> None:
 
 
 def test_materializer_version_rebuilds_filtered_work_evidence() -> None:
-    assert WORK_MATERIALIZER_VERSION == "work-v9"
+    assert WORK_MATERIALIZER_VERSION == "work-v10"
 
 
 def test_successful_artifact_publish_becomes_first_class_work_artifact() -> None:

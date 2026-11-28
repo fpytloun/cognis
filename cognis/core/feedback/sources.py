@@ -28,6 +28,7 @@ from cognis.core.feedback.primitives import (
 )
 from cognis.core.project_access import (
     can_read_conversation,
+    resolve_project_role_by_id,
 )
 from cognis.models import feedback as dto
 from cognis.models.deliverable import DeliverableStatus
@@ -169,18 +170,34 @@ class Sources:
                 or not await self.content_access(db, subject, share.owner_email)
             ):
                 raise FeedbackError(404, "not_found", "Comment share is unavailable")
+            # A guest acts only while its session is live, including for work admitted
+            # earlier on its behalf (a document chat turn) that no longer presents a token.
+            guest = (
+                await db.get(rows.FeedbackGuestSessionRow, actor.guest_session_id)
+                if actor.guest_session_id
+                else None
+            )
+            joined = (
+                guest is not None
+                and guest.share_id == share.share_id
+                and not guest.revoked
+                and aware(guest.expires_at) > datetime.now(UTC)
+            )
             caps = dto.FeedbackCapabilities(
-                read=True, comment=share.allow_comments and actor.guest_session_id is not None
+                read=True,
+                comment=share.allow_comments and joined,
+                act=share.allow_actions and joined,
             )
         elif actor.user_email and await self.content_access(db, subject, actor.user_email):
             if subject.owner_email == actor.user_email:
                 caps = dto.FeedbackCapabilities(
-                    read=True, comment=True, moderate=True, dispatch=True, disclose=True
+                    read=True, comment=True, act=True, moderate=True, dispatch=True, disclose=True
                 )
             else:
                 grant = await db.get(rows.FeedbackGrantRow, (subject.subject_id, actor.user_email))
                 source = SOURCE_ADAPTER.validate_python(subject.source)
                 shared_comment = False
+                shared_action = False
                 if source.kind == "document":
                     model = (
                         DeliverableRow
@@ -192,8 +209,19 @@ class Sources:
                         await direct_grant(db, document, actor.user_email) if document else None
                     )
                     shared_comment = bool(access and access.allow_comments)
+                    shared_action = bool(access and access.allow_actions)
+                _, membership = await resolve_project_role_by_id(
+                    db, subject.project_id, actor.user_email
+                )
+                project_member = membership.role is not None
                 caps = dto.FeedbackCapabilities.model_validate(
-                    grant.capabilities if grant else {"read": True, "comment": shared_comment}
+                    grant.capabilities
+                    if grant
+                    else {
+                        "read": True,
+                        "comment": project_member or shared_comment,
+                        "act": project_member or shared_action,
+                    }
                 )
         else:
             raise FeedbackError(404, "not_found", "Feedback source is unavailable")
@@ -219,6 +247,22 @@ class Sources:
             and (artifact.expires_at is None or aware(artifact.expires_at) > datetime.now(UTC))
             and (await person_may_read_document(db, artifact, email))
         )
+
+    async def rich_document(
+        self, actor: Actor, subject_id: str, operation: str = "read"
+    ) -> tuple[rows.FeedbackSubjectRow, DeliverableRow, dto.FeedbackCapabilities]:
+        """Resolve an authorized Rich head without holding a transaction over payload I/O."""
+        async with self.factory() as db:
+            subject, caps = await self.authorize(db, actor, subject_id, operation)
+            if subject.source.get("kind") != "document" or subject.lineage_id is None:
+                raise FeedbackError(404, "not_found", "Rich document is unavailable")
+            head = await get_deliverable_lineage_head(db, subject.lineage_id)
+        if head is None:
+            raise FeedbackError(404, "not_found", "Rich document is unavailable")
+        await hydrate_deliverable_payload(head, self.store)
+        if head.format != "rich" or not isinstance(head.rich_payload, dict):
+            raise FeedbackError(404, "not_found", "Rich document is unavailable")
+        return subject, head, caps
 
     async def document(self, email: str, source: dto.DocumentSourceRef) -> SourceEvidence:
         async with self.factory() as db:
@@ -567,14 +611,19 @@ class Sources:
         from cognis.core.feedback.rich_tables import rich_block
 
         block, _ = rich_block(payload, scope.block_id, scope.identity)
+        return Sources.block_field_text(block, scope.item_key, scope.field_path)
+
+    @staticmethod
+    def block_field_text(block: dict[str, Any], item_key: str | None, field_path: list[str]) -> str:
+        """Canonical text of one authored field of an already resolved rich block."""
         value: Any = block
-        if scope.item_key is not None:
+        if item_key is not None:
             items = value.get("items")
             candidates = (
                 [
                     item
                     for item in items or []
-                    if isinstance(item, dict) and item.get("key") == scope.item_key
+                    if isinstance(item, dict) and item.get("key") == item_key
                 ]
                 if isinstance(items, list)
                 else []
@@ -583,14 +632,14 @@ class Sources:
                 raise FeedbackError(422, "scope_unavailable", "Rich item identity is unavailable")
             value = candidates[0]
         try:
-            for key in scope.field_path:
+            for key in field_path:
                 value = value[int(key)] if isinstance(value, list) else value[key]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise FeedbackError(422, "scope_unavailable", "Rich field is unavailable") from exc
         if not isinstance(value, str):
             raise FeedbackError(422, "scope_unavailable", "Select one authored text field")
         value = canonical_text(value)
-        if scope.field_path and scope.field_path[-1] in {"body", "content", "markdown"}:
+        if field_path and field_path[-1] in {"body", "content", "markdown"}:
             from markdown_it import MarkdownIt
 
             parts: list[str] = []

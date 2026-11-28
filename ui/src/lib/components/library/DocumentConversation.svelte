@@ -4,7 +4,8 @@
   import { wsClient, wsState } from '$lib/ws/client';
   import { conversationActivityState } from '$lib/conversation-activity';
   import { dashboardConversationPatch, dashboardRealtimeLoads, type DashboardConversationPatch } from '$lib/dashboard/realtime';
-  import type { Agent, BackgroundWorkItem, Conversation } from '$lib/types/api';
+  import { backgroundWork } from '$lib/stores/backgroundWork';
+  import type { Agent, Conversation } from '$lib/types/api';
   import type { LibraryItem } from '$lib/library';
   import ActivityAvatar from '$lib/components/ActivityAvatar.svelte';
   import ConversationLink from '$lib/components/ConversationLink.svelte';
@@ -13,45 +14,45 @@
   let { item }: { item: LibraryItem } = $props();
   let conversation = $state<Conversation | null>(null);
   let agent = $state<Agent | null>(null);
-  let background = $state<BackgroundWorkItem[]>([]);
   let error = $state('');
   let retry = $state(0);
-  const activity = $derived(conversationActivityState(conversation, { backgroundWork: background }));
+  const activity = $derived(conversationActivityState(conversation, { backgroundWork: $backgroundWork.items }));
 
+  // A primitive: session refreshes publish a new auth state for the same user,
+  // which must not reload the conversation and its agent.
+  const authenticatedEmail = $derived($auth.status === 'authenticated' ? $auth.user?.email ?? null : null);
   $effect(() => {
     const id = item.conversation_id;
-    const actor = $auth.status === 'authenticated' ? $auth.user?.email : null;
+    const actor = authenticatedEmail;
     void retry;
     let disposed = false;
     let generation = 0;
     let patches: Partial<DashboardConversationPatch> = {};
-    conversation = null; agent = null; background = []; error = '';
+    conversation = null; agent = null; error = '';
     if (!id || !actor) return;
     async function refresh() {
       const current = ++generation;
       try {
-        const [detail, work] = await Promise.all([
-          api.conversations.detail(id!, { includeState: false }), api.conversations.backgroundWork(),
-        ]);
+        const detail = await api.conversations.detail(id!, { includeState: false });
         if (disposed || current !== generation) return;
         const merged = { ...detail, ...patches };
         const identity = await api.agents.detail(merged.agent_id);
         if (disposed || current !== generation) return;
-        conversation = { ...detail, ...patches }; agent = identity; background = work.background_work.items; error = '';
+        conversation = { ...detail, ...patches }; agent = identity; error = '';
         patches = {};
       } catch (caught) {
         if (disposed || current !== generation) return;
-        conversation = null; agent = null; background = [];
+        conversation = null; agent = null;
         error = caught instanceof Error ? caught.message : 'Could not load conversation activity.';
       }
     }
     void refresh();
     const unsubscribe = wsClient.subscribe(event => {
       const target = 'conversation_id' in event ? event.conversation_id : null;
-      if ((!target || target === id) && (
-        dashboardRealtimeLoads(event.type, 'reason' in event ? event.reason : undefined).includes('conversations')
-        || event.type === 'work_invalidated'
-      )) void refresh();
+      // Background work comes from the shared window-wide store.
+      if ((!target || target === id)
+        && dashboardRealtimeLoads(event.type, 'reason' in event ? event.reason : undefined).includes('conversations')
+      ) void refresh();
       const patch = dashboardConversationPatch(event);
       if (patch?.conversation_id === id) {
         patches = { ...patches, ...patch };

@@ -4,15 +4,18 @@
   import type { FeedbackController } from '$lib/feedback/state';
   import type { FeedbackAnchorCandidate, FeedbackTargetGeometry } from '$lib/feedback/types';
   import { surfaceIdentity } from '$lib/feedback/annotations/surface-identity';
-  import { feedbackSourceState, targetSummary } from '$lib/feedback/target-summary';
+  import { feedbackSourceState, targetSummary, viewedAnchor } from '$lib/feedback/target-summary';
   import { surfacePortal } from '$lib/feedback/surface-portal';
   import { inlinePortal } from '$lib/feedback/inline-portal';
   import { feedbackOverlayBounds, type FeedbackOverlayBounds } from '$lib/feedback/overlay-bounds';
+  import { viewportMetrics } from '$lib/stores/viewport';
   import { avatarClusters, contentObstacles, floatingPlacement, targetPaint, MARKER_HIT, MARKER_SIZE,
     type AvatarCluster, type FloatingOffset } from '$lib/feedback/floating-layout';
   import FeedbackComments from './FeedbackComments.svelte';
   import TargetQuote from './TargetQuote.svelte';
   import Button from '$lib/components/ui/Button.svelte';
+  import Sparkles from 'lucide-svelte/icons/sparkles';
+  import { getSideThreads } from '$lib/side-threads/context';
 
   // docked: a host sidebar shows the comment list, so this overlay keeps only selection, composer and previews.
   let { controller, port: supplied, comments, docked = false }: ({ controller: FeedbackController; port?: never } | { controller?: never; port: FeedbackPresentationPort }) & { comments?: Snippet; docked?: boolean } = $props();
@@ -21,8 +24,9 @@
   const authority = $derived($snapshot.source ? presentationAuthority(port, $snapshot) : '');
   const preview = $derived($snapshot.threads.find(thread => thread.thread_id === $session.preview));
   const thread = $derived($snapshot.threads.find(thread => thread.thread_id === $snapshot.selected));
-  const previewTarget = $derived(preview ? targetSummary({ locator: preview.anchor.locator, source: preview.anchor.source,
-    sourceTitle: feedbackSourceState(preview.anchor, $snapshot.source) === 'current' ? $snapshot.source?.title ?? null : null }) : null);
+  const previewAnchor = $derived(preview && viewedAnchor(preview));
+  const previewTarget = $derived(previewAnchor ? targetSummary({ locator: previewAnchor.locator, source: previewAnchor.source,
+    sourceTitle: feedbackSourceState(previewAnchor, $snapshot.source) === 'current' ? $snapshot.source?.title ?? null : null }) : null);
   // A save clears the live candidate before the composer closes; keep describing and attaching
   // to the comment's own target instead of inventing a whole-source target meanwhile.
   let retained = $state.raw<FeedbackAnchorCandidate | null>(null);
@@ -32,17 +36,22 @@
   });
   const composed = $derived($snapshot.candidate ?? ($session.composer && ($snapshot.saving || $snapshot.pending_body) ? retained : null));
   const draftTarget = $derived(composed ? targetSummary({ locator: composed.locator, source: $snapshot.source?.source ?? null, sourceTitle: $snapshot.source?.title ?? null }) : null);
-  const sourceStatus = $derived(!$snapshot.source && ($snapshot.open || $snapshot.mode !== 'view') && ($snapshot.loading || !!$snapshot.error));
+  // An open docked list already reports loading and errors itself.
+  const sourceStatus = $derived(!$snapshot.source && !(docked && $snapshot.open) && ($snapshot.open || $snapshot.mode !== 'view') && ($snapshot.loading || !!$snapshot.error));
   const listSurface = $derived(!!$session.surface && $session.surface !== 'compose' && !$session.choices.length);
   const showing = $derived(!!(($session.surface && !(docked && listSurface)) || $session.target || preview || sourceStatus));
   const selectionOnly = $derived(!!$session.target && !$session.composer && !sourceStatus);
   const inline = $derived($snapshot.source?.source.kind === 'work_diff' && !selectionOnly);
-  const editorLocator = $derived($session.composer ? composed?.locator : preview?.anchor.locator ?? thread?.anchor.locator);
+  const editorLocator = $derived($session.composer ? composed?.locator : previewAnchor?.locator ?? (thread && viewedAnchor(thread).locator));
   let geometry = $state<FeedbackTargetGeometry | null>(null), avatars = $state<AvatarCluster[]>([]);
   const paint = $derived(targetPaint(geometry?.rects ?? []));
   let placement: { key: string; offset: FloatingOffset | null } = { key: '', offset: null };
   let left = $state(8), top = $state(80), width = $state(344), maxHeight = $state(700), narrow = $state(false);
   const SELECTION_ICON = 28;
+  // Explain sits beside Add comment for text selections of a chat transcript message.
+  const sideThreads = getSideThreads();
+  const explainable = $derived(!!sideThreads?.enabled && $snapshot.source?.source.kind === 'transcript'
+    && $session.target?.candidate.locator.kind === 'text');
   let slotted = $state(false);
   let textarea = $state<HTMLTextAreaElement>(), card = $state<HTMLElement>(), constraints = $state<HTMLElement>();
   let active = $state(false), accepting = $state(false), targetError = $state('');
@@ -61,14 +70,21 @@
   $effect(() => {
     const owner = port, target = $session.target, candidate = composed, source = $session.bounds;
     const composing = $session.composer, selected = thread, hover = preview, surface = $session.surface, threads = $snapshot.threads;
-    const boundary = constraints, element = card;
+    const boundary = constraints, element = card, keyboard = $viewportMetrics;
+    const iconsWidth = explainable ? SELECTION_ICON * 2 : SELECTION_ICON;
     if (!active) return;
     let frame = 0;
     function update() {
+      // Follow the app's keyboard-aware viewport, not raw visual viewport pans: iOS pans the
+      // visual viewport to centre a focused field even without a keyboard, which made the
+      // comment card jump around under the user's finger. A pinch-zoomed page is the exception:
+      // there the visible area really is the visual viewport, and the card must stay inside it.
       const viewport = window.visualViewport;
-      const visual = { left: viewport?.offsetLeft ?? 0, top: viewport?.offsetTop ?? 0,
-        right: (viewport?.offsetLeft ?? 0) + (viewport?.width ?? window.innerWidth),
-        bottom: (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight) };
+      const visual = viewport && viewport.scale > 1.01
+        ? { left: viewport.offsetLeft, top: viewport.offsetTop, right: viewport.offsetLeft + viewport.width,
+          bottom: viewport.offsetTop + viewport.height }
+        : { left: 0, top: keyboard.keyboardOpen ? keyboard.offsetTop : 0, right: window.innerWidth,
+          bottom: keyboard.keyboardOpen && keyboard.height ? keyboard.height : window.innerHeight };
       const box = boundary?.getBoundingClientRect();
       const app = feedbackOverlayBounds(box?.width && box.height ? box : visual, visual);
       // A short inline source is not the floating host's height. Keep the canonical application
@@ -85,7 +101,7 @@
       usable = { ...bounds, width: Math.max(0, bounds.right - bounds.left), height: Math.max(0, bounds.bottom - bounds.top) };
       narrow = usable.width < 720;
       geometry = target?.geometry() ?? (candidate && composing ? owner.geometry(candidate)
-        : hover || surface === 'thread' && selected ? owner.geometry({ locator: (hover ?? selected)!.anchor.locator }) : null);
+        : hover || surface === 'thread' && selected ? owner.geometry({ locator: viewedAnchor((hover ?? selected)!).locator }) : null);
       // On phones the comment list is a near full-height sheet; selection and composer stay compact.
       maxHeight = Math.max(0, narrow ? usable.height * (surface && surface !== 'compose' ? .9 : .65) : usable.height);
       // Measuring visible content is a layout read; do it at most once and only when needed.
@@ -103,17 +119,17 @@
           left = slot.left; top = slot.top; width = Math.min(SELECTION_ICON, slot.width);
           maxHeight = Math.min(SELECTION_ICON, slot.height);
         } else if (last) {
-          const beside = last.left + last.width + 4 + SELECTION_ICON <= usable.right;
-          left = beside ? last.left + last.width + 4 : Math.max(usable.left, usable.right - SELECTION_ICON);
+          const beside = last.left + last.width + 4 + iconsWidth <= usable.right;
+          left = beside ? last.left + last.width + 4 : Math.max(usable.left, usable.right - iconsWidth);
           top = Math.max(usable.top, Math.min(usable.bottom - SELECTION_ICON,
             beside ? last.top + last.height - SELECTION_ICON * 0.7 : last.top + last.height + 4));
-          width = SELECTION_ICON; maxHeight = SELECTION_ICON;
+          width = iconsWidth; maxHeight = SELECTION_ICON;
         } else {
         const obstacles = content();
         const key = composing ? 'compose' : target ? 'target' : hover ? `preview:${hover.thread_id}` : `${surface ?? ''}:${selected?.thread_id ?? ''}`;
         if (placement.key !== key) placement = { key, offset: null };
         const placed = floatingPlacement(usable, geometry?.rects ?? [], {
-          width: Math.min(target && !composing ? 44 : surface && surface !== 'compose' ? 384 : 344, usable.width),
+          width: Math.min(target && !composing ? iconsWidth + 16 : surface && surface !== 'compose' ? 384 : 344, usable.width),
           height: Math.min(target && !composing ? 44 : element.offsetHeight || 260, maxHeight),
         }, narrow && !(target && !composing), obstacles.ink, placement.offset, obstacles.surfaces);
         placement.offset = placed.offset;
@@ -127,8 +143,9 @@
         height: Math.max(0, Math.min(app.bottom, source.top + source.height) - Math.max(app.top, source.top)),
       } : app;
       const markerTargets = threads.flatMap(value => {
-        if (value.state !== 'open' || feedbackSourceState(value.anchor, $snapshot.source) !== 'current') return [];
-        const rects = owner.geometry({ locator: value.anchor.locator })?.rects ?? [];
+        const anchor = viewedAnchor(value);
+        if (value.state !== 'open' || feedbackSourceState(anchor, $snapshot.source) !== 'current') return [];
+        const rects = owner.geometry({ locator: anchor.locator })?.rects ?? [];
         const author = value.entries[0]?.author;
         return rects.length ? [{ id: value.thread_id, author: author?.label ?? 'Reviewer', guest: author?.kind === 'guest_unverified',
           label: value.entries[0]?.body ?? 'Comment', rects }] : [];
@@ -143,14 +160,12 @@
     const chrome = new MutationObserver(schedule);
     chrome.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
     window.addEventListener('scroll', schedule, true); window.addEventListener('resize', schedule);
-    viewportListen('addEventListener');
-    function viewportListen(method: 'addEventListener' | 'removeEventListener') {
-      window.visualViewport?.[method]('resize', schedule); window.visualViewport?.[method]('scroll', schedule);
-    }
+    // Pinch-zoom pans move the visible area; unzoomed pans produce the same bounds, so no jump.
+    window.visualViewport?.addEventListener('resize', schedule); window.visualViewport?.addEventListener('scroll', schedule);
     return () => {
       if (frame) cancelAnimationFrame(frame);
       observer.disconnect(); chrome.disconnect(); window.removeEventListener('scroll', schedule, true); window.removeEventListener('resize', schedule);
-      viewportListen('removeEventListener');
+      window.visualViewport?.removeEventListener('resize', schedule); window.visualViewport?.removeEventListener('scroll', schedule);
     };
   });
   function openAvatar(avatar: AvatarCluster) {
@@ -179,6 +194,25 @@
       await target.validate?.();
       if ($session.target === target && target.surface_id === surfaceIdentity(port.binding())) port.accept(target.candidate);
     } catch (caught) { if ($session.target === target) targetError = caught instanceof Error ? caught.message : 'Select the target again.'; }
+    finally { accepting = false; }
+  }
+  async function explain() {
+    const target = $session.target, source = $snapshot.source?.source;
+    if (!target || !source || !sideThreads || accepting || target.surface_id !== surfaceIdentity(port.binding())) return;
+    accepting = true; targetError = '';
+    try {
+      await target.validate?.();
+      const { explainRequest } = await import('$lib/side-threads/anchor');
+      const request = explainRequest(target.candidate, source);
+      if (!request) throw new Error('Select message text to explain.');
+      await sideThreads.createExplain(request);
+      port.session.close();
+      port.binding()?.onInteractionChange(false);
+      window.getSelection()?.removeAllRanges();
+    } catch (caught) {
+      const { sideThreadErrorMessage } = await import('$lib/side-threads/errors');
+      if ($session.target === target) targetError = sideThreadErrorMessage(caught, caught instanceof Error ? caught.message : 'The explanation could not be started.');
+    }
     finally { accepting = false; }
   }
   async function save() {
@@ -235,9 +269,16 @@
         </div>
         {#if !$snapshot.loading}<button type="button" class="feedback-action text-accent" onclick={port.reload}>Retry loading comments</button>{/if}
       {:else if $session.target && !$session.composer}
+        <div class={`flex items-center${slotted ? ' w-full' : ''}`}>
         <button type="button" class="selection-comment flex items-center justify-center rounded-full text-muted hover:text-accent" style:width={slotted ? '100%' : `${SELECTION_ICON - 2}px`} style:height={slotted ? `${maxHeight - 2}px` : `${SELECTION_ICON - 2}px`} aria-label="Add comment" title="Add comment" disabled={accepting} onpointerdown={event => event.preventDefault()} onclick={add}>
           <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 15a3 3 0 0 1-3 3H8l-5 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3zM12 7v7m-3.5-3.5h7" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </button>
+        {#if explainable}
+          <Button variant="ghost" size="inline" class="selection-comment rounded-full text-muted hover:text-accent" style={`width:${SELECTION_ICON - 2}px;height:${SELECTION_ICON - 2}px`} aria-label="Explain" title="Explain" disabled={accepting} onpointerdown={(event: PointerEvent) => event.preventDefault()} onclick={explain}>
+            <Sparkles class="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
+        {/if}
+        </div>
         {#if targetError}<p role="alert" class="p-2 text-xs text-danger">{targetError}</p>{/if}
       {:else if $session.composer}
         <header><h2 class="font-semibold">Add comment</h2></header>

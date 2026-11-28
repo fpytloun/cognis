@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import json
 from collections.abc import Callable, Coroutine
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -14,7 +15,7 @@ from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse
 
-from cognis.api.common import forbid_mutation_for_viewer, require_current_user
+from cognis.api.common import require_current_user
 from cognis.api.user_preferences import theme_family_for_user
 from cognis.core.audio_context import document_audio_context
 from cognis.core.audio_jobs import AudioJobService
@@ -23,6 +24,7 @@ from cognis.core.feedback.service import FeedbackService
 from cognis.core.feedback.sources import SOURCE_ADAPTER, SourceEvidence
 from cognis.core.feedback.submissions import DispatchCommand
 from cognis.core.public_document_audio import public_audio_job, public_audio_request
+from cognis.core.rich_data import data_service
 from cognis.core.speech_models import (
     AudioJobCreate,
     AudioJobView,
@@ -30,12 +32,22 @@ from cognis.core.speech_models import (
     PodcastLengthEstimate,
 )
 from cognis.models import feedback as dto
+from cognis.models.document_chat import DocumentChatMessageRequest, DocumentChatState
 from cognis.models.feedback_routes import (
     CAPABILITY_HEADER,
     GUEST_HEADER,
     PRIVATE_PREFIX,
     PUBLIC_PREFIX,
 )
+from cognis.models.rich_actions import (
+    ActionFileRef,
+    ActionRunRequest,
+    ActionRunResponse,
+    ActionRunsResponse,
+)
+from cognis.models.rich_custom import CustomSourceResponse
+from cognis.models.rich_data import DeliverableDataResponse, RichDefinitionResponse
+from cognis.models.rich_details import RichDetailsResponse
 from cognis.rendering.deliverables import render_standalone_shell
 from cognis.store import feedback_models as rows
 
@@ -80,13 +92,199 @@ router = APIRouter(prefix=PRIVATE_PREFIX, tags=["feedback"], route_class=Feedbac
 public_router = APIRouter(prefix=PUBLIC_PREFIX, tags=["public-feedback"], route_class=FeedbackRoute)
 
 
+@public_router.post("/actions/{name}/uploads/{input_name}", response_model=ActionFileRef)
+async def public_upload_action(
+    name: str,
+    input_name: str,
+    deliverable_id: str,
+    request: Request,
+    idempotency_key: str = Query(min_length=1, max_length=128),
+    filename: str = Query(min_length=1, max_length=240),
+    slot: int = Query(default=0, ge=0, le=9),
+) -> ActionFileRef:
+    from cognis.api.action_uploads import upload_action_file
+
+    actor, share = await public_source(request, guest=True, rate=False)
+    return await upload_action_file(
+        request,
+        request.app.state.rich_actions,
+        actor,
+        share.subject_id,
+        deliverable_id,
+        name,
+        input_name,
+        idempotency_key,
+        filename,
+        slot,
+    )
+
+
+@public_router.get("/action-runs/{run_id}/files/{artifact_id}")
+async def public_action_file(run_id: str, artifact_id: str, request: Request) -> dict[str, str]:
+    from cognis.core.rich_actions import RichActions
+
+    actor, share = await public_source(request, guest=True, rate=False)
+    actions: RichActions = request.app.state.rich_actions
+    return await actions.file_url(actor, share.subject_id, run_id, artifact_id)
+
+
+@public_router.post("/actions/{name}/runs", response_model=ActionRunResponse)
+async def public_run_action(
+    name: str, deliverable_id: str, payload: ActionRunRequest, request: Request
+) -> ActionRunResponse:
+    """Capability-authorized actions deliberately have no viewer mutation ban."""
+    from cognis.core.rich_actions import RichActions
+
+    actor, share = await public_source(request, guest=True, rate=False)
+    actions: RichActions = request.app.state.rich_actions
+    return await actions.run(actor, share.subject_id, deliverable_id, name, payload)
+
+
+@public_router.get("/chat", response_model=DocumentChatState)
+async def public_document_chat_state(request: Request) -> DocumentChatState:
+    """Link readers see the chat; only actors with action permission can use it."""
+    from cognis.core.document_chat import DocumentChat
+
+    actor, share = await public_source(request)
+    chat: DocumentChat = request.app.state.document_chat
+    return await chat.state(actor, share.subject_id)
+
+
+@public_router.post("/chat/messages", response_model=DocumentChatState)
+async def public_send_document_chat_message(
+    deliverable_id: str, payload: DocumentChatMessageRequest, request: Request
+) -> DocumentChatState:
+    """A named guest session is required, as for actions; rate limits apply per guest."""
+    from cognis.core.document_chat import DocumentChat
+
+    actor, share = await public_source(request, guest=True)
+    chat: DocumentChat = request.app.state.document_chat
+    return await chat.send(actor, share.subject_id, deliverable_id, payload)
+
+
+@public_router.get("/definition", response_model=RichDefinitionResponse)
+async def public_rich_definition(request: Request) -> RichDefinitionResponse:
+    actor, share = await public_source(request)
+    _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
+    assert head.rich_payload is not None
+    return RichDefinitionResponse(
+        deliverable_id=head.deliverable_id, title=head.title or "", rich_payload=head.rich_payload
+    )
+
+
+@public_router.get("/details", response_model=RichDetailsResponse)
+async def public_rich_details(request: Request) -> RichDetailsResponse:
+    """Describe a shared document without granting access to dependencies or source."""
+    from cognis.core.rich_details import rich_details
+
+    actor, share = await public_source(request)
+    _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
+    async with request.app.state.session_factory() as session:
+        return await rich_details(session, head, viewer_email=None)
+
+
+@public_router.get("/data", response_model=DeliverableDataResponse)
+async def public_rich_data(
+    request: Request,
+    params: str = Query(default="{}", max_length=16384),
+    page: str | None = Query(default=None, max_length=64),
+) -> DeliverableDataResponse:
+    from cognis.core.evaluation_runtime import EvaluationError
+
+    try:
+        supplied = json.loads(params)
+        if not isinstance(supplied, dict):
+            raise ValueError("Parameters must be an object")
+    except (ValueError, TypeError) as exc:
+        raise FeedbackError(422, "invalid_params", "Parameters must be a JSON object") from exc
+    actor, share = await public_source(request)
+    _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
+    try:
+        return await data_service(request.app.state.session_factory).evaluate(
+            head, supplied, page=page
+        )
+    except EvaluationError as exc:
+        if str(exc) != "invalid_page":
+            raise
+        raise FeedbackError(422, "invalid_page", "Unknown document page") from exc
+
+
+@public_router.get("/custom-sources/{artifact_id}", response_model=CustomSourceResponse)
+async def public_custom_source(artifact_id: str, request: Request) -> CustomSourceResponse:
+    """A link reader gets only sources the shared document itself declares."""
+    from cognis.core.rich_custom import CustomSourceUnavailable, document_custom_source
+
+    actor, share = await public_source(request)
+    _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
+    try:
+        source = await document_custom_source(
+            request.app.state.session_factory, request.app.state.artifact_store, head, artifact_id
+        )
+    except CustomSourceUnavailable as exc:
+        raise FeedbackError(404, "not_found", "Custom block source unavailable") from exc
+    return CustomSourceResponse(artifact_id=artifact_id, source=source)
+
+
+@public_router.get("/events")
+async def public_document_events(request: Request) -> Any:
+    import time
+
+    from cognis.api.routes.deliverables import _document_stream
+
+    actor, _ = await public_source(request)
+    capability = request.headers.get(CAPABILITY_HEADER)
+    assert capability is not None
+
+    async def resolve() -> Any:
+        try:
+            current, current_share = await service(request).public.actor(
+                capability,
+                request.headers.get(GUEST_HEADER),
+                verified_email=actor.user_email,
+            )
+            _, head, _ = await service(request).sources.rich_document(
+                current, current_share.subject_id
+            )
+            return head
+        except FeedbackError:
+            return None
+
+    row = await resolve()
+    if row is None:
+        raise FeedbackError(404, "not_found", "Document is unavailable")
+    return await _document_stream(request, row, resolve, time.time() + 3600)
+
+
+@public_router.get("/action-runs", response_model=ActionRunsResponse)
+async def public_action_runs(request: Request) -> ActionRunsResponse:
+    from cognis.core.rich_actions import RichActions
+
+    actor, share = await public_source(request)
+    actions: RichActions = request.app.state.rich_actions
+    return await actions.list(actor, share.subject_id)
+
+
+@public_router.get("/action-runs/{run_id}", response_model=ActionRunResponse)
+async def public_action_run(run_id: str, request: Request) -> ActionRunResponse:
+    from cognis.core.rich_actions import RichActions
+
+    actor, share = await public_source(request)
+    actions: RichActions = request.app.state.rich_actions
+    return await actions.get(actor, share.subject_id, run_id)
+
+
 async def feedback_error_response(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, FeedbackError)
     return JSONResponse(
         status_code=exc.status,
         content={
-            "detail": {"code": exc.code, "message": str(exc)},
+            "detail": {"code": exc.code, "message": str(exc), "details": exc.details},
         },
+        headers=(
+            {"Retry-After": str(exc.details["retry_after"])}
+            if "retry_after" in exc.details
+            else None
+        ),
     )
 
 
@@ -99,22 +297,52 @@ def service(request: Request) -> FeedbackService:
 
 def signed(request: Request) -> Actor:
     user = require_current_user(request)
-    if request.method not in {"GET", "HEAD"}:
-        forbid_mutation_for_viewer(request)
     return Actor.user(user.email)
 
 
-async def public(request: Request, *, guest: bool = False) -> Actor:
+async def link_identity(request: Request) -> str | None:
+    """Attach explicit bearer or same-origin browser identity, never ambient cookies."""
     origin = request.headers.get("origin")
-    if origin == "null" or (origin and urlsplit(origin).netloc != request.url.netloc):
+    if origin == "null" or (
+        origin
+        and (urlsplit(origin).scheme, urlsplit(origin).netloc)
+        != (request.url.scheme, request.url.netloc)
+    ):
         raise FeedbackError(403, "origin_forbidden", "Public capability origin is not allowed")
+    authorization = request.headers.get("authorization")
+    if authorization is None:
+        return None
+    from cognis.api.authentication import (
+        AccessTokenAuthenticationError,
+        authenticate_access_token,
+    )
+
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise FeedbackError(401, "invalid_token", "A valid access bearer is required")
+    try:
+        user, _ = await authenticate_access_token(
+            token=token.strip(),
+            auth_provider=request.app.state.auth_provider,
+            session_factory=request.app.state.session_factory,
+        )
+    except AccessTokenAuthenticationError as exc:
+        raise FeedbackError(401, "invalid_token", "Invalid or expired access bearer") from exc
+    return user.email
+
+
+async def public(request: Request, *, guest: bool = False, rate: bool = True) -> Actor:
+    verified_email = await link_identity(request)
     capability = request.headers.get(CAPABILITY_HEADER)
     if not capability:
         raise FeedbackError(401, "capability_required", "A comment-share capability is required")
-    actor, _ = await service(request).public.actor(capability, request.headers.get(GUEST_HEADER))
+    actor, _ = await service(request).public.actor(
+        capability, request.headers.get(GUEST_HEADER), verified_email=verified_email
+    )
     if guest and not actor.guest_session_id:
         raise FeedbackError(401, "guest_required", "A bounded guest session is required")
-    await service(request).public.rate(actor, "public_request", 120)
+    if rate:
+        await service(request).public.rate(actor, "public_request", 120)
     return actor
 
 
@@ -394,12 +622,13 @@ async def copy_share_link(request: Request, response: Response, share_id: str) -
 async def exchange(
     request: Request, payload: dto.PublicExchangeRequest
 ) -> dto.PublicExchangeResponse:
-    if request.headers.get("origin") == "null":
-        raise FeedbackError(403, "origin_forbidden", "Artifact frames cannot exchange capabilities")
+    verified_email = await link_identity(request)
     result = await service(request).public.exchange(payload.share_token)
-    if payload.create_guest and result.allow_comments:
+    if payload.create_guest and (result.allow_comments or result.allow_actions):
         result.guest_session = await service(request).public.guest(
-            result.capability, dto.GuestSessionRequest(display_name=payload.display_name)
+            result.capability,
+            dto.GuestSessionRequest(display_name=payload.display_name),
+            verified_email=verified_email,
         )
     return result
 
@@ -408,12 +637,16 @@ async def exchange(
 async def guest_session(
     request: Request, payload: dto.GuestSessionRequest
 ) -> dto.GuestSessionResponse:
-    await public(request)
-    return await service(request).public.guest(request.headers[CAPABILITY_HEADER], payload)
-
-
-async def public_source(request: Request) -> tuple[Actor, rows.FeedbackShareRow]:
     actor = await public(request)
+    return await service(request).public.guest(
+        request.headers[CAPABILITY_HEADER], payload, verified_email=actor.user_email
+    )
+
+
+async def public_source(
+    request: Request, *, guest: bool = False, rate: bool = True
+) -> tuple[Actor, rows.FeedbackShareRow]:
+    actor = await public(request, guest=guest, rate=rate)
     async with service(request).sources.factory() as db:
         share = await db.get(rows.FeedbackShareRow, actor.share_id)
     assert share is not None

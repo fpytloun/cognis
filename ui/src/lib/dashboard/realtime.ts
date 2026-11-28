@@ -62,11 +62,13 @@ export interface DashboardRealtimeClient {
   subscribe(listener: (event: DashboardRealtimeEvent) => void): () => void;
 }
 
+// Runtime snapshots stream an open chat's live state many times per turn; the
+// list-visible changes (active turn, unread) also arrive as `conversation_updated`.
 const CONVERSATION_EVENTS = new Set([
   'sidebar_conversation_upsert', 'sidebar_conversation_removed', 'conversation_updated',
   'message_complete', 'turn_started', 'turn_settled', 'queued', 'queued_messages_updated',
   'workflow_step_question', 'auth_challenge', 'credential_request', 'escalation',
-  'conversation_runtime_snapshot', 'reconnected'
+  'reconnected'
 ]);
 const TASK_EVENTS = new Set([
   'task_paused', 'workflow_composed', 'workflow_step_started', 'workflow_step_completed',

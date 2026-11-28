@@ -120,6 +120,7 @@ describe('CompactConversationChat auxiliary content', () => {
           agent_id: 'riker',
           agent_profile_id: 'smart',
           status: 'running',
+          actions: [],
           todos: [],
         }, {
           kind: 'managed_conversation',
@@ -130,6 +131,7 @@ describe('CompactConversationChat auxiliary content', () => {
           title: 'Managed follow-up',
           agent_id: 'riker',
           status: 'running',
+          actions: [],
           todos: [],
         }, {
           kind: 'background_command',
@@ -139,6 +141,7 @@ describe('CompactConversationChat auxiliary content', () => {
           title: 'Build frontend',
           agent_id: 'riker',
           status: 'running',
+          actions: [],
           todos: [],
         }, {
           kind: 'delegated_session',
@@ -149,6 +152,7 @@ describe('CompactConversationChat auxiliary content', () => {
           title: 'Stale projected title',
           agent_id: 'riker',
           status: 'running',
+          actions: [],
           todos: [],
         }, {
           kind: 'background_command',
@@ -158,6 +162,7 @@ describe('CompactConversationChat auxiliary content', () => {
           title: 'Other root command',
           agent_id: 'riker',
           status: 'running',
+          actions: [],
           todos: [],
         }, {
           kind: 'background_command',
@@ -166,6 +171,7 @@ describe('CompactConversationChat auxiliary content', () => {
           title: 'Other conversation command',
           agent_id: 'riker',
           status: 'running',
+          actions: [],
           todos: [],
         }],
         active_count: 6,
@@ -174,7 +180,9 @@ describe('CompactConversationChat auxiliary content', () => {
       },
     });
   });
-  beforeAll(() => {
+  beforeAll(async () => {
+    // The Ongoing work body loads lazily on first open.
+    await (await import('$lib/components/timeline/TimelineOngoingWorkDrawer.svelte')).loadOngoingWorkDrawerBody();
     vi.stubGlobal('ResizeObserver', class {
       observe() {}
       unobserve() {}
@@ -264,12 +272,12 @@ describe('CompactConversationChat auxiliary content', () => {
     expect(screen.getByTestId('compact-timeline-fixture')).toHaveClass('min-h-0', 'flex-1');
     expect(screen.getByTestId('compact-composer-fixture')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Ongoing work/ })).toBeInTheDocument();
-    const ongoing = await screen.findByRole('button', { name: /Ongoing work · 4 running · 1 task · 2 sessions · 1 command · 1 todo/ });
+    const ongoing = await screen.findByRole('button', { name: /Ongoing work · 4 running · 1 task · 2 sessions · 1 command · 1 open todo/ });
     expect(ongoing).toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: /Ongoing work/ })).toHaveLength(1);
     await fireEvent.click(ongoing);
-    expect(screen.getByText('Investigate task activity')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Open Investigate task activity' })).toHaveAttribute(
+    expect(await screen.findByText('Investigate task activity')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Investigate task activity' })).toHaveAttribute(
       'href',
       '/tasks/task-one',
     );

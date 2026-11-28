@@ -62,6 +62,7 @@ const MARKDOWN_LINK_RE = /!??\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
 
 const EMBEDDED_DOC_ROUTE_BY_SOURCE_PATH: Record<string, string> = {
   'docs/guide/speech.md': '/docs/speech',
+  'docs/guide/recordings.md': '/docs/recordings',
   'docs/README.md': '/docs',
   'docs/guide/getting-started.md': '/docs/getting-started',
   'docs/guide/local-compose.md': '/docs/local-compose',

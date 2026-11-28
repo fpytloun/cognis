@@ -18,7 +18,6 @@ from cognis.models.deliverable import (
     PULSE_DAILY_SKELETON,
     PULSE_PRESENTATION_DESCRIPTOR,
     PULSE_V1_DAILY_SKELETON,
-    RICH_DELIVERABLE_MAX_BLOCKS,
     RichPayloadValidationError,
     normalize_rich_payload,
     pulse_quality_metadata,
@@ -52,6 +51,35 @@ def _item_chain(container_type: str, count: int) -> dict[str, object]:
         current["items"] = [child]
         current = child
     return root
+
+
+def test_pulse_pages_pass_the_native_authoring_contract() -> None:
+    payload = deepcopy(PULSE_DAILY_SKELETON)
+    payload["type"] = "pulse"
+    payload["title"] = "Daily pulse"
+    payload["metadata"].pop("presentation")
+    blocks = payload.pop("blocks")
+    payload["pages"] = [
+        {"id": "morning", "title": "Morning", "blocks": blocks[:3]},
+        {"id": "context", "title": "Context", "blocks": blocks[3:]},
+    ]
+    arguments = {"action": "rich:pulse", "payload": payload}
+    validated = validate_available_tool_call(
+        [WRITE_DELIVERABLE_TOOL], "write_deliverable", arguments
+    )
+    assert validated["valid"] is True
+    normalized, _ = normalize_rich_payload(payload)
+    assert normalized is not None
+    assert "blocks" not in normalized
+    assert [page["id"] for page in normalized["pages"]] == ["morning", "context"]
+    assert pulse_quality_metadata(normalized)["meaningful_chart_count"] == 1
+    arguments["payload"] = {**payload, "blocks": blocks}
+    assert (
+        validate_available_tool_call([WRITE_DELIVERABLE_TOOL], "write_deliverable", arguments)[
+            "valid"
+        ]
+        is False
+    )
 
 
 class _ReplayAuthoringAgent:
@@ -1245,12 +1273,10 @@ def test_generic_item_containers_enforce_nested_string_size(container_type: str)
 
 
 @pytest.mark.parametrize("container_type", ["tabs", "accordion", "modal", "gallery"])
-def test_generic_item_containers_enforce_64_rendered_block_limit(
+def test_generic_item_containers_count_toward_depth_and_block_limits(
     container_type: str,
 ) -> None:
-    accepted, warnings = normalize_rich_payload(
-        {"blocks": [_item_chain(container_type, RICH_DELIVERABLE_MAX_BLOCKS)]}
-    )
+    accepted, warnings = normalize_rich_payload({"blocks": [_item_chain(container_type, 64)]})
     assert warnings == []
     assert accepted is not None
     row = SimpleNamespace(
@@ -1260,12 +1286,16 @@ def test_generic_item_containers_enforce_64_rendered_block_limit(
         rich_payload=accepted,
     )
     rendered = render_standalone_html(row)
-    assert rendered.count(f"block-{container_type}") == RICH_DELIVERABLE_MAX_BLOCKS
+    assert rendered.count(f"block-{container_type}") == 64
 
     with pytest.raises(RichPayloadValidationError) as exc_info:
-        normalize_rich_payload(
-            {"blocks": [_item_chain(container_type, RICH_DELIVERABLE_MAX_BLOCKS + 1)]}
-        )
+        normalize_rich_payload({"blocks": [_item_chain(container_type, 65)]})
+    assert exc_info.value.reason == "rich_block_depth_exceeded"
+
+    # Items are blocks of the page: a container with 80 items holds 81 blocks.
+    flat = {"type": container_type, "items": [_item_chain(container_type, 1) for _ in range(80)]}
+    with pytest.raises(RichPayloadValidationError) as exc_info:
+        normalize_rich_payload({"blocks": [flat]})
     assert exc_info.value.reason == "rich_block_count_exceeded"
 
 

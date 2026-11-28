@@ -6,8 +6,10 @@
 
   let { kind, id }: { kind: LibraryKind; id: string } = $props();
   const favorite = $derived($favoriteItems[favoriteKey(kind, id)]?.is_favorite);
+  // A primitive: session refreshes publish a new auth state for the same user.
+  const userEmail = $derived($auth.user?.email ?? null);
   $effect(() => {
-    if (!$auth.user?.email) return;
+    if (!userEmail) return;
     // Favorite metadata is optional; an unavailable lookup must not hide work.
     void loadFavorite(kind, id).catch(() => {});
   });

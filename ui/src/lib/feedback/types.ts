@@ -69,7 +69,7 @@ export interface FeedbackPreflightRequest {
   overall_message: string | null; destination: FeedbackDestination; update_mode: FeedbackUpdateMode;
 }
 export interface FeedbackCapabilities {
-  read: boolean; comment: boolean; moderate: boolean; dispatch: boolean; disclose: boolean;
+  read: boolean; comment: boolean; act: boolean; moderate: boolean; dispatch: boolean; disclose: boolean;
 }
 export interface ResolvedFeedbackSource {
   subject_id: string; source_token: string; source: FeedbackSourceRef; content_digest: string;
@@ -80,16 +80,19 @@ export interface ResolvedFeedbackSource {
 }
 export interface FeedbackEntryVersion {
   entry_id: string; entry_version_id: string; version: number; thread_id: string; body: string;
-  author: { kind: 'verified_user' | 'guest_unverified' | 'agent'; label: string; is_self: boolean }; audience: string;
+  author: { kind: 'verified_user' | 'guest_unverified' | 'agent'; label: string; is_self: boolean; avatar_url?: string | null; disabled?: boolean }; audience: string;
   reply_to_entry_id: string | null; created_at: string;
   delivery: { submission_id: string; manifest_hash: string; delivery: SubmissionReceipt['delivery'] }[];
 }
 export interface FeedbackThread {
   thread_id: string; subject_id: string; version: number; state: 'open' | 'resolved';
   hidden: boolean; audience: string;
-  anchor: { schema_version: 1; anchor_id: string; source: FeedbackSourceRef; locator: FeedbackLocator; content_digest: string };
+  anchor: FeedbackSavedAnchor;
   entries: FeedbackEntryVersion[];
+  /** Where a comment written on another revision of the document sits in the viewed one. */
+  placement?: { status: 'anchored' | 'outdated'; anchor: FeedbackSavedAnchor | null; revision: number | null };
 }
+export interface FeedbackSavedAnchor { schema_version: 1; anchor_id: string; source: FeedbackSourceRef; locator: FeedbackLocator; content_digest: string }
 export interface FeedbackThreadPage { items: FeedbackThread[]; next_cursor: string | null }
 export interface FeedbackStagedItem {
   entry_id: string; entry_version_id: string; staging_version: number; inclusion: 'prepared' | 'included';
@@ -112,7 +115,9 @@ export interface FeedbackStagingSnapshot {
 }
 export interface FeedbackPreflight {
   preflight_id: string; manifest_hash: string; expires_at: string; selection: SelectedFeedbackVersion[];
-  context_items: { entry: FeedbackEntryVersion; anchor: FeedbackThread['anchor']; role: 'instruction' | 'context' }[];
+  context_items: { entry: FeedbackEntryVersion; anchor: FeedbackThread['anchor']; role: 'instruction' | 'context';
+    /** Set when a comment written on an earlier revision is sent on the current one. */
+    written_on?: FeedbackSavedAnchor; outdated?: boolean }[];
   source_summaries: ResolvedFeedbackSource[];
   destination: FeedbackDestination; update_mode: FeedbackUpdateMode; warnings: string[];
   task_consequences: { safety_token: string; expected_attempt: number; workflow_definition_digest: string;
@@ -133,6 +138,7 @@ export interface FeedbackSubmissionDetail {
   };
 }
 export interface FeedbackShare {
+  allow_actions: boolean;
   can_copy?: boolean;
   link_mode?: 'view' | 'download';
   share_id: string; share_token: string | null; version: number; allow_comments: boolean;

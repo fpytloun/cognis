@@ -941,21 +941,28 @@ async def create_contact(request: Request) -> Any:
     """Create a channel contact mapping."""
     body = await request.json()
     session_factory = request.app.state.session_factory
-    user_email = require_current_user(request).email
+    current = require_current_user(request)
 
     channel_type = body.get("channel_type")
     sender_id = body.get("sender_id")
     if not channel_type or not sender_id:
         return error_response(400, "validation_error", "channel_type and sender_id are required")
 
-    from cognis.store.queries import create_channel_contact
+    from cognis.store.queries import create_channel_contact, get_active_user
+
+    target_email = str(body.get("user_email") or current.email)
+    # A verified contact makes inbound messages from this sender act as the target user.
+    if target_email != current.email and current.role != "admin":
+        return error_response(403, "forbidden", "You can map contacts only to your own account")
 
     async with session_factory() as session:
+        if await get_active_user(session, target_email) is None:
+            return error_response(404, "not_found", "User not found")
         contact = await create_channel_contact(
             session,
             channel_type=channel_type,
             sender_id=sender_id,
-            user_email=body.get("user_email", user_email),
+            user_email=target_email,
             display_name=body.get("display_name"),
             verified=body.get("verified", True),
         )

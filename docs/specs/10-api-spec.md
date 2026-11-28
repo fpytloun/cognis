@@ -171,7 +171,11 @@ Authenticated human readers can browse metadata independently of conversations:
 - `GET /api/v1/library/items`: current eligible deliverable/file revisions with
   keyset pagination (`cursor`, `limit`, maximum 100).
 - `GET /api/v1/library/groups`: lazy folders/facets with complete matching counts;
-  `group_by=project|conversation|agent|format`.
+  `group_by=project|conversation|run|agent|format`. `conversation` folders fold
+  the runs of one schedule, or unscheduled tasks of one project and title, into
+  one folder (`kind` `schedule`|`title`, with `runs`); `group_id` selects such a
+  folder in `items` and `groups`, and `group_by=run` lists its runs newest first
+  (`at` is the run start, also reported per item as `run_at`).
 - `GET /api/v1/library/items/{kind}/{ref}`: exact authorized metadata.
 - `PUT /api/v1/library/items/{kind}/{ref}/favorite`: set personal lineage bookmark
   state with `{"favorite": true|false}` and return metadata including
@@ -322,8 +326,9 @@ POST   /api/auth/login           → Authenticate, get JWT (email + password)
 POST   /api/auth/refresh         → Refresh JWT
 POST   /api/auth/logout          → Invalidate token
 POST   /api/auth/change-password → Change current user's password
-GET    /api/auth/me              → Current user info
-PATCH  /api/auth/me              → Update current user's profile (name)
+GET    /api/auth/me              → Current user info (email, name, role, avatar_url)
+PATCH  /api/auth/me              → Update current user's profile (name, avatar_image_id; null removes the avatar)
+GET    /api/v1/users/:email/avatar → Active user's current avatar image (any signed-in user; 404 when none)
 GET    /api/v1/auth/api-keys     → List current user's API keys
 POST   /api/v1/auth/api-keys     → Create current user's API key
 DELETE /api/v1/auth/api-keys/:id → Revoke current user's API key
@@ -336,9 +341,9 @@ All endpoints require admin role.
 
 ```
 GET    /api/v1/admin/users              → List users (?include_disabled=true)
-POST   /api/v1/admin/users              → Create user (email, name, password, role)
+POST   /api/v1/admin/users              → Create user (email, name, password, role, avatar_image_id)
 GET    /api/v1/admin/users/:email       → Get user details
-PATCH  /api/v1/admin/users/:email       → Update user (name, role)
+PATCH  /api/v1/admin/users/:email       → Update user (name, role, password, avatar_image_id)
 DELETE /api/v1/admin/users/:email       → Hard delete user + cascade (?confirm=true)
 POST   /api/v1/admin/users/:email/disable → Disable user (soft delete)
 POST   /api/v1/admin/users/:email/enable  → Re-enable user
@@ -365,7 +370,34 @@ DELETE /api/v1/conversations/:id/queue/:queue_id          → Cancel pending que
 GET    /api/v1/conversations/:id/sessions                 → List sessions
 GET    /api/v1/conversations/:id/delegations              → Active delegations
 POST   /api/v1/conversations/:id/handoff-links           → Link a created recipient to a handoff
+POST   /api/v1/conversations/:id/side-threads             → Start an Explain side thread (202)
+GET    /api/v1/conversations/:id/side-threads             → Caller's own side threads
+GET    /api/v1/side-threads/:thread_id                    → One of the caller's side threads
+POST   /api/v1/side-threads/:thread_id/messages           → Follow-up (202; 409 side_thread_busy / side_thread_stale)
 ```
+
+#### Side threads
+
+Side threads are private, read-only forked child sessions of the
+conversation's current session; see
+`implementation/stage-38-btw-side-questions.md`. Only the conversation author
+creates them (`403` otherwise); every other caller gets `404` for a thread.
+At most three run per conversation (`429 side_thread_limit`). `thread_id` is
+the child session id, so the thread's transcript is read through the Chat v2
+session-scoped routes (`/api/v1/chat/v2/sessions/{thread_id}/…`), which also
+accept only the requester. `/btw <question>` uses the Chat v2 command route and
+returns `result_type: "side_thread_started"` with `data.thread`. The
+requester's connections receive `{type: "side_thread_updated", thread}` on
+every status change and after each saved answer segment. While a turn runs,
+they also receive the answer text live as `{type: "side_thread_delta",
+thread_id, conversation_id, turn_id, cycle, text, seq}`: `text` is the full
+text of model response `cycle` so far (replace, not append) and `seq`
+increases per thread across its turns. Messages are throttled to one per thread
+every ~120 ms, except that the remaining text of a response is sent right
+before the `side_thread_updated` for its saved segment, never after it.
+Delivery is best effort: a slow connection may drop deltas, and without Redis
+only the replica running the turn sends them, so clients must rely on the saved
+segment for the final answer. Only text streams (no thinking, no tool arguments).
 
 #### Handoff Recipient Link
 
@@ -1249,6 +1281,49 @@ when background work has not changed, it returns `background_work=null` with
 rather than clearing it. Changed background work is returned in full with the
 flag set. Delta responses likewise omit unchanged agent/context catalogs and
 contain only changed conversation/direct-chat rows plus tombstones.
+
+### Ongoing work controls
+
+Each background-work item carries `actions`: the controls the server currently
+allows for it (`stop` and `run_now`). Clients render only those. A loop offers
+`stop` while its fire is running and `stop` plus `run_now` otherwise; a goal
+(active or paused) offers `stop`. A loop's `work_id` is its driver ID; a goal's
+is its conversation ID. Items from controllers that predate the field have
+no `actions`; clients read them as `[]`. Delegated sub-sessions offer no
+actions; they stop with their parent turn, and task-owned work stops through
+its task.
+
+`POST /api/v1/conversations/{conversation_id}/background-work/{kind}/{work_id}/{action}`
+performs one action for the conversation's owner and returns
+`{kind, work_id, action, status}`. `admin` grants no extra access.
+
+| Kind | `stop` effect | Success `status` |
+|---|---|---|
+| `task` | Cancels the task through the task queue | `cancelled` |
+| `managed_conversation` | Cancels the target's currently running turn only; queued messages stay and run next. The supervising conversation is told the user stopped it. | `interrupted` |
+| `background_command` | Sends `shell.background_stop` to the owning executor once; never retried | `killed` |
+| `loop` | Stops the loop; no further fire starts. A fire that is already running finishes. | `stopped` |
+| `goal` | Clears the goal like `/goal clear`. A goal turn still waiting in the queue is withdrawn; a running one finishes. | `cleared` |
+
+`run_now` is offered only for loops. It fires the loop (or restarts a failed
+one) as soon as the conversation is idle and returns `status: "waiting"`.
+
+A loop that is no longer active or failed returns 409 `not_running`. A goal
+that is no longer active or paused (met, exhausted, cannot be met), or a
+`work_id` other than the conversation ID, returns 404 `not_found`; the goal
+record is kept.
+
+Errors use the standard error format:
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 404 | `not_found` | Unknown kind, or work that does not exist or belongs to another user |
+| 409 | `action_not_supported` | The kind does not offer this action |
+| 409 | `not_running` | Already finished (including a loop that ended), or the managed turn changed before the stop arrived; nothing was changed |
+| 409 | `closed` | The managed conversation is closed |
+| 409 | `task_owned` | The work belongs to a task; stop the task instead |
+| 409 | `executor_outdated` | The executor needs an update to stop commands |
+| 503 | `executor_unavailable` | The owning executor is offline, or did not confirm the stop; refresh before trying again |
 
 ## Pagination
 

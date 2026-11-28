@@ -21,6 +21,7 @@ import os
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -81,14 +82,17 @@ from cognis.core.chat_v2_runtime_relay import (
     RuntimeAuthoritySource,
 )
 from cognis.core.command_notices import persist_command_system_notice
+from cognis.core.commands import is_side_thread_command
 from cognis.core.conversation_state import (
     build_state_delta,
     linked_conversation_ids_for_task,
     snapshot_for_conversation,
 )
+from cognis.core.document_chat_policy import DOCUMENT_CHAT_READ_ONLY, is_document_chat
 from cognis.core.events import Event, EventType
 from cognis.core.notification_resolution import build_auth_challenge_resolution_data
 from cognis.core.question_sets import validate_reply_for_questions
+from cognis.core.side_threads import requester_email as side_thread_requester
 from cognis.core.trusted_evidence import authenticated_direct_user_origin
 from cognis.core.turn_scheduler import (
     SessionCreationFailedError as SessionCreationFailedError,  # noqa: F401 — re-export
@@ -400,7 +404,9 @@ class _OutboundFrame:
     text: str | None = None
 
 
-_DROPPABLE_TYPES = frozenset({"chunk", "assistant_thinking_chunk"})
+# Side-thread deltas replace the whole text, so dropping one under backpressure
+# loses nothing a later delta or the saved segment does not carry.
+_DROPPABLE_TYPES = frozenset({"chunk", "assistant_thinking_chunk", "side_thread_delta"})
 _CHAT_V2_CURSOR_PLACEHOLDER = "__cognis_chat_v2_cursor__"
 
 
@@ -1617,6 +1623,9 @@ class WebSocketConnectionManager:
 
     def _unregister(self, connection: AuthenticatedWebSocket) -> bool:
         """Remove one connection from every fanout index without awaiting."""
+        watches = getattr(self.app.state, "document_watches", None)
+        if watches:
+            watches.unwatch(connection.connection_id)
 
         if self._connections.pop(connection.connection_id, None) is None:
             return False
@@ -2017,10 +2026,8 @@ class WebSocketConnectionManager:
                 ),
                 volatile_items=volatile_items,
                 context_usage=(
-                    session_cache.get_context_usage(active_session_id)
-                    if session_cache is not None
-                    and hasattr(session_cache, "get_context_usage")
-                    and active_session_id
+                    await session_cache.load_context_usage(active_session_id)
+                    if session_cache is not None and active_session_id
                     else None
                 ),
                 last_generation=runtime.get("last_generation")
@@ -2101,10 +2108,8 @@ class WebSocketConnectionManager:
             ),
             volatile_items=volatile_items,
             context_usage=(
-                session_cache.get_context_usage(scope.session_id)
-                if session_cache is not None
-                and hasattr(session_cache, "get_context_usage")
-                and scope.session_id
+                await session_cache.load_context_usage(scope.session_id)
+                if session_cache is not None and scope.session_id
                 else None
             ),
             last_generation=runtime.get("last_generation")
@@ -2315,6 +2320,18 @@ class WebSocketConnectionManager:
                 }
             if has_active_turn or volatile_items:
                 for item in volatile_items:
+                    item_turn_id = getattr(item, "turn_id", None)
+                    if (
+                        relay is not None
+                        and item_turn_id is not None
+                        and item_turn_id != context.turn_id
+                    ):
+                        # A relay envelope carries only its own turn's items.
+                        # Work started by an earlier turn (a background
+                        # delegate's progress) would make this and every later
+                        # envelope of the turn fail validation and stop its
+                        # live updates; canonical sync delivers it instead.
+                        continue
                     existing = cumulative.get(item.id)
                     if (
                         existing is not None
@@ -2802,6 +2819,42 @@ class WebSocketConnectionManager:
         if coroutines:
             await asyncio.gather(*coroutines, return_exceptions=True)
 
+    async def _relayed_delta_current(self, user_email: str, data: Mapping[str, Any]) -> bool:
+        """Gate a delta relayed from another replica like ``side_thread_updated``.
+
+        The relay only names the requester, so this replica checks the stored
+        thread itself (requester, conversation, running turn, and the seal of
+        its last saved segment).
+        """
+        service = getattr(self.app.state, "side_thread_service", None)
+        return service is not None and bool(
+            await service.live_text_allowed(
+                user_email=user_email,
+                thread_id=data["thread_id"],
+                turn_id=data["turn_id"],
+                seq=data["seq"],
+            )
+        )
+
+    async def _send_side_thread(self, user_email: str, thread_id: str) -> None:
+        """Send the requester's current view of one side thread to their connections."""
+        if not self._by_user.get(user_email):
+            return
+        from cognis.api.routes.side_threads import side_thread_payload
+        from cognis.core.side_threads import SideThreadError
+
+        service = getattr(self.app.state, "side_thread_service", None)
+        if service is None:
+            return
+        try:
+            view = await service.get(user_email=user_email, thread_id=thread_id)
+        except SideThreadError:
+            return
+        await self.send_to_user(
+            user_email,
+            {"type": "side_thread_updated", "thread": side_thread_payload(view)},
+        )
+
     async def send_sidebar_update_to_owner(
         self,
         conversation_id: str,
@@ -3130,6 +3183,42 @@ class WebSocketConnectionManager:
             user_email = event.data.get("user_email")
             if isinstance(user_email, str):
                 await self.send_to_user(user_email, {"type": "inbox_changed"})
+            return
+        if event.type == EventType.RECORDING_UPDATED:
+            user_email = event.data.get("user_email")
+            if isinstance(user_email, str):
+                from cognis.models.recordings import RecordingUpdatedEvent
+
+                frame = RecordingUpdatedEvent.model_validate(event.data["recording"])
+                await self.send_to_user(
+                    user_email, {"type": "recording_updated", **frame.model_dump(mode="json")}
+                )
+            return
+        if event.type == EventType.SIDE_THREAD_UPDATED:
+            user_email = event.data.get("user_email")
+            thread_id = event.data.get("thread_id")
+            if isinstance(user_email, str) and isinstance(thread_id, str):
+                await self._send_side_thread(user_email, thread_id)
+            return
+        if event.type == EventType.SIDE_THREAD_DELTA:
+            user_email = event.data.get("user_email")
+            if isinstance(user_email, str) and self._by_user.get(user_email):
+                from cognis.api.chat_v2.schemas import SideThreadDeltaMessage
+
+                if event.data.get("relayed") and not await self._relayed_delta_current(
+                    user_email, event.data
+                ):
+                    return
+                delta = SideThreadDeltaMessage(
+                    type="side_thread_delta",
+                    thread_id=event.data["thread_id"],
+                    conversation_id=event.data["conversation_id"],
+                    turn_id=event.data["turn_id"],
+                    cycle=event.data["cycle"],
+                    text=event.data["text"],
+                    seq=event.data["seq"],
+                )
+                await self.send_to_user(user_email, delta.model_dump())
             return
         # FOLLOW_UP_TURN_REQUESTED is handled by TurnScheduler
         if event.type == EventType.FOLLOW_UP_TURN_REQUESTED:
@@ -3461,6 +3550,8 @@ class WebSocketConnectionManager:
         raw_scope = event.data.get("scope")
         revision = event.data.get("revision")
         kind = event.data.get("kind")
+        if kind == "lineage_changed":
+            return  # DocumentWatches owns per-view delivery, never user fanout.
         if not isinstance(raw_scope, dict) or not isinstance(revision, str):
             return
         if kind == "executor_monitor_changed":
@@ -3479,6 +3570,15 @@ class WebSocketConnectionManager:
                 for email in list(self._by_user):
                     if signals.owner_token_matches(email, token):
                         await self.send_to_user(email, {"type": "inbox_changed"})
+            return
+        if kind == "side_thread_changed":
+            token = raw_scope.get("owner_token")
+            thread_id = raw_scope.get("session_id")
+            signals = getattr(self.app.state, "cluster_signals", None)
+            if isinstance(token, str) and isinstance(thread_id, str) and signals is not None:
+                for email in list(self._by_user):
+                    if signals.owner_token_matches(email, token):
+                        await self._send_side_thread(email, thread_id)
             return
         event_session_token = raw_scope.get("event_session_token")
         if kind == "event_store_session_invalidated" and isinstance(event_session_token, str):
@@ -4549,6 +4649,9 @@ async def handle_websocket(websocket: WebSocket) -> None:
                 continue
 
             message_type = message.get("type")
+            if message_type in {"watch_document", "unwatch_document"}:
+                await _handle_document_watch(websocket.app, manager, connection, message)
+                continue
 
             if message_type in {
                 "speech_stt_start",
@@ -4823,6 +4926,64 @@ async def _handle_chat_v2_unsubscribe(
     manager.unsubscribe_chat_v2(connection, scope_key)
 
 
+async def _handle_document_watch(
+    app: Any,
+    manager: WebSocketConnectionManager,
+    connection: AuthenticatedWebSocket,
+    message: dict[str, Any],
+) -> None:
+    from cognis.core.deliverable_reads import readable_deliverables
+    from cognis.models.rich_data import WatchDocument
+    from cognis.store.queries import get_deliverable_lineage_head
+
+    watches = app.state.document_watches
+    if message["type"] == "unwatch_document":
+        if isinstance(message.get("view_id"), str):
+            watches.unwatch(connection.connection_id, message["view_id"])
+        return
+    try:
+        definition = WatchDocument.model_validate({k: v for k, v in message.items() if k != "type"})
+    except ValueError:
+        await manager.send_error(
+            connection, code="validation_error", message="Invalid document watch", recoverable=True
+        )
+        return
+
+    async def resolve() -> Any:
+        # Authorize only; DocumentWatches loads the revision's immutable declarations.
+        async with app.state.session_factory() as session:
+            rows = await readable_deliverables(
+                session,
+                [definition.deliverable_id],
+                connection.user_email,
+            )
+            if not rows:
+                return None
+            row = rows[definition.deliverable_id].row
+            if definition.mode == "follow":
+                head = await get_deliverable_lineage_head(
+                    session, row.lineage_id or row.deliverable_id
+                )
+                if head is None:
+                    return None
+                heads = await readable_deliverables(
+                    session,
+                    [head.deliverable_id],
+                    connection.user_email,
+                )
+                if not heads:
+                    return None
+                row = heads[head.deliverable_id].row
+        return row
+
+    try:
+        await watches.watch(connection.connection_id, definition, resolve, connection.send_json)
+    except ValueError:
+        await manager.send_error(
+            connection, code="watch_limit", message="Too many document views", recoverable=True
+        )
+
+
 async def _handle_message(
     app: Any,
     manager: WebSocketConnectionManager,
@@ -4908,6 +5069,17 @@ async def _handle_message(
             )
 
         session_model = _to_session_model(session_row) if session_row else None
+        if is_side_thread_command(content):
+            # Refuse before root creation: the private question never seeds the
+            # main session. Side threads need the Chat v2 command route.
+            from cognis.core.commands import CommandResult
+
+            await _render_command_result(
+                manager,
+                conversation_id,
+                CommandResult(type="error", text="/btw is available in the web and app chat."),
+            )
+            return
         if session_model is None and session_manager is not None:
             session_model = await session_manager.ensure_root_session(
                 conversation_id=conversation_id,
@@ -6037,10 +6209,6 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
             "compaction_threshold_prompt_tokens": event.data.get(
                 "compaction_threshold_prompt_tokens"
             ),
-            "loop_pressure_threshold_prompt_tokens": event.data.get(
-                "loop_pressure_threshold_prompt_tokens"
-            ),
-            "compaction_threshold": event.data.get("compaction_threshold"),
             "previous_usage_percentage": event.data.get("previous_usage_percentage"),
             "effective_usage_percentage": event.data.get("effective_usage_percentage"),
             "hard_pressure_exceeded": event.data.get("hard_pressure_exceeded"),
@@ -6082,10 +6250,6 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
             "compaction_threshold_prompt_tokens": event.data.get(
                 "compaction_threshold_prompt_tokens"
             ),
-            "loop_pressure_threshold_prompt_tokens": event.data.get(
-                "loop_pressure_threshold_prompt_tokens"
-            ),
-            "compaction_threshold": event.data.get("compaction_threshold"),
             "previous_usage_percentage": event.data.get("previous_usage_percentage"),
             "effective_usage_percentage": event.data.get("effective_usage_percentage"),
             "hard_pressure_exceeded": event.data.get("hard_pressure_exceeded"),
@@ -6233,7 +6397,7 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
 
 
 def _can_access_owner(connection: AuthenticatedWebSocket, owner_email: str) -> bool:
-    return connection.role == "admin" or connection.user_email == owner_email
+    return connection.user_email == owner_email
 
 
 async def _authorize_conversation_frame(
@@ -6286,6 +6450,14 @@ async def _authorize_conversation_frame(
             recoverable=True,
         )
         return False
+    if require_mutation and is_document_chat(conversation_row):
+        await manager.send_error(
+            connection,
+            code="managed_conversation_read_only",
+            message=DOCUMENT_CHAT_READ_ONLY,
+            recoverable=True,
+        )
+        return False
     return True
 
 
@@ -6325,6 +6497,11 @@ async def _authorize_chat_v2_scope(
                 and _can_access_owner(connection, session_row.user_email)
                 and _can_access_owner(connection, conversation.user_email)
             )
+            if allowed and session_row is not None:
+                requester = side_thread_requester(session_row)
+                # Side threads are private to their requester; no admin bypass.
+                if requester is not None and requester != connection.user_email:
+                    allowed = False
         else:
             if scope.step_run_id is None:
                 return False

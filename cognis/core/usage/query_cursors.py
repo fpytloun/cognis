@@ -27,7 +27,7 @@ class UsageCursors:
         self.cipher = AESGCM(hashlib.sha256(b"usage-private-tokens-v2" + secret).digest())
 
     def fingerprint(self, query: Any, scope: AuthorizedUsageScope, kind: str) -> str:
-        """Bind complete selection, actor and immutable trusted invocation scope."""
+        """Bind complete selection, actor and authorized scope."""
         payload = {
             "query": query.model_dump(mode="json", exclude={"cursor", "limit"}),
             "scope": asdict(scope),

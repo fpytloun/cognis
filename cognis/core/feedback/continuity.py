@@ -53,6 +53,7 @@ class Continuity:
     async def summary(self, actor: Actor, subject_id: str) -> dto.SubjectSummary:
         async with self.factory() as db:
             subject, caps = await self.sources.authorize(db, actor, subject_id)
+            lineage = await self.threads.lineage_subjects(db, actor, subject)
             states = {
                 str(row[0]): int(row[1])
                 for row in (
@@ -62,7 +63,9 @@ class Continuity:
                             func.count(),
                         )
                         .where(
-                            rows.FeedbackThreadRow.subject_id == subject_id,
+                            rows.FeedbackThreadRow.subject_id.in_(
+                                [value.subject_id for value in lineage]
+                            ),
                             rows.FeedbackThreadRow.hidden.is_(False),
                         )
                         .group_by(rows.FeedbackThreadRow.state)
@@ -167,8 +170,9 @@ class Continuity:
                 )
                 .where(rows.FeedbackEntryRow.thread_id.in_(visible_threads))
             )
+            # History follows the revision a comment was written on, also when it was sent on a
+            # newer revision of the document.
             visible_submissions = select(rows.FeedbackSubmissionItemRow.submission_id).where(
-                rows.FeedbackSubmissionItemRow.subject_id == subject_id,
                 rows.FeedbackSubmissionItemRow.role == "instruction",
                 rows.FeedbackSubmissionItemRow.entry_version_id.in_(visible_versions),
             )
@@ -200,9 +204,7 @@ class Continuity:
             submissions = (
                 await db.scalars(
                     select(rows.FeedbackSubmissionRow)
-                    .join(rows.FeedbackSubmissionItemRow)
                     .where(
-                        rows.FeedbackSubmissionItemRow.subject_id == subject_id,
                         rows.FeedbackSubmissionRow.submission_id.in_(visible_submissions),
                         history_before(
                             rows.FeedbackSubmissionRow.created_at,
@@ -230,7 +232,6 @@ class Continuity:
                         ),
                     )
                     .where(
-                        rows.FeedbackSubmissionItemRow.subject_id == subject_id,
                         rows.FeedbackDispositionRow.entry_version_id.in_(visible_versions),
                         history_before(
                             rows.FeedbackDispositionRow.created_at,

@@ -16,7 +16,7 @@ from cognis.models.artifact import ArtifactKind, ArtifactStatus
 from cognis.providers.llm import codex_artifacts
 from cognis.providers.llm.codex_artifacts import (
     CodexImageNormalizationCache,
-    materialize_codex_artifact_images,
+    materialize_artifact_inputs,
     strip_cognis_artifact_metadata,
 )
 
@@ -129,7 +129,7 @@ def _record(**updates: Any) -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
-async def test_materialize_codex_artifact_images_uses_data_url_without_mutation(
+async def test_materialize_artifact_inputs_uses_data_url_without_mutation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     messages = _messages()
@@ -148,7 +148,7 @@ async def test_materialize_codex_artifact_images_uses_data_url_without_mutation(
         _authorized,
     )
 
-    result = await materialize_codex_artifact_images(
+    result = await materialize_artifact_inputs(
         messages,
         session_factory=_session_factory,
         artifact_store=store,
@@ -204,7 +204,7 @@ async def test_materialization_reauthorizes_before_using_normalization_cache(
     monkeypatch.setattr(codex_artifacts.asyncio, "to_thread", _to_thread)
 
     for _ in range(2):
-        await materialize_codex_artifact_images(
+        await materialize_artifact_inputs(
             _messages(),
             session_factory=_session_factory,
             artifact_store=store,
@@ -242,7 +242,7 @@ async def test_normalization_cache_does_not_bypass_later_authorization_denial(
         _authorized,
     )
 
-    authorized_result = await materialize_codex_artifact_images(
+    authorized_result = await materialize_artifact_inputs(
         _messages(),
         session_factory=_session_factory,
         artifact_store=store,
@@ -253,7 +253,7 @@ async def test_normalization_cache_does_not_bypass_later_authorization_denial(
     )
     assert _image_parts(authorized_result)
 
-    denied_result = await materialize_codex_artifact_images(
+    denied_result = await materialize_artifact_inputs(
         _messages(),
         session_factory=_session_factory,
         artifact_store=store,
@@ -308,7 +308,7 @@ async def test_normalization_cache_enforces_byte_bound_and_lru_order(
         (True, {}, b"not-an-image", "normalization_failed"),
     ],
 )
-async def test_materialize_codex_artifact_images_drops_unavailable_or_invalid_images(
+async def test_materialize_artifact_inputs_drops_unavailable_or_invalid_images(
     monkeypatch: pytest.MonkeyPatch,
     authorized: bool,
     record_updates: dict[str, Any],
@@ -330,7 +330,7 @@ async def test_materialize_codex_artifact_images_drops_unavailable_or_invalid_im
 
     # An image Cognis must not or cannot send is replaced by a notice. Failing
     # the whole request instead would make the identical retry fail again.
-    result = await materialize_codex_artifact_images(
+    result = await materialize_artifact_inputs(
         _messages(),
         session_factory=_session_factory,
         artifact_store=_Store(content),
@@ -344,7 +344,7 @@ async def test_materialize_codex_artifact_images_drops_unavailable_or_invalid_im
     rejection = next(
         record.extra_data
         for record in caplog.records
-        if record.getMessage() == "Native image materialization rejected"
+        if record.getMessage() == "Native attachment materialization rejected"
     )
     assert rejection["category"] == category
     assert "cognis.invalid" not in str(rejection)
@@ -352,7 +352,7 @@ async def test_materialize_codex_artifact_images_drops_unavailable_or_invalid_im
 
 
 @pytest.mark.asyncio
-async def test_materialize_codex_artifact_images_resizes_large_images(
+async def test_materialize_artifact_inputs_resizes_large_images(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def _records(session: object, artifact_ids: list[str]) -> list[SimpleNamespace]:
@@ -366,7 +366,7 @@ async def test_materialize_codex_artifact_images_resizes_large_images(
         "cognis.providers.llm.codex_artifacts.artifact_authorized_for_conversation",
         _authorized,
     )
-    result = await materialize_codex_artifact_images(
+    result = await materialize_artifact_inputs(
         _messages(),
         session_factory=_session_factory,
         artifact_store=_Store(_png(size=(4096, 1024))),
@@ -382,7 +382,7 @@ async def test_materialize_codex_artifact_images_resizes_large_images(
 
 
 @pytest.mark.asyncio
-async def test_materialize_codex_artifact_images_counts_duplicate_references(
+async def test_materialize_artifact_inputs_counts_duplicate_references(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     content = _png()
@@ -404,11 +404,11 @@ async def test_materialize_codex_artifact_images_counts_duplicate_references(
     )
     monkeypatch.setattr(
         codex_artifacts,
-        "MAX_CODEX_ENCODED_IMAGE_BYTES",
+        "MAX_INLINE_REQUEST_BYTES",
         single_data_url_size * 2 - 1,
     )
 
-    result = await materialize_codex_artifact_images(
+    result = await materialize_artifact_inputs(
         messages,
         session_factory=_session_factory,
         artifact_store=_Store(content),
@@ -420,7 +420,7 @@ async def test_materialize_codex_artifact_images_counts_duplicate_references(
     # Duplicate references are counted once per occurrence, so the payload
     # budget is reached and the image is degraded rather than sent twice.
     assert not _image_parts(result)
-    assert any("payload limit" in text for text in _text_parts(result))
+    assert any("inline attachment limit" in text for text in _text_parts(result))
 
 
 @pytest.mark.asyncio
@@ -441,7 +441,7 @@ async def test_normalization_failure_identifies_only_the_invalid_artifact(
         _authorized,
     )
 
-    result = await materialize_codex_artifact_images(
+    result = await materialize_artifact_inputs(
         messages,
         session_factory=_session_factory,
         artifact_store=_Store(b"not-an-image"),
@@ -455,7 +455,7 @@ async def test_normalization_failure_identifies_only_the_invalid_artifact(
 
 
 @pytest.mark.asyncio
-async def test_materialize_codex_artifact_images_converts_unsupported_still_format(
+async def test_materialize_artifact_inputs_converts_unsupported_still_format(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def _records(session: object, artifact_ids: list[str]) -> list[SimpleNamespace]:
@@ -470,7 +470,7 @@ async def test_materialize_codex_artifact_images_converts_unsupported_still_form
         _authorized,
     )
 
-    result = await materialize_codex_artifact_images(
+    result = await materialize_artifact_inputs(
         _messages(),
         session_factory=_session_factory,
         artifact_store=_Store(_gif()),
@@ -485,7 +485,7 @@ async def test_materialize_codex_artifact_images_converts_unsupported_still_form
 
 
 @pytest.mark.asyncio
-async def test_materialize_codex_artifact_images_sends_first_frame_of_animation(
+async def test_materialize_artifact_inputs_sends_first_frame_of_animation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def _records(session: object, artifact_ids: list[str]) -> list[SimpleNamespace]:
@@ -500,7 +500,7 @@ async def test_materialize_codex_artifact_images_sends_first_frame_of_animation(
         _authorized,
     )
 
-    result = await materialize_codex_artifact_images(
+    result = await materialize_artifact_inputs(
         _messages(),
         session_factory=_session_factory,
         artifact_store=_Store(_animated_gif()),
@@ -569,7 +569,7 @@ async def test_camera_jpeg_is_resized_once_across_concurrent_materializations(
     original = copy.deepcopy(messages)
 
     async def _materialize() -> list[dict[str, Any]]:
-        return await materialize_codex_artifact_images(
+        return await materialize_artifact_inputs(
             messages,
             session_factory=_session_factory,
             artifact_store=store,

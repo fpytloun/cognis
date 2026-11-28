@@ -61,6 +61,8 @@ async def test_catalog_reuse_requires_executor_invalidation_contract(notificatio
         first, second = await asyncio.gather(connection.list_tools(), connection.list_tools())
         assert first == second == socket.catalog
         assert socket.calls == ["tool.list"] * (1 if notifications else 2)
+        # Planners may reuse an inventory only under the same contract.
+        assert connection.tool_catalog_notified is notifications
         first[0]["input_schema"]["type"] = "array"
         third = await connection.list_tools()
         assert third[0]["input_schema"]["type"] == "object"
@@ -130,12 +132,24 @@ async def test_catalog_notification_invalidates_inflight_response_and_cached_res
 async def test_catalog_invalidates_before_runtime_mutation(method: str) -> None:
     socket = CatalogSocket()
     connection = WebSocketExecutorConnection(socket, "exec-catalog", ExecutorCapabilities())
+    changes: list[str] = []
+    connection.register_tool_catalog_changed_callback(
+        lambda executor_id, _revision: changes.append(executor_id)
+    )
     connection.start_receiver()
     try:
         await connection.list_tools()
         await connection.rpc_call(method, {})
+        assert changes == ["exec-catalog"]
+        assert connection.tool_catalog_notified is False
         await connection.list_tools()
         assert socket.calls == ["tool.list", method, "tool.list"]
+        socket.messages.put_nowait(
+            {"jsonrpc": "2.0", "method": "executor.tools_changed", "params": {}}
+        )
+        while len(changes) < 2:
+            await asyncio.sleep(0.01)
+        assert changes == ["exec-catalog", "exec-catalog"]
     finally:
         await connection.close()
 

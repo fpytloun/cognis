@@ -2,6 +2,7 @@
   import type { FeedbackThread } from '$lib/feedback/types';
   import { formatAbsoluteTime, formatRelativeTime } from '$lib/time';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import UserIdentity from '$lib/components/UserIdentity.svelte';
 
   /**
    * Replies under a comment, kept quiet: the latest reply is shown, older ones fold behind a
@@ -34,10 +35,10 @@
     {/if}
     {#each visible as reply (reply.entry_version_id)}
       <div class="flex min-w-0 items-start gap-2">
-        <div class="shrink-0" aria-hidden="true"><AgentAvatar name={reply.author.label} class="h-7 w-7 rounded-lg text-xs" /></div>
+        <div class="shrink-0" aria-hidden="true"><AgentAvatar name={reply.author.label} avatarUrl={reply.author.avatar_url} class="h-7 w-7 rounded-lg text-xs" /></div>
         <div class="min-w-0 flex-1">
           <p class="text-xs text-muted">
-            <span class="font-medium text-foreground">{reply.author.label}</span>{#if reply.author.kind === 'agent'}<span class="ml-1 rounded bg-accent-subtle px-1 py-px text-xs font-medium uppercase tracking-wide text-accent">Agent</span>{/if}
+            <UserIdentity class="font-medium text-foreground" label={reply.author.label} disabled={reply.author.disabled} />{#if reply.author.kind === 'agent'}<span class="ml-1 rounded bg-accent-subtle px-1 py-px text-xs font-medium uppercase tracking-wide text-accent">Agent</span>{/if}
             · <time datetime={reply.created_at} title={formatAbsoluteTime(reply.created_at)}>{formatRelativeTime(reply.created_at)}</time>
           </p>
           <p class="whitespace-pre-wrap break-words text-sm">{reply.body}</p>

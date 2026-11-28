@@ -38,7 +38,9 @@ from cognis.channels.route_admission import active_managed_binding_id, lock_chan
 from cognis.channels.signal_failures import SignalDeliveryFailure
 from cognis.channels.signal_policy import SignalPolicyBlocked
 from cognis.core.artifact_inputs import (
+    MAX_OUTBOUND_ARTIFACT_BYTES,
     authorize_outbound_artifact_refs_in_session,
+    is_deliverable_attachment,
     outbound_artifact_grant_is_valid,
     safe_attachment_metadata,
     validate_outbound_attachment_batch,
@@ -51,9 +53,11 @@ from cognis.core.deliverable_links import (
     signed_deliverable_view_link,
 )
 from cognis.core.deliverable_media import resolve_deliverable_media
+from cognis.core.deliverable_pdf import deliverable_revision_pdf
 from cognis.core.events import Event, EventBus, EventType
 from cognis.logging import get_logger
 from cognis.models.channel import ChannelDeliveryDescriptor, MediaAttachment, OutboundMessage
+from cognis.rendering.deliverables import DeliverableRenderError
 from cognis.store.models import ChannelDeliveryOutboxRow
 from cognis.store.queries import (
     get_agent_direct_conversation,
@@ -102,6 +106,7 @@ _PROJECT_TASK_RESULT_SOURCE_TYPE = "project_task_result"
 _TASK_RESULT_FOLLOW_UP_SOURCE_TYPE = "task_result_follow_up"
 _FOLLOW_UP_RESULT_SOURCE_TYPE = "follow_up_result"
 _NOTIFICATION_SOURCE_TYPE = "notification"
+_SYSTEM_NOTICE_SOURCE_TYPE = "system_notice"
 _MANAGED_DELIVERY_MAX_ATTEMPTS = 3
 _MANAGED_DELIVERY_MAX_PENDING_AGE = timedelta(minutes=5)
 
@@ -315,6 +320,7 @@ class ChannelDeliveryService:
         event_bus.subscribe(EventType.TURN_ERROR, self._handle_turn_error_event)
         event_bus.subscribe(EventType.SCHEDULE_ERROR, self._handle_schedule_event)
         event_bus.subscribe(EventType.SCHEDULE_DISABLED, self._handle_schedule_event)
+        event_bus.subscribe(EventType.SYSTEM_NOTICE, self._handle_system_notice_event)
         event_bus.subscribe(EventType.CLUSTER_SCOPE_INVALIDATED, self._handle_outbox_change)
 
     async def _handle_outbox_change(self, event: Event) -> None:
@@ -630,19 +636,32 @@ class ChannelDeliveryService:
                 return ChannelDeliveryStatus.SENT
             if on_chunk_start is not None and not await on_chunk_start(0, 1, digest, True):
                 return ChannelDeliveryStatus.FAILED
-            message_id = await self._app_contact_service.deliver(delivery_idempotency_key)
-            if on_chunk_sent is not None and not await on_chunk_sent(
-                1,
-                1,
-                digest,
-                {
-                    "chunk_index": 0,
-                    "content": content,
-                    "sent_at": datetime.now(UTC).isoformat(),
-                    "external_message_id": message_id,
-                    "attachments_delivered": bool(media),
-                },
-            ):
+            from cognis.channels.app_contact import RecipientAccessRevoked
+
+            try:
+                publication = await self._app_contact_service.deliver(delivery_idempotency_key)
+            except RecipientAccessRevoked:
+                # Nothing was published; retrying cannot reopen revoked access.
+                if failure_metadata is not None:
+                    failure_metadata["kind"] = "recipient_access_revoked"
+                return ChannelDeliveryStatus.PERMANENT
+            withheld = set(publication.withheld_refs)
+            app_receipt: dict[str, Any] = {
+                "chunk_index": 0,
+                "content": content,
+                "sent_at": datetime.now(UTC).isoformat(),
+                "external_message_id": publication.message_id,
+                "attachments_delivered": bool(media) and not withheld,
+            }
+            if withheld:
+                app_receipt["attachments"] = safe_attachment_metadata(
+                    [item for item in media or [] if item.get("artifact_id") not in withheld]
+                )
+                app_receipt["withheld_attachments"] = [
+                    {"artifact_id": ref, "reason": "recipient_access_revoked"}
+                    for ref in publication.withheld_refs
+                ]
+            if on_chunk_sent is not None and not await on_chunk_sent(1, 1, digest, app_receipt):
                 return ChannelDeliveryStatus.PARTIAL
             return ChannelDeliveryStatus.SENT
 
@@ -665,18 +684,37 @@ class ChannelDeliveryService:
         adapter, config = result
 
         outbound_media: list[MediaAttachment] = []
+        document_media, document_links, documents_ready = await self._deliverable_attachments(
+            [item for item in media or [] if is_deliverable_attachment(item)],
+            # The PDF exists only as bytes; adapters that send media by URL get the link.
+            supports_media=adapter.capabilities.supports_media
+            and adapter.capabilities.supports_media_bytes,
+            owner_email=delivery_owner_email,
+        )
+        if not documents_ready:
+            return ChannelDeliveryStatus.INCOMPLETE
+        # Link fallbacks are part of the text. Signed URLs change with time, so the
+        # projection identity names the linked documents instead of their URLs. Only
+        # permanent conditions choose a link, so a resumed multipart send recomputes
+        # the same choice; a different choice fails the projection check as uncertain.
+        identity_text = content + "".join(
+            f"\nview-link:{deliverable_id}" for deliverable_id, _line in document_links
+        )
+        content = _append_attachment_fallback(content, [line for _id, line in document_links])
+        linked_ids = {linked_id for linked_id, _line in document_links}
         if start_chunk_index == 0:
             (
                 outbound_media,
                 _attachment_fallback_lines,
                 had_attachment_failures,
             ) = await self._prepare_media_attachments(
-                media or [],
+                [item for item in media or [] if not is_deliverable_attachment(item)],
                 owner_email=delivery_owner_email,
                 conversation_id=delivery_conversation_id,
             )
             if had_attachment_failures:
                 return ChannelDeliveryStatus.INCOMPLETE
+            outbound_media.extend(document_media)
 
         def projection_digest_for(identity: str) -> str:
             return hashlib.sha256(
@@ -730,7 +768,7 @@ class ChannelDeliveryService:
         stable_projection_identity = (
             deliverable_projection.identity
             if deliverable_projection is not None
-            else f"text:{hashlib.sha256(content.encode()).hexdigest()}"
+            else f"text:{hashlib.sha256(identity_text.encode()).hexdigest()}"
         )
         projection_digest = projection_digest_for(stable_projection_identity)
         if (
@@ -870,6 +908,23 @@ class ChannelDeliveryService:
                                 "sent_at": datetime.now(UTC).isoformat(),
                                 "external_message_id": message_id,
                                 "attachments_delivered": chunk_has_media,
+                                **(
+                                    {
+                                        # Documents sent as a view link in the text are
+                                        # not files the recipient received.
+                                        # The links travel in the text of whichever
+                                        # chunk carries them.
+                                        "attachments": safe_attachment_metadata(
+                                            [
+                                                item
+                                                for item in media or []
+                                                if item.get("artifact_id") not in linked_ids
+                                            ]
+                                        ),
+                                    }
+                                    if chunk_has_media and linked_ids
+                                    else {}
+                                ),
                             },
                         )
                     except Exception:
@@ -951,6 +1006,83 @@ class ChannelDeliveryService:
             ).inc()
 
         return ChannelDeliveryStatus.SENT if delivered else ChannelDeliveryStatus.FAILED
+
+    async def _deliverable_attachments(
+        self,
+        attachments: list[dict[str, Any]],
+        *,
+        supports_media: bool,
+        owner_email: str | None,
+    ) -> tuple[list[MediaAttachment], list[tuple[str, str]], bool]:
+        """Export sent deliverables as PDFs of the exact revision, or as signed view links.
+
+        A signed link replaces the PDF when the channel cannot carry files, the PDF is
+        too large, or it cannot be rendered completely. Without a signed link the
+        delivery stays incomplete; a private URL would not open for the recipient.
+        """
+        if not attachments:
+            return [], [], True
+        manager = self._channel_manager_ref()
+        artifact_store = getattr(manager, "_artifact_store", None) if manager else None
+        if self._session_factory is None or artifact_store is None:
+            return [], [], False
+        media: list[MediaAttachment] = []
+        links: list[tuple[str, str]] = []
+        for attachment in attachments:
+            deliverable_id = str(attachment["artifact_id"])
+            async with self._session_factory() as session:
+                if not await _artifact_authorized_for_delivery(
+                    session, attachment=attachment, artifact=None, owner_email=owner_email
+                ):
+                    return [], [], False
+            exported = None
+            if supports_media:
+                try:
+                    exported = await deliverable_revision_pdf(
+                        deliverable_id,
+                        artifact_store=artifact_store,
+                        session_factory=self._session_factory,
+                    )
+                except (DeliverableRenderError, ValueError) as exc:
+                    # Render failures and missing embedded media: send the signed link
+                    # rather than an incomplete PDF.
+                    logger.warning(
+                        "channel delivery: deliverable PDF unavailable, sending view link",
+                        extra={
+                            "extra_data": {
+                                "deliverable_id": deliverable_id,
+                                "reason": getattr(exc, "reason", "media_unavailable"),
+                            }
+                        },
+                    )
+                except Exception:
+                    logger.warning(
+                        "channel delivery: deliverable PDF export failed",
+                        extra={"extra_data": {"deliverable_id": deliverable_id}},
+                        exc_info=True,
+                    )
+                    return [], [], False
+                else:
+                    if exported is None:
+                        return [], [], False
+            if exported is not None and len(exported[0]) <= MAX_OUTBOUND_ARTIFACT_BYTES:
+                content, filename = exported
+                media.append(
+                    MediaAttachment(
+                        mime_type="application/pdf",
+                        filename=filename,
+                        size_bytes=len(content),
+                        content_b64=base64.b64encode(content).decode("ascii"),
+                    )
+                )
+                continue
+            link = self._deliverable_view_link(artifact_store, deliverable_id)
+            # External recipients have no Cognis identity; only a signed link opens.
+            if link is None or not link.public:
+                return [], [], False
+            title = str(attachment["deliverable"].get("title") or attachment["filename"])
+            links.append((deliverable_id, f"{title}: {link.url}"))
+        return media, links, True
 
     async def _prepare_media_attachments(
         self,
@@ -1083,6 +1215,35 @@ class ChannelDeliveryService:
 
         await self.send_to_conversation(conversation_id, content)
 
+    async def _handle_system_notice_event(self, event: Event) -> None:
+        """Forward system notices their producer marked ``channel_deliverable``.
+
+        Most notices are web-timeline only. Producers such as ``/goal`` mark
+        the outcomes a channel user must see and give each a stable
+        ``notice_id``, which keys the outbox row so replays deliver once.
+        """
+        data = event.data
+        if data.get("channel_deliverable") is not True:
+            return
+        conversation_id = data.get("conversation_id")
+        notice_id = data.get("notice_id")
+        content = data.get("message")
+        if not (
+            isinstance(conversation_id, str)
+            and isinstance(notice_id, str)
+            and isinstance(content, str)
+            and content.strip()
+        ):
+            return
+        session_id = data.get("session_id")
+        await self._enqueue_notification_delivery(
+            notification_id=notice_id,
+            conversation_id=conversation_id,
+            session_id=session_id if isinstance(session_id, str) else None,
+            content=content,
+            source_type=_SYSTEM_NOTICE_SOURCE_TYPE,
+        )
+
     async def _enqueue_notification_delivery(
         self,
         *,
@@ -1090,12 +1251,13 @@ class ChannelDeliveryService:
         conversation_id: str,
         session_id: str | None,
         content: str,
+        source_type: str = _NOTIFICATION_SOURCE_TYPE,
     ) -> None:
         """Persist one retryable channel delivery per durable notification."""
         from cognis.store.queries import create_or_get_channel_delivery_outbox
 
         stable_key = hashlib.sha256(
-            f"{_NOTIFICATION_SOURCE_TYPE}:{notification_id}:{conversation_id}".encode()
+            f"{source_type}:{notification_id}:{conversation_id}".encode()
         ).hexdigest()[:20]
         delivery_id = f"cdel_{stable_key}"
         async with self._session_factory() as session:
@@ -1109,7 +1271,7 @@ class ChannelDeliveryService:
                 user_email=user_email,
                 conversation_id=conversation_id,
                 session_id=session_id,
-                source_type=_NOTIFICATION_SOURCE_TYPE,
+                source_type=source_type,
                 source_id=notification_id,
                 channel_type=channel_type,
                 account_id=account_id,
@@ -1971,7 +2133,7 @@ class ChannelDeliveryService:
                     "attachments_delivered": completed_chunk_count == 1
                     and bool(row.attachments_json),
                 }
-                if receipt.get("attachments_delivered") is True:
+                if receipt.get("attachments_delivered") is True and "attachments" not in receipt:
                     receipt = {
                         **receipt,
                         "attachments": safe_attachment_metadata(row.attachments_json),

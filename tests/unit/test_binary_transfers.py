@@ -20,7 +20,7 @@ from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.core.artifact_revisions import ContentActor, write_artifact_document
 from cognis.core.binary_transfers import BinaryTransferService, TransferRejected
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import Base, BinaryTransferRow
+from cognis.store.models import ArtifactRecordRow, Base, BinaryTransferRow
 from cognis.store.queries import create_agent, create_conversation, create_session, create_user
 from cognis.transfers.client import BinaryTransferClient
 from cognis.transfers.models import DownloadDescriptor, UploadRequest
@@ -30,6 +30,157 @@ AGENT = "binary-transfer-agent"
 CONVERSATION = "binary-transfer-conversation"
 SESSION = "binary-transfer-session"
 CALL = "binary-transfer-call"
+
+
+@pytest.mark.parametrize("recovery", ["replay", "maintenance"])
+async def test_draft_staging_retirement_recovers_after_commit_failure(
+    env, tmp_path, monkeypatch, recovery
+):
+    from unittest.mock import Mock
+
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ToolResult
+    from cognis.store.models import DocumentDraftRow
+
+    factory, store, service, _, client, scope_id = env
+    source = tmp_path / "private.md"
+    source.write_text("Private content must not survive draft retention")
+    receipt = await client.upload_file(source, mime_type="text/markdown")
+    await service.close_scope(scope_id)
+    router = ToolRouter(guardrails=Mock(), session_factory=factory, artifact_store=store)
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+    uploaded = ToolResult(
+        output="uploaded",
+        attachments=[
+            {
+                "transfer_receipt": receipt.model_dump(),
+                "filename": source.name,
+                "mime_type": "text/markdown",
+            }
+        ],
+    )
+    discard = store.async_discard_staged_object
+
+    async def fail_delete(*args):
+        raise OSError("Storage unavailable after the copy committed")
+
+    monkeypatch.setattr(store, "async_discard_staged_object", fail_delete)
+    with pytest.raises(OSError, match="Storage unavailable"):
+        await router._materialize_inline_attachments(
+            uploaded,
+            session,
+            "artifact_publish",
+            arguments={"draft": True},
+            call_id=CALL,
+        )
+    async with factory() as db:
+        transfer = await db.get(BinaryTransferRow, receipt.transfer_id)
+        assert transfer.state == "copied"
+        drafts = (await db.scalars(select(DocumentDraftRow))).all()
+        assert len(drafts) == 1
+        draft_id = drafts[0].draft_id
+        assert drafts[0].version == 1
+    assert await store.async_exists(transfer.namespace, transfer.artifact_id, transfer.filename)
+    monkeypatch.setattr(store, "async_discard_staged_object", discard)
+    if recovery == "maintenance":
+        await service.cleanup(scope_id=scope_id)
+    replay = await router._materialize_inline_attachments(
+        uploaded,
+        session,
+        "artifact_publish",
+        arguments={"draft": True},
+        call_id=CALL,
+    )
+    assert not replay.is_error, replay.output
+    assert replay.metadata["artifact_id"] == draft_id
+    assert replay.metadata["draft_version"] == 1
+    assert not await store.async_exists(transfer.namespace, transfer.artifact_id, transfer.filename)
+    async with factory() as db:
+        assert (await db.get(BinaryTransferRow, receipt.transfer_id)).state == "retired"
+
+
+async def test_draft_upload_execution_fence_and_replay(env, tmp_path):
+    from unittest.mock import Mock
+
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.deliverable import ArtifactRevisionError
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ToolResult
+    from cognis.store.models import ArtifactRecordRow, DocumentDraftRow
+    from cognis.tools.builtin.artifact_tools import handle_artifact_tool
+
+    factory, store, service, _, client, scope_id = env
+    source = tmp_path / "My report.md"
+    source.write_text("Private working content")
+    receipt = await client.upload_file(source, mime_type="text/markdown")
+    await service.close_scope(scope_id)
+    router = ToolRouter(guardrails=Mock(), session_factory=factory, artifact_store=store)
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+    uploaded = ToolResult(
+        output="uploaded",
+        attachments=[
+            {
+                "transfer_receipt": receipt.model_dump(),
+                "filename": source.name,
+                "mime_type": "text/markdown",
+            }
+        ],
+    )
+
+    async def fence(db, result_id, created):
+        raise ArtifactRevisionError("execution_superseded", "Attempt no longer owns this write.")
+
+    rejected = await router._materialize_inline_attachments(
+        uploaded,
+        session,
+        "artifact_publish",
+        arguments={"draft": True},
+        call_id=CALL,
+        write_participant=fence,
+    )
+    assert rejected.is_error
+    async with factory() as db:
+        assert (await db.get(BinaryTransferRow, receipt.transfer_id)).state == "uploaded"
+        assert (await db.scalars(select(DocumentDraftRow))).all() == []
+        assert (await db.scalars(select(ArtifactRecordRow))).all() == []
+    made = await router._materialize_inline_attachments(
+        uploaded,
+        session,
+        "artifact_publish",
+        arguments={"draft": True},
+        call_id=CALL,
+    )
+    assert not made.is_error, made.output
+    assert made.metadata["filename"] == "My_report.md"
+    draft = made.metadata["artifact_id"]
+    staged = await service.claim(receipt, owner_email=OWNER, session_id=SESSION, call_id=CALL)
+    assert not await store.async_exists(staged.namespace, staged.artifact_id, staged.filename)
+    replay = await router._materialize_inline_attachments(
+        uploaded,
+        session,
+        "artifact_publish",
+        arguments={"draft": True},
+        call_id=CALL,
+    )
+    assert not replay.is_error, replay.output
+    assert replay.metadata["artifact_id"] == draft
+    assert replay.metadata["draft_version"] == 1
+    published = await handle_artifact_tool(
+        "artifact_write",
+        {"supersedes": draft, "publish": True},
+        llm=None,
+        artifact_store=store,
+        session_factory=factory,
+        user_email=OWNER,
+        runtime_metadata={"agent_id": AGENT, "conversation_id": CONVERSATION},
+    )
+    assert not published.is_error, published.output
+    assert published.metadata["revision"] == 1
 
 
 @pytest.fixture
@@ -95,6 +246,106 @@ async def env(tmp_path: Path):
             async with admin.begin() as connection:
                 await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
             await admin.dispose()
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+async def test_rich_publish_replay_and_source_download(
+    env,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    uncertain: bool,
+) -> None:
+    import json
+    from unittest.mock import Mock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from cognis.core.deliverable_writes import DeliverablePersistenceError
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ToolCall
+    from cognis.store.models import DeliverableRow
+
+    factory, store, service, _, client, scope_id = env
+    actor = ContentActor(OWNER, AGENT, CONVERSATION, SESSION)
+    payload = {
+        "type": "report",
+        "title": "Round trip",
+        "blocks": [{"type": "markdown", "content": "First version"}],
+    }
+    first, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=store,
+        actor=actor,
+        content=json.dumps(payload).encode(),
+        filename="source.rich.json",
+        mime_type="application/vnd.cognis.rich+json",
+        kind="file",
+        purpose="artifact_write",
+    )
+    source = tmp_path / "source.rich.json"
+    source.write_text(json.dumps({**payload, "title": "Second version"}))
+    receipt = await client.upload_file(source, mime_type="application/vnd.cognis.rich+json")
+    await service.close_scope(scope_id)
+    staged = await service.claim(receipt, owner_email=OWNER, session_id=SESSION, call_id=CALL)
+
+    async def publish():
+        return await write_artifact_document(
+            session_factory=factory,
+            artifact_store=store,
+            actor=actor,
+            staged=staged,
+            filename=staged.filename,
+            mime_type=staged.mime_type,
+            kind="file",
+            purpose="artifact_publish",
+            supersedes=first.artifact_id,
+        )
+
+    original = AsyncSession.commit
+    injected = False
+
+    async def commit(db):
+        nonlocal injected
+        await original(db)
+        if not injected:
+            injected = True
+            raise OSError("Database commit acknowledgement lost")
+
+    if uncertain:
+        monkeypatch.setattr(AsyncSession, "commit", commit)
+        with pytest.raises(DeliverablePersistenceError, match="acknowledgement"):
+            await publish()
+    published, view = await publish()
+    assert view.revision == 2
+    replay, _ = await publish()
+    assert replay.artifact_id == published.artifact_id
+    assert replay.artifact_id.startswith("dlv_")
+    async with factory() as db:
+        rows = list((await db.scalars(select(DeliverableRow))).all())
+        assert len(rows) == 2
+        transfer = await db.get(BinaryTransferRow, receipt.transfer_id)
+        assert transfer.state == "consumed"
+        assert transfer.artifact_id.startswith("art_")
+    router = ToolRouter(guardrails=Mock(), session_factory=factory, artifact_store=store)
+    descriptor = await router._binary_download_descriptor(
+        published.artifact_id,
+        SessionModel(
+            session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+        ),
+        ToolCall(
+            call_id=CALL,
+            name="artifact_save",
+            arguments={"source_artifact_id": published.artifact_id},
+        ),
+    )
+    assert descriptor["mime_type"] == "application/vnd.cognis.rich+json"
+    destination = tmp_path / "downloaded.rich.json"
+    await client.download_file(DownloadDescriptor(**descriptor), destination)
+    downloaded = json.loads(destination.read_text())
+    assert downloaded["title"] == "Second version"
+    assert downloaded["type"] == "report"
+    assert "media_manifest" not in downloaded
 
 
 @pytest.mark.parametrize("size", [0, 17, 2 * 1024 * 1024 + 11])
@@ -176,6 +427,11 @@ async def test_scope_and_receipt_cannot_cross_calls_or_users(env, tmp_path: Path
     await service.close_scope(scope_id, cancelled=True)
     with pytest.raises(TransferRejected):
         await service.claim(receipt, owner_email=OWNER, session_id=SESSION, call_id=CALL)
+    with pytest.raises(
+        httpx.HTTPStatusError, match="Transfer authorization is unavailable"
+    ) as error:
+        await client.upload_file(source)
+    assert error.value.response.status_code == 403
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
         response = await http.post(
             "http://transfer.test/api/v1/transfers",
@@ -366,9 +622,442 @@ async def test_lost_upload_response_reconciles_without_resending(env, tmp_path: 
     assert transport.puts == 1
 
 
+@pytest.mark.parametrize("changes", [False, True])
+async def test_data_sql_acknowledgement_loss_recovers_batch(env, monkeypatch, changes):
+    import json
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from cognis.core.evaluation_runtime import EvaluationRuntime
+    from cognis.core.rich_data import RichDataService
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ToolCall
+    from cognis.store.queries import get_artifact_lineage_head
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+    from cognis.tools.registry import RegisteredTool, ToolRegistry
+
+    factory, store, transfers, _, _, _ = env
+    actor = ContentActor(OWNER, AGENT, CONVERSATION, SESSION)
+    roots = {}
+    for alias in ("a", "b"):
+        row, _ = await write_artifact_document(
+            session_factory=factory,
+            artifact_store=store,
+            actor=actor,
+            content=b"sku\n001\n",
+            filename=f"{alias}.csv",
+            mime_type="text/csv",
+            kind="file",
+            purpose="artifact_write",
+        )
+        roots[alias] = row.artifact_id
+    runtime = EvaluationRuntime()
+    service = RichDataService(factory, store, runtime)
+    factory.configure(info={"rich_data_service": service})
+    router = ToolRouter(guardrails=SimpleNamespace(), session_factory=factory, artifact_store=store)
+    agent = AgentDefinition(
+        agent_id=AGENT,
+        owner_email=OWNER,
+        name="SQL agent",
+        permissions=AgentPermissions(tool_permissions={"*": "allow"}),
+    )
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    sql = (
+        "INSERT INTO a VALUES ('002'); INSERT INTO b VALUES ('003');"
+        if changes
+        else "DELETE FROM a WHERE false; DELETE FROM b WHERE false;"
+    )
+    call = ToolCall(
+        name="data_sql",
+        call_id="lost-sql-ack",
+        arguments={"sources": roots, "sql": sql, "commit": "Stock", "rebase": True},
+    )
+    commit = AsyncSession.commit
+
+    async def lose_ack(db):
+        await commit(db)
+        raise ConnectionError("commit acknowledgement lost")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "commit", lose_ack)
+            with pytest.raises(ConnectionError, match="acknowledgement lost"):
+                await router.execute(call, session, agent, registry, executor=None)
+        async with factory() as db:
+            heads = {
+                alias: await get_artifact_lineage_head(db, root) for alias, root in roots.items()
+            }
+        await transfers.cleanup()
+        from cognis.store.models import BinaryTransferScopeRow
+
+        async with factory() as db:
+            state = await db.scalar(
+                select(BinaryTransferScopeRow.state).where(
+                    BinaryTransferScopeRow.call_id == call.call_id
+                )
+            )
+        assert state == ("sql_published" if changes else "sql_unchanged")
+        retry = await router.execute(call, session, agent, registry, executor=None)
+        assert not retry.is_error, retry.output
+        value = json.loads((retry.metadata or {}).get("_raw_output", retry.output))
+        revisions = value["revisions"]
+        for alias, head in heads.items():
+            assert head is not None
+            if changes:
+                assert head.revision == 2 and revisions[alias]["artifact_id"] == head.artifact_id
+                assert await store.async_exists(head.namespace, head.object_id, head.filename)
+            else:
+                assert head.artifact_id == roots[alias] and revisions == {}
+        mismatched = call.model_copy(
+            update={"arguments": {**call.arguments, "sql": "DELETE FROM a"}}
+        )
+        rejected = await router.execute(mismatched, session, agent, registry, executor=None)
+        assert rejected.is_error and (rejected.metadata or {})["code"] == "sql_retry_mismatch"
+    finally:
+        await runtime.close()
+        await service.close()
+
+
+@pytest.mark.parametrize("race", [False, True])
+async def test_data_sql_executor_commit_replays_once(env, monkeypatch, tmp_path, race):
+    import json
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ExecutorHandle, ToolCall, ToolResult
+    from cognis.providers.executor.delivery import ExecutorDeliveryError
+    from cognis.store.queries import get_artifact_lineage_head
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+    from cognis.tools.executor.data_sql import handle_data_sql
+    from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegistry
+
+    factory, store, _, app, _, _ = env
+    monkeypatch.setattr(
+        BinaryTransferClient,
+        "_http",
+        lambda self: httpx.AsyncClient(transport=httpx.ASGITransport(app=app), timeout=None),
+    )
+    actor = ContentActor(OWNER, AGENT, CONVERSATION, SESSION)
+
+    async def publish(value, base=None):
+        row, _ = await write_artifact_document(
+            session_factory=factory,
+            artifact_store=store,
+            actor=actor,
+            content=value,
+            filename="stock.csv",
+            mime_type="text/csv",
+            kind="file",
+            purpose="artifact_write",
+            supersedes=base,
+        )
+        return row.artifact_id
+
+    root = await publish(b"sku\n001\n")
+    lineage = root
+    original_other = await publish(b"sku\n100\n")
+    first = second = None
+    lose_before_cas = not race
+
+    async def transport(call, **_):
+        nonlocal second, lose_before_cas
+        if call.call_id == "busy-before-reconcile":
+            return ToolResult(
+                output=json.dumps({"code": "session_busy"}),
+                is_error=True,
+                metadata={"code": "session_busy"},
+            )
+        if call.call_id == "save-not-sent":
+            raise ExecutorDeliveryError("Not delivered", "not_sent")
+        context = ToolExecutionContext(
+            executor_handle=ExecutorHandle(executor_id="sql-test", executor_type="in_process"),
+            runtime_metadata=call.runtime_metadata,
+            execution_scope_id=call.execution_scope_id,
+        )
+        result = await handle_data_sql(call.arguments, context)
+        if call.call_id in {"retry-before-cas", "commit.sql-rebase"}:
+            assert not result.is_error, result.output
+            error, blocked = await run(
+                "overlap-" + call.call_id,
+                session=sid,
+                sql="INSERT INTO stock VALUES ('999')",
+            )
+            assert error and blocked["code"] == "session_commit_pending"
+            error, blocked = await run(
+                "overlap-commit-" + call.call_id, session=sid, commit="Overlap"
+            )
+            assert error and blocked["code"] == "session_commit_pending"
+            error, preview = await run(
+                "overlap-read-" + call.call_id, session=sid, sql="SELECT * FROM stock ORDER BY sku"
+            )
+            assert not error, preview
+            assert [row["sku"] for row in preview["rows"]] == (
+                ["001", "004", "007"]
+                if call.call_id == "commit.sql-rebase" and not race
+                else ["001", "004"]
+            )
+        if lose_before_cas and call.call_id == "lost-before-cas":
+            lose_before_cas = False
+            assert not result.is_error and result.attachments
+            raise ExecutorDeliveryError("Executor reply unavailable")
+        if call.call_id == "save-reply-lost":
+            assert not result.is_error and result.attachments
+            raise ExecutorDeliveryError("Executor reply unavailable")
+        if race and call.call_id == "commit.sql-rebase":
+            assert first is not None
+            second = await publish(b"sku\n001\n002\n003\n", first)
+        return result
+
+    executor = SimpleNamespace(
+        capabilities=SimpleNamespace(binary_transfers=True),
+        executor_id="sql-test",
+        tool_execute=transport,
+    )
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    router = ToolRouter(guardrails=SimpleNamespace(), session_factory=factory, artifact_store=store)
+    agent = AgentDefinition(
+        agent_id=AGENT,
+        owner_email=OWNER,
+        name="SQL agent",
+        permissions=AgentPermissions(tool_permissions={"*": "allow"}),
+    )
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+
+    async def run(call_id, **arguments):
+        result = await router.execute(
+            ToolCall(name="data_sql", call_id=call_id, arguments=arguments),
+            session,
+            agent,
+            registry,
+            executor,
+        )
+        return result.is_error, json.loads(
+            (result.metadata or {}).get("_raw_output", result.output)
+        )
+
+    error, opened = await run("open", open={"stock": root, "other": original_other})
+    assert not error, opened
+    sid = opened["session"]
+    try:
+        error, value = await run("insert", session=sid, sql="INSERT INTO stock VALUES ('004')")
+        assert not error, value
+        if not race:
+            error, outcome = await run("lost-before-cas", session=sid, commit="Before CAS")
+            assert error and outcome["code"] == "sql_commit_not_published"
+            error, busy = await run("busy-before-reconcile", session=sid, commit="Busy")
+            assert error and busy["code"] == "session_busy"
+            async with factory() as db:
+                unchanged = await get_artifact_lineage_head(db, root)
+            assert unchanged is not None and unchanged.artifact_id == root
+            error, retried = await run("retry-before-cas", session=sid, commit="Retry")
+            assert not error and retried["revisions"]["stock"]["revision"] == 2
+            root = retried["revisions"]["stock"]["artifact_id"]
+            error, value = await run(
+                "insert-after-retry", session=sid, sql="INSERT INTO stock VALUES ('007')"
+            )
+            assert not error, value
+        first = await publish(b"sku\n001\n002\n", root)
+        fresh_other = await publish(b"sku\n200\n", original_other) if not race else original_other
+        error, conflict = await run("conflict", session=sid, commit="Stock")
+        assert error and conflict["code"] == "conflict"
+        assert conflict["heads"] == (
+            {"stock": first} if race else {"stock": first, "other": fresh_other}
+        )
+        args = {"session": sid, "commit": "Stock", "rebase": True}
+        error, value = await run("commit", **args)
+        if race:
+            assert error and value["code"] == "conflict" and value["heads"] == {"stock": second}
+            expected_head, expected_rows = second, ["001", "004"]
+        else:
+            assert not error, value
+            expected_head = value["revisions"]["stock"]["artifact_id"]
+            _, receipt = await run("commit", **args)
+            assert receipt["revisions"] == value["revisions"]
+            expected_rows = ["001", "002", "007"]
+        async with factory() as db:
+            head = await get_artifact_lineage_head(db, lineage)
+        assert head is not None and head.artifact_id == expected_head
+        assert head.revision == (3 if race else 4)
+        error, state = await run("state", session=sid, sql="SELECT * FROM stock ORDER BY sku")
+        assert not error, state
+        assert [row["sku"] for row in state["rows"]] == expected_rows
+        if not race:
+            error, other = await run("other-after-rebase", session=sid, sql="SELECT * FROM other")
+            assert not error and other["rows"] == [{"sku": "200"}]
+            commit_db = AsyncSession.commit
+
+            async def lose_after_cas(db):
+                from cognis.store.models import BinaryTransferScopeRow
+
+                receipt = await db.scalar(
+                    select(BinaryTransferScopeRow).where(
+                        BinaryTransferScopeRow.call_id.in_(["lost-after-cas", "dataset"]),
+                        BinaryTransferScopeRow.state == "sql_published",
+                    )
+                )
+                await commit_db(db)
+                if receipt is not None:
+                    raise ConnectionError("CAS reply unavailable")
+
+            args = {
+                "session": sid,
+                "commit": "Increment",
+                "sql": "INSERT INTO stock VALUES ('005')",
+                "expected": {"other": fresh_other},
+            }
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSession, "commit", lose_after_cas)
+                with pytest.raises(ConnectionError, match="CAS reply unavailable"):
+                    await run("lost-after-cas", **args)
+            error, recovered = await run("lost-after-cas", **args)
+            assert not error and recovered["revisions"]["stock"]["revision"] == 5
+            error, latest = await run(
+                "next-commit",
+                session=sid,
+                commit="Increment",
+                sql="INSERT INTO stock VALUES ('006')",
+            )
+            assert not error and latest["revisions"]["stock"]["revision"] == 6
+            expected_head = latest["revisions"]["stock"]["artifact_id"]
+            error, current = await run(
+                "next-read", session=sid, sql="SELECT * FROM stock ORDER BY sku"
+            )
+            assert not error and [row["sku"] for row in current["rows"]] == [
+                "001",
+                "002",
+                "005",
+                "006",
+                "007",
+            ]
+            local = tmp_path / "prices.csv"
+            local.write_text("sku,price\n007,05\n")
+            save_args = {
+                "sources": {"prices": str(local), "stock": expected_head},
+                "sql": "SELECT stock.sku, price FROM stock JOIN prices USING (sku)",
+                "save_as": {"format": "duckdb"},
+            }
+            for call_id, text in (
+                ("save-not-sent", "The call was not run."),
+                ("save-reply-lost", "Nothing was published."),
+            ):
+                error, failed = await run(call_id, **save_args)
+                assert error and failed["code"] == "sql_commit_not_published"
+                assert text in failed["message"]
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSession, "commit", lose_after_cas)
+                with pytest.raises(ConnectionError, match="CAS reply unavailable"):
+                    await run("dataset", **save_args)
+            error, saved = await run("dataset", **save_args)
+            assert not error, saved
+            error, replayed = await run("dataset", **save_args)
+            assert not error and replayed["artifact_id"] == saved["artifact_id"]
+            async with factory() as db:
+                dataset = await db.get(ArtifactRecordRow, saved["artifact_id"])
+            assert dataset is not None and dataset.filename == "dataset.duckdb"
+            content, _ = await store.async_load(
+                dataset.namespace, dataset.object_id, dataset.filename
+            )
+            path = tmp_path / "published.duckdb"
+            path.write_bytes(content)
+            import duckdb
+
+            with duckdb.connect(str(path), read_only=True) as connection:
+                assert connection.execute("SELECT * FROM data").fetchall() == [("007", "05")]
+
+            original = tmp_path / "native.duckdb"
+            with duckdb.connect(str(original)) as connection:
+                connection.execute('CREATE TABLE "Živiny"(amount INTEGER)')
+            native, _ = await write_artifact_document(
+                session_factory=factory,
+                artifact_store=store,
+                actor=actor,
+                content=original.read_bytes(),
+                filename=original.name,
+                mime_type="application/x-duckdb",
+                kind="file",
+                purpose="artifact_write",
+            )
+            error, opened = await run("native-open", open={"native": native.artifact_id})
+            assert not error, opened
+            try:
+                error, updated = await run(
+                    "native-update",
+                    session=opened["session"],
+                    commit="Add amount",
+                    sql='INSERT INTO native."Živiny" VALUES (8)',
+                )
+                assert not error, updated
+                async with factory() as db:
+                    revision = await db.get(
+                        ArtifactRecordRow, updated["revisions"]["native"]["artifact_id"]
+                    )
+                assert revision is not None
+                content, _ = await store.async_load(
+                    revision.namespace, revision.object_id, revision.filename
+                )
+                path.write_bytes(content)
+                with duckdb.connect(str(path), read_only=True) as connection:
+                    assert connection.execute('SELECT * FROM "Živiny"').fetchall() == [(8,)]
+            finally:
+                await run("native-close", session=opened["session"], close=True)
+            error, scratch = await run(
+                "commit-working-table",
+                session=sid,
+                sql="CREATE TABLE scratch AS SELECT 17 AS value",
+                commit="Keep working table",
+            )
+            assert not error and scratch["revisions"] == {}
+            error, checkpoint = await run("checkpoint-working-table", session=sid, checkpoint=True)
+            assert not error, checkpoint
+            with duckdb.connect(checkpoint["db_path"], read_only=True) as connection:
+                assert connection.execute("SELECT * FROM scratch").fetchall() == [(17,)]
+            await publish(b"sku\n101\n", expected_head)
+            error, rejected = await run(
+                "rebase-working-table",
+                session=sid,
+                rebase=True,
+                commit="Rebase",
+                sql="INSERT INTO stock VALUES ('102')",
+            )
+            assert error and rejected["code"] == "sql_rebase_working_schema"
+            error, scratch = await run(
+                "kept-working-table", session=sid, sql="SELECT * FROM scratch"
+            )
+            assert not error and scratch["rows"] == [{"value": 17}]
+            async with factory() as db:
+                staged = await db.get(ArtifactRecordRow, expected_head)
+                staged.status = "deleted"
+                await db.commit()
+            error, revoked = await run("revoked", session=sid, sql="SELECT * FROM stock")
+            assert error and revoked["code"] == "not_found"
+            error, lost = await run("revoked-close", session=sid, close=True)
+            assert error and lost["code"] == "session_lost"
+    finally:
+        await run("close", session=sid, close=True)
+
+
+@pytest.mark.parametrize("rich", [False, True])
 async def test_call_scoped_router_publish_and_save_are_metadata_only(
-    env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    env,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rich: bool,
 ) -> None:
+    import json
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -396,9 +1085,25 @@ async def test_call_scoped_router_publish_and_save_are_metadata_only(
             capabilities=ExecutorCapabilities(binary_transfers=True),
         )
     )
-    source = tmp_path / "routed.bin"
-    source.write_bytes(os.urandom(2 * 1024 * 1024))
-    call = ToolCall(call_id=CALL, name="artifact_publish", arguments={"path": str(source)})
+    source = tmp_path / ("routed.rich.json" if rich else "routed.bin")
+    if rich:
+        source.write_text(
+            json.dumps(
+                {
+                    "type": "report",
+                    "title": "Composition feedback",
+                    "blocks": [
+                        {"type": "markdown", "content": "Unbroken narrative. " * 130},
+                    ],
+                }
+            )
+        )
+    else:
+        source.write_bytes(os.urandom(2 * 1024 * 1024))
+    arguments = {"path": str(source)}
+    if rich:
+        arguments["mime_type"] = "application/vnd.cognis.rich+json"
+    call = ToolCall(call_id=CALL, name="artifact_publish", arguments=arguments)
     result = await router._execute_binary_capable_tool(
         call,
         session=session,
@@ -414,6 +1119,12 @@ async def test_call_scoped_router_publish_and_save_are_metadata_only(
         result, session, call.name, arguments=call.arguments, call_id=CALL
     )
     artifact_id = published.attachments[0]["artifact_id"]
+    if rich:
+        import ast
+
+        assert artifact_id.startswith("dlv_")
+        model_visible = ast.literal_eval(published.output)
+        assert "markdown_dominant" in {hint["code"] for hint in model_visible["composition_hints"]}
     prepared = await router._prepare_local_tool_call(
         ToolCall(
             call_id="save-native",
@@ -428,7 +1139,99 @@ async def test_call_scoped_router_publish_and_save_are_metadata_only(
         binary_transfers=True,
     )
     assert "source_artifact_content_b64" not in prepared.arguments
-    assert prepared.arguments["source_artifact_download"]["size_bytes"] == source.stat().st_size
+    if rich:
+        assert (
+            prepared.arguments["source_artifact_download"]["mime_type"]
+            == "application/vnd.cognis.rich+json"
+        )
+    else:
+        assert prepared.arguments["source_artifact_download"]["size_bytes"] == source.stat().st_size
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("base_mime", ["application/json", "image/svg+xml"])
+async def test_publish_revision_inherits_base_metadata(
+    env, tmp_path, monkeypatch, streamed, override, base_mime
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions, Permission
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ExecutorCapabilities, ExecutorHandle, ToolCall
+    from cognis.store.models import ArtifactRecordRow
+    from cognis.tools.executor.document import ARTIFACT_PUBLISH_TOOL, handle_artifact_publish
+    from cognis.tools.registry import RegisteredTool, ToolRegistry
+
+    factory, store, _, app, _, _ = env
+    monkeypatch.setattr(
+        BinaryTransferClient,
+        "_http",
+        lambda self: httpx.AsyncClient(transport=httpx.ASGITransport(app=app), timeout=None),
+    )
+    original = b'{"value":1}' if base_mime == "application/json" else b"<svg />"
+    updated = b'{"value":2}' if base_mime == "application/json" else b"<svg><!--updated--></svg>"
+    base, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=store,
+        actor=ContentActor(OWNER, AGENT, CONVERSATION, SESSION),
+        content=original,
+        filename="metrics",
+        mime_type=base_mime,
+        kind="file",
+        purpose="artifact_write",
+    )
+    guardrails = SimpleNamespace(
+        evaluate=AsyncMock(
+            return_value=SimpleNamespace(
+                decision="approve", reasoning=None, risk=None, path=None, latency_ms=0, call_id=CALL
+            )
+        )
+    )
+    router = ToolRouter(guardrails=guardrails, session_factory=factory, artifact_store=store)
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+    executor = SimpleNamespace(
+        handle=ExecutorHandle(
+            executor_id="binary-transfer-executor",
+            executor_type="in_process",
+            capabilities=ExecutorCapabilities(binary_transfers=streamed),
+        )
+    )
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(definition=ARTIFACT_PUBLISH_TOOL, handler=handle_artifact_publish)
+    )
+    source = tmp_path / "temporary.txt"
+    source.write_bytes(updated)
+    args = {"path": str(source), "supersedes": base.artifact_id}
+    if override:
+        args.update(filename="renamed.txt", mime_type="text/plain")
+    result = await router.execute(
+        ToolCall(call_id=CALL, name="artifact_publish", arguments=args),
+        session,
+        AgentDefinition(
+            agent_id=AGENT,
+            owner_email=OWNER,
+            name="Publisher",
+            permissions=AgentPermissions(tool_permissions={"*": Permission.ALLOW}),
+        ),
+        registry,
+        executor,
+    )
+    assert not result.is_error, result.output
+    artifact_id = result.attachments[0]["artifact_id"]
+    async with factory() as db:
+        row = await db.get(ArtifactRecordRow, artifact_id)
+        assert row.filename == ("renamed.txt" if override else "metrics")
+        assert row.mime_type == ("text/plain" if override else base_mime)
+        assert row.kind == "file"
+        content, mime = await store.async_load(row.namespace, row.object_id, row.filename)
+        assert content == updated
+        assert mime == row.mime_type
 
 
 async def test_transfer_schema_bootstrap_and_large_sizes(env) -> None:

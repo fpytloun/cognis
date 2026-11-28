@@ -1,5 +1,7 @@
 <script lang="ts">
+  import FileText from 'lucide-svelte/icons/file-text';
   import Card from '$lib/components/ui/Card.svelte';
+  import DeliverableIcon from '$lib/components/DeliverableIcon.svelte';
   import ProjectArtifactThumbnail from './ProjectArtifactThumbnail.svelte';
   import DocumentFavoriteIndicator from '$lib/components/DocumentFavoriteIndicator.svelte';
   import DocumentCommentCount from '$lib/components/DocumentCommentCount.svelte';
@@ -21,6 +23,10 @@
       {#each activity.deliverables.slice(0, limit) as item (item.deliverable_id)}
         <button type="button" class="group flex w-full min-w-0 flex-col gap-2 rounded-xl border border-separator bg-canvas/40 p-3 text-left hover:border-accent/40 focus-visible:outline focus-visible:outline-accent" onclick={() => onOpen('deliverable', item.deliverable_id)}>
           <span class="flex w-full min-w-0 items-start gap-2">
+            <!-- The title names the row; the icon, or the type icon without one, is decoration. -->
+            <DeliverableIcon icon={item.icon ? { ...item.icon, alt: '' } : null}>
+              {#snippet fallback()}<FileText size={15} class="text-quiet" aria-hidden="true" />{/snippet}
+            </DeliverableIcon>
             <span class="line-clamp-2 min-w-0 flex-1 break-words text-sm font-medium text-foreground [overflow-wrap:anywhere]">{item.title || 'Untitled deliverable'}</span>
             <DocumentFavoriteIndicator kind="deliverable" id={item.deliverable_id} />
           </span>

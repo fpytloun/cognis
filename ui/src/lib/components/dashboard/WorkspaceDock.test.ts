@@ -388,6 +388,19 @@ describe('WorkspaceDock', () => {
     }
   });
 
+  it('shows a document window its deliverable icon, or the type icon, never an agent avatar', () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    manager.open({ kind: 'deliverable', entityId: 'dlv_1', title: 'Coffee', canonicalHref: '/library/deliverable/dlv_1',
+      icon: { kind: 'name', name: 'activity', alt: 'Coffee' } });
+    manager.open({ kind: 'artifact', entityId: 'art_1', title: 'Notes', canonicalHref: '/library/artifact/art_1' });
+    render(WorkspaceDock, { windows: get(manager), manager });
+    const named = screen.getByTestId('workspace-dock-restore-deliverable:dlv_1');
+    expect(named.querySelector('[data-icon-state="named"]')).not.toBeNull();
+    const fallback = screen.getByTestId('workspace-dock-restore-artifact:art_1');
+    expect(fallback.querySelector('[data-icon-state="fallback"] svg')).not.toBeNull();
+    expect(screen.queryAllByTestId('activity-avatar')).toHaveLength(0);
+  });
+
   it('closes a window from the compact close control', async () => {
     const manager = managerWithTwoWindows();
     render(WorkspaceDock, { windows: get(manager), manager });

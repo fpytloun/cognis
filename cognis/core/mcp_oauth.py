@@ -33,7 +33,9 @@ from cognis.models.tool import effective_mcp_auth_config
 from cognis.store.coordination import DatabaseLeaseStore, Lease
 from cognis.store.models import MCPOAuthTokenRow, MCPServerRow
 from cognis.store.queries import (
+    claim_pending_mcp_oauth_transaction,
     create_mcp_oauth_transaction,
+    fail_unfinished_mcp_oauth_transactions,
     get_executor_row,
     get_mcp_oauth_token,
     get_mcp_oauth_token_for_server,
@@ -63,6 +65,10 @@ _DYNAMIC_CLIENT_NAME = "Cognis MCP"
 _DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 _DEVICE_DCR_REDIRECT_URI = "http://127.0.0.1/oauth/callback"
 _EXECUTOR_LOOPBACK_CALLBACK_PATH = "/oauth/callback"
+# Nothing listens here: the browser fails to load it and the user pastes the
+# resulting address back into Cognis. A fixed port keeps registrations stable.
+_MANUAL_LOOPBACK_REDIRECT_URI = "http://127.0.0.1:8976/oauth/callback"
+_LOOPBACK_CALLBACK_MODES = frozenset({"executor_loopback", "loopback_manual"})
 _PROTECTED_RESOURCE_METADATA_KEY = "_cognis_protected_resource_metadata"
 _AUTHORIZATION_CHALLENGE_KEY = "_cognis_authorization_challenge"
 _RESERVED_AUTHORIZATION_PARAMS = {
@@ -122,6 +128,15 @@ class OAuthClientRegistration:
     client_id: str
     client_secret: str | None = None
     grant_types: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PastedCallback:
+    """A loopback redirect address the authenticated user copied from their browser."""
+
+    user_email: str
+    server_id: str
+    redirect_uri: str
 
 
 @dataclass(frozen=True)
@@ -212,6 +227,19 @@ def _b64url(data: bytes) -> str:
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _is_loopback_redirect_uri(value: str) -> bool:
+    parsed = urlsplit(value)
+    return parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+
+
+def _callback_endpoint(value: str) -> tuple[str, str, int | None, str]:
+    """Return the comparable redirect endpoint, ignoring query and fragment."""
+    parsed = urlsplit(value)
+    scheme = parsed.scheme.lower()
+    port = parsed.port or {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parsed.hostname or "").lower(), port, parsed.path or "/"
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -533,13 +561,23 @@ class MCPOAuthService:
             raise MCPOAuthError("COGNIS_PUBLIC_BASE_URL is required for MCP OAuth")
         return f"{self._public_base_url}/api/v1/mcp/oauth/callback"
 
-    def _callback_mode(self, auth_config: Any) -> str:
+    def _requested_callback_mode(self, auth_config: Any) -> str:
+        """Resolve configuration-only callback choices; ``auto`` remains for DCR probing."""
         mode = str(getattr(auth_config, "callback_mode", "auto") or "auto")
-        if mode == "auto" and getattr(auth_config, "oauth_executor_id", None):
-            return "executor_loopback"
-        if mode == "auto":
+        if mode != "auto":
+            return mode
+        configured_redirect = getattr(auth_config, "redirect_uri", None)
+        if configured_redirect:
+            if _is_loopback_redirect_uri(configured_redirect):
+                return "loopback_manual"
             return "controller_public"
-        return mode
+        if getattr(auth_config, "oauth_executor_id", None):
+            return "executor_loopback"
+        if not self._public_base_url:
+            return "loopback_manual"
+        if getattr(auth_config, "client_id", None):
+            return "controller_public"
+        return "auto"
 
     async def _start_executor_loopback_listener(
         self,
@@ -936,7 +974,7 @@ class MCPOAuthService:
                     }
                 },
             )
-            raise MCPOAuthError(message)
+            raise MCPOAuthError(message, status_code=response.status_code)
         data = _parse_oauth_json_response(
             response,
             operation="OAuth dynamic client registration",
@@ -1043,6 +1081,9 @@ class MCPOAuthService:
             int(interval_value) if isinstance(interval_value, int) and interval_value > 0 else 5
         )
         transaction_id = f"mcpoauth_{uuid.uuid4().hex[:16]}"
+        superseded = await self._supersede_in_transaction(
+            session, user_email=user_email, server_id=server.server_id
+        )
         row = await create_mcp_oauth_transaction(
             session,
             transaction_id=transaction_id,
@@ -1112,6 +1153,7 @@ class MCPOAuthService:
             notification_id = notification.notification_id
             row.notification_id = notification_id
         await session.commit()
+        await self._cleanup_superseded(superseded)
         self._ensure_device_poll_task(transaction_id)
         return AuthorizationStart(
             authorization_url=authorization_url,
@@ -1183,7 +1225,7 @@ class MCPOAuthService:
             state_hash = hashlib.sha256(state.encode()).hexdigest()
             expires_at = _utcnow() + timedelta(seconds=_STATE_TTL_SECONDS)
             scopes = _effective_oauth_scopes(auth_config, metadata)
-            callback_mode = self._callback_mode(auth_config)
+            callback_mode = self._requested_callback_mode(auth_config)
             oauth_executor_id = None
             oauth_executor_name = None
             loopback_listener_id = None
@@ -1230,24 +1272,53 @@ class MCPOAuthService:
                 loopback_listener_id = str(loopback["listener_id"])
                 loopback_started = True
                 instructions = (
-                    f"Open this authorization URL in a browser running on executor "
-                    f"{oauth_executor_name or oauth_executor_id}. If you are not on that "
-                    "executor, use a remote browser or tunnel so the loopback callback "
-                    "resolves on that executor."
+                    f"Open the authorization page. A browser on executor "
+                    f"{oauth_executor_name or oauth_executor_id} completes automatically; "
+                    "elsewhere the final page will not load, so copy its address and "
+                    "paste it into Cognis."
                 )
+            elif callback_mode == "loopback_manual":
+                redirect_uri = auth_config.redirect_uri or _MANUAL_LOOPBACK_REDIRECT_URI
+                if not _is_loopback_redirect_uri(redirect_uri):
+                    raise MCPOAuthError("Loopback OAuth callback requires a loopback redirect URI")
             else:
                 redirect_uri = auth_config.redirect_uri or self.redirect_uri()
-                callback_mode = "controller_public"
             try:
-                client = await self._resolve_client_registration(
-                    metadata=metadata,
-                    configured_client_id=auth_config.client_id,
-                    configured_client_secret=None,
-                    redirect_uri=redirect_uri,
-                    scopes=scopes,
-                    client_metadata_document_url=auth_config.client_metadata_document_url,
-                    flow="authorization_code",
-                )
+                try:
+                    client = await self._resolve_client_registration(
+                        metadata=metadata,
+                        configured_client_id=auth_config.client_id,
+                        configured_client_secret=None,
+                        redirect_uri=redirect_uri,
+                        scopes=scopes,
+                        client_metadata_document_url=auth_config.client_metadata_document_url,
+                        flow="authorization_code",
+                    )
+                except MCPOAuthError as exc:
+                    # Auto mode prefers the public callback. Authorization servers
+                    # that accept only native-app loopback redirects reject that
+                    # registration with 400, so register the loopback form instead.
+                    if callback_mode != "auto" or exc.status_code != 400:
+                        raise
+                    callback_mode = "loopback_manual"
+                    redirect_uri = _MANUAL_LOOPBACK_REDIRECT_URI
+                    client = await self._resolve_client_registration(
+                        metadata=metadata,
+                        configured_client_id=None,
+                        configured_client_secret=None,
+                        redirect_uri=redirect_uri,
+                        scopes=scopes,
+                        client_metadata_document_url=auth_config.client_metadata_document_url,
+                        flow="authorization_code",
+                    )
+                if callback_mode == "auto":
+                    callback_mode = "controller_public"
+                if callback_mode == "loopback_manual":
+                    instructions = (
+                        "Open the authorization page and approve access. The final page "
+                        "will not load; copy its address from the browser and paste it "
+                        "into Cognis."
+                    )
             except Exception:
                 if loopback_started:
                     await self._stop_executor_loopback_listener(
@@ -1277,7 +1348,14 @@ class MCPOAuthService:
                     + ", ".join(sorted(forbidden_params))
                 )
             params.update(auth_config.authorization_params)
-            authorization_url = f"{authorization_endpoint}?{urlencode(params)}"
+            # RFC 6749 section 3.1: keep the endpoint's own query parameters.
+            endpoint_parts = urlsplit(authorization_endpoint)
+            query = dict(parse_qsl(endpoint_parts.query, keep_blank_values=True))
+            query.update(params)
+            authorization_url = urlunsplit(endpoint_parts._replace(query=urlencode(query)))
+            superseded = await self._supersede_in_transaction(
+                session, user_email=user_email, server_id=server.server_id
+            )
             row = await create_mcp_oauth_transaction(
                 session,
                 transaction_id=transaction_id,
@@ -1302,6 +1380,7 @@ class MCPOAuthService:
                         "oauth_executor_name": oauth_executor_name,
                         "loopback_listener_id": loopback_listener_id,
                         "redirect_uri": redirect_uri,
+                        "authorization_url": authorization_url,
                     }
                 ),
                 expires_at=expires_at,
@@ -1349,6 +1428,7 @@ class MCPOAuthService:
                 notification_id = notification.notification_id
                 row.notification_id = notification_id
             await session.commit()
+        await self._cleanup_superseded(superseded)
         return AuthorizationStart(
             authorization_url=authorization_url,
             transaction_id=transaction_id,
@@ -1628,6 +1708,64 @@ class MCPOAuthService:
             callback_redirect_uri=redirect_uri,
         )
 
+    async def complete_pasted_callback(
+        self,
+        *,
+        user_email: str,
+        server_id: str,
+        callback_url: str,
+    ) -> str:
+        """Complete a loopback authorization from the address the user's browser reached.
+
+        The loopback redirect may point at a host where nothing listens, such as a
+        headless executor. The browser still shows the redirect URL, and the PKCE
+        verifier never leaves the controller, so the pasted code is only usable here.
+        """
+
+        callback_url = callback_url.strip()
+        parsed = urlsplit(callback_url)
+        if not parsed.scheme or not parsed.netloc:
+            raise MCPOAuthError("Paste the full address from the browser, including http://")
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        state = query.get("state")
+        if not state:
+            raise MCPOAuthError("The pasted address does not contain an OAuth state")
+        pasted = PastedCallback(
+            user_email=user_email,
+            server_id=server_id,
+            redirect_uri=urlunsplit(parsed._replace(query="", fragment="")),
+        )
+        error = query.get("error")
+        if error:
+            await self._mark_callback_error(
+                state=state,
+                error_code="provider_error",
+                error_description=query.get("error_description") or error,
+                pasted=pasted,
+            )
+            raise MCPOAuthError(
+                f"Authorization was not granted: {_sanitize_provider_description(error)}"
+            )
+        code = query.get("code")
+        if not code:
+            raise MCPOAuthError("The pasted address does not contain an authorization code")
+        transaction_id = await self.complete_callback(state=state, code=code, pasted=pasted)
+        await self._stop_pasted_executor_listener(transaction_id)
+        return transaction_id
+
+    async def _stop_pasted_executor_listener(self, transaction_id: str) -> None:
+        """Release an executor listener that a pasted completion made redundant."""
+
+        async with self._session_factory() as session:
+            row = await get_mcp_oauth_transaction(session, transaction_id)
+            payload = self._decrypt(row.encrypted_payload) if row is not None else {}
+        if payload.get("callback_mode") != "executor_loopback":
+            return
+        await self._stop_executor_loopback_listener(
+            executor_id=payload.get("oauth_executor_id"),
+            listener_id=payload.get("loopback_listener_id"),
+        )
+
     async def _mark_callback_error(
         self,
         *,
@@ -1638,6 +1776,7 @@ class MCPOAuthService:
         source_executor_id: str | None = None,
         listener_id: str | None = None,
         callback_redirect_uri: str | None = None,
+        pasted: PastedCallback | None = None,
     ) -> str:
         try:
             state_payload = json.loads(base64.urlsafe_b64decode(state + "==="))
@@ -1669,7 +1808,15 @@ class MCPOAuthService:
                 source_executor_id=source_executor_id,
                 listener_id=listener_id,
                 callback_redirect_uri=callback_redirect_uri,
+                pasted=pasted,
             )
+            # A pasted address and the executor listener can race for one
+            # transaction; only the conditional claim decides the winner.
+            if not await claim_pending_mcp_oauth_transaction(
+                session, transaction_id, status="failed"
+            ):
+                await session.rollback()
+                raise MCPOAuthError("OAuth transaction is expired or already used")
             row.status = "failed"
             row.terminal_cleanup_required = True
             row.error_code = error_code
@@ -1681,6 +1828,30 @@ class MCPOAuthService:
         )
         return transaction_id
 
+    async def _supersede_in_transaction(
+        self, session: Any, *, user_email: str, server_id: str
+    ) -> list[str]:
+        """Fail earlier unfinished attempts in the caller's transaction, before its insert.
+
+        The server-row lock serializes starts, so the latest one always wins, and
+        an exchange already in flight cannot save its token: its final write is
+        fenced on the ``exchanging`` state.
+        """
+
+        return await fail_unfinished_mcp_oauth_transactions(
+            session,
+            user_email=user_email,
+            mcp_server_id=server_id,
+            error_code="superseded",
+            error_description="Replaced by a newer authorization attempt",
+        )
+
+    async def _cleanup_superseded(self, transaction_ids: list[str]) -> None:
+        """Release notifications and listeners of attempts failed by a committed transaction."""
+
+        for transaction_id in transaction_ids:
+            await self.reconcile_terminal_cleanup(transaction_id)
+
     def _validate_callback_source(
         self,
         *,
@@ -1689,8 +1860,21 @@ class MCPOAuthService:
         source_executor_id: str | None,
         listener_id: str | None,
         callback_redirect_uri: str | None,
+        pasted: PastedCallback | None = None,
     ) -> None:
         callback_mode = str(payload.get("callback_mode") or "controller_public")
+        if pasted is not None:
+            if callback_mode not in _LOOPBACK_CALLBACK_MODES:
+                raise MCPOAuthError("This authorization completes automatically; nothing to paste")
+            if row.user_email != pasted.user_email or row.mcp_server_id != pasted.server_id:
+                raise MCPOAuthError("Invalid OAuth transaction")
+            if _callback_endpoint(pasted.redirect_uri) != _callback_endpoint(row.redirect_uri):
+                raise MCPOAuthError(
+                    "The pasted address does not match this authorization's redirect address"
+                )
+            return
+        if callback_mode == "loopback_manual":
+            raise MCPOAuthError("This authorization must be completed by pasting the address")
         if callback_mode == "executor_loopback":
             if not source_executor_id:
                 raise MCPOAuthError("OAuth callback must be completed by the selected executor")
@@ -1724,6 +1908,7 @@ class MCPOAuthService:
         source_executor_id: str | None = None,
         listener_id: str | None = None,
         callback_redirect_uri: str | None = None,
+        pasted: PastedCallback | None = None,
     ) -> str:
         try:
             state_payload = json.loads(base64.urlsafe_b64decode(state + "==="))
@@ -1759,7 +1944,13 @@ class MCPOAuthService:
                 source_executor_id=source_executor_id,
                 listener_id=listener_id,
                 callback_redirect_uri=callback_redirect_uri,
+                pasted=pasted,
             )
+            if not await claim_pending_mcp_oauth_transaction(
+                session, transaction_id, status="exchanging"
+            ):
+                await session.rollback()
+                raise MCPOAuthError("OAuth transaction is expired or already used")
             try:
                 row.status = "exchanging"
                 row.used_at = now
@@ -1810,6 +2001,12 @@ class MCPOAuthService:
                     row = await get_mcp_oauth_transaction(session, transaction_id)
                     if row is None or row.status != "exchanging":
                         raise MCPOAuthError("OAuth callback transaction is no longer exchanging")
+                # A newer attempt or a disconnect may have failed this exchange
+                # while the provider call ran; commit the token only if it did not.
+                if not await claim_pending_mcp_oauth_transaction(
+                    session, transaction_id, status="completed", from_status="exchanging"
+                ):
+                    raise MCPOAuthError("Authorization was replaced or cancelled")
                 await upsert_mcp_oauth_token(
                     session,
                     user_email=row.user_email,
@@ -1940,14 +2137,17 @@ class MCPOAuthService:
     ) -> bool:
         if notification_id is None or self._notification_service is None:
             return False
-        return bool(
-            await self._notification_service.resolve_internal(
-                notification_id,
-                decision,
-                {"transaction_id": transaction_id, "provider": "mcp"},
-                admission_guard=self._callback_owner_guard(connection_owner),
-            )
-        )
+        if await self._notification_service.resolve_internal(
+            notification_id,
+            decision,
+            {"transaction_id": transaction_id, "provider": "mcp"},
+            admission_guard=self._callback_owner_guard(connection_owner),
+        ):
+            return True
+        # A challenge that already ended otherwise (e.g. expired and cancelled)
+        # needs no resolution; retrying it would never succeed.
+        current = await self._notification_service.get(notification_id)
+        return current is None or current.status == "resolved"
 
     async def reconcile_terminal_cleanup(
         self,
@@ -2453,6 +2653,12 @@ class MCPOAuthService:
                 if not await self._oauth_lease_is_current(session, lease):
                     return
                 if lease_lost is not None and lease_lost.is_set():
+                    return
+                # A newer attempt or a disconnect may have failed this poll.
+                if not await claim_pending_mcp_oauth_transaction(
+                    session, transaction_id, status="completed"
+                ):
+                    await session.rollback()
                     return
                 await upsert_mcp_oauth_token(
                     session,
@@ -3200,7 +3406,9 @@ class MCPOAuthService:
         session_id: str | None = None,
         delivery_mode: str | None = "silent",
         authorization_challenge: dict[str, str] | None = None,
+        start_authorization_if_required: bool = True,
     ) -> TokenInjectionResult:
+        """Resolve a bearer token, optionally starting a flow when none is usable."""
         auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
         if auth_config.type != "oauth2":
             return TokenInjectionResult(headers=headers)
@@ -3214,6 +3422,16 @@ class MCPOAuthService:
             session_id=session_id,
             delivery_mode=delivery_mode,
         )
+
+        async def authorization_required(reason: str) -> TokenInjectionResult:
+            if not start_authorization_if_required:
+                return TokenInjectionResult(
+                    headers=headers, authorization_required=True, reason=reason
+                )
+            return await self._start_authorization_result(
+                headers=headers, context=challenge_context, reason=reason
+            )
+
         issuer = (auth_config.issuer or auth_config.authorization_server or "").rstrip("/")
         resource = auth_config.resource or server.url
         async with self._session_factory() as session:
@@ -3235,7 +3453,7 @@ class MCPOAuthService:
                 if row is not None:
                     issuer = str(row.issuer or "").rstrip("/")
                     resource = auth_config.resource or row.resource or server.url
-            if row is None and not issuer:
+            if row is None and not issuer and start_authorization_if_required:
                 metadata = await self.discover_metadata(
                     server,
                     authorization_challenge=authorization_challenge,
@@ -3255,11 +3473,7 @@ class MCPOAuthService:
                 and row.expires_at <= _utcnow() + timedelta(seconds=_REFRESH_SKEW_SECONDS)
             )
         if row is None or row_status != "active":
-            return await self._start_authorization_result(
-                headers=headers,
-                context=challenge_context,
-                reason=row_status or "authorization_required",
-            )
+            return await authorization_required(row_status or "authorization_required")
         if should_refresh:
             try:
                 await self.refresh_token_for_server(
@@ -3269,11 +3483,7 @@ class MCPOAuthService:
                 )
             except MCPOAuthError as exc:
                 if exc.authorization_required:
-                    return await self._start_authorization_result(
-                        headers=headers,
-                        context=challenge_context,
-                        reason=exc.reason or "authorization_required",
-                    )
+                    return await authorization_required(exc.reason or "authorization_required")
                 if not exc.retryable or row.expires_at is None or row.expires_at <= _utcnow():
                     raise
             async with self._session_factory() as session:
@@ -3285,10 +3495,8 @@ class MCPOAuthService:
                     resource=resource,
                 )
                 if row is None or row.status != "active":
-                    return await self._start_authorization_result(
-                        headers=headers,
-                        context=challenge_context,
-                        reason=getattr(row, "status", None) or "authorization_required",
+                    return await authorization_required(
+                        getattr(row, "status", None) or "authorization_required"
                     )
                 payload = self._decrypt(row.encrypted_payload)
         else:

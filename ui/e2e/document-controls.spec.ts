@@ -162,10 +162,10 @@ test('fullscreen has compact right-aligned actions and floating contents navigat
   await page.goto('/chat-deliverable-fixture?favorites');
   await page.getByRole('button', { name: 'Open fullscreen' }).tap();
   const full = page.getByTestId('rich-deliverable-full-view');
-  const chrome = full.getByTestId('rich-viewer-chrome');
+  const chrome = full.getByTestId('document-toolbar');
   await expect(chrome.getByRole('button', { name: 'Copy document' })).toHaveCount(0);
-  await expect(chrome.getByRole('button', { name: 'Open table of contents' })).toHaveCount(0);
-  const contents = full.getByRole('button', { name: 'Open table of contents' });
+  // The contents toggle leads the floating toolbar.
+  const contents = chrome.getByRole('button', { name: 'Open table of contents' });
   expect(await contents.boundingBox()).toMatchObject({ width: 44, height: 44 });
   for (const control of await chrome.locator('.document-icon-action').all()) {
     if (!await control.isVisible()) continue;
@@ -189,6 +189,53 @@ test('fullscreen has compact right-aligned actions and floating contents navigat
   await expect(full.getByRole('button', { name: 'Open table of contents' })).toBeVisible();
   await page.screenshot({ path: test.info().outputPath('fullscreen-mobile.png') });
 });
+
+for (const width of [390, 1440]) {
+  for (const host of ['chat', 'fullscreen', 'library', 'standalone'] as const) {
+    test(`${host} ⋯ menu rows share one height and icon size at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+      await installLibraryFixture(page);
+      await installLibraryRoutes(page, [{ ...libraryCatalog[0], id: 'chat-flow-review', lineage_id: 'chat-flow-review' }]);
+      if (host === 'library') await page.goto('/library/deliverable/chat-flow-review');
+      else if (host === 'standalone') await page.goto('/rich-deliverable-fixture?surface=standalone');
+      // A canonical deliverable id adds the "Show details" row to the ⋯ menu of the fullscreen view.
+      else await page.goto(`/chat-deliverable-fixture?favorites${host === 'fullscreen' ? '&ref=dlv_0123456789abcdef0123456789abcdef' : ''}`);
+      if (host === 'fullscreen') await page.getByRole('button', { name: 'Open fullscreen' }).click();
+      const scope = host === 'fullscreen' ? page.getByTestId('document-toolbar')
+        : host === 'chat' ? page.getByTestId('chat-document-footer') : page;
+      const trigger = scope.getByTitle('More document actions').first();
+      await trigger.scrollIntoViewIfNeeded();
+      await trigger.click();
+      const menu = page.locator('details[open] > .chat-document-menu');
+      await expect(menu).toBeVisible();
+      if (host !== 'standalone') await expect(menu.getByRole('button', { name: /favorites/ })).toBeEnabled();
+      if (width === 390 && host !== 'standalone') await expect(menu.getByRole('button', { name: 'Share link' })).toBeVisible();
+      const rows = await menu.evaluate(element => {
+        const style = getComputedStyle(element);
+        const inner = element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        return [...element.querySelectorAll<HTMLElement>('button, a')].filter(item => item.offsetParent).map(item => {
+          const box = item.getBoundingClientRect(), icon = item.querySelector('svg')!.getBoundingClientRect();
+          const itemStyle = getComputedStyle(item);
+          return {
+            name: item.textContent?.trim(), inner, width: box.width, height: box.height,
+            iconWidth: icon.width, iconHeight: icon.height, iconInside: icon.left >= box.left,
+            border: itemStyle.borderTopWidth,
+          };
+        });
+      });
+      expect(rows.length).toBeGreaterThanOrEqual(2);
+      if (host === 'fullscreen') expect(rows.map(row => row.name)).toContain('Show details');
+      for (const row of rows) {
+        expect(row, row.name).toMatchObject({
+          height: rows[0].height, iconWidth: rows[0].iconWidth, iconHeight: rows[0].iconHeight,
+          iconInside: true, border: '0px',
+        });
+        expect(Math.abs(row.width - row.inner), row.name).toBeLessThanOrEqual(1);
+      }
+      if (width === 390) await page.screenshot({ path: test.info().outputPath(`${host}-menu-390.png`) });
+    });
+  }
+}
 
 test('download menu flips above a bottom-edge trigger', async ({ page }) => {
   await page.goto('/chat-deliverable-fixture');

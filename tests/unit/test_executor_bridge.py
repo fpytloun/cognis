@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import math
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -61,6 +62,7 @@ class _LocalConnection:
     def __init__(self, owner: ExecutorConnectionOwner) -> None:
         self.connection_owner = owner
         self.executor_instance_id = "executor-instance-a"
+        self.tool_catalog_notified = False
         self.cancelled: list[str] = []
         self.received: list[tuple[str, Any]] = []
         self.replay_metadata: list[tuple[str | None, bool]] = []
@@ -421,6 +423,8 @@ def test_bridge_catalog_uses_owner_cache_and_invalidates_before_mutation(notific
 
         first, accepted = request("tool.list", "first-catalog")
         assert accepted and first["result"]["tools"] == [{"name": "read"}]
+        # Requesting controllers may reuse only notification-backed catalogs.
+        assert first["result"]["catalog_notifications"] is notifications
         second, accepted = request("tool.list", "cached-catalog")
         assert accepted is (not notifications)
         assert second["result"]["tools"] == [{"name": "read"}]
@@ -465,7 +469,6 @@ def test_bridge_reverse_program_rpc_and_status_use_the_live_binding() -> None:
         scope_id="program-scope-1",
         description="Write an artifact.",
         tool_manifest_digest="program-plan-v1",
-        tools=[],
         executor_id=physical.executor_id,
         executor_instance_id=physical.executor_instance_id,
     )
@@ -595,7 +598,6 @@ def test_bridge_without_program_rpc_capability_never_dispatches_python() -> None
         scope_id="unsupported-scope",
         description="Run a program.",
         tool_manifest_digest="program-plan-v1",
-        tools=[],
         executor_id=connection.connection_owner.executor_id,
         executor_instance_id=connection.executor_instance_id,
     )
@@ -657,7 +659,6 @@ async def test_forwarded_reverse_program_callbacks_are_scoped_and_cancelable() -
             scope_id=f"scope-{program_id}",
             description="A scoped program.",
             tool_manifest_digest=f"plan-{program_id}",
-            tools=[],
             executor_id=connection.executor_id,
             executor_instance_id=connection.executor_instance_id,
         )
@@ -726,6 +727,10 @@ async def test_forwarded_reverse_program_callbacks_are_scoped_and_cancelable() -
     pending_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending_task
+    # The connection's cleanup worker writes the cancel after the task ended.
+    async with asyncio.timeout(1):
+        while sent[-1].get("type") != "program_tool_call_cancel":
+            await asyncio.sleep(0)
     assert sent[-1] == {
         "type": "program_tool_call_cancel",
         "call_id": "bridge-pending",
@@ -935,7 +940,7 @@ def test_bridge_negotiates_and_chunks_oversized_result() -> None:
     assert start["chunk_count"] == len(chunks)
     assert start["byte_length"] == len(raw)
     assert start["sha256"] == hashlib.sha256(raw).hexdigest()
-    assert json.loads(raw) == large_result
+    assert json.loads(raw) == {**large_result, "catalog_notifications": False}
     assert all(
         len(json.dumps(frame, separators=(",", ":")).encode()) < 256 * 1024 for frame in chunks
     )
@@ -1052,6 +1057,524 @@ def test_bridge_small_result_uses_legacy_frame_at_exact_limit(
         )
         assert ws.receive_json()["type"] == "accepted"
         assert ws.receive_json()["type"] == "result"
+
+
+_CHUNKED_RPC = {"method": "custom.status", "params": {"value": "dlouhý požadavek " * 12}}
+_TEST_CHUNK_BYTES = 64
+
+
+def _canonical(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _request_frames(
+    call_id: str, data: bytes, *, chunk_bytes: int = _TEST_CHUNK_BYTES
+) -> list[dict[str, Any]]:
+    digest = hashlib.sha256(data).hexdigest()
+    count = math.ceil(len(data) / chunk_bytes)
+    return [
+        {
+            "type": "call_start",
+            "call_id": call_id,
+            "operation": "rpc",
+            "timeout_seconds": 2,
+            "sequence": 0,
+            "chunk_count": count,
+            "byte_length": len(data),
+            "sha256": digest,
+            "encoding": "base64",
+            "serialization": "canonical-json-v1",
+        },
+        *(
+            {
+                "type": "call_chunk",
+                "call_id": call_id,
+                "sequence": sequence,
+                "payload": base64.b64encode(
+                    data[sequence * chunk_bytes : (sequence + 1) * chunk_bytes]
+                ).decode(),
+            }
+            for sequence in range(count)
+        ),
+        {
+            "type": "call_end",
+            "call_id": call_id,
+            "chunk_count": count,
+            "byte_length": len(data),
+            "sha256": digest,
+        },
+    ]
+
+
+def _chunked_bridge(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, _LocalConnection]:
+    import cognis.api.controller_ws as controller_ws
+
+    monkeypatch.setattr(controller_ws, "BRIDGE_CHUNK_BYTES", _TEST_CHUNK_BYTES)
+    auth = SimpleNamespace(
+        verify_controller_jwt=lambda _token: {"typ": "controller", "sub": "controller-a:boot-a"}
+    )
+    app, connection, _ownership = _bridge_app(auth)
+    return app, connection
+
+
+def _assert_chunked_call_succeeds(ws: Any, call_id: str) -> None:
+    for frame in _request_frames(call_id, _canonical(_CHUNKED_RPC)):
+        ws.send_json(frame)
+    assert ws.receive_json() == {"type": "accepted", "call_id": call_id}
+    assert ws.receive_json() == {"type": "result", "call_id": call_id, "result": _CHUNKED_RPC}
+
+
+def _malformed_request(case: str) -> tuple[list[dict[str, Any]], str]:
+    start, *chunks, end = _request_frames("bad", _canonical(_CHUNKED_RPC))
+    assert len(chunks) > 2
+    if case == "out_of_order":
+        return [start, chunks[1]], "Malformed or out-of-order forwarded request chunk"
+    if case == "duplicate_chunk":
+        return [start, chunks[0], chunks[0]], "Malformed or out-of-order forwarded request chunk"
+    if case == "invalid_base64":
+        return [start, {**chunks[0], "payload": "!!!!"}], "Invalid base64 in forwarded request"
+    if case == "short_chunk":
+        return (
+            [start, {**chunks[0], "payload": base64.b64encode(b"{}").decode()}],
+            "Forwarded request chunk length exceeds metadata",
+        )
+    if case == "early_end":
+        return [start, chunks[0], end], "Incomplete or inconsistent forwarded request"
+    if case == "end_mismatch":
+        return (
+            [start, *chunks, {**end, "byte_length": end["byte_length"] + 1}],
+            "Incomplete or inconsistent forwarded request",
+        )
+    if case == "malformed_start":
+        return [{**start, "encoding": "hex"}], "Malformed forwarded request start"
+    if case == "oversized_start":
+        oversized = 32 * 1024 * 1024 + 1
+        return (
+            [
+                {
+                    **start,
+                    "byte_length": oversized,
+                    "chunk_count": math.ceil(oversized / _TEST_CHUNK_BYTES),
+                }
+            ],
+            "Malformed forwarded request start",
+        )
+    if case == "chunk_without_start":
+        return [chunks[0]], "Unexpected forwarded request chunk"
+    if case == "digest_mismatch":
+        frames = [start, *chunks, end]
+        frames[0] = {**start, "sha256": "0" * 64}
+        frames[-1] = {**end, "sha256": "0" * 64}
+        return frames, "Forwarded request digest mismatch"
+    if case == "noncanonical":
+        unsorted = json.dumps(
+            {"params": _CHUNKED_RPC["params"], "method": _CHUNKED_RPC["method"]}
+        ).encode()
+        return _request_frames("bad", unsorted), "Non-canonical JSON forwarded request"
+    assert case == "not_object"
+    return _request_frames("bad", b"[1,2]"), "Forwarded request must be an object"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "out_of_order",
+        "duplicate_chunk",
+        "invalid_base64",
+        "short_chunk",
+        "early_end",
+        "end_mismatch",
+        "malformed_start",
+        "oversized_start",
+        "chunk_without_start",
+        "digest_mismatch",
+        "noncanonical",
+        "not_object",
+    ],
+)
+def test_bridge_rejects_malformed_chunked_request_without_dispatch(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    app, connection = _chunked_bridge(monkeypatch)
+    frames, message = _malformed_request(case)
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        opened = _open(ws, protocol_version=2, capabilities=["request_chunks_v1"])
+        assert opened["negotiated_capabilities"] == ["request_chunks_v1"]
+        for frame in frames:
+            ws.send_json(frame)
+        error = ws.receive_json()
+        assert {key: error.get(key) for key in ("type", "call_id", "delivery_state", "code")} == {
+            "type": "error",
+            "call_id": "bad",
+            "delivery_state": "not_sent",
+            "code": "protocol_error",
+        }
+        assert error["message"].startswith(message)
+        assert connection.received == []
+        # The rejection is call-local: the same bridge still dispatches.
+        _assert_chunked_call_succeeds(ws, "good")
+    assert connection.received == [(_CHUNKED_RPC["method"], _CHUNKED_RPC["params"])]
+
+
+def test_bridge_chunked_request_assembly_times_out_without_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cognis.api.controller_ws as controller_ws
+
+    app, connection = _chunked_bridge(monkeypatch)
+    monkeypatch.setattr(controller_ws, "BRIDGE_ASSEMBLY_TIMEOUT_SECONDS", 0.05)
+    start, first, *_rest = _request_frames("slow", _canonical(_CHUNKED_RPC))
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        _open(ws, protocol_version=2, capabilities=["request_chunks_v1"])
+        ws.send_json(start)
+        ws.send_json(first)
+        error = ws.receive_json()
+        assert error["call_id"] == "slow"
+        assert error["delivery_state"] == "not_sent"
+        assert error["message"] == "Forwarded request chunk assembly timed out"
+        monkeypatch.setattr(controller_ws, "BRIDGE_ASSEMBLY_TIMEOUT_SECONDS", 30.0)
+        _assert_chunked_call_succeeds(ws, "good")
+    assert connection.received == [(_CHUNKED_RPC["method"], _CHUNKED_RPC["params"])]
+
+
+def test_bridge_chunked_request_assembly_limit_and_cancel_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cognis.api.controller_ws as controller_ws
+
+    app, connection = _chunked_bridge(monkeypatch)
+    monkeypatch.setattr(controller_ws, "BRIDGE_MAX_ACTIVE_ASSEMBLIES", 1)
+    first = _request_frames("first", _canonical(_CHUNKED_RPC))
+    second = _request_frames("second", _canonical(_CHUNKED_RPC))
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        _open(ws, protocol_version=2, capabilities=["request_chunks_v1"])
+        ws.send_json(first[0])
+        ws.send_json(first[1])
+        ws.send_json(second[0])
+        rejected = ws.receive_json()
+        assert rejected["call_id"] == "second"
+        assert rejected["delivery_state"] == "not_sent"
+        assert rejected["code"] == "executor_bridge_capacity"
+        # Cancelling the partial request frees its slot at once.
+        ws.send_json({"type": "cancel", "call_id": "first"})
+        _assert_chunked_call_succeeds(ws, "third")
+    assert connection.received == [(_CHUNKED_RPC["method"], _CHUNKED_RPC["params"])]
+
+
+def _start_rejection(ws: Any, start: dict[str, Any], marker_id: str) -> dict[str, Any] | None:
+    """Send a chunked start and a small call; return the start's rejection, if any.
+
+    The owner answers a rejected start before it reads the next frame, so the
+    small call's acceptance shows that the start was admitted.
+    """
+
+    ws.send_json(start)
+    ws.send_json(
+        {
+            "type": "call",
+            "call_id": marker_id,
+            "operation": "rpc",
+            "payload": {"method": "marker", "params": {}},
+        }
+    )
+    reply = ws.receive_json()
+    rejection = None
+    if reply["call_id"] == start["call_id"]:
+        rejection, reply = reply, ws.receive_json()
+    assert reply == {"type": "accepted", "call_id": marker_id}
+    assert ws.receive_json()["type"] == "result"
+    return rejection
+
+
+def test_bridge_cancelled_request_keeps_budget_until_decode_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cognis.api.controller_ws as controller_ws
+
+    app, connection = _chunked_bridge(monkeypatch)
+    monkeypatch.setattr(controller_ws, "BRIDGE_MAX_ACTIVE_ASSEMBLIES", 1)
+    decoding = threading.Event()
+    finish = threading.Event()
+    decode = controller_ws.decode_canonical_object
+
+    def slow_decode(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        decoding.set()
+        finish.wait(10)
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(controller_ws, "decode_canonical_object", slow_decode)
+    try:
+        with (
+            TestClient(app) as client,
+            client.websocket_connect("/api/internal/executor-bridge") as ws,
+        ):
+            _open(ws, protocol_version=2, capabilities=["request_chunks_v1"])
+            for frame in _request_frames("first", _canonical(_CHUNKED_RPC)):
+                ws.send_json(frame)
+            assert decoding.wait(5)
+            ws.send_json({"type": "cancel", "call_id": "first"})
+            # The decode worker still holds the request bytes, so the slot stays taken.
+            second = _request_frames("second", _canonical(_CHUNKED_RPC))[0]
+            rejection = _start_rejection(ws, second, "marker-held")
+            assert rejection is not None
+            assert rejection["delivery_state"] == "not_sent"
+            assert rejection["code"] == "executor_bridge_capacity"
+
+            finish.set()
+            for attempt in range(100):
+                frames = _request_frames(f"third-{attempt}", _canonical(_CHUNKED_RPC))
+                if _start_rejection(ws, frames[0], f"marker-{attempt}") is None:
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail("The request budget was not returned after the decode finished")
+            for frame in frames[1:]:
+                ws.send_json(frame)
+            assert ws.receive_json() == {"type": "accepted", "call_id": frames[0]["call_id"]}
+            assert ws.receive_json()["result"] == _CHUNKED_RPC
+    finally:
+        finish.set()
+    # The cancelled request was never dispatched.
+    assert [method for method, _params in connection.received if method != "marker"] == [
+        _CHUNKED_RPC["method"]
+    ]
+
+
+def test_bridge_request_transfers_leave_no_bytes_or_budget_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import tracemalloc
+
+    import cognis.api.controller_ws as controller_ws
+
+    request_size = 3 * 1024 * 1024
+    chunk_bytes = controller_ws.BRIDGE_CHUNK_BYTES
+    slots = 3
+    auth = SimpleNamespace(
+        verify_controller_jwt=lambda _token: {"typ": "controller", "sub": "controller-a:boot-a"}
+    )
+    app, connection, _ownership = _bridge_app(auth)
+    monkeypatch.setattr(controller_ws, "BRIDGE_MAX_ACTIVE_ASSEMBLIES", slots)
+    monkeypatch.setattr(
+        controller_ws, "BRIDGE_ASSEMBLY_AGGREGATE_MAX_BYTES", slots * (request_size + 4096)
+    )
+    delivered: list[tuple[str, str]] = []
+    dispatched = threading.Event()
+
+    async def rpc_call(
+        method: str, params: dict[str, Any], timeout: float | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        await kwargs["on_sent"]()
+        if method == "block":
+            dispatched.set()
+            await asyncio.sleep(3600)
+        # Keep a digest only, so the fake executor holds no request.
+        delivered.append((method, hashlib.sha256(_canonical(params)).hexdigest()))
+        return {"ok": True}
+
+    connection.rpc_call = rpc_call  # type: ignore[method-assign]
+    gate = {"held": False}
+    decoding = threading.Event()
+    finish = threading.Event()
+    decode = controller_ws.decode_canonical_object
+
+    def gated_decode(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if gate["held"]:
+            decoding.set()
+            finish.wait(10)
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(controller_ws, "decode_canonical_object", gated_decode)
+
+    def hold_decode() -> None:
+        decoding.clear()
+        finish.clear()
+        gate["held"] = True
+
+    def release_decode() -> None:
+        gate["held"] = False
+        finish.set()
+
+    def request(call_id: str, method: str = "store") -> tuple[list[dict[str, Any]], str]:
+        params = {"blob": hashlib.sha256(call_id.encode()).hexdigest() * (request_size // 64)}
+        data = _canonical({"method": method, "params": params})
+        return (
+            _request_frames(call_id, data, chunk_bytes=chunk_bytes),
+            hashlib.sha256(_canonical(params)).hexdigest(),
+        )
+
+    def marker(ws: Any, call_id: str) -> None:
+        ws.send_json(
+            {
+                "type": "call",
+                "call_id": call_id,
+                "operation": "rpc",
+                "payload": {"method": "marker", "params": {}},
+            }
+        )
+        assert ws.receive_json() == {"type": "accepted", "call_id": call_id}
+        assert ws.receive_json()["type"] == "result"
+
+    def error(ws: Any, call_id: str) -> dict[str, Any]:
+        frame = ws.receive_json()
+        assert (frame["type"], frame["call_id"]) == ("error", call_id)
+        return frame
+
+    @contextlib.contextmanager
+    def open_bridge(client: TestClient) -> Iterator[Any]:
+        with client.websocket_connect("/api/internal/executor-bridge") as ws:
+            opened = _open(ws, protocol_version=2, capabilities=["request_chunks_v1"])
+            assert opened["negotiated_capabilities"] == ["request_chunks_v1"]
+            yield ws
+
+    def probe_start(call_id: str) -> dict[str, Any]:
+        # A full-size start frame; admission reserves budget before any chunk.
+        return {
+            "type": "call_start",
+            "call_id": call_id,
+            "operation": "rpc",
+            "timeout_seconds": 2,
+            "sequence": 0,
+            "chunk_count": math.ceil(request_size / chunk_bytes),
+            "byte_length": request_size,
+            "sha256": "0" * 64,
+            "encoding": "base64",
+            "serialization": "canonical-json-v1",
+        }
+
+    def free_slots(ws: Any, attempt: int) -> int:
+        """Count the assembly slots a new full-size request can take, then free them."""
+
+        ids = [f"probe-{attempt}-{index}" for index in range(slots + 1)]
+        rejections = [
+            _start_rejection(ws, probe_start(call_id), f"probe-marker-{attempt}-{index}")
+            for index, call_id in enumerate(ids)
+        ]
+        for call_id in ids:
+            ws.send_json({"type": "cancel", "call_id": call_id})
+        marker(ws, f"probe-done-{attempt}")
+        # The probe counts only if the limit itself still holds.
+        assert rejections[-1] is not None
+        return sum(rejection is None for rejection in rejections)
+
+    tracemalloc.start()
+    try:
+        with TestClient(app) as client, open_bridge(client) as ws:
+            marker(ws, "warm-up")
+            gc.collect()
+            baseline = tracemalloc.get_traced_memory()[0]
+
+            # Success.
+            frames, digest = request("success")
+            for frame in frames:
+                ws.send_json(frame)
+            assert ws.receive_json() == {"type": "accepted", "call_id": "success"}
+            assert ws.receive_json()["result"] == {"ok": True}
+            assert delivered[-1] == ("store", digest)
+
+            # Decode failure: the assembled bytes do not match the announced digest.
+            frames, _ = request("bad-digest")
+            frames[0]["sha256"] = frames[-1]["sha256"] = "0" * 64
+            for frame in frames:
+                ws.send_json(frame)
+            assert error(ws, "bad-digest")["message"] == "Forwarded request digest mismatch"
+
+            # Assembly failure: a chunk arrives out of order.
+            frames, _ = request("out-of-order")
+            for frame in (frames[0], frames[1], frames[3]):
+                ws.send_json(frame)
+            assert error(ws, "out-of-order")["delivery_state"] == "not_sent"
+
+            # Cancel during assembly.
+            frames, _ = request("cancel-assembly")
+            for frame in frames[:4]:
+                ws.send_json(frame)
+            ws.send_json({"type": "cancel", "call_id": "cancel-assembly"})
+            marker(ws, "after-cancel-assembly")
+
+            # Assembly timeout.
+            monkeypatch.setattr(controller_ws, "BRIDGE_ASSEMBLY_TIMEOUT_SECONDS", 0.2)
+            frames, _ = request("timeout")
+            for frame in frames[:3]:
+                ws.send_json(frame)
+            assert error(ws, "timeout")["message"] == "Forwarded request chunk assembly timed out"
+            monkeypatch.setattr(controller_ws, "BRIDGE_ASSEMBLY_TIMEOUT_SECONDS", 30.0)
+
+            # Cancel during decode.
+            hold_decode()
+            frames, _ = request("cancel-decode")
+            for frame in frames:
+                ws.send_json(frame)
+            assert decoding.wait(5)
+            ws.send_json({"type": "cancel", "call_id": "cancel-decode"})
+            marker(ws, "after-cancel-decode")
+            release_decode()
+
+            # Cancel after the decoded request was dispatched.
+            frames, _ = request("cancel-dispatched", method="block")
+            for frame in frames:
+                ws.send_json(frame)
+            assert ws.receive_json() == {"type": "accepted", "call_id": "cancel-dispatched"}
+            assert dispatched.wait(5)
+            ws.send_json({"type": "cancel", "call_id": "cancel-dispatched"})
+            assert error(ws, "cancel-dispatched")["delivery_state"] == "accepted_unknown"
+
+            # Disconnect during assembly, on a second bridge.
+            with open_bridge(client) as other_ws:
+                frames, _ = request("disconnect-assembly")
+                for frame in frames[:4]:
+                    other_ws.send_json(frame)
+                marker(other_ws, "before-disconnect-assembly")
+
+            # Disconnect during decode, on a third bridge.
+            hold_decode()
+            with open_bridge(client) as other_ws:
+                frames, _ = request("disconnect-decode")
+                for frame in frames:
+                    other_ws.send_json(frame)
+                assert decoding.wait(5)
+            release_decode()
+            del frames, other_ws
+
+            # The first bridge stays open and idle: nothing request-sized may
+            # remain, and every assembly slot must be free again.
+            for attempt in range(50):
+                gc.collect()
+                retained = tracemalloc.get_traced_memory()[0] - baseline
+                available = free_slots(ws, attempt)
+                if retained < 1024 * 1024 and available == slots:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail(f"{retained} bytes retained and {available}/{slots} slots free")
+    finally:
+        release_decode()
+        tracemalloc.stop()
+
+    assert [method for method, _digest in delivered if method != "marker"] == ["store"]
+
+
+def test_bridge_previous_requester_cannot_start_chunked_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, connection = _chunked_bridge(monkeypatch)
+    start = _request_frames("chunked", _canonical(_CHUNKED_RPC))[0]
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        opened = _open(ws, protocol_version=2, capabilities=["result_chunks_v1", "program_rpc_v1"])
+        assert "request_chunks_v1" in opened["capabilities"]
+        assert opened["negotiated_capabilities"] == ["program_rpc_v1", "result_chunks_v1"]
+        ws.send_json(start)
+        error = ws.receive_json()
+        assert error["call_id"] == "chunked"
+        assert error["delivery_state"] == "not_sent"
+        assert error["message"] == "Unnegotiated forwarded request chunks"
+        ws.send_json(
+            {"type": "call", "call_id": "single", "operation": "rpc", "payload": _CHUNKED_RPC}
+        )
+        assert ws.receive_json() == {"type": "accepted", "call_id": "single"}
+        assert ws.receive_json()["result"] == _CHUNKED_RPC
+    assert connection.received == [(_CHUNKED_RPC["method"], _CHUNKED_RPC["params"])]
 
 
 def test_bridge_forwards_replay_metadata_without_decorating_rpc_params() -> None:
@@ -1661,7 +2184,7 @@ def _assembly_start(
         "sequence": 0,
         "chunk_count": chunk_count
         if chunk_count is not None
-        else math.ceil(length / forwarding.BRIDGE_RESULT_CHUNK_BYTES),
+        else math.ceil(length / forwarding.BRIDGE_CHUNK_BYTES),
         "byte_length": length,
         "sha256": digest or hashlib.sha256(raw).hexdigest(),
         "encoding": "base64",
@@ -1680,8 +2203,6 @@ async def _assert_terminal_protocol_failure(
     assert pending.assembly is None
     assert connection._assembly_bytes == 0
     assert connection._active_assemblies == 0
-    await asyncio.gather(*tuple(connection._cancel_tasks), return_exceptions=True)
-    assert connection._cancel_tasks == set()
 
 
 @pytest.mark.asyncio
@@ -1752,10 +2273,19 @@ async def test_forwarded_connection_surfaces_and_delivery_state(
     inference = [chunk async for chunk in connection.llm_complete_stream("request-1", [], "model")]
     assert inference == [{"content": "partial"}]
 
+    def cancels() -> int:
+        return sum(frame.get("type") == "cancel" for frame in bridge.sent)
+
+    async def until_cancels(count: int) -> None:
+        # The connection sends cancel frames from its own cleanup tasks.
+        async with asyncio.timeout(1):
+            while cancels() < count:
+                await asyncio.sleep(0)
+
     with pytest.raises(ForwardedDeliveryError) as exc:
         await connection.rpc_call("slow", {}, timeout=0.01)
     assert exc.value.delivery_state == "accepted_unknown"
-    assert any(frame["type"] == "cancel" for frame in bridge.sent)
+    await until_cancels(1)
     assert all("executor-token" not in json.dumps(frame) for frame in bridge.sent)
 
     slow_tool = asyncio.create_task(
@@ -1773,7 +2303,7 @@ async def test_forwarded_connection_surfaces_and_delivery_state(
     slow_tool.cancel()
     with pytest.raises(asyncio.CancelledError):
         await slow_tool
-    assert any(frame.get("type") == "cancel" for frame in bridge.sent)
+    await until_cancels(2)
 
     await connection.close()
 
@@ -1818,7 +2348,6 @@ async def test_forwarded_event_overflow_isolated_to_one_call() -> None:
         overflow.future.result()
     assert exc.value.executor_instance_id == "executor-instance-a"
     assert sibling.future.result()["output"] == "ok"
-    await asyncio.gather(*tuple(connection._cancel_tasks), return_exceptions=True)
     assert connection.connected is False
 
 
@@ -1884,6 +2413,8 @@ async def test_forwarded_old_controller_unnegotiated_oversized_chunks_are_call_l
         (1, [], []),
         (0, ["result_chunks_v1"], []),
         (None, None, []),
+        (2, ["request_chunks_v1"], ["request_chunks_v1"]),
+        (1, ["request_chunks_v1"], []),
     ],
 )
 def test_bridge_negotiation_matrix(
@@ -2380,9 +2911,12 @@ async def test_forwarded_cancellation_while_awaiting_acceptance_cleans_up(
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    assert any(frame.get("type") == "cancel" for frame in bridge.sent)
     assert connection._pending == {}
     assert connection._tool_bridge_ids == {}
+    # The connection's cleanup worker sends the cancel after the caller left.
+    async with asyncio.timeout(1):
+        while not any(frame.get("type") == "cancel" for frame in bridge.sent):
+            await asyncio.sleep(0)
     await connection.close()
 
 
@@ -2468,6 +3002,298 @@ async def test_forwarded_oversized_outbound_call_is_not_sent(
     await connection.close()
 
 
+class _RequestChunkBridge(_FakeClientBridge):
+    """Owner fake that negotiates request chunks and can fail a transfer."""
+
+    def __init__(
+        self,
+        *,
+        reject_start: bool = False,
+        lose_after_end: bool = False,
+        hold_chunks: asyncio.Event | None = None,
+        hold_cancel: asyncio.Event | None = None,
+    ) -> None:
+        super().__init__()
+        self.reject_start = reject_start
+        self.lose_after_end = lose_after_end
+        self.hold_chunks = hold_chunks
+        self.hold_cancel = hold_cancel
+
+    async def send(self, raw: str) -> None:
+        frame = json.loads(raw)
+        self.sent.append(frame)
+        if frame["type"] == "open":
+            self.incoming.put_nowait(
+                json.dumps(
+                    {
+                        "type": "opened",
+                        "owner_id": frame["target_owner_id"],
+                        "epoch": frame["target_epoch"],
+                        "protocol_version": 2,
+                        "capabilities": ["result_chunks_v1", "program_rpc_v1", "request_chunks_v1"],
+                        "negotiated_capabilities": [
+                            "program_rpc_v1",
+                            "request_chunks_v1",
+                            "result_chunks_v1",
+                        ],
+                    }
+                )
+            )
+        elif frame["type"] == "call_start" and self.reject_start:
+            self.incoming.put_nowait(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "call_id": frame["call_id"],
+                        "delivery_state": "not_sent",
+                        "code": "executor_bridge_capacity",
+                        "message": "Forwarded request assembly limit exceeded",
+                    }
+                )
+            )
+            # Let the receive loop settle the call before the next chunk.
+            await asyncio.sleep(0.05)
+        elif frame["type"] == "call_end" and self.lose_after_end:
+            # The frame went out, then the connection drops while the write
+            # still drains.
+            self.incoming.put_nowait(None)
+            await asyncio.sleep(0.05)
+        elif frame["type"] == "call_chunk" and self.hold_chunks is not None:
+            # A slow owner: the write does not finish until released.
+            await self.hold_chunks.wait()
+        elif frame["type"] == "cancel" and self.hold_cancel is not None:
+            await self.hold_cancel.wait()
+
+
+def _forwarded_connection() -> ForwardedExecutorConnection:
+    return ForwardedExecutorConnection(
+        executor_id="exec-1",
+        capabilities=ExecutorCapabilities(),
+        owner_id="controller-b:boot-b",
+        epoch=7,
+        owner_internal_url="http://controller-b:8000",
+        requester_owner_id="controller-a:boot-a",
+        auth_provider=SimpleNamespace(sign_controller_jwt=lambda *_args: "jwt"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_forwarded_request_above_bridge_limit_names_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cognis.providers.executor.forwarding as forwarding
+
+    bridge = _RequestChunkBridge()
+
+    async def fake_connect(*_args: Any, **_kwargs: Any) -> _FakeClientBridge:
+        return bridge
+
+    monkeypatch.setattr(forwarding, "connect", fake_connect)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNKED_MAX_BYTES", 2 * 1024 * 1024)
+    connection = _forwarded_connection()
+
+    with pytest.raises(ForwardedDeliveryError) as exc:
+        await connection.rpc_call(
+            "custom.large_request", {"value": "x" * (3 * 1024 * 1024)}, timeout=1
+        )
+
+    assert str(exc.value) == (
+        "Forwarded executor request is 3.0 MiB; the bridge between controller replicas "
+        "carries at most 2 MiB per request"
+    )
+    assert exc.value.delivery_state == "not_sent"
+    assert exc.value.code == "executor_request_too_large"
+    assert [frame["type"] for frame in bridge.sent] == ["open"]
+    assert connection.pending_call_count == 0
+    await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_request_rejected_at_start_stops_transfer_as_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cognis.providers.executor.forwarding as forwarding
+
+    bridge = _RequestChunkBridge(reject_start=True)
+
+    async def fake_connect(*_args: Any, **_kwargs: Any) -> _FakeClientBridge:
+        return bridge
+
+    monkeypatch.setattr(forwarding, "connect", fake_connect)
+    connection = _forwarded_connection()
+
+    with pytest.raises(ForwardedDeliveryError) as exc:
+        await connection.rpc_call(
+            "custom.large_request", {"value": "x" * (2 * 1024 * 1024)}, timeout=1
+        )
+
+    assert exc.value.delivery_state == "not_sent"
+    assert exc.value.code == "executor_bridge_capacity"
+    assert [frame["type"] for frame in bridge.sent] == ["open", "call_start"]
+    assert connection.pending_call_count == 0
+    await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_chunked_request_disconnect_during_send_fence_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cognis.providers.executor.forwarding as forwarding
+
+    bridge = _RequestChunkBridge()
+
+    async def fake_connect(*_args: Any, **_kwargs: Any) -> _FakeClientBridge:
+        return bridge
+
+    async def fence(_executor_id: str, _instance_id: str | None) -> None:
+        # The bridge drops while the ownership check runs before call_end.
+        bridge.incoming.put_nowait(None)
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(forwarding, "connect", fake_connect)
+    connection = _forwarded_connection()
+
+    with pytest.raises(ForwardedDeliveryError) as exc:
+        await connection.rpc_call(
+            "custom.large_request",
+            {"value": "x" * (2 * 1024 * 1024)},
+            timeout=1,
+            before_send=fence,
+        )
+
+    assert exc.value.delivery_state == "not_sent"
+    assert "call_end" not in [frame["type"] for frame in bridge.sent]
+    await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_chunked_request_lost_after_final_write_is_accepted_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cognis.providers.executor.forwarding as forwarding
+
+    bridge = _RequestChunkBridge(lose_after_end=True)
+
+    async def fake_connect(*_args: Any, **_kwargs: Any) -> _FakeClientBridge:
+        return bridge
+
+    monkeypatch.setattr(forwarding, "connect", fake_connect)
+    connection = _forwarded_connection()
+
+    with pytest.raises(ForwardedDeliveryError) as exc:
+        await connection.rpc_call("custom.large_request", {"value": "x" * (2 * 1024 * 1024)})
+
+    # call_end reached the owner, which may have dispatched it.
+    assert bridge.sent[-1]["type"] == "call_end"
+    assert exc.value.delivery_state == "accepted_unknown"
+    await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_request_waiting_for_transfer_holds_no_encoded_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+
+    import cognis.providers.executor.forwarding as forwarding
+
+    release = asyncio.Event()
+    bridge = _RequestChunkBridge(hold_chunks=release)
+
+    async def fake_connect(*_args: Any, **_kwargs: Any) -> _FakeClientBridge:
+        return bridge
+
+    monkeypatch.setattr(forwarding, "connect", fake_connect)
+    connection = _forwarded_connection()
+    size = 8 * 1024 * 1024
+    params = {"value": "x" * size}
+    calls: list[asyncio.Task[dict[str, Any]]] = []
+    tracemalloc.start()
+    try:
+        # The first call's transfer stalls on its first chunk.
+        calls.append(asyncio.create_task(connection.rpc_call("custom.large", params, timeout=30)))
+        async with asyncio.timeout(10):
+            while not any(frame["type"] == "call_chunk" for frame in bridge.sent):
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        transferring = tracemalloc.get_traced_memory()[0]
+        # A second call of the same size queues behind it.
+        calls.append(asyncio.create_task(connection.rpc_call("custom.large", params, timeout=30)))
+        async with asyncio.timeout(10):
+            while connection.pending_call_count < 2:
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        waiting_holds = tracemalloc.get_traced_memory()[0] - transferring
+    finally:
+        tracemalloc.stop()
+        release.set()
+        for call in calls:
+            call.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+        await connection.close()
+
+    # The waiting call holds no encoded copy of its 8 MiB request.
+    assert waiting_holds < 256 * 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["fence_rejects", "caller_cancelled"])
+async def test_forwarded_request_cancelled_during_abort_cleanup_frees_its_slot(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import cognis.providers.executor.forwarding as forwarding
+
+    hold_chunks = asyncio.Event()
+    hold_cancel = asyncio.Event()
+    if failure == "fence_rejects":
+        hold_chunks.set()
+    bridge = _RequestChunkBridge(hold_chunks=hold_chunks, hold_cancel=hold_cancel)
+
+    async def fake_connect(*_args: Any, **_kwargs: Any) -> _FakeClientBridge:
+        return bridge
+
+    async def fence(_executor_id: str, _instance_id: str | None) -> None:
+        raise PermissionError("executor ownership moved")
+
+    monkeypatch.setattr(forwarding, "connect", fake_connect)
+    connection = _forwarded_connection()
+    call = asyncio.create_task(
+        connection.rpc_call(
+            "custom.large",
+            {"value": "x" * (2 * 1024 * 1024)},
+            timeout=30,
+            before_send=fence if failure == "fence_rejects" else None,
+        )
+    )
+    try:
+        async with asyncio.timeout(10):
+            if failure == "caller_cancelled":
+                while not any(frame["type"] == "call_chunk" for frame in bridge.sent):
+                    await asyncio.sleep(0.01)
+                call.cancel()
+            # The owner is told to drop the partial request while the caller
+            # may be cancelled again; the cancel write stays blocked.
+            while not any(frame["type"] == "cancel" for frame in bridge.sent):
+                await asyncio.sleep(0.01)
+        call.cancel()
+        expected = PermissionError if failure == "fence_rejects" else asyncio.CancelledError
+        with pytest.raises(expected):
+            await call
+        # The caller is gone and its slot free while the cleanup write blocks.
+        assert connection.pending_call_count == 0
+        assert connection._send_lock.locked()
+        hold_cancel.set()
+        async with asyncio.timeout(5):
+            while connection._send_lock.locked():
+                await asyncio.sleep(0.01)
+    finally:
+        hold_chunks.set()
+        hold_cancel.set()
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        await connection.close()
+
+
 @pytest.mark.asyncio
 async def test_forwarded_close_before_submission_is_not_sent() -> None:
     connection = ForwardedExecutorConnection(
@@ -2495,10 +3321,10 @@ async def test_forwarded_chunk_state_machine_rejects_out_of_order_and_cleans_up(
 ) -> None:
     import cognis.providers.executor.forwarding as forwarding
 
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_MAX_BYTES", 8)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_AGGREGATE_MAX_BYTES", 8)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_CHUNK_BYTES", 2)
-    monkeypatch.setattr(forwarding, "BRIDGE_MAX_RESULT_CHUNKS", 2)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNKED_MAX_BYTES", 8)
+    monkeypatch.setattr(forwarding, "BRIDGE_ASSEMBLY_AGGREGATE_MAX_BYTES", 8)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNK_BYTES", 2)
+    monkeypatch.setattr(forwarding, "BRIDGE_MAX_CHUNKS", 2)
     connection = ForwardedExecutorConnection(
         executor_id="exec-1",
         capabilities=ExecutorCapabilities(),
@@ -2539,10 +3365,10 @@ async def test_forwarded_assembly_limits_reserve_before_allocation(
 ) -> None:
     import cognis.providers.executor.forwarding as forwarding
 
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_MAX_BYTES", 16)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_AGGREGATE_MAX_BYTES", 8)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_CHUNK_BYTES", 4)
-    monkeypatch.setattr(forwarding, "BRIDGE_MAX_RESULT_CHUNKS", 4)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNKED_MAX_BYTES", 16)
+    monkeypatch.setattr(forwarding, "BRIDGE_ASSEMBLY_AGGREGATE_MAX_BYTES", 8)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNK_BYTES", 4)
+    monkeypatch.setattr(forwarding, "BRIDGE_MAX_CHUNKS", 4)
     monkeypatch.setattr(forwarding, "BRIDGE_MAX_ACTIVE_ASSEMBLIES", 1)
     connection = ForwardedExecutorConnection(
         executor_id="exec-1",
@@ -2619,10 +3445,10 @@ async def test_forwarded_chunk_protocol_failures_are_call_local(
 ) -> None:
     import cognis.providers.executor.forwarding as forwarding
 
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_CHUNK_BYTES", 4)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_MAX_BYTES", 16)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_AGGREGATE_MAX_BYTES", 16)
-    monkeypatch.setattr(forwarding, "BRIDGE_MAX_RESULT_CHUNKS", 4)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNK_BYTES", 4)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNKED_MAX_BYTES", 16)
+    monkeypatch.setattr(forwarding, "BRIDGE_ASSEMBLY_AGGREGATE_MAX_BYTES", 16)
+    monkeypatch.setattr(forwarding, "BRIDGE_MAX_CHUNKS", 4)
     connection, pending = _assembly_connection()
     raw = b'{"a":1}'
 
@@ -2726,10 +3552,10 @@ async def test_forwarded_interleaved_assemblies_release_aggregate(
 ) -> None:
     import cognis.providers.executor.forwarding as forwarding
 
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_CHUNK_BYTES", 4)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_MAX_BYTES", 16)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_AGGREGATE_MAX_BYTES", 16)
-    monkeypatch.setattr(forwarding, "BRIDGE_MAX_RESULT_CHUNKS", 4)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNK_BYTES", 4)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNKED_MAX_BYTES", 16)
+    monkeypatch.setattr(forwarding, "BRIDGE_ASSEMBLY_AGGREGATE_MAX_BYTES", 16)
+    monkeypatch.setattr(forwarding, "BRIDGE_MAX_CHUNKS", 4)
     connection = ForwardedExecutorConnection(
         executor_id="exec-1",
         capabilities=ExecutorCapabilities(),
@@ -2778,10 +3604,10 @@ async def test_forwarded_unpaired_surrogate_encoding_failure_is_call_local(
 ) -> None:
     import cognis.providers.executor.forwarding as forwarding
 
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_CHUNK_BYTES", 64)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_MAX_BYTES", 64)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_AGGREGATE_MAX_BYTES", 64)
-    monkeypatch.setattr(forwarding, "BRIDGE_MAX_RESULT_CHUNKS", 1)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNK_BYTES", 64)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNKED_MAX_BYTES", 64)
+    monkeypatch.setattr(forwarding, "BRIDGE_ASSEMBLY_AGGREGATE_MAX_BYTES", 64)
+    monkeypatch.setattr(forwarding, "BRIDGE_MAX_CHUNKS", 1)
     connection, pending = _assembly_connection()
     raw = b'{"x":"\\ud800"}'
     connection._accept_result_start("bad", _assembly_start(raw))
@@ -2802,13 +3628,13 @@ async def test_forwarded_unpaired_surrogate_encoding_failure_is_call_local(
 def test_forwarded_raw_chunk_frame_is_below_frame_ceiling() -> None:
     import cognis.providers.executor.forwarding as forwarding
 
-    payload = base64.b64encode(b"x" * forwarding.BRIDGE_RESULT_CHUNK_BYTES).decode()
+    payload = base64.b64encode(b"x" * forwarding.BRIDGE_CHUNK_BYTES).decode()
     frame = json.dumps(
         {"type": "result_chunk", "call_id": "call", "sequence": 0, "payload": payload},
         separators=(",", ":"),
     ).encode()
     assert len(frame) < 256 * 1024
-    assert forwarding.BRIDGE_RESULT_CHUNK_BYTES == 180 * 1024
+    assert forwarding.BRIDGE_CHUNK_BYTES == 180 * 1024
 
 
 @pytest.mark.asyncio
@@ -2817,10 +3643,10 @@ async def test_forwarded_result_limits_reject_before_reservation(
 ) -> None:
     import cognis.providers.executor.forwarding as forwarding
 
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_CHUNK_BYTES", 4)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_MAX_BYTES", 8)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_AGGREGATE_MAX_BYTES", 8)
-    monkeypatch.setattr(forwarding, "BRIDGE_MAX_RESULT_CHUNKS", 2)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNK_BYTES", 4)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNKED_MAX_BYTES", 8)
+    monkeypatch.setattr(forwarding, "BRIDGE_ASSEMBLY_AGGREGATE_MAX_BYTES", 8)
+    monkeypatch.setattr(forwarding, "BRIDGE_MAX_CHUNKS", 2)
     monkeypatch.setattr(forwarding, "BRIDGE_MAX_ACTIVE_ASSEMBLIES", 1)
     connection, first = _assembly_connection()
     connection._accept_result_start(
@@ -2853,7 +3679,6 @@ async def test_forwarded_result_limits_reject_before_reservation(
     assert third.assembly is None
     assert connection._assembly_bytes == 0
     assert connection._active_assemblies == 0
-    await asyncio.gather(*tuple(connection._cancel_tasks), return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -2862,8 +3687,8 @@ async def test_forwarded_assembly_timeout_and_disconnect_clear_all(
 ) -> None:
     import cognis.providers.executor.forwarding as forwarding
 
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_CHUNK_BYTES", 4)
-    monkeypatch.setattr(forwarding, "BRIDGE_RESULT_ASSEMBLY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(forwarding, "BRIDGE_CHUNK_BYTES", 4)
+    monkeypatch.setattr(forwarding, "BRIDGE_ASSEMBLY_TIMEOUT_SECONDS", 0.01)
     connection, pending = _assembly_connection()
     connection._accept_result_start("bad", _assembly_start(b"12345678", chunk_count=2))
     await asyncio.sleep(0.03)
@@ -2953,12 +3778,21 @@ async def test_forwarded_caller_timeout_during_active_assembly_cleans_immediatel
 
 
 @pytest.mark.asyncio
-async def test_forwarded_close_clears_pending_assemblies_and_cancel_tasks() -> None:
+async def test_forwarded_close_clears_pending_assemblies_and_cleanups() -> None:
     connection, pending = _assembly_connection()
+    bridge = _FakeClientBridge()
+    connection._ws = bridge  # type: ignore[assignment]
+    connection._connected = True
+    pending.ws = bridge  # type: ignore[assignment]
+    pending.written = pending.submitted = True
     connection._tool_bridge_ids["tool"] = "bad"
     connection._accept_result_start("bad", _assembly_start(b"12345678", chunk_count=2))
-    connection._schedule_cancel("bad")
+    connection._queue_cleanup("bad", pending)
+    assert pending.cleanup_queued
     await connection.close()
+    assert connection._cleanup_worker is None
+    assert connection._cleanup_queue.empty()
+    assert not any(frame["type"] == "cancel" for frame in bridge.sent)
     assert pending.assembly is None
     assert connection._pending == {}
     assert connection._assembly_bytes == 0
@@ -2984,6 +3818,7 @@ async def test_forwarded_close_cannot_reopen_for_scheduled_protocol_cancel(
     bridge = _FakeClientBridge()
     connection._ws = bridge  # type: ignore[assignment]
     connection._connected = True
+    pending.ws = bridge  # type: ignore[assignment]
     connection._protocol_failure("bad", "bad chunk")
 
     await connection.close()
@@ -2992,7 +3827,7 @@ async def test_forwarded_close_cannot_reopen_for_scheduled_protocol_cancel(
     assert connection._ws is None
     assert connection.connected is False
     assert connection._receiver is None or connection._receiver.done()
-    assert connection._cancel_tasks == set()
+    assert connection._cleanup_worker is None
     assert bridge.closed is True
     with pytest.raises(ForwardedDeliveryError, match="bad chunk"):
         pending.future.result()
@@ -3175,10 +4010,16 @@ async def test_proxy_refresh_updates_forwarded_capabilities() -> None:
     assert proxy is not None
     assert proxy.capabilities.tools == ["read"]
 
-    row.runtime_metadata = {"capabilities": {"tools": ["read", "write"]}}
+    assert proxy.capabilities.program_full_results is False
+
+    # The owner persists what its executor negotiated at executor.ready.
+    row.runtime_metadata = {
+        "capabilities": {"tools": ["read", "write"], "program_full_results": True}
+    }
     await provider.refresh_cluster_directory()
     assert provider.get_connection("exec-1") is proxy
     assert proxy.capabilities.tools == ["read", "write"]
+    assert proxy.capabilities.program_full_results is True
 
 
 @pytest.mark.asyncio

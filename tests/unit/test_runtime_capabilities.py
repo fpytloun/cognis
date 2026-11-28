@@ -234,6 +234,9 @@ async def test_runner_configure_and_ready_payloads_include_capabilities() -> Non
     assert configure_result["capabilities"]["mcp_credential_bindings"] is True
     assert configure_result["observed_capabilities"]["schema_version"] == CAPABILITY_SCHEMA_VERSION
     assert "observed_capabilities" in configure_result["runtime_metadata"]
-    ready = runner._build_ready_params(None)  # noqa: SLF001
+    ready = runner._build_ready_params(  # noqa: SLF001
+        None,
+        await runner._current_capability_report(),  # noqa: SLF001
+    )
     assert ready["mcp_credential_binding_protocol"] == MCP_CREDENTIAL_BINDING_PROTOCOL
     assert ready["observed_capabilities"]["schema_version"] == CAPABILITY_SCHEMA_VERSION

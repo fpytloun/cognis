@@ -2167,7 +2167,7 @@ def _non_user_attachment_content_text(part: dict[str, Any]) -> str:
         image_url = part.get("image_url")
         if isinstance(image_url, dict):
             image_url = image_url.get("url")
-        if isinstance(image_url, str) and image_url:
+        if isinstance(image_url, str) and image_url and not image_url.startswith("data:"):
             return f"[Image attachment omitted from non-user message: {image_url}]"
         return "[Image attachment omitted from non-user message.]"
     if part_type in {"input_file", "file"}:
@@ -2206,12 +2206,7 @@ def _normalize_message_content(content: Any, *, allow_native_attachments: bool =
                         {"type": "input_text", "text": _non_user_attachment_content_text(part)}
                     )
                     continue
-                input_file_item = {"type": "input_file"}
-                if isinstance(part.get("file_id"), str) and part["file_id"]:
-                    input_file_item["file_id"] = part["file_id"]
-                elif isinstance(part.get("file_url"), str) and part["file_url"]:
-                    input_file_item["file_url"] = part["file_url"]
-                if len(input_file_item) > 1:
+                if (input_file_item := _input_file_item(part)) is not None:
                     normalized.append(input_file_item)
                 continue
             if part_type == "input_image":
@@ -2254,19 +2249,28 @@ def _normalize_message_content(content: Any, *, allow_native_attachments: bool =
                     )
                     continue
                 file_data = part.get("file")
-                if isinstance(file_data, dict):
-                    item = {"type": "input_file"}
-                    if isinstance(file_data.get("file_id"), str) and file_data["file_id"]:
-                        item["file_id"] = file_data["file_id"]
-                    elif isinstance(file_data.get("file_url"), str) and file_data["file_url"]:
-                        item["file_url"] = file_data["file_url"]
-                    if len(item) > 1:
-                        normalized.append(item)
+                if isinstance(file_data, dict) and (item := _input_file_item(file_data)):
+                    normalized.append(item)
                 continue
         return normalized
     if content is None:
         return ""
     return content
+
+
+def _input_file_item(source: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a Responses ``input_file`` item for one file reference, if any."""
+
+    item: dict[str, Any] = {"type": "input_file"}
+    if isinstance(source.get("file_id"), str) and source["file_id"]:
+        item["file_id"] = source["file_id"]
+    elif isinstance(source.get("file_data"), str) and source["file_data"]:
+        item["file_data"] = source["file_data"]
+        if isinstance(source.get("filename"), str) and source["filename"]:
+            item["filename"] = source["filename"]
+    elif isinstance(source.get("file_url"), str) and source["file_url"]:
+        item["file_url"] = source["file_url"]
+    return item if len(item) > 1 else None
 
 
 def _get_output_item(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -2356,11 +2360,13 @@ def _tool_to_responses_tool(tool: Any, *, apply_patch_tool_type: str = "") -> di
                 "parameters": function.get("parameters")
                 if isinstance(function.get("parameters"), dict)
                 else {},
+                # Responses treats an omitted flag as a request for strict mode,
+                # which rejects JSON Schema keywords such as oneOf, not or
+                # uniqueItems. Opt out explicitly, as the Codex reference client does.
+                "strict": bool(function.get("strict", False)),
             }
             if "defer_loading" in function:
                 converted["defer_loading"] = bool(function.get("defer_loading"))
-            if "strict" in function:
-                converted["strict"] = bool(function.get("strict"))
             return converted
     return dict(tool) if isinstance(tool, dict) else {"type": "function", "name": str(tool)}
 

@@ -7,15 +7,12 @@ notification. Avatar sources remain private; projects receive their own snapshot
 
 from __future__ import annotations
 
-import asyncio
-from datetime import UTC, datetime
 from typing import Any, Literal
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cognis.core.artifact_access import artifact_authorized_for_conversation
-from cognis.core.deliverable_media import _image_dimensions
+from cognis.core.avatar_images import AvatarImageError, snapshot_avatar_image
 from cognis.core.inbox import stage_share_notification
 from cognis.core.project_access import normalize_project_role, resolve_project_role, role_satisfies
 from cognis.store.models import User
@@ -23,7 +20,7 @@ from cognis.store.project_queries import list_active_project_grants, update_proj
 from cognis.store.queries import (
     create_project_grant,
     get_active_project_grant,
-    get_artifact_record,
+    get_active_user,
     get_project,
     get_project_grant,
     get_user,
@@ -174,13 +171,18 @@ class ProjectManagementService:
                 else:
                     if grant.revoked_at is not None:
                         raise ProjectManagementError("Project grant not found", 404)
+                    if grant.grantee_user_email and not await get_active_user(
+                        session, grant.grantee_user_email
+                    ):
+                        raise ProjectManagementError(
+                            "Share recipient is disabled; the grant can only be revoked", 409
+                        )
                     change = "updated" if normalize_project_role(grant.permission) != role else None
                     if change:
                         await update_project_grant_permission(session, grant_id, str(role))
             else:
                 email = (grantee_email or "").strip().lower()
-                user = await get_user(session, email)
-                if user is None or not user.is_active or user.role == "system":
+                if await get_active_user(session, email) is None:
                     raise ProjectManagementError("Share recipient is unavailable")
                 if email == project.owner_email:
                     raise ProjectManagementError("The project owner already has access")
@@ -242,65 +244,14 @@ class ProjectManagementService:
         runtime_metadata: dict[str, Any] | None = None,
     ) -> str:
         """Validate authorized image bytes and create a project-owned snapshot."""
-        store = self.artifact_store
-        if store is None:
-            raise ProjectManagementError("Artifact store is unavailable")
-        async with self.session_factory() as session:
-            row = await get_artifact_record(session, content_ref)
-            if runtime_metadata is not None:
-                allowed = await artifact_authorized_for_conversation(
-                    session,
-                    artifact=row,
-                    owner_email=actor,
-                    conversation_id=runtime_metadata.get("conversation_id"),
-                    agent_id=runtime_metadata.get("agent_id"),
-                    session_id=runtime_metadata.get("session_id"),
-                )
-            else:
-                allowed = (
-                    row is not None
-                    and row.owner_email == actor
-                    and row.status != "deleted"
-                    and row.deleted_at is None
-                    and (
-                        row.expires_at is None
-                        or row.expires_at.replace(tzinfo=row.expires_at.tzinfo or UTC)
-                        > datetime.now(UTC)
-                    )
-                )
-            if row is not None:
-                if not allowed:
-                    raise ProjectManagementError("Image not found", 404)
-                location = (row.namespace, row.object_id, row.filename)
-            else:
-                location = None
-        if location is None:
-            # Existing uploaded/generated REST avatars predate artifact records.
-            # Tools may not use this owner-only path to bypass agent content scope.
-            if runtime_metadata is not None:
-                raise ProjectManagementError("Image not found", 404)
-            for namespace in ("avatars", "images"):
-                meta = await store.async_load_metadata(namespace, content_ref, "image")
-                if meta is not None and meta.owner_email == actor:
-                    location = (namespace, content_ref, "image")
-                    break
-            if location is None:
-                raise ProjectManagementError("Image not found", 404)
         try:
-            content, mime_type = await store.async_load(*location)
-        except FileNotFoundError as exc:
-            raise ProjectManagementError("Image not found", 404) from exc
-        if not 0 < len(content) <= 20 * 1024 * 1024 or mime_type not in (
-            "image/png",
-            "image/jpeg",
-            "image/webp",
-        ):
-            raise ProjectManagementError("Avatar must be a PNG, JPEG, or WebP image up to 20 MB")
-        dimensions = await asyncio.to_thread(_image_dimensions, content, mime_type)
-        if dimensions is None or dimensions[0] * dimensions[1] > 16_777_216:
-            raise ProjectManagementError("Avatar image is invalid or exceeds the pixel limit")
-        image_id = store.generate_id("img")
-        await store.async_save(
-            "avatars", image_id, "image", content, mime_type, owner_email=project_owner
-        )
-        return str(image_id)
+            return await snapshot_avatar_image(
+                self.session_factory,
+                self.artifact_store,
+                content_ref,
+                actor=actor,
+                owner=project_owner,
+                runtime_metadata=runtime_metadata,
+            )
+        except AvatarImageError as exc:
+            raise ProjectManagementError(str(exc), exc.status) from exc

@@ -69,6 +69,10 @@ After authentication, `executor.ready` negotiates `message_transport:
 "chunked-json-v1"` in its parameters and registration result. Both peers must
 advertise support before sending chunks; mixed-version connections retain the
 original JSON-RPC format. Upgrade both controller and executor for large transfers.
+An executor accepts at most 32 MiB per WebSocket message
+(`EXECUTOR_WS_MAX_MESSAGE_BYTES`). Without chunked transport the controller
+rejects a larger request before sending it (`executor_message_too_large`,
+`not_sent`) instead of letting the executor close the connection.
 
 Logical messages over 65,536 characters are split into JSON-RPC
 `transport.chunk` notifications. Each carries `transfer_id` (32-character ID),
@@ -425,6 +429,23 @@ process list, command output, or credential material.
 "tool.cancel" → {
     "call_id": str
 }
+
+# Stop one background shell on its owner's request (Ongoing work drawer).
+# Sent once and never replayed; the controller checks ownership first.
+# Executors advertise it with background_shell_stop_protocol =
+# "shell-background-stop-v1" in their ready params; for an executor without
+# it (or one answering -32601, directly or through a forwarding controller)
+# the controller returns 409 executor_outdated and sends nothing.
+"shell.background_stop" → {
+    "shell_id": str,
+    "conversation_id": str,           # Must match the shell's conversation
+    "incarnation": str                # Must match the running shell
+}
+# → {"stopped": true, "shell": {...}}
+#   {"stopped": false, "reason": "not_found" | "finished", "shell"?: {...}}
+# A stopped shell still sends shell.background_completed, with
+# status "killed" and stopped_by "user", so the agent is told the user
+# stopped it. bash_kill suppresses that notification.
 
 # LLM completion — proxy through executor's local LiteLLM
 # The controller resolves the provider, model prefix, and credentials,
@@ -1149,3 +1170,64 @@ For channel adapters in multi-controller deployments, the implemented model is:
   only one controller replica polls a given account.
 - **Executor-hosted adapters** do not need controller-side leader election;
   the selected executor owns the live platform connection.
+
+### Controller bridge frames
+
+A requesting controller reaches an executor held by another replica through
+the authenticated bridge at `/api/internal/executor-bridge`
+(`cognis/api/controller_ws.py` on the owner,
+`cognis/providers/executor/forwarding.py` on the requester). One frame carries
+at most 1 MiB of JSON with ASCII escaping, so non-ASCII text uses up to six
+times its UTF-8 size. Content-sized frames switch to verified chunks when both
+ends negotiated the capability; control frames always fit one frame.
+
+| Direction | Frame | Content | Larger than 1 MiB |
+|---|---|---|---|
+| Owner → requester | `opened` | IDs, versions, capability lists | No |
+| Owner → requester | `accepted` | call ID | No |
+| Owner → requester | `error` (call or bridge) | delivery state, code, IDs, message cut to 500 characters; an executor RPC error carries the executor's message uncut | No, except an executor RPC error message |
+| Owner → requester | `event` `tool.progress` | tool output delta | `event_start` / `_chunk` / `_end` (`event_chunks_v1`) |
+| Owner → requester | `event` `llm.chunk` | model stream item | `event_start` / `_chunk` / `_end` (`event_chunks_v1`) |
+| Owner → requester | `result` | call result | `result_start` / `_chunk` / `_end` (`result_chunks_v1`) |
+| Owner → requester | `program_tool_call` | nested program call parameters | `program_call_start` / `_chunk` / `_end` (`program_rpc_chunks_v1`) |
+| Owner → requester | `program_tool_call_cancel` | call and request IDs | No |
+| Requester → owner | `open` | token, IDs, capability list | No |
+| Requester → owner | `call` | operation payload | `call_start` / `_chunk` / `_end` (`request_chunks_v1`) |
+| Requester → owner | `cancel` | call ID | No |
+| Requester → owner | `program_tool_call_result` | nested tool value | `program_result_start` / `_chunk` / `_end` (`program_rpc_chunks_v1`) |
+| Requester → owner | `program_tool_call_cancel` | call and request IDs | No |
+| Requester → owner | `program_status` | program IDs, kernel generation, sequence, status | No |
+
+Every chunk transfer carries a SHA-256 of its canonical JSON and is used only
+after it has been verified. Chunks are 180 KiB and a transfer carries at most
+32 MiB. Each sender runs one chunked transfer at a time per connection, within
+30 seconds from taking its transfer lock, and every write has a 10-second
+deadline. A write that misses its deadline drops the bridge on either side. A
+transfer that misses its deadline drops the bridge on the owner; on the
+requester it drops the bridge only when a write is still in progress, and
+otherwise abandons that one transfer (a nested result is cancelled on the
+owner, a request reports `not_sent`) while the bridge stays open. Once the
+`call_end` write has started, the owner may already dispatch the call, so a
+requester expiry from then on keeps the delivery uncertain (`accepted_unknown`)
+like any other failure after that point. Each receiver
+admits at most 32 incomplete transfers and 64 MiB per connection and releases a
+transfer's budget once it is decoded, broken, cancelled, expired or
+disconnected. `event_start` carries the event name in `event`. Program chunk
+frames carry `request_id` in every frame and `binding_key` and
+`program_sequence` in the start frame (`sequence` numbers the chunks). The
+owner checks a nested result's parent call, binding and sequence before
+reserving any bytes; the requester dispatches decoded parameters only when
+they match the binding and sequence of their start frame, and the live
+invocation then checks the kernel generation as for a single frame. Decoded
+chunked events that wait for their consumer count against a separate limit of
+64 MiB per connection; a chunked event that would pass it ends its call as an
+event overflow. Once a call has its successful result, its unread events belong
+to the caller: a later disconnect or teardown keeps them, still counted against
+that limit, and the consumer reads every event that arrived before the result,
+then the result. Their bytes are returned as the consumer reads them, or when
+the caller lets go of the call. A call that fails or is cancelled drops its
+unread chunked events with their charge. A call's events leave the owner in the order they were
+produced: the executor connection's progress callback only queues an item (at
+most 64 per call; more stops the tool as progress backpressure), and one
+sender per call writes them before the call's result. A peer without a
+capability keeps the single frame and the error it had before.

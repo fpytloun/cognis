@@ -1,42 +1,75 @@
 <script lang="ts">
-  import FileText from 'lucide-svelte/icons/file-text';
-  import Image from 'lucide-svelte/icons/image';
   import Upload from 'lucide-svelte/icons/upload';
   import Bot from 'lucide-svelte/icons/bot';
   import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
-  import DocumentCommentCount from '../DocumentCommentCount.svelte';
+  import MessageCircle from 'lucide-svelte/icons/message-circle';
+  import Share2 from 'lucide-svelte/icons/share-2';
+  import UserRound from 'lucide-svelte/icons/user-round';
+  import AgentAvatar from '../AgentAvatar.svelte';
   import DocumentFavoriteButton from '../DocumentFavoriteButton.svelte';
-  import { formatLabel, libraryHref, originLabel, type LibraryItem } from '$lib/library';
-  let { item, onOpen }: { item: LibraryItem; onOpen?: (item: LibraryItem) => void } = $props();
-  const Icon = $derived(item.kind === 'artifact' && item.format.startsWith('image/') ? Image : FileText);
-  const OriginIcon = $derived(item.origin === 'user' ? Upload : Bot);
+  import ProjectAvatar from '../projects/ProjectAvatar.svelte';
+  import Button from '../ui/Button.svelte';
+  import Tooltip from '../ui/Tooltip.svelte';
+  import ResourceThumb from './ResourceThumb.svelte';
+  import { formatLabel, libraryHref, originLabel, sharingLabel, type LibraryItem } from '$lib/library';
+
+  let { item, onOpen, runStart = '' }: { item: LibraryItem; onOpen?: (item: LibraryItem) => void; runStart?: string } = $props();
   const date = $derived(new Date(item.updated_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }));
+  const source = $derived(item.source_title || (item.task_title ? `Task: ${item.task_title}` : item.conversation_title));
+  const sharing = $derived(sharingLabel(item));
+  const comments = $derived(item.is_readonly ? 0 : item.open_comments ?? 0);
 </script>
 
-<div class="flex min-w-0 items-center border-b border-separator/70">
-<a href={libraryHref(item)} onclick={(event) => {
-  if (onOpen && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) {
-    event.preventDefault(); onOpen(item);
-  }
-}} class="resource-row group flex min-w-0 flex-1 items-start gap-3 px-3 py-4 text-left transition hover:bg-raised/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:items-center sm:px-4" data-testid="resource-row">
-  <span class="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-control-border/70 bg-surface text-accent"><Icon size={20} /></span>
-  <span class="min-w-0 flex-1">
-    <span class="block break-words text-sm font-medium leading-5 text-foreground">{item.title || 'Untitled deliverable'}</span>
-    <span class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
-      <span class="inline-flex items-center gap-1" title={originLabel(item.origin)}><OriginIcon size={12} />{originLabel(item.origin)}</span>
-      {#if item.agent_name}<span>· {item.agent_name}</span>{/if}
-      {#if item.project_name}<span>· {item.project_name}</span>{/if}
-      {#if item.source_title || item.task_title || item.conversation_title}<span class="max-w-64 truncate">· {item.source_title || (item.task_title ? `Task: ${item.task_title}` : item.conversation_title)}</span>{/if}
-      {#if item.is_readonly}<span class="text-quiet">· Read only</span>{/if}
-      {#if !item.is_readonly}<DocumentCommentCount id={item.id} />{/if}
-    </span>
-    <span class="mt-1 block text-xs text-quiet sm:hidden">{formatLabel(item.format)} · {date}{item.revision > 1 ? ` · Rev ${item.revision}` : ''}</span>
-  </span>
-  <span class="hidden shrink-0 text-right text-xs text-muted sm:block">
-    <span class="block">{date}</span>
-    <span class="mt-1 block text-quiet">{formatLabel(item.format)}{item.revision > 1 ? ` · Rev ${item.revision}` : ''}</span>
-  </span>
-  <ArrowUpRight size={16} class="mt-1 shrink-0 text-quiet group-hover:text-accent-hover" />
-</a>
-<div class="shrink-0 pr-2"><DocumentFavoriteButton kind={item.kind} id={item.id} initial={item} /></div>
-</div>
+<!-- One card for every Library kind. The title link stretches over the card; the controls sit above it. -->
+<article class="resource-row group relative min-w-0 border-b border-separator/70 px-3 py-3 transition hover:bg-raised/40 has-[a:focus-visible]:outline has-[a:focus-visible]:outline-2 has-[a:focus-visible]:-outline-offset-2 has-[a:focus-visible]:outline-accent sm:px-4" data-testid="resource-row">
+  <div class="flex min-w-0 gap-3">
+    <ResourceThumb {item} />
+    <div class="min-w-0 flex-1">
+      {#if runStart}<p class="mb-0.5 text-xs font-medium tabular-nums text-secondary" data-testid="resource-run">{runStart}</p>{/if}
+      <a href={libraryHref(item)} onclick={(event) => {
+        if (onOpen && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) {
+          event.preventDefault(); onOpen(item);
+        }
+      }} class="line-clamp-2 break-words text-sm font-medium leading-5 text-foreground outline-none after:absolute after:inset-0 after:content-['']">{item.title || 'Untitled deliverable'}</a>
+      <p class="mt-1 flex min-w-0 items-center gap-x-1.5 text-xs text-muted" data-testid="resource-meta">
+        {#if item.agent_name}
+          <span class="inline-flex min-w-0 max-w-[45%] shrink-0 items-center gap-1" data-testid="resource-agent">
+            <AgentAvatar name={item.agent_name} avatarUrl={item.agent_avatar_url} draggable={false} class="h-[18px] w-[18px] rounded-full bg-accent-subtle text-xs tracking-tighter" />
+            <span class="truncate">{item.agent_name}</span>
+          </span>
+        {:else}
+          {@const OriginIcon = item.origin === 'user' ? Upload : Bot}
+          <span class="inline-flex shrink-0 items-center gap-1"><OriginIcon size={14} aria-hidden="true" />{originLabel(item.origin)}</span>
+        {/if}
+        {#if item.project_name}
+          <span class="inline-flex min-w-0 shrink items-center gap-1" data-testid="resource-project">
+            <span aria-hidden="true">·</span>
+            <ProjectAvatar name={item.project_name} avatarUrl={item.project_avatar_url} icon={item.project_icon} color={item.project_color} class="h-[18px] w-[18px] bg-raised" />
+            <span class="truncate">{item.project_name}</span>
+          </span>
+        {/if}
+        {#if source}<span class="min-w-0 flex-1 truncate text-quiet">· {source}</span>{/if}
+      </p>
+      <div class="mt-1 flex min-w-0 items-center gap-2 text-xs text-quiet" data-testid="resource-actions">
+        <span class="min-w-0 truncate tabular-nums">{formatLabel(item.format)} · {date}{item.revision > 1 ? ` · Rev ${item.revision}` : ''}</span>
+        {#if comments}
+          <span class="inline-flex shrink-0 items-center gap-1 text-accent" title={`${comments} open comment${comments === 1 ? '' : 's'}`} data-testid="resource-comments">
+            <MessageCircle size={14} aria-hidden="true" />{comments}
+          </span>
+        {/if}
+        <span class="relative z-10 ml-auto flex shrink-0 items-center gap-1">
+          {#if sharing}
+            <Tooltip text={sharing} placement="top">
+              <Button variant="ghost" size="icon" aria-label={sharing} data-testid={item.is_readonly ? 'sharing-with-me' : 'sharing-by-me'}
+                class="h-7 w-7 min-h-0 rounded-md text-muted hover:text-foreground md:h-7 md:w-7">
+                {#if item.is_readonly}<UserRound size={16} aria-hidden="true" />{:else}<Share2 size={16} aria-hidden="true" />{/if}
+              </Button>
+            </Tooltip>
+          {/if}
+          <DocumentFavoriteButton kind={item.kind} id={item.id} initial={item} compact />
+        </span>
+        <ArrowUpRight size={14} aria-hidden="true" class="pointer-events-none shrink-0 text-quiet group-hover:text-accent-hover" />
+      </div>
+    </div>
+  </div>
+</article>

@@ -7,6 +7,9 @@
   import type { SessionDetailsProps } from './session-details-types';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
   import Star from 'lucide-svelte/icons/star';
+  import ContextUsageBar from './ContextUsageBar.svelte';
+  import PromptCacheStatus from './PromptCacheStatus.svelte';
+  import { contextThresholds } from '$lib/contextThresholds';
 
   let {
     detail,
@@ -83,18 +86,14 @@
   }
 
   function contextBudgetBars(usage: ContextUsage): Array<{ label: string; value: string; percent: number }> {
-    const policy = usage.projection_policy;
     const budget = usage.available_prompt_tokens ?? usage.effective_prompt_budget;
     const targets: Array<[string, number | null | undefined]> = [
-      ['Effective prompt budget', budget],
-      ['Loop pressure', usage.loop_pressure_threshold],
-      ['Steady target', policy?.steady_target_tokens],
-      ['Within-turn burst', policy?.burst_target_tokens],
-      ['Hard target', policy?.hard_prompt_tokens],
+      ['Prompt budget', budget],
+      ['Projection trigger', usage.context_projection_policy?.trigger_tokens],
     ];
     return targets.map(([label, target]) => ({
       label,
-      value: `${fmt(usage.prompt_tokens)} / ${fmt(target)}`,
+      value: typeof target === 'number' ? `${fmt(usage.prompt_tokens)} / ${fmt(target)}` : 'Not yet known',
       percent: typeof target === 'number' && target > 0
         ? clampPercent((usage.prompt_tokens / target) * 100)
         : 0,
@@ -233,17 +232,7 @@
           <span class="text-secondary">Prompt usage</span>
           <span class="text-foreground">{fmt(contextUsage.prompt_tokens)} / {fmt(contextUsage.max_context_tokens)} <span class="text-quiet">({usagePercent.toFixed(0)}%)</span></span>
         </div>
-        <div
-          aria-label={`Context usage: ${usagePercent.toFixed(0)}%`}
-          aria-valuemax="100"
-          aria-valuemin="0"
-          aria-valuenow={usagePercent}
-          class="h-2 overflow-hidden rounded-full bg-raised"
-          data-testid="session-context-usage-bar"
-          role="progressbar"
-        >
-          <div class={`h-full rounded-full ${contextBarColor(usagePercent)}`} style={`width: ${usagePercent}%`}></div>
-        </div>
+        <ContextUsageBar usage={contextUsage} fillClass={contextBarColor(usagePercent)} testId="session-context-usage-bar" />
         <p class="mt-2 text-xs text-quiet">
           Last context:
           {performance?.model ?? contextUsage.model}
@@ -346,6 +335,43 @@
           {/if}
         </dl>
       </div>
+      {#if contextUsage}
+        {@const thresholds = contextThresholds(contextUsage)}
+        <div class="mt-3 grid gap-3 sm:grid-cols-2">
+          <div class="rounded-xl border border-separator/70 bg-canvas/40 px-2.5 py-2" data-testid="session-projection-thresholds">
+            <p class="text-xs font-semibold uppercase tracking-widest text-quiet">Projection thresholds</p>
+            {#if thresholds.length}
+              <table class="mt-1.5 w-full text-xs">
+                <thead class="sr-only"><tr><th>Threshold</th><th>Tokens</th><th>Share of budget</th></tr></thead>
+                <tbody>
+                  {#each thresholds as threshold (threshold.id)}
+                    <tr>
+                      <td class="py-0.5 pr-2 text-quiet">{threshold.label}</td>
+                      <td class="whitespace-nowrap py-0.5 pr-2 text-right tabular-nums text-secondary">{threshold.endTokens == null ? fmt(threshold.tokens) : `${fmt(threshold.tokens)}–${fmt(threshold.endTokens)}`}</td>
+                      <td class="whitespace-nowrap py-0.5 text-right tabular-nums text-muted">{threshold.endBudgetPercent == null ? `${threshold.budgetPercent.toFixed(0)}%` : `${threshold.budgetPercent.toFixed(0)}–${threshold.endBudgetPercent.toFixed(1)}%`}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+              <p class="mt-1 text-xs text-quiet">Compaction point: at turn start – within a turn.</p>
+            {:else}
+              <p class="mt-1.5 text-xs text-quiet">Not yet known; appears with the next context measurement.</p>
+            {/if}
+            <dl class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 border-t border-separator/70 pt-2 text-xs" data-testid="session-last-projection">
+              {#if contextUsage.last_projection}
+                {@const projection = contextUsage.last_projection}
+                <div><dt class="text-quiet">Last projection</dt><dd class="mt-0.5 text-foreground">{projection.phase === 'within_turn' ? 'Within turn' : 'Turn start'} · {new Date(projection.at).toLocaleTimeString()}</dd></div>
+                <div><dt class="text-quiet">Before → after</dt><dd class="mt-0.5 tabular-nums text-foreground">{fmt(projection.before_prompt_tokens)} → {fmt(projection.after_prompt_tokens)}</dd></div>
+                <div><dt class="text-quiet">Removed</dt><dd class="mt-0.5 tabular-nums text-foreground">{fmt(Math.max(0, projection.before_prompt_tokens - projection.after_prompt_tokens))} tokens</dd></div>
+                <div><dt class="text-quiet">Recoveries since</dt><dd class="mt-0.5 tabular-nums text-foreground">{contextUsage.projection_recoveries ?? 0}</dd></div>
+              {:else}
+                <div class="col-span-2"><dt class="text-quiet">Last projection</dt><dd class="mt-0.5 text-foreground">None recorded yet</dd></div>
+              {/if}
+            </dl>
+          </div>
+          <PromptCacheStatus usage={contextUsage} />
+        </div>
+      {/if}
       {@render runtimeDetailsFooter?.()}
     </details>
   </section>

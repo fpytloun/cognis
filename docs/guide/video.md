@@ -88,11 +88,15 @@ the later providers described in the design remain separate extensions.
 
 - `video_generate`, `video_edit`, `video_extend`: `request` plus an idempotency key,
   optional dry run and bounded wait. Inputs are persisted artifact IDs. Specify the matching
-  `request.operation` for edit/extend. Outputs are immutable new artifacts.
+  `request.operation` for edit/extend. Outputs are immutable new artifacts. Unlike chat
+  attachments, OpenRouter video-generation image inputs are still sent as artifact URLs, so a
+  private instance needs artifact URLs reachable from the internet for that feature.
 - `video_models`: executable controls for a configured route/model/provider.
 - `video_analyze`: native Gemini video input. Enable **Native video input** on an
   account-verified analysis model and choose `video_analysis` (or `attachment_analysis`).
   Uses ordinary inference/accounting and provider placement, not a render job or frame extraction.
+  `artifact_read` uses the same route for video attachments when the chat model cannot read
+  video, with its `prompt` as the question.
   Provider sampling is not frame-exact review.
 - `video_job_get`: status, costs, artifact IDs and available recovery actions; optional
   `wait_seconds` up to 60. Waiting does not cancel or resubmit.

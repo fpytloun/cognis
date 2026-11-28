@@ -13,8 +13,8 @@ for (const theme of ['dark', 'light'] as const) {
     await expect(viewer).toHaveAttribute('data-viewer-theme', theme);
     await page.evaluate(() => document.fonts.ready);
     await expect(viewer.locator('aside.rich-toc')).toBeVisible();
-    const icons = await viewer.locator('[aria-label="Viewer controls"] [data-viewer-icon]').evaluateAll(nodes => nodes.map(n => n.getAttribute('data-viewer-icon')));
-    expect(icons).toEqual([theme === 'dark' ? 'system' : 'light', 'copy']);
+    const icons = await viewer.locator('.document-toolbar .theme-control [data-viewer-icon]').evaluateAll(nodes => nodes.map(n => n.getAttribute('data-viewer-icon')));
+    expect(icons).toEqual([theme === 'dark' ? 'system' : 'light']);
     await expect(viewer.locator('.download-menu')).toHaveCount(0);
     const geometry = await viewer.evaluate(el => {
       const rect = (selector: string) => {
@@ -23,17 +23,15 @@ for (const theme of ['dark', 'light'] as const) {
         const style = getComputedStyle(node);
         return { x: r.x, y: r.y, width: r.width, height: r.height, fontSize: style.fontSize, lineHeight: style.lineHeight, fontFamily: style.fontFamily };
       };
-      return { header: rect('.viewer-chrome'), toc: rect('.rich-toc'), body: rect('.rich-body'), h1: rect('.rich-hero h1'), prose: rect('.rich-markdown p'), lede: rect('.rich-lede'), summary: rect('.rich-kv-summary'), section: rect('[data-rich-block-type="section"]'), copy: rect('.copy-control') };
+      return { header: rect('.document-toolbar'), toc: rect('.rich-toc'), body: rect('.rich-body'), h1: rect('.rich-hero h1'), prose: rect('.rich-markdown p'), lede: rect('.rich-lede'), summary: rect('.rich-kv-summary'), section: rect('[data-rich-block-type="section"]') };
     });
     await writeFile(`/tmp/rich-parity-${theme}-geometry.json`, JSON.stringify(geometry, null, 2));
     await page.screenshot({ path: `/tmp/rich-parity-${theme}-open.png` });
-    expect(geometry.header.height).toBe(63);
     expect(geometry.toc.width).toBe(262);
     expect(geometry.body.x).toBe(374);
     expect(geometry.body.width).toBe(816);
     expect(geometry.h1.fontSize).toBe('44px');
     expect(geometry.prose.width).toBe(630);
-    expect(geometry.copy.width).toBe(34);
     expect(await viewer.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
     await viewer.getByRole('button', { name: 'Close table of contents' }).click();
     await expect(viewer.locator('aside.rich-toc')).toHaveCount(0);

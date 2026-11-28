@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from datetime import UTC
-from urllib.parse import quote
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.api.models import ConversationResponse
+from cognis.core.image_variants import avatar_image_url
 from cognis.core.project_access import resolve_agent_use_grant, resolve_project_role
 from cognis.core.project_identity import project_color
 from cognis.store.conversation_reads import list_conversation_read_markers
@@ -57,7 +57,7 @@ async def enrich_conversation_identity(
                 icon = (project.metadata_json or {}).get("icon")
                 item.project_icon = icon if isinstance(icon, str) and len(icon) <= 64 else None
                 item.project_avatar_url = (
-                    f"/api/v1/images/{quote(project.avatar_image_id, safe='')}"
+                    avatar_image_url(project.avatar_image_id)
                     if project.avatar_image_id
                     else project.avatar_url
                 )
@@ -66,9 +66,11 @@ async def enrich_conversation_identity(
             continue
         item.agent_display_name = agent.display_name or agent.name
         if agent.avatar_image_id:
-            item.agent_avatar_url = (
-                f"/api/v1/images/{quote(agent.avatar_image_id, safe='')}"
-                f"?conversation_id={quote(item.conversation_id, safe='')}"
+            # The owner reads their agent's avatar directly; only shared readers
+            # need the conversation grant. One URL per avatar keeps it cached once.
+            item.agent_avatar_url = avatar_image_url(
+                agent.avatar_image_id,
+                conversation_id=None if agent.owner_email == user_email else item.conversation_id,
             )
         else:
             item.agent_avatar_url = agent.avatar_url

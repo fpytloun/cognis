@@ -33,6 +33,7 @@ export interface UserSummary {
   email: string;
   name: string | null;
   role: UserRole;
+  avatar_url?: string | null;
 }
 
 export interface UserDetail extends UserSummary {
@@ -42,6 +43,7 @@ export interface UserDetail extends UserSummary {
   last_login_at: string | null;
   disabled_at: string | null;
   disabled_by: string | null;
+  avatar_image_id: string | null;
 }
 
 export interface UserCreatePayload {
@@ -49,12 +51,15 @@ export interface UserCreatePayload {
   name?: string | null;
   password: string;
   role?: UserRole;
+  avatar_image_id?: string | null;
 }
 
+/** `avatar_image_id: null` removes the avatar; omit it to keep the current one. */
 export interface UserUpdatePayload {
   name?: string | null;
   role?: UserRole;
   password?: string;
+  avatar_image_id?: string | null;
 }
 
 export type UserThemePreference = 'system' | 'dark' | 'light';
@@ -362,6 +367,8 @@ export interface Conversation {
   user_email: string;
   agent_id: string;
     agent_profile_id?: string | null;
+    /** Conversation-level step profile limiting this chat's tools. */
+    step_profile_id?: string | null;
     project_id: string | null;
     visibility?: ResourceVisibility;
     is_readonly_for_caller?: boolean;
@@ -446,9 +453,24 @@ export interface BackgroundWorkTodo {
   priority: string;
 }
 
+export type BackgroundWorkKind =
+  | 'task'
+  | 'managed_conversation'
+  | 'delegated_session'
+  | 'background_command'
+  | 'loop'
+  | 'goal';
+
+export type BackgroundWorkAction = 'stop' | 'run_now';
+
 export interface BackgroundWorkItem {
-  kind: 'task' | 'managed_conversation' | 'delegated_session' | 'background_command';
+  kind: BackgroundWorkKind;
   work_id: string;
+  /** Controls the current user may apply now; decided by the server. */
+  actions: BackgroundWorkAction[];
+  subtitle?: string | null;
+  next_run_at?: string | null;
+  expires_at?: string | null;
   controller_conversation_id: string;
   controller_session_id?: string | null;
   target_conversation_id?: string | null;
@@ -470,15 +492,25 @@ export interface BackgroundCommandDetail {
   executor_id: string;
   session_id: string | null;
   command: string;
+  description?: string | null;
   cwd: string | null;
   pid: number | null;
   status: string;
+  done?: boolean;
+  completion_reason?: string | null;
   runtime_seconds: number;
   idle_seconds: number;
   exit_code: number | null;
   output_tail: string;
   output_chars: number;
   trimmed_chars: number;
+}
+
+export interface BackgroundWorkActionResult {
+  kind: BackgroundWorkKind;
+  work_id: string;
+  action: BackgroundWorkAction;
+  status: string;
 }
 
 export interface BackgroundWorkProjection {
@@ -577,12 +609,14 @@ export interface ProjectGrant {
   granted_at: string | null;
   revoked_at: string | null;
   note: string | null;
+  grantee_disabled?: boolean;
 }
 
 export interface Project {
   color?: string;
   project_id: string;
   owner_email: string;
+  owner_disabled?: boolean;
   name: string;
   description: string | null;
   instructions: string | null;
@@ -679,6 +713,7 @@ export interface ProjectActivity {
     created_at: string | null;
     lineage_id?: string | null;
     revision?: number;
+    icon?: DeliverableIcon | null;
   }>;
   artifacts: Array<{
     artifact_id: string;
@@ -703,6 +738,18 @@ export interface MessageEvent {
   timestamp: string | null;
 }
 
+export interface ArtifactTextPreview {
+  artifact_id: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  content: string;
+  truncated: boolean;
+  preview_kind: 'csv' | 'markdown' | 'mermaid' | 'text';
+  table?: { headers: string[]; rows: string[][] };
+  rich_payload: unknown;
+}
+
 export interface AttachmentRef {
   artifact_id: string;
   kind: string;
@@ -710,6 +757,7 @@ export interface AttachmentRef {
   filename: string;
   size_bytes: number;
   url?: string | null;
+  app_delivery_id?: string | null;
   /**
    * Optional metadata used by the composer for voice recordings to render an
    * inline audio player. Server-side AttachmentRef does not include this; it
@@ -726,12 +774,19 @@ export interface AttachmentRef {
   /**
    * Client-only upload tracking. Present while a picked file is uploading in
    * the background (`artifact_id` is then a `local:` placeholder). Stripped
-   * before attachments are sent to the server.
+   * before attachments are sent to the server. `queued` waits for an upload
+   * slot; `rejected` was refused before upload (for example, too large).
    */
   local_id?: string;
-  upload_state?: 'uploading' | 'uploaded' | 'failed';
+  upload_state?: 'queued' | 'uploading' | 'uploaded' | 'failed' | 'rejected';
   upload_progress?: number;
   upload_error?: string | null;
+}
+
+/** Server-advertised chat attachment limits (`GET /api/v1/artifacts/upload/limits`). */
+export interface AttachmentUploadLimits {
+  max_upload_bytes: number;
+  max_attachments_per_message: number;
 }
 
 export interface FileDiff {
@@ -1012,6 +1067,8 @@ export interface AgentRuntimeProfile {
   model?: string | null;
   reasoning_effort?: string | null;
   fast_mode?: boolean | null;
+  /** Context window limit in tokens; null inherits llm_config.context_window_limit. */
+  context_window_limit?: number | null;
   system_prompt_extra?: string | null;
   memory_enabled?: boolean | null;
   memory_backend_options?: Record<string, unknown>;
@@ -1020,6 +1077,40 @@ export interface AgentRuntimeProfile {
   quick_switch?: boolean;
   quick_switch_index?: number;
   quick_switch_color?: 'neutral' | 'blue' | 'teal' | 'amber' | 'violet' | 'rose';
+}
+
+/** Request body for POST /api/v1/agents/context-window-preview. */
+export interface ContextWindowPreviewRequest {
+  provider_id?: string | null;
+  model?: string | null;
+  max_tokens?: number | null;
+  include_limits?: number[];
+}
+
+/** Budget derived from one context window limit; null limit means the model maximum. */
+export interface ContextWindowOption {
+  context_window_limit: number | null;
+  effective_context_window: number;
+  available_prompt_tokens: number;
+  trigger_tokens: number;
+  cross_turn_target_tokens: number;
+  within_turn_target_tokens: number;
+}
+
+export interface ContextWindowPreview {
+  provider_id: string | null;
+  model: string;
+  catalog_context_window: number;
+  catalog_max_input_tokens: number | null;
+  minimum_context_window_limit: number;
+  slider_min_tokens: number;
+  slider_step_tokens: number;
+  /** Anchor ticks below the catalog window, ascending. */
+  anchors: number[];
+  /** Smallest limit that already yields the model-maximum budget; null when none does. */
+  no_effect_from_limit: number | null;
+  /** Slider grid below the catalog window, stored off-grid values, then the model maximum (null). */
+  options: ContextWindowOption[];
 }
 
 export interface AgentCapabilities {
@@ -1116,6 +1207,7 @@ export interface AgentGrant {
   revoked_at: string | null;
   note: string | null;
   grantee_overrides: Record<string, unknown> | null;
+  grantee_disabled?: boolean;
 }
 
 export type KnowledgebaseStatus = 'active' | 'archived' | 'deleted';
@@ -1144,6 +1236,7 @@ export interface KnowledgebaseShareModel {
   grant_id: string;
   user_email: string;
   user_name: string | null;
+  user_disabled?: boolean;
   permission: 'view';
   granted_at: string;
   note: string | null;
@@ -1602,7 +1695,7 @@ export interface MCPAuthConfig {
   client_secret_ref?: string | null;
   redirect_uri?: string | null;
   flow?: 'auto' | 'authorization_code' | 'device_code';
-  callback_mode?: 'auto' | 'controller_public' | 'executor_loopback';
+  callback_mode?: 'auto' | 'controller_public' | 'executor_loopback' | 'loopback_manual';
   oauth_executor_id?: string | null;
   dynamic_client_registration?: boolean;
   client_metadata_document_url?: string | null;
@@ -1924,6 +2017,7 @@ export interface ExecutorCreateRequest {
 
 export interface ExecutorUpdateRequest {
   expected_config_version?: number;
+  expected_updated_at?: string;
   name?: string;
   labels?: Record<string, string>;
   enabled_tools?: string[];
@@ -2465,6 +2559,7 @@ export interface CompletionDeliveryPolicy {
 export type InteractionModeOverride = 'none' | 'explicit_gates' | 'step_requests';
 
 export interface WorkflowState {
+  action_context?: { triggered_by: string; surface: string; deliverable_id: string; action: string } | null;
   current_step_index: number;
   step_outputs: Record<string, Record<string, unknown>>;
   loop_iterations: Record<string, number>;
@@ -2537,6 +2632,16 @@ export interface TaskOutputPresentation {
   title: string | null;
 }
 
+/** A deliverable's identity icon: an icon-set name or a same-origin authorized image URL. */
+export interface DeliverableIcon {
+  kind: 'name' | 'image';
+  name?: string | null;
+  url?: string | null;
+  alt?: string | null;
+  /** Resolved document accent: a hue token or `#rrggbb`. */
+  accent?: string | null;
+}
+
 export interface Deliverable {
   task_freshness?: TaskDeliverableFreshness | null;
   deliverable_id: string;
@@ -2564,6 +2669,7 @@ export interface Deliverable {
   validation_warnings?: string[];
   render_metadata?: Record<string, unknown>;
   export_metadata?: Record<string, unknown>;
+  icon?: DeliverableIcon | null;
   status: string;
   evaluator_feedback: string | null;
   created_at: string | null;
@@ -2573,6 +2679,7 @@ export interface Deliverable {
 export interface DeliverableRevisionSummary {
   deliverable_id: string;
   author_email?: string | null;
+  author_disabled?: boolean;
   author_agent_id?: string | null;
   revision: number;
   title: string | null;
@@ -2583,6 +2690,7 @@ export interface DeliverableRevisionSummary {
   conversation_id: string | null;
   created_at: string | null;
   is_latest: boolean;
+  icon?: DeliverableIcon | null;
 }
 
 export interface DeliverableRevisions {
@@ -2594,6 +2702,7 @@ export interface DeliverableRevisions {
 export interface ArtifactRevisionSummary {
   artifact_id: string;
   author_email?: string | null;
+  author_disabled?: boolean;
   author_agent_id?: string | null;
   revision: number;
   filename: string;
@@ -2682,6 +2791,7 @@ export interface Task {
   completion_mode_family: CompletionModeFamily;
   allow_silent_completion: boolean;
   interaction_mode_override: InteractionModeOverride | null;
+  step_profile_id?: string | null;
   escalation_timeout_seconds: number | null;
   session_policy: SessionPolicy | null;
   workflow_id: string | null;
@@ -2842,6 +2952,7 @@ export interface TaskComment {
   comment_id: string;
   task_id: string;
   author_email: string;
+  author_disabled?: boolean;
   body: string;
   intent: string;
   noop: boolean;
@@ -2901,6 +3012,9 @@ export interface WorkflowStep {
       exclude?: string[];
     } | null;
     allow_tool_search?: boolean;
+    all_tools?: boolean;
+    deferred?: string[];
+    agent_group_exposure?: string[];
   } | null;
   completion?: Record<string, unknown> | null;
   gate?: Record<string, unknown> | null;
@@ -2954,9 +3068,12 @@ export interface WorkflowPresentation {
 export interface StepProfileDefinition {
   profile_id: string;
   name: string;
+  description?: string;
   mode: 'soft' | 'hard' | string;
   has_override?: boolean;
   is_custom?: boolean;
+  is_system?: boolean;
+  revision?: number;
   config: {
     matrix?: Record<string, string[]>;
     tool_overrides?: {
@@ -2964,7 +3081,22 @@ export interface StepProfileDefinition {
       exclude?: string[];
     } | null;
     allow_tool_search?: boolean;
+    all_tools?: boolean;
+    deferred?: string[];
+    agent_group_exposure?: string[];
   };
+  /** Reference counts by kind (workflows, tasks, schedules, agents, ...); settings list only. */
+  usage?: Record<string, number>;
+}
+
+export interface StepProfileReferences {
+  profile_id: string;
+  /** Every use, by kind. */
+  counts: Record<string, number>;
+  /** IDs of the uses the caller owns, by kind; other owners' uses are only counted. */
+  references: Record<string, string[]>;
+  /** Every use can move to a replacement (no workflow, unfinished task workflow or task step chat). */
+  replaceable: boolean;
 }
 
 export interface Workflow {
@@ -3014,6 +3146,7 @@ export interface Schedule {
   completion_mode_family: CompletionModeFamily;
   allow_silent_completion: boolean;
   interaction_mode_override: InteractionModeOverride | null;
+  step_profile_id?: string | null;
   session_policy: SessionPolicy | null;
   last_fired_at: string | null;
   next_fire_at: string | null;
@@ -3306,6 +3439,7 @@ export interface ModelRouting {
   compaction: ModelRoutingEntry;
   evaluator: ModelRoutingEntry;
   speech_to_text: ModelRoutingEntry;
+  recording_transcription?: ModelRoutingEntry;
   text_to_speech: ModelRoutingEntry;
   audio_narrative?: ModelRoutingEntry;
   image_generation: ModelRoutingEntry;
@@ -3366,6 +3500,211 @@ export interface AudioJob {
   error_code: string | null;
   created_at: string;
   warnings?: string[];
+}
+
+export type RecordingStatus =
+  | 'awaiting_audio'
+  | 'queued'
+  | 'transcribing'
+  | 'transcribed'
+  | 'failed'
+  | 'interrupted'
+  | 'cancelled';
+export type RecordingTitleSource = 'unset' | 'client' | 'cognis' | 'user';
+export type RecordingSourceClient = 'macos' | 'pwa' | 'upload';
+export type RecordingSegmentUploadState =
+  | 'initiating'
+  | 'uploading'
+  | 'completing'
+  | 'completed'
+  | 'failed';
+
+export interface RecordingTrack {
+  track_id: string;
+  kind: 'microphone' | 'system' | 'mixed' | 'file';
+  channel_index?: number;
+  device_name?: string | null;
+}
+
+export interface RecordingGap {
+  at_ms: number;
+  duration_ms: number;
+  reason: 'interrupted' | 'sleep' | 'paused';
+}
+
+export interface RecordingAppActivity {
+  start_ms: number;
+  end_ms: number;
+  bundle_id?: string | null;
+  app_name?: string | null;
+}
+
+export interface RecordingCalendarEvent {
+  title?: string | null;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  organizer?: string | null;
+  attendees?: { name?: string | null; email?: string | null }[];
+  meeting_url?: string | null;
+}
+
+export interface RecordingLocation {
+  name?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  accuracy_m?: number | null;
+}
+
+export interface RecordingCreate {
+  schema?: 'cognis.recording/v1';
+  client_recording_id: string;
+  title?: string | null;
+  source_client: RecordingSourceClient;
+  client_version?: string | null;
+  started_at: string;
+  ended_at?: string | null;
+  duration_ms?: number;
+  timezone?: string | null;
+  language_hint?: string | null;
+  tracks: RecordingTrack[];
+  gaps?: RecordingGap[];
+  app_activity?: RecordingAppActivity[];
+  calendar_event?: RecordingCalendarEvent | null;
+  location?: RecordingLocation | null;
+  project_id?: string | null;
+}
+
+export interface RecordingSegmentCreate {
+  sequence: number;
+  offset_ms: number;
+  duration_ms?: number | null;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface RecordingUploadSession {
+  segment_id: string;
+  sequence: number;
+  state: RecordingSegmentUploadState;
+  part_size: number;
+  part_count: number;
+  received_parts: number[];
+  error_code?: string | null;
+}
+
+export interface RecordingSegmentView {
+  artifact_id: string;
+  audio_url: string | null;
+  content_type: string;
+  duration_seconds?: number | null;
+  sequence: number;
+  offset_ms: number;
+  url_expires_at?: string | null;
+}
+
+export interface RecordingTranscriptionView {
+  transcription_id: string;
+  status: 'queued' | 'transcribing' | 'transcribed' | 'failed' | 'interrupted' | 'cancelled';
+  error_code?: string | null;
+  route_role?: string | null;
+  provider_id?: string | null;
+  model?: string | null;
+  total_chunks: number;
+  completed_chunks: number;
+  uncertain_chunks: number;
+  uncertain_audio_ms: number;
+  created_at: string;
+}
+
+export interface RecordingView {
+  recording_id: string;
+  client_recording_id: string;
+  status: RecordingStatus;
+  title: string | null;
+  title_source: RecordingTitleSource;
+  source_client: RecordingSourceClient;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number;
+  timezone: string | null;
+  language_hint: string | null;
+  tracks: RecordingTrack[];
+  gaps: RecordingGap[];
+  app_activity: RecordingAppActivity[];
+  calendar_event: RecordingCalendarEvent | null;
+  location: RecordingLocation | null;
+  segments: RecordingSegmentView[];
+  uploads: RecordingUploadSession[];
+  transcript_artifact_id: string | null;
+  transcription: RecordingTranscriptionView | null;
+  error_code: string | null;
+  can_delete: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TranscriptSpeaker {
+  speaker_id: string;
+  label: string;
+  display_name?: string | null;
+  track_id?: string | null;
+  is_local_user?: boolean;
+}
+
+export interface TranscriptSegment {
+  segment_id: string;
+  start_ms: number;
+  end_ms: number;
+  speaker_id?: string | null;
+  track_id?: string | null;
+  source_app?: string | null;
+  text: string;
+  confidence?: number | null;
+}
+
+export interface RecordingTranscript {
+  schema?: 'cognis.recording.transcript/v1';
+  language?: string | null;
+  provenance: {
+    producer: 'client' | 'cognis';
+    provider_id?: string | null;
+    model?: string | null;
+    route_role?: string | null;
+    executor_id?: string | null;
+    client_engine?: string | null;
+    created_at: string;
+  };
+  speakers: TranscriptSpeaker[];
+  segments: TranscriptSegment[];
+}
+
+export interface RecordingPatch {
+  title?: string | null;
+  speakers?: { speaker_id: string; display_name: string | null }[] | null;
+}
+
+export interface RecordingTranscriptionCreate {
+  idempotency_key: string;
+  route_role?: 'recording_transcription' | 'speech_to_text' | null;
+  resend_uncertain?: boolean;
+  confirmed_audio_ms?: number | null;
+}
+
+export interface RecordingSummary {
+  status: RecordingStatus;
+  duration_ms: number;
+  started_at: string;
+  source_client: RecordingSourceClient;
+  title_source: RecordingTitleSource;
+}
+
+export interface RecordingUpdatedEvent {
+  recording_id: string;
+  status: RecordingStatus | null;
+  title: string | null;
+  updated_at: string;
+  deleted: boolean;
 }
 
 export interface AudioJobCreateRequest {
@@ -3594,6 +3933,7 @@ export interface AttentionActionDisplay {
   user_code: string | null;
   callback_mode: string | null;
   executor_name: string | null;
+  mcp_server_id: string | null;
 }
 
 export interface AttentionActionDetail extends AttentionActionSummary {
@@ -3686,6 +4026,8 @@ export interface WebSocketChunkGapEvent {
 }
 
 export interface ContextUsage {
+  /** Session this measurement belongs to; absent from older controllers. */
+  session_id?: string | null;
   runtime_metadata_revision?: number;
   turn_id?: string | null;
   runtime_selection_revision?: number | null;
@@ -3707,13 +4049,15 @@ export interface ContextUsage {
   effective_prompt_budget?: number;
   reserve_output_tokens?: number;
   effective_reserve_output_tokens?: number;
-  loop_pressure_threshold?: number;
-  compaction_threshold?: number | null;
-  projection_policy?: ProjectionPolicyUsage | null;
+  context_projection_policy?: ContextProjectionPolicyUsage | null;
   raw_prompt_tokens?: number | null;
   estimator_identity?: string | null;
   prompt_token_calibration?: PromptTokenCalibration | null;
   last_llm_usage?: TokenUsage;
+  prompt_cache?: PromptCacheUsage | null;
+  last_projection?: LastContextProjection | null;
+  /** Tool calls that reused evidence cleared since the last projection. */
+  projection_recoveries?: number | null;
 }
 
 export interface PromptTokenCalibration {
@@ -3762,22 +4106,40 @@ export interface TokenUsage {
   cache_creation_input_tokens?: number;
 }
 
-export interface ProjectionPolicyUsage {
-  phase?: string;
-  pressure_mode?: string;
-  steady_target_tokens?: number;
-  burst_target_tokens?: number;
-  hard_prompt_tokens?: number;
-  cross_turn_tool_budget_tokens?: number;
-  within_turn_tool_budget_tokens?: number;
-  preserved_recent_tool_groups?: number;
-  preserved_recent_tool_tokens?: number;
-  preserved_recent_tool_bytes?: number;
-  max_single_tool_result_chars?: number;
-  max_historical_tool_result_chars?: number;
-  prune_protect_tokens?: number;
-  prune_minimum_savings_tokens?: number;
-  arg_clear_threshold?: number;
+/** The single context projection rule in tokens of the effective prompt budget. */
+export interface ContextProjectionPolicyUsage {
+  available_prompt_tokens: number;
+  trigger_tokens: number;
+  cross_turn_target_tokens: number;
+  within_turn_target_tokens: number;
+  /** Compaction runs instead when a projection cannot get below these. */
+  cross_turn_exhaustion_tokens: number;
+  within_turn_exhaustion_tokens: number;
+}
+
+export type PromptCacheState = 'warm' | 'expiring_soon' | 'cold' | 'not_cached' | 'unknown';
+
+/** Prompt-cache state from the same window the projection policy uses. Times are UNIX seconds. */
+export type PromptCacheUsage =
+  | { mode: 'provider_managed'; keepalive_active: boolean }
+  | {
+      mode: 'explicit';
+      state: PromptCacheState;
+      keepalive_active: boolean;
+      evaluated_at: number;
+      source?: 'observation' | 'last_model_response';
+      ttl_seconds?: number;
+      confirmed_at?: number;
+      cold_after?: number | null;
+      expiring_soon_after?: number | null;
+    };
+
+export interface LastContextProjection {
+  phase: 'cross_turn' | 'within_turn' | string;
+  before_prompt_tokens: number;
+  after_prompt_tokens: number;
+  /** ISO 8601 */
+  at: string;
 }
 
 export interface WebSocketMessageCompleteEvent {
@@ -4371,8 +4733,6 @@ export interface WebSocketSessionCompactedEvent {
   max_input_tokens?: number;
   available_prompt_tokens?: number;
   compaction_threshold_prompt_tokens?: number;
-  loop_pressure_threshold_prompt_tokens?: number;
-  compaction_threshold?: number;
   previous_usage_percentage?: number | null;
   effective_usage_percentage?: number | null;
   hard_pressure_exceeded?: boolean;
@@ -4405,8 +4765,6 @@ export interface WebSocketSessionCompactionStartedEvent {
   max_input_tokens?: number;
   available_prompt_tokens?: number;
   compaction_threshold_prompt_tokens?: number;
-  loop_pressure_threshold_prompt_tokens?: number;
-  compaction_threshold?: number;
   previous_usage_percentage?: number | null;
   effective_usage_percentage?: number | null;
   hard_pressure_exceeded?: boolean;
@@ -4493,8 +4851,10 @@ export interface WebSocketSidebarConversationRemovedEvent {
 }
 
 export type CognisWebSocketEvent =
+  | { type: 'document_changed'; view_id: string; lineage_id: string; head_id: string | null; heads: Record<string, string | null>; unavailable?: boolean }
   | WebSocketExecutorMonitorEvent
   | { type: 'inbox_changed' }
+  | ({ type: 'recording_updated' } & RecordingUpdatedEvent)
   | WebSocketAuthenticatedEvent
   | WebSocketChunkEvent
   | WebSocketAssistantStreamSnapshotEvent
@@ -4554,6 +4914,8 @@ export type CognisWebSocketEvent =
   | WebSocketTtsSentenceReadyEvent
   | WebSocketSidebarConversationUpsertEvent
   | WebSocketSidebarConversationRemovedEvent
+  | import('$lib/side-threads/types').SideThreadUpdatedEvent
+  | import('$lib/side-threads/types').SideThreadDeltaEvent
   | WebSocketErrorEvent
   | WebSocketPongEvent;
 

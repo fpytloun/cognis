@@ -16,7 +16,7 @@ from cognis.core.immutable_prefix import (
     build_context_snapshot_event,
     build_prefix_message_events,
 )
-from cognis.core.session_cache import CachedEvent
+from cognis.core.session_cache import CachedEvent, drop_prompt_token_calibration_if_oversized
 from cognis.core.session_event_types import INTARIS_APPENDABLE_EVENT_TYPES
 from cognis.logging import get_logger
 from cognis.models.session import SessionEvent
@@ -244,6 +244,8 @@ async def fork_session_events(
                     )
                     for event in source_batch
                 ]
+                for session_event in session_events:
+                    drop_prompt_token_calibration_if_oversized(session_event.data)
                 append_result = await providers.guardrails.record_events(
                     session_id=target_intaris_id,
                     events=session_events,
@@ -364,3 +366,160 @@ async def fork_session_events(
             exc_info=True,
         )
         raise CanonicalHistoryUnavailable("Fork history could not be persisted completely") from exc
+
+
+def _rebased_event_data(
+    event_type: str, data: dict[str, Any], sequence_map: dict[int, int]
+) -> dict[str, Any]:
+    """Point same-session sequence references at their copies."""
+    if event_type == "context_snapshot":
+        entries = []
+        for item in data.get("entries") or []:
+            if not isinstance(item, dict):
+                continue
+            target = sequence_map.get(int(item.get("seq", 0)))
+            if target is None:
+                raise CanonicalHistoryUnavailable("Fork prefix snapshot is incomplete")
+            entries.append({**item, "seq": target})
+        return {**data, "entries": entries}
+    anchor = data.get("before_user_seq")
+    if event_type == "lifecycle" and data.get("event") == "context_preamble" and anchor is not None:
+        target = sequence_map.get(int(anchor))
+        if target is None:
+            raise CanonicalHistoryUnavailable("Fork preamble anchor is outside the copy")
+        return {**data, "before_user_seq": target}
+    return data
+
+
+async def clone_session_history(
+    *,
+    providers: Any,
+    source_events: list[dict[str, Any]],
+    target_session: Any,
+    through_seq: int,
+    record_source: str = "cognis:fork",
+) -> int:
+    """Copy a session's history so the target renders the source's requests.
+
+    ``source_events`` is the source's complete canonical history (any order).
+    Unlike ``fork_session_events``, every appendable event keeps its order and
+    payload, including transcript notices and prefix snapshots. Same-session
+    sequence references (snapshot entries, event-scoped projection decisions,
+    preamble user anchors) are rebased to the target's sequences, which are
+    consecutive after the start marker. Appends use deterministic idempotency
+    keys, so a retry reproduces the same copy. Returns the target sequence of
+    the completion marker: everything up to it belongs to the source.
+    """
+    from cognis.core.compaction.projection import (
+        carried_event_sequence_map,
+        rebased_decision_groups,
+        remap_projection_event_decisions,
+    )
+    from cognis.core.context_projection import projection_decision_batches
+
+    target_intaris_id = target_session.intaris_session_id or target_session.session_id
+    key_prefix = f"{target_session.session_id}:fork"
+
+    async def append(events: list[SessionEvent], key: str) -> Any:
+        result = await providers.guardrails.record_events(
+            session_id=target_intaris_id,
+            events=events,
+            source=record_source,
+            idempotency_key=f"{key_prefix}:{key}",
+        )
+        if not result.ok or result.last_seq - result.first_seq + 1 != len(events):
+            raise CanonicalHistoryUnavailable("Fork history append was not acknowledged")
+        return result
+
+    started = await append(
+        [
+            SessionEvent(
+                type="lifecycle",
+                data={
+                    "event": "history_copy_started",
+                    "history_copy_id": target_session.session_id,
+                },
+            )
+        ],
+        "started",
+    )
+    ordered = sorted(
+        (event for event in source_events if int(event.get("seq", 0)) <= through_seq),
+        key=lambda event: int(event.get("seq", 0)),
+    )
+    copied: list[dict[str, Any]] = []
+    decision_events: list[dict[str, Any]] = []
+    for event in ordered:
+        event_type = str(event.get("type") or "")
+        data = event.get("data") or {}
+        if event_type not in INTARIS_APPENDABLE_EVENT_TYPES or not isinstance(data, dict):
+            continue
+        if event_type == "lifecycle" and data.get("event") in {
+            "history_copy_started",
+            "history_copy_completed",
+        }:
+            continue  # Copy boundaries are local to the session that was copied.
+        if event_type == "lifecycle" and data.get("event") == "context_projection":
+            decision_events.append(data)
+            continue
+        copied.append(event)
+
+    sequence_map = {
+        int(event["seq"]): started.last_seq + 1 + index for index, event in enumerate(copied)
+    }
+    for batch_start in range(0, len(copied), INTARIS_EVENT_APPEND_BATCH_SIZE):
+        batch = copied[batch_start : batch_start + INTARIS_EVENT_APPEND_BATCH_SIZE]
+        events = []
+        for event in batch:
+            event_type = str(event["type"])
+            data = _rebased_event_data(event_type, dict(event["data"]), sequence_map)
+            if original := history_event_timestamp(data, event.get("ts")):
+                data[HISTORY_SOURCE_TIMESTAMP] = original
+            drop_prompt_token_calibration_if_oversized(data)
+            events.append(SessionEvent(type=event_type, data=data))
+        result = await append(events, f"history:{batch_start}")
+        if result.first_seq != sequence_map[int(batch[0]["seq"])]:
+            raise CanonicalHistoryUnavailable("Fork history sequence was not contiguous")
+
+    carried = [
+        CachedEvent(seq=int(event["seq"]), type=str(event["type"]), data=dict(event["data"]))
+        for event in copied
+    ]
+    decisions: list[Any] = []
+    for data in decision_events:
+        raw_decisions = list(data.get("decisions") or [])
+        if data.get("compaction_tail") is True:
+            # Legacy rotations kept decisions in the rotated-from namespace.
+            raw_decisions = remap_projection_event_decisions(
+                raw_decisions, carried_event_sequence_map(carried, data.get("source_session_id"))
+            )
+        decisions.extend(raw_decisions)
+    for index, projection_data in enumerate(
+        projection_decision_batches(rebased_decision_groups(decisions, sequence_map))
+    ):
+        await append([SessionEvent(type="lifecycle", data=projection_data)], f"projection:{index}")
+
+    completed = await append(
+        [
+            SessionEvent(
+                type="lifecycle",
+                data={
+                    "event": "history_copy_completed",
+                    "history_copy_id": target_session.session_id,
+                },
+            )
+        ],
+        "completed",
+    )
+    logger.info(
+        "session fork: cloned source history",
+        extra={
+            "extra_data": {
+                "target_session": target_session.session_id,
+                "event_count": len(copied),
+                "through_seq": through_seq,
+                "boundary_seq": completed.last_seq,
+            }
+        },
+    )
+    return int(completed.last_seq)

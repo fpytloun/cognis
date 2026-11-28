@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from cognis.core.context_projection import project_messages, projection_decisions_from_diff
+from cognis.core.context_projection import project_tool_history, projection_decisions_from_diff
 from cognis.core.tool_output_prune import (
     PRUNE_PROTECT,
     PRUNE_PROTECTED_TOOL_NAMES,
@@ -172,7 +172,9 @@ def test_events_to_messages_substitutes_clearance_marker_for_pruned_ids() -> Non
     ]
 
     original = events_to_messages(events)
-    projected = project_messages(original, pressure_mode="pressure", required_savings_tokens=1)
+    projected = project_tool_history(
+        original, required_savings_tokens=1, protected_recent_results=0
+    )
     messages = events_to_messages(
         events, projection_decisions=projection_decisions_from_diff(original, projected.messages)
     )
@@ -188,33 +190,6 @@ def test_events_to_messages_substitutes_clearance_marker_for_pruned_ids() -> Non
     # Untouched results must still render their original content.
     assert by_id["fresh-1"]["content"] == "FRESH CONTENT"
     assert not by_id["fresh-1"].get("_projected_compacted")
-
-
-def test_events_to_messages_keeps_unrecoverable_pruned_ids_inline() -> None:
-    from cognis.core.context import events_to_messages
-
-    events = [
-        {
-            "seq": 1,
-            "type": "tool_call",
-            "data": {"name": "read", "call_id": "old-1", "arguments": {"file_path": "a.py"}},
-        },
-        {
-            "seq": 2,
-            "type": "tool_result",
-            "data": {"call_id": "old-1", "name": "read", "result": "ORIGINAL CONTENT " * 100},
-        },
-    ]
-
-    original = events_to_messages(events)
-    projected = project_messages(original, pressure_mode="pressure", required_savings_tokens=1)
-    messages = events_to_messages(
-        events, projection_decisions=projection_decisions_from_diff(original, projected.messages)
-    )
-    tool_message = next(message for message in messages if message.get("role") == "tool")
-
-    assert tool_message["content"] == "ORIGINAL CONTENT " * 100
-    assert not tool_message.get("_projected_compacted")
 
 
 def test_events_to_messages_respects_protect_from_pruning_flag() -> None:
@@ -243,7 +218,9 @@ def test_events_to_messages_respects_protect_from_pruning_flag() -> None:
     ]
 
     original = events_to_messages(events)
-    projected = project_messages(original, pressure_mode="pressure", required_savings_tokens=1)
+    projected = project_tool_history(
+        original, required_savings_tokens=1, protected_recent_results=0
+    )
     messages = events_to_messages(
         events, projection_decisions=projection_decisions_from_diff(original, projected.messages)
     )

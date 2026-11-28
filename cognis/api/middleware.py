@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import ipaddress
 import mmap
@@ -21,6 +22,7 @@ from argon2 import PasswordHasher
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from jose import JWTError
+from starlette.formparsers import MultiPartException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -32,6 +34,7 @@ from cognis.api.authentication import (
     authenticate_access_token,
 )
 from cognis.api.models import ErrorBody, ErrorResponse
+from cognis.core.recordings.uploader import is_uploader_key, uploader_route_allowed
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.runtime_context import current_user_email
 from cognis.security import parse_api_key, verify_api_key
@@ -222,6 +225,81 @@ class KnowledgebaseDocumentUploadLimitMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+class _UploadBodyTooLarge(MultiPartException):
+    """Body overflow; a multipart parse error so Starlette closes partial spools."""
+
+
+class UploadBodyLimitMiddleware:
+    """Bound upload bodies before the multipart parser spools them to disk.
+
+    A declared ``Content-Length`` above the limit is rejected without reading
+    the body. Chunked or understated bodies are counted while the route reads
+    them, and reading stops at the first chunk past the limit, so no more than
+    the limit ever reaches the temporary spool.
+    """
+
+    def __init__(self, app: ASGIApp, *, limits: dict[str, int]) -> None:
+        self.app = app
+        self.limits = limits
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        limit = (
+            self.limits.get(str(scope.get("path") or ""))
+            if scope["type"] == "http" and scope.get("method") == "POST"
+            else None
+        )
+        if limit is None:
+            await self.app(scope, receive, send)
+            return
+        message_text = "Upload exceeds the size limit"
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        raw_length = headers.get(b"content-length")
+        if raw_length is not None:
+            try:
+                content_length = int(raw_length)
+            except ValueError:
+                await KnowledgebaseDocumentUploadLimitMiddleware._reject(
+                    send, 400, "validation_error", "Invalid Content-Length"
+                )
+                return
+            if content_length > limit:
+                await KnowledgebaseDocumentUploadLimitMiddleware._reject(
+                    send, 413, "content_too_large", message_text
+                )
+                return
+
+        received = 0
+        exceeded = False
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    exceeded = True
+                    raise _UploadBodyTooLarge(message_text)
+            return message
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal response_started
+            # Whatever the route renders for the aborted parse is replaced by 413.
+            if exceeded:
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        # Propagates when the route read the body outside the form parser.
+        with contextlib.suppress(_UploadBodyTooLarge):
+            await self.app(scope, limited_receive, guarded_send)
+        if exceeded and not response_started:
+            await KnowledgebaseDocumentUploadLimitMiddleware._reject(
+                send, 413, "content_too_large", message_text
+            )
+
+
 PUBLIC_ROUTES = {
     ("GET", "/api/bootstrap-status"),
     ("POST", "/api/setup"),
@@ -240,6 +318,8 @@ PUBLIC_ROUTES = {
     ("POST", "/api/auth/mfa/verify"),
     ("GET", "/api/v1/mcp/oauth/callback"),
     ("GET", "/.well-known/agent.json"),
+    # Static custom block sandbox: no document data, served with an opaque-origin CSP.
+    ("GET", "/api/v1/deliverables/custom-frame"),
 }
 
 AUTH_LOOKUP_CACHE_TTL_SECONDS = 45.0
@@ -321,7 +401,7 @@ _AUTH_CACHES: weakref.WeakSet[_AuthLookupCache] = weakref.WeakSet()
 _AUTH_CACHE_INVALIDATOR_REGISTERED = False
 _PUBLIC_DELIVERABLE_SHARE_PATH = re.compile(
     r"/api/v1/deliverables/(?:s/[A-Za-z0-9_-]+|share/[A-Za-z0-9_-]+/"
-    r"(?:view|download\.(?:pdf|html|md)|media/media_[0-9a-f]{24}))"
+    r"(?:view|download\.(?:pdf|html|md)|media/media_(?:[0-9a-f]{24}|[0-9a-f]{32})))"
 )
 _PUBLIC_STANDALONE_ASSET_PATH = re.compile(
     r"/api/v1/deliverables/standalone-assets/assets/[A-Za-z0-9_./-]+"
@@ -718,6 +798,15 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 return JSONResponse(
                     status_code=403, content={"error": {"message": "Inference-only API key"}}
                 )
+            if is_uploader_key(scopes):
+                if not uploader_route_allowed(request.method, request.url.path):
+                    return JSONResponse(
+                        status_code=403,
+                        content=ErrorResponse(
+                            error=ErrorBody(code="forbidden", message="Recording uploader key")
+                        ).model_dump(),
+                    )
+                request.state.recording_uploader_key_id = identity.key_id
             context_token = current_user_email.set(identity.user_email)
             if api_rate_limiter is not None and not await api_rate_limiter.allow(
                 user_key=identity.user_email,

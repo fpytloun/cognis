@@ -12,7 +12,10 @@ from cognis.executor.inference_types import CognisInferenceRequest
 from cognis.executor.providers.llm.retry import with_llm_retry
 from cognis.models.config import ModelInfo
 from cognis.providers.llm.anthropic.integration import build_native_request
-from cognis.providers.llm.anthropic.transport import AnthropicMessagesClient
+from cognis.providers.llm.anthropic.transport import (
+    AnthropicMessagesClient,
+    pooled_http_client,
+)
 
 
 class AnthropicMessagesExecutorBackend:
@@ -21,14 +24,12 @@ class AnthropicMessagesExecutorBackend:
     name = "anthropic_messages"
 
     def __init__(self) -> None:
-        self._http_clients: dict[float, httpx.AsyncClient] = {}
+        self._http_client: httpx.AsyncClient | None = None
 
     async def close(self) -> None:
-        clients = list(self._http_clients.values())
-        self._http_clients.clear()
-        for client in clients:
-            if not client.is_closed:
-                await client.aclose()
+        client, self._http_client = self._http_client, None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     def _prepared(self, request: CognisInferenceRequest) -> tuple[Any, Any, Any, Any]:
         metadata = request.backend_metadata.get("anthropic_native")
@@ -68,10 +69,10 @@ class AnthropicMessagesExecutorBackend:
             and configured_timeout > 0
             else 120.0
         )
-        http_client = self._http_clients.get(timeout)
+        # One pooled client; the transport applies each request's timeout.
+        http_client = self._http_client
         if http_client is None or http_client.is_closed:
-            http_client = httpx.AsyncClient(timeout=timeout)
-            self._http_clients[timeout] = http_client
+            http_client = self._http_client = pooled_http_client()
         return (
             AnthropicMessagesClient(
                 resolve_credential,

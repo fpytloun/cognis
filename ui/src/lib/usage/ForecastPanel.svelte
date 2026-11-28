@@ -6,7 +6,7 @@
   import { costSeries } from './chart-data';
   import { formatCompactDecimalMoney } from './decimal';
   import { linearForecast, MIN_FORECAST_SAMPLES } from './forecast';
-  import type { UsageView } from './model';
+  import type { UsageTotals, UsageView } from './model';
 
   let { view }: { view: UsageView } = $props();
 
@@ -20,9 +20,18 @@
   const currency = $derived(band?.key.split(':')[0] ?? 'USD');
   const values = $derived(view.buckets.map((bucket, index) => {
     if (metric === 'cost') return band?.series[0]?.points[index]?.value ?? null;
-    if (metric === 'tokens') return bucket.totals?.input != null && bucket.totals.output != null ? bucket.totals.input + bucket.totals.output : null;
-    return bucket.totals?.attempts ?? null;
+    return measure(bucket.totals);
   }));
+  function measure(totals: UsageTotals | undefined): number | null {
+    if (!totals) return null;
+    if (metric === 'cost') {
+      const cost = (totals.costs ?? [totals.cost]).find((item) => `${item.currency}:${item.basis}` === band?.key);
+      const value = cost?.amount == null ? null : Number(cost.amount);
+      return value !== null && Number.isFinite(value) ? value : null;
+    }
+    if (metric === 'tokens') return totals.input != null && totals.output != null ? totals.input + totals.output : null;
+    return totals.attempts;
+  }
   // Only complete buckets train the fit; the running bucket would read as a drop.
   const history = $derived(view.buckets.map((bucket, index) => ({ at: Date.parse(bucket.start), value: bucket.complete ? values[index] : null })));
   const horizon = $derived(unit === 'hour' ? 24 : Math.min(30, Math.max(7, view.buckets.length)));
@@ -32,6 +41,22 @@
     if (metric === 'cost') { try { return formatCompactDecimalMoney(String(Number(value.toPrecision(6))), currency); } catch { return value.toFixed(2); } }
     return metric === 'tokens' ? formatTokens(value) : Math.round(value).toLocaleString('en');
   }
+  // Per-provider projections over the same closed buckets. A closed bucket
+  // without a provider's row is a period without its requests, so zero.
+  const providers = $derived.by(() => {
+    const known = new Map<string, string>();
+    for (const bucket of view.buckets) for (const group of bucket.groups ?? []) known.set(JSON.stringify(group.id), group.label);
+    const rows = [...known].map(([key, label]) => {
+      const series = view.buckets.map((bucket) => {
+        const group = bucket.groups?.find((item) => JSON.stringify(item.id) === key);
+        return { at: Date.parse(bucket.start), value: !bucket.complete ? null : group ? measure(group.totals) : 0 };
+      });
+      const actual = series.reduce((sum, point) => sum + (point.value ?? 0), 0);
+      return { key, label, actual, forecast: linearForecast(series, step, horizon) };
+    });
+    return rows.filter((row) => row.actual > 0).sort((a, b) => (b.forecast?.total.value ?? -1) - (a.forecast?.total.value ?? -1) || b.actual - a.actual);
+  });
+  const historyLabel = $derived(`${history.filter((point) => point.value !== null).length} ${unit}s`);
   const horizonLabel = $derived(unit === 'hour' ? 'next 24 hours' : `next ${horizon} days`);
   const trend = $derived(forecast ? (Math.abs(forecast.slope) < 1e-9 ? 'Flat' : forecast.slope > 0 ? 'Rising' : 'Falling') : '—');
 
@@ -98,3 +123,30 @@
     {/if}
   </div>
 </Panel>
+
+{#if providers.length}
+  <div class="mt-4">
+    <Panel title="By provider" label="Forecast by provider">
+      <div class="overflow-x-auto">
+        <table class="w-full min-w-[520px] text-sm tabular-nums">
+          <thead class="text-left text-xs text-secondary">
+            <tr><th class="py-2 pr-3 font-medium">Provider</th><th class="py-2 pr-3 text-right font-medium">Last {historyLabel}</th>
+              <th class="py-2 pr-3 text-right font-medium">Projected · {horizonLabel}</th><th class="py-2 pr-3 text-right font-medium">Per {unit}</th><th class="py-2 text-right font-medium">Trend</th></tr>
+          </thead>
+          <tbody>
+            {#each providers as row (row.key)}
+              <tr class="border-t border-separator/70">
+                <td class="max-w-[16rem] truncate py-2 pr-3">{row.label}</td>
+                <td class="py-2 pr-3 text-right">{format(row.actual)}</td>
+                <td class="py-2 pr-3 text-right font-semibold">{row.forecast ? format(row.forecast.total.value) : '—'}
+                  {#if row.forecast}<span class="block text-xs font-normal text-secondary">{format(row.forecast.total.low)} – {format(row.forecast.total.high)}</span>{/if}</td>
+                <td class="py-2 pr-3 text-right">{row.forecast ? format(row.forecast.rate) : '—'}</td>
+                <td class="py-2 text-right text-secondary">{!row.forecast ? `Needs ${MIN_FORECAST_SAMPLES} ${unit}s` : Math.abs(row.forecast.slope) < 1e-9 ? 'Flat' : row.forecast.slope > 0 ? 'Rising' : 'Falling'}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </Panel>
+  </div>
+{/if}

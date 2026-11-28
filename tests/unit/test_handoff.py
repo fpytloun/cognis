@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -19,7 +20,7 @@ from cognis.core.prompts import PromptContext
 from cognis.core.session_cache import CachedEvent, CanonicalContextSnapshot, SessionCache
 from cognis.models.agent import AgentDefinition
 from cognis.models.config import ModelInfo
-from cognis.models.session import ConversationModel, SessionModel
+from cognis.models.session import ConversationContext, ConversationModel, SessionModel
 from cognis.models.tool import NativeToolDefinition
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 
@@ -107,7 +108,6 @@ def _setup():
         session_cache=cache,
         session_factory=None,
         session_manager=None,
-        compaction_threshold=0.85,
     )
     loop = AgentLoop(
         providers=providers,
@@ -190,7 +190,7 @@ async def test_handoff_full_preparation_retains_schemas_and_persists_only_lifecy
     assert text.startswith("# Handoff")
     assert kwargs["model"] == "handoff-model"
     assert kwargs["provider_id"] == "handoff-provider"
-    assert kwargs["tool_choice"] == "none"
+    assert "tool_choice" not in kwargs
     assert any(schema.get("function", {}).get("name") == "read" for schema in kwargs["tools"])
     assert "Stable identity." in args[0][0]["content"]
     assert any(focus in (message.get("content") or "") for message in args[0])
@@ -222,6 +222,30 @@ async def test_handoff_full_preparation_retains_schemas_and_persists_only_lifecy
     assert f.event_bus.publish.await_count == 2
     assert f.event_bus.publish.call_args.args[0].type == EventType.CONVERSATION_HANDOFF_UPDATED
     f.cleanup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handoff_reads_source_prefix_cache_without_caching_its_instruction():
+    f = _setup()
+    f.snapshot.events.append(
+        CachedEvent(
+            seq=4,
+            type="tool_result",
+            data={"call_id": "call-pending-check", "result": "connection refused"},
+        )
+    )
+    f.snapshot.events.append(
+        CachedEvent(seq=5, type="assistant_message", data={"content": "The port is closed."})
+    )
+    await f.service.generate(f.conversation, f.session, f.agent, focus="port check")
+    messages = f.llm.generate.call_args.args[0]
+    breakpoints = f.llm.generate.call_args.kwargs["cache_breakpoint_index"]
+    instruction_index = next(
+        index for index, message in enumerate(messages) if "port check" in str(message)
+    )
+    assert messages[instruction_index - 1]["content"] == "The port is closed."
+    assert breakpoints
+    assert max(point["index"] for point in breakpoints) == instruction_index - 1
 
 
 @pytest.mark.asyncio
@@ -539,6 +563,45 @@ async def test_handoff_matches_direct_chat_controller_schemas_and_system_prefix(
 
 
 @pytest.mark.asyncio
+async def test_document_chat_auxiliary_inference_keeps_the_document_tool_boundary():
+    from cognis.core.step_profiles import SEED_STEP_PROFILES, StepProfileRegistry
+    from cognis.core.tool_exposure import LLMApiMode, ToolDiscoveryMode, ToolExposureContract
+
+    f = _setup()
+    # An administrator turned tool search on in the stored document chat profile.
+    stored = SEED_STEP_PROFILES["system:document-chat"]
+    widened = dataclasses.replace(
+        stored, config=stored.config.model_copy(update={"allow_tool_search": True})
+    )
+    f.loop._document_chat = SimpleNamespace()  # only its presence offers the document tools
+    f.loop._step_profile_registry = StepProfileRegistry(
+        definitions=[*(p for p in SEED_STEP_PROFILES.values() if p is not stored), widened]
+    )
+    f.conversation.context = ConversationContext(
+        type="web",
+        platform_data={
+            "kind": "document_chat",
+            # Revisions are not allowed and no actions are declared: only reading remains.
+            "document_chat": {"lineage_id": "dlv-lineage", "actions": []},
+        },
+    )
+    contract = ToolExposureContract(
+        llm_api=LLMApiMode.CHAT_COMPLETIONS,
+        discovery_mode=ToolDiscoveryMode.ANTHROPIC_NATIVE_SEARCH,
+        anthropic_schema_compatible=True,
+        anthropic_native_tool_search=True,
+    )
+    f.llm.resolve_tool_exposure_contract = AsyncMock(return_value=contract)
+    await f.service.generate(f.conversation, f.session, f.agent)
+    names = {
+        schema.get("function", {}).get("name") or schema.get("name")
+        for schema in f.llm.generate.call_args.kwargs["tools"]
+    }
+    assert names == {"document_read"}
+    assert f.llm.resolve_tool_exposure_contract.call_args.kwargs["allow_tool_search"] is False
+
+
+@pytest.mark.asyncio
 async def test_handoff_retains_anthropic_native_search_chain_and_replay():
     from cognis.core.agent_loop import ANTHROPIC_NATIVE_ENVELOPE_INTERNAL_FIELD
     from cognis.core.tool_exposure import LLMApiMode, ToolDiscoveryMode, ToolExposureContract
@@ -573,7 +636,7 @@ async def test_handoff_retains_anthropic_native_search_chain_and_replay():
     f.snapshot.events[-1].data["anthropic_native_envelope"] = envelope
     await f.service.generate(f.conversation, f.session, f.agent)
     request = f.llm.generate.call_args
-    assert request.kwargs["tool_choice"] == "none"
+    assert "tool_choice" not in request.kwargs
     assert request.kwargs[NATIVE_CONTINUATION_REQUIRED_KWARG] is False
     assert request.kwargs["tools"] == f.llm.prepare_anthropic_native_chain.call_args.kwargs["tools"]
     assert any(ANTHROPIC_NATIVE_ENVELOPE_INTERNAL_FIELD in message for message in request.args[0])

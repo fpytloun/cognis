@@ -20,7 +20,7 @@ from cognis.core.feedback.primitives import (
     encode,
 )
 from cognis.core.feedback.sources import Sources, utf16_length, utf16_slice
-from cognis.core.feedback.threads import Threads, insert_absent
+from cognis.core.feedback.threads import Threads, insert_absent, packet_subjects
 from cognis.models import feedback as dto
 from cognis.models.feedback_tools import (
     CommentReplyArguments,
@@ -82,7 +82,18 @@ class FeedbackAgents:
             session = await db.get(Session, session_id)
             if session is None or not session.user_email:
                 raise FeedbackError(404, "not_found", "Execution session is unavailable")
-            step = await db.scalar(select(StepRun).where(StepRun.session_id == session_id))
+            # A shared document-action session holds the step runs of several tasks, one
+            # running at a time: the execution is the running one, never an earlier task's.
+            step_runs = select(StepRun).where(StepRun.session_id == session_id)
+            step = await db.scalar(
+                step_runs.where(StepRun.status == "running")
+                .order_by(StepRun.started_at.desc().nulls_last(), StepRun.step_run_id.desc())
+                .limit(1)
+            )
+            if step is None and await db.scalar(step_runs.limit(1)) is not None:
+                raise FeedbackError(
+                    409, "execution_changed", "The producing execution is no longer active"
+                )
         return ExecutionScope(
             session_id=session_id,
             conversation_id=session.conversation_id,
@@ -253,23 +264,22 @@ class FeedbackAgents:
                 raise FeedbackError(
                     404, "not_found", "Feedback packet is not granted to this execution"
                 )
-            sources = (
-                await db.scalars(
-                    select(rows.FeedbackSubmissionItemRow.subject_id)
-                    .where(rows.FeedbackSubmissionItemRow.submission_id == submission_id)
-                    .distinct()
-                )
-            ).all()
-            for subject_id in sources:
-                _, caps = await self.sources.authorize(
-                    db, Actor.user(row.sender_email), subject_id, "dispatch"
-                )
-                if not caps.disclose:
-                    raise FeedbackError(
-                        403, "disclosure_revoked", "Feedback source disclosure was revoked"
-                    )
+            await self.require_disclosure(db, row)
         manifest = dto.SubmissionManifest.model_validate(await self.payloads.get(row.payload_id))
         return row, manifest
+
+    async def require_disclosure(
+        self, db: AsyncSession, submission: rows.FeedbackSubmissionRow
+    ) -> None:
+        """The sender must still be allowed to disclose every source of the packet."""
+        for subject_id in await packet_subjects(db, submission.submission_id):
+            _, caps = await self.sources.authorize(
+                db, Actor.user(submission.sender_email), subject_id, "dispatch"
+            )
+            if not caps.disclose:
+                raise FeedbackError(
+                    403, "disclosure_revoked", "Feedback source disclosure was revoked"
+                )
 
     async def read(
         self,
@@ -429,18 +439,187 @@ class FeedbackAgents:
             if item.entry.thread_id not in closed and item.entry.thread_id not in answered
         ]
 
+    async def revision_placements(
+        self, scope: ExecutionScope, content_ref: str
+    ) -> list[dict[str, Any]]:
+        """Where the open comments sent to this execution land in a revision it just wrote.
+
+        Only comments already delivered to this exact execution are reported, so a revision
+        never discloses other comments on the document.
+        """
+        from cognis.core.feedback.placement import Placer
+
+        pending = {item.entry.thread_id for item in await self.open_comments(scope)}
+        if not pending:
+            return []
+        evidence = await self.sources.load(
+            scope.user_email, dto.DocumentSourceRef(kind="document", content_ref=content_ref)
+        )
+        placer = Placer(evidence)
+        placed: dict[str, dict[str, Any]] = {}
+        for _, manifest in await self.scope_packets(scope):
+            lineages = {
+                encode(source.source.model_dump(mode="json")): source.lineage_id
+                for source in manifest.sources
+            }
+            for item in manifest.entries:
+                thread_id = item.entry.thread_id
+                if item.role != "instruction" or thread_id not in pending:
+                    continue
+                if lineages.get(encode(item.anchor.source.model_dump(mode="json"))) != (
+                    evidence.lineage_id
+                ):
+                    continue
+                # Place from where the comment was written, exactly as the comments panel does.
+                original = item.written_on or item.anchor
+                report: dict[str, Any] = {
+                    "comment_id": thread_id,
+                    "status": "anchored" if placer.place(original) else "outdated",
+                }
+                quote = getattr(original.locator, "range", None)
+                if report["status"] == "outdated" and quote is not None:
+                    report["quote"] = quote.exact
+                placed[thread_id] = report
+        return list(placed.values())
+
+    async def session_received_comments(self, scope: ExecutionScope) -> bool:
+        """Whether this direct chat session already admitted a comment packet.
+
+        This drives schema exposure only, so the session's tool list stays stable
+        after its first comment turn. It grants nothing: every call is still
+        checked against the exact admitted execution.
+        """
+        if scope.task_id is not None or scope.conversation_id is None:
+            return False
+        submission = rows.FeedbackSubmissionRow
+        async with self.factory() as db:
+            found = await db.scalar(
+                select(submission.submission_id)
+                .join(
+                    DirectTurnRequestRow,
+                    DirectTurnRequestRow.request_id == submission.request_id,
+                )
+                .where(
+                    submission.delivery == "accepted",
+                    submission.destination_conversation_id == scope.conversation_id,
+                    submission.destination_agent_id == scope.agent_id,
+                    submission.destination_task_id.is_(None),
+                    DirectTurnRequestRow.session_id == scope.session_id,
+                    DirectTurnRequestRow.turn_id == submission.turn_id,
+                )
+                .limit(1)
+            )
+        return found is not None
+
+    async def followup_comments(self, scope: ExecutionScope) -> dict[str, str]:
+        """States of visible comments this agent answered in earlier turns of its own chat.
+
+        A reply with resolve=false asks the author a question, and the author often answers
+        in chat rather than in the thread. Later direct turns of the same conversation may
+        follow up on the open ones: sent by the conversation owner in a packet admitted to
+        one of its turns and replied to by this agent. Tasks and delegated children never
+        inherit them.
+        """
+        if scope.task_id is not None or scope.conversation_id is None:
+            return {}
+        submission = rows.FeedbackSubmissionRow
+        thread = rows.FeedbackThreadRow
+        replied = select(rows.FeedbackEntryRow.thread_id).where(
+            rows.FeedbackEntryRow.author_id == f"agent:{scope.agent_id}"
+        )
+        async with self.factory() as db:
+            session = await db.get(Session, scope.session_id)
+            if (
+                session is None
+                or session.parent_session_id
+                or session.conversation_id != scope.conversation_id
+                or session.agent_id != scope.agent_id
+                or session.user_email != scope.user_email
+            ):
+                return {}
+            found = (
+                await db.execute(
+                    select(submission, thread.thread_id, thread.state)
+                    .join(
+                        DirectTurnRequestRow,
+                        DirectTurnRequestRow.request_id == submission.request_id,
+                    )
+                    .join(
+                        rows.FeedbackSubmissionItemRow,
+                        rows.FeedbackSubmissionItemRow.submission_id == submission.submission_id,
+                    )
+                    .join(
+                        rows.FeedbackEntryVersionRow,
+                        rows.FeedbackEntryVersionRow.entry_version_id
+                        == rows.FeedbackSubmissionItemRow.entry_version_id,
+                    )
+                    .join(
+                        rows.FeedbackEntryRow,
+                        rows.FeedbackEntryRow.entry_id == rows.FeedbackEntryVersionRow.entry_id,
+                    )
+                    .join(thread, thread.thread_id == rows.FeedbackEntryRow.thread_id)
+                    .where(
+                        submission.delivery == "accepted",
+                        submission.sender_email == scope.user_email,
+                        submission.destination_conversation_id == scope.conversation_id,
+                        submission.destination_agent_id == scope.agent_id,
+                        submission.destination_task_id.is_(None),
+                        DirectTurnRequestRow.conversation_id == scope.conversation_id,
+                        DirectTurnRequestRow.turn_id == submission.turn_id,
+                        rows.FeedbackSubmissionItemRow.role == "instruction",
+                        thread.hidden.is_(False),
+                        thread.thread_id.in_(replied),
+                    )
+                )
+            ).all()
+            packets = {row.submission_id: row for row, _, _ in found}
+            disclosed: set[str] = set()
+            for row in packets.values():
+                try:
+                    await self.require_disclosure(db, row)
+                except FeedbackError:
+                    continue  # Revoked source access withdraws the follow-up, not the turn.
+                disclosed.add(row.submission_id)
+        return {
+            thread_id: state for row, thread_id, state in found if row.submission_id in disclosed
+        }
+
+    async def _may_follow_up(
+        self, scope: ExecutionScope, request: CommentReplyArguments, creation_key: str
+    ) -> bool:
+        """Allow an open follow-up, or a retry of the call that already closed it."""
+        state = (await self.followup_comments(scope)).get(request.comment_id)
+        if state is None:
+            return False
+        # Resolving an already resolved comment without a reply writes nothing.
+        if state == "open" or request.reply is None:
+            return True
+        async with self.factory() as db:
+            applied = await db.scalar(
+                select(rows.FeedbackEntryRow.entry_id).where(
+                    rows.FeedbackEntryRow.thread_id == request.comment_id,
+                    rows.FeedbackEntryRow.author_id == f"agent:{scope.agent_id}",
+                    rows.FeedbackEntryRow.creation_key == creation_key,
+                )
+            )
+        return applied is not None
+
     async def comment_reply(
         self, scope: ExecutionScope, request: CommentReplyArguments, *, creation_key: str
     ) -> dict[str, Any]:
-        """Answer a comment that was sent to this exact execution."""
+        """Answer a comment sent to this exact execution, or follow up on an open question."""
         if self._threads is None:
             raise FeedbackError(503, "feedback_unavailable", "Comment replies are unavailable")
+        creation_key = creation_key or digest(encode(request.model_dump(mode="json")))
         sent = {item.entry.thread_id for item in await self.sent_comments(scope)}
-        if request.comment_id not in sent:
+        if request.comment_id not in sent and not await self._may_follow_up(
+            scope, request, creation_key
+        ):
             raise FeedbackError(
                 404,
                 "not_found",
-                "Only comments sent with this request can be answered; use their fbt_ id",
+                "Only comments sent with this request, or open comments you already answered "
+                "in this conversation, can be answered; use their fbt_ id",
             )
         async with self.factory() as db:
             agent = await db.get(Agent, scope.agent_id)
@@ -451,7 +630,7 @@ class FeedbackAgents:
             agent_label=label,
             reply=request.reply,
             resolve=request.resolve,
-            creation_key=creation_key or digest(encode(request.model_dump(mode="json"))),
+            creation_key=creation_key,
         )
         remaining = len(await self.open_comments(scope))
         return {
@@ -793,16 +972,7 @@ class FeedbackAgents:
             row = await db.get(rows.FeedbackSubmissionRow, submission_id)
             if row is None or row.sender_email != actor.user_email:
                 raise FeedbackError(404, "not_found", "Submission is unavailable")
-            sources = (
-                await db.scalars(
-                    select(rows.FeedbackSubmissionItemRow.subject_id)
-                    .where(
-                        rows.FeedbackSubmissionItemRow.submission_id == submission_id,
-                    )
-                    .distinct()
-                )
-            ).all()
-            for source in sources:
+            for source in await packet_subjects(db, submission_id):
                 await self.sources.authorize(db, actor, source)
             links = (
                 await db.scalars(

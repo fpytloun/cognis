@@ -23,7 +23,19 @@ import type {
   ActivityOverviewResponse,
   WorkActivityListResponse
 } from './types';
-import type { TimelineScope } from './types';
+import { conversationTimelineScope, type TimelineScope } from './types';
+import { recordWorkMembership } from '$lib/work/workMembership';
+
+function withWorkMembership<T extends WorkProjectionResponse | ActivityOverviewResponse>(
+  scope: TimelineScope | string,
+  partial = false,
+): (response: T) => T {
+  const requested = typeof scope === 'string' ? conversationTimelineScope(scope) : scope;
+  return (response) => {
+    recordWorkMembership(requested, response, { partial });
+    return response;
+  };
+}
 
 export class ChatV2ApiError extends Error {
   readonly code: string;
@@ -51,13 +63,9 @@ export interface ChatV2TimelineRequestOptions {
 export type ClientPerformanceMetric =
   | 'cached_restore_ms'
   | 'timeline_fresh_ms'
-  | 'activity_overview_cache_fresh_ms'
-  | 'activity_overview_cache_stale_ms'
-  | 'activity_overview_cache_miss_ms'
   | 'activity_overview_request_success_ms'
   | 'activity_overview_request_error_ms'
-  | 'activity_overview_request_aborted_ms'
-  | 'activity_overview_request_deduplicated_ms';
+  | 'activity_overview_request_aborted_ms';
 
 type RequestOptions = RequestInit & {
   fetchImpl?: typeof fetch;
@@ -113,7 +121,8 @@ async function readError(response: Response, signal?: AbortSignal | null): Promi
   return new ChatV2ApiError(`Request failed with status ${response.status}`, { status: response.status });
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+/** Shared request pipeline; also used by the lazily loaded side-thread client. */
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const lease = documentCoordination().capture();
   const signal = options.signal ? AbortSignal.any([options.signal, lease.signal]) : lease.signal;
   try {
@@ -320,7 +329,10 @@ export class ChatV2ApiClient {
         fetchImpl: this.fetchImpl,
         signal: options.signal
       }
-    );
+    ).then(withWorkMembership(
+      scope,
+      Boolean(options.before || options.category || options.from || options.to || options.sessionId),
+    ));
   }
 
   refreshWork(
@@ -372,7 +384,7 @@ export class ChatV2ApiClient {
       fetchImpl: this.fetchImpl,
       signal: options.signal
       }
-    );
+    ).then(withWorkMembership(scope));
   }
 
   sync(

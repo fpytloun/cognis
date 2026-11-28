@@ -2,8 +2,10 @@
 export interface DocumentPersonGrant {
   principal_email: string;
   allow_comments: boolean;
+  allow_actions: boolean;
   version: number;
   revoked: boolean;
+  principal_disabled?: boolean;
 }
 export interface DocumentPeople {
   kind: 'artifact' | 'deliverable';
@@ -11,6 +13,7 @@ export interface DocumentPeople {
   items: DocumentPersonGrant[];
 }
 export interface DocumentPersonRequest {
+  allow_actions?: boolean;
   principal_email: string;
   expected_version: number;
   allow_comments: boolean;

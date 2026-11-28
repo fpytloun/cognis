@@ -51,6 +51,9 @@ Waiting status or refresh conversation history to try again. Waiting's Retry
 refreshes only Waiting and preserves its last successful snapshot until success.
 Temporary executor-status failures do not block unread or attention updates.
 Last-known activity is retained until a complete activity lookup succeeds.
+An unread blue dot can appear alongside a running chat or background-work spinner.
+It clears when the conversation is read; unread activity alone does not move a
+running conversation out of **Active**.
 Compact and pinned chat work summaries use a narrow work projection rather than
 loading conversation history. A reconnect or restored page requests prompt
 reconciliation while respecting rate limits and any refresh already in flight.
@@ -346,6 +349,35 @@ away from chat. Directly opened signed URLs retain their existing browser behavi
 In the native macOS app, downloads open a **Save** sheet so you can choose the
 filename and destination without leaving the app.
 
+## How attachments reach the model
+
+Cognis sends attachment content to model providers inline (base64), never as an
+artifact URL, so a private instance works with any provider and no provider
+fetches anything from your network. This applies to chat attachments, images
+prepared by `artifact_read`, and `artifact_read` analysis of images, PDFs,
+audio and other files. Canonical history keeps artifact references; content is
+inlined only when each request is built.
+
+One attachment can be at most 20 MiB, and one request can carry at most 28 MiB
+of encoded attachment data. These limits follow the strictest supported
+provider request size (Anthropic, 32 MB per request). A larger attachment is not
+sent: chat shows the model a notice naming the limit, and `artifact_read`
+returns an error (PDFs fall back to extracted text when possible). Native video
+analysis on Gemini keeps its separate 64 MiB limit.
+
+Models served by an executor receive the same attachments whichever controller
+replica the executor is connected to. A request to an executor on the other
+replica crosses the replica bridge in chunks, up to 32 MiB per request. That
+leaves about 4 MiB for the prompt and tool definitions next to 28 MiB of
+attachments. A larger request, for example native video analysis of a clip
+larger than about 24 MiB through such an executor, fails before it is sent with
+an error that names the limit. Executor versions without chunked WebSocket
+transport accept at most 32 MiB per request on their own connection too.
+
+Remote image or file URLs in a request, for example an image link from a web
+tool, are not forwarded either. The model receives a notice instead; save the
+file as an artifact and read it with `artifact_read`.
+
 ## Queued messages
 
 If you send a message while the agent is still processing the previous turn,
@@ -421,6 +453,8 @@ Delegation calls show **Queued** without a running timer until their child sessi
 starts. Queued calls are not yet sessions in the work tree or **Ongoing work**.
 Consecutive delegation calls can run concurrently within the configured limit,
 including after an earlier todo update has completed.
+The `delegate` tool sends its explicit `task`, `context`, and `expected_output`
+to the child. It does not inherit the parent chat transcript.
 The **Ongoing work** drawer lists tasks, managed conversations, delegated
 sub-sessions, and background commands. Long titles stay on one line and scroll
 horizontally without a scrollbar, like todo text. The expanded drawer scrolls
@@ -429,10 +463,21 @@ Tap a task or session title to open it.
 Tap a command title to expand its command, working directory, executor, process,
 runtime, status, and latest output tail. **Refresh details** fetches a new
 snapshot; **Open source session** opens the command's originating session.
-Command output is a bounded tail, not the full historical log. Details are
+Command output is a bounded tail, not the full historical log. While the
+command runs and its details are open, the output refreshes every few seconds;
+collapsing the details stops the refresh. Details are
 available to the conversation author while the assigned executor retains the
 job, including shortly after it finishes. A preview server left running after
 an agent turn still counts as background work and keeps the purple indicator on.
+
+Items that can be stopped show a **Stop** control; it asks for confirmation
+first. Stopping a task cancels it. Stopping agent work interrupts only its
+current turn; messages already queued for it still run, and the supervising
+conversation is told you stopped it. Stopping a background command ends the
+process, and the agent receives a follow-up saying you stopped it. If an
+executor runs an older version, the command shows "This executor needs an update
+to stop commands" instead. Delegated sub-sessions have no **Stop** control; they
+end with the turn that started them, and task work stops through its task.
 
 Completed delegated work keeps its recoverable output with the sub-session. If a
 sub-session produced several assistant messages, Cognis keeps them in order and
@@ -461,18 +506,15 @@ responds:
 
 ## Session management and compaction
 
-Between turns, Cognis projects older recoverable tool results toward the steady
-context target. The trigger and requested savings use the session's compatible
-provider/model token calibration, including tool-schema overhead. Within-turn
-burst and hard limits remain separate and unchanged. Protected instructions or
-unrecoverable evidence can prevent reaching the steady target; projection does
-not discard them merely to meet it.
-
-Automatic compaction follows model-facing projection, not an independent 85%
-threshold. A prompt above steady can continue if it fits the effective hard
-boundary. A zero-turn compaction attempt is reported as skipped.
-See [Context management](context-management.md) for the budgets, projection
-modes, evidence rules, and worked examples.
+When the prompt reaches 85% of the prompt budget, Cognis replaces the oldest
+tool results with placeholders that say how to recover them, down to 25% of the
+budget at the start of a turn (also whenever the provider cache has expired) or
+35% within a turn. The newest results (3 to 10 of them) always stay verbatim.
+Only when that cannot get the prompt at least a quarter of the way down to its
+target is the session compacted. A zero-turn
+compaction attempt is reported as skipped. See
+[Context management](context-management.md) for the budget, the rule, logs and
+the reasoning behind it.
 
 Long conversations may be compacted so the active context stays usable. When that happens, the timeline can show a compaction card and Cognis continues from the new active session with the compacted summary included in context.
 
@@ -548,6 +590,28 @@ After successful creation, the source card replaces its create action with
 **Open conversation**. This link is persisted and remains available after reload;
 opening or cancelling the picker does not create a link.
 
+### Side threads: Explain and `/btw`
+
+Side threads let you ask a short question about the chat without adding it to
+the conversation. Select text in an assistant message and choose **Explain**,
+or type `/btw <question>` in the web or app chat. `/btw` also works while the
+agent is still working on a turn. Its answer appears as a card after the
+current message and streams in as the model writes it.
+
+A side thread sees the whole conversation up to the moment you asked, uses the
+same model and reuses the chat's prompt cache, so it is cheap. It is
+read-only: the agent can read files and search, but any tool that changes
+something is refused. Side threads do not create memories, and their cost is
+shown as **Side threads** in the Usage dashboard.
+
+Side threads are private: only you see them, also in shared project
+conversations. You can ask follow-up questions while the conversation has not
+been compacted, undone or restarted with `/new` since the side thread started.
+After that the thread stays readable but cannot be continued. At most three
+side threads can run at the same time in one conversation. A side thread that
+is interrupted, for example by a controller restart, is shown as failed.
+Other channels reply to `/btw` that it is available in the web and app chat.
+
 Long-lived ambient chats, such as web direct chats with an agent and external
 channel conversations, can also checkpoint after an idle gap. By default, if the
 active session has been idle for 6 hours and has at least 20 uncompacted events,
@@ -574,6 +638,107 @@ This is a recovery path, not an infinite retry loop. Continuations are bounded b
 the controller's safety budget so repeated timeouts still stop instead of
 running away.
 
+### Goals: `/goal`
+
+Use `/goal <condition>` to keep a chat working until a condition is met, for
+example `/goal all tests in tests/unit pass and the change is committed`. Setting
+a goal starts a turn with the condition as its instruction. After each finished
+turn, the workflow step evaluator checks the turn's messages and tool results
+against the condition:
+
+- **Met**: the goal ends and the chat shows "Goal met".
+- **Not met yet**: the chat continues with a new turn that carries the
+  evaluator's feedback, until the turn limit is reached. The limit is
+  `goal.default_max_turns` (20 by default); `/goal <condition> --max N` sets it
+  for one goal (1–200).
+- **Cannot be met**: the goal stops and the chat shows the evaluator's reason.
+
+A conversation has one goal. A new `/goal` replaces the previous one and says
+so. `/goal` shows the current goal and its progress. `/goal clear` removes it,
+so no further goal turn starts; use `/stop` to also stop a turn that is already
+running. `/goal resume` continues a paused goal, gives an exhausted goal a fresh
+turn budget, or restarts an active goal when the chat is idle. Goals expire 7
+days after they are set.
+
+The goal pauses instead of continuing when you stop the turn or use `/stop`, when the evaluator
+cannot produce a judgment, or when three turns in a row make no tool calls and
+the goal is still not met. Turns that wait for an approval, an answer, a
+credential, or a sign-in, and turns that fail, are not evaluated or counted.
+While background shell jobs, delegated work, or tasks started from the chat are
+still running, evaluation waits for the turn that integrates their result. Your
+own messages keep the goal active; their turns are evaluated like any other.
+`/goal` works the same in the web chat and in external channels. External
+channels also receive the outcome notices (met, cannot be met, not met after
+the turn limit, paused). A goal turn that was already requested when you clear,
+replace, or stop the goal does not run.
+
+Active and paused goals also appear under **Loops & goals** in the **Ongoing
+work** drawer, with the turn count and the evaluator's latest reason. An active
+goal counts as running work; a paused one does not. **Stop** there clears the
+goal like `/goal clear`.
+
+## Repeating a prompt with `/loop`
+
+`/loop` is a timer that starts a turn. When a loop is due, it posts its prompt
+into the same conversation as a follow-up, and the agent handles it in an
+ordinary turn: same agent, tools, policy, approvals, executor, profile, project
+and channel. A loop adds no permissions. It works the same way in web and app
+chats, the main chat, Signal and Matrix.
+
+| Command | Effect |
+|---|---|
+| `/loop 30m check PR 412` | Run the prompt now and then every 30 minutes (`m`, `h`, `d`; minimum `1m`). A trailing `every 2h` works too. |
+| `/loop check PR 412` | Self-paced: each iteration calls `loop_next` with a delay (1 min to 1 h) or `loop_stop`. An iteration that calls neither ends the loop. |
+| `/loop` | List this chat's loops with their cadence, iteration count and next run. |
+| `/loop stop [id\|all]` | Stop one loop, or all of them. Without an id it stops the only loop. |
+| `/loop run [id]` | Run a loop now, or resume a failed one. |
+
+Put options before the prompt: `--for 3d` sets how long the loop lives (default
+7 days, `loop.default_expiry_days`; at most `loop.max_expiry_days`, 30 days) and
+`--max 5` caps the number of iterations. A chat can have 5 active loops. The
+first iteration starts as soon as the loop is created.
+
+A loop fires only when the conversation is idle: no running or queued turn and
+no pending approval, question, credential or auth request. A loop that comes due
+while you are chatting waits until the conversation is idle and then runs once.
+If its next slot passes first, the missed run is skipped, so iterations never
+overlap or pile up. A pending approval or question blocks the loop the same way
+until you answer it. Several loops in one chat take turns: only one iteration
+runs at a time. After a controller restart a loop runs once, not once per
+missed slot. A fixed interval counts from the end of the previous iteration.
+
+Each iteration shows a notice in the timeline, followed by the agent's turn.
+An iteration with nothing new replies in one short line. In a self-paced loop
+the agent can call `loop_next` with `notify` so that the next iteration presents
+its result as a separate update. Pressing Stop during an iteration cancels only
+that iteration; the loop keeps its schedule. Stopping a loop with `/loop stop`
+lets a running iteration finish as an ordinary turn and starts no further ones.
+
+Active loops are also listed under **Loops & goals** in the chat's Ongoing work
+drawer, with their cadence, iteration count and next run; expanding a row shows
+the next run time and the expiry. The stop control ends the loop like
+`/loop stop`, and the run control works like `/loop run`. While a loop is
+active, the conversation keeps its background-activity indicator in the
+sidebar and dashboard, including while it waits between iterations. A failed
+loop no longer counts as activity: the drawer marks it as failed until you
+resume or stop it.
+
+An iteration that fails (an executor outage or a provider error)
+is retried later with a growing delay; after 3 failures in a row the loop stops
+as failed and `/loop run` resumes it. An error that cannot succeed, such as a
+missing provider or revoked access, stops the loop at once. A loop that expires,
+reaches `--max`, or is ended by the agent posts a notice.
+
+Intervals are aligned to the prompt cache. With a 5-minute cache, `/loop 5m`
+runs 4 m 45 s after the previous iteration ended; with a 1-hour cache, `/loop 1h`
+runs after 58 minutes. The list shows the interval that is actually used, for
+example `every ~58m`. Loop iterations appear with the `loop` purpose in usage.
+
+Loops are for interactive work you want to follow in the chat. For unattended
+recurring work, use a [scheduled task](schedules.md): each run gets its own
+session, worktree and retry semantics, and empty runs can finish without any
+LLM call.
+
 ## First-run readiness
 
 Admins may see setup guidance until:
@@ -584,6 +749,25 @@ Admins may see setup guidance until:
 - at least one agent exists
 
 ## Recovery and diagnostics
+
+Failed unsent user messages have **Retry sending message** and **Delete unsent
+message** icons in full and compact chat. Retry keeps the original transaction,
+message and attachment references. Delete discards only the failed local send,
+not accepted conversation history or shared attachment files. Both actions check
+server admission first; if the message was already accepted, refresh its history
+instead. If admission cannot be checked, the retained message is left unchanged.
+
+Each attachment uploads on its own, up to three at a time, with progress on its
+chip. A message can carry up to 20 attachments, and files above the server
+limit (200 MB by default) are marked **Too large** when you pick them and are
+never uploaded. A failed upload shows its reason and **Retry**. If you send
+while some attachments failed, Cognis asks before sending the message without
+them, and the failed ones stay in the composer. A sent message whose upload
+failed offers **Send without failed** next to Retry and Delete. Files over
+50 MB are not stored on the device: if the page reloads before they finish
+uploading, their chip says **Attach again**. On a very slow connection a large
+file can still fail when the proxy in front of Cognis limits a request to about
+60 seconds.
 
 If stale activity or misplaced messages survive reopening chat, use **Force
 refresh** beside **Download chat diagnostics** in the session's diagnostic

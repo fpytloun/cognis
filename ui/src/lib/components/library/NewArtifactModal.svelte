@@ -78,7 +78,7 @@
     <section class="space-y-3 border-t border-separator pt-4" aria-label="Agent access">
       <h3 class="text-xs font-medium text-muted">Owner &amp; agent access</h3>
       <div class="flex flex-wrap items-center gap-2">
-        <span title={`${$auth.user?.name || 'You'} · Owner`}><AgentAvatar name={$auth.user?.name || 'You'} class="!h-9 !w-9" /></span>
+        <span title={`${$auth.user?.name || 'You'} · Owner`}><AgentAvatar name={$auth.user?.name || 'You'} avatarUrl={$auth.user?.avatar_url} class="!h-9 !w-9" /></span>
         {#each agents.filter(a => selected.includes(a.agent_id)) as agent (agent.agent_id)}
           <span title={agent.name}><AgentAvatar name={agent.name} avatarUrl={agent.avatar_url} class="!h-9 !w-9" /></span>
         {/each}

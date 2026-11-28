@@ -7,6 +7,7 @@ import ConversationPendingInteractions from './ConversationPendingInteractions.s
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   resolve: vi.fn(),
+  completeMcpOAuth: vi.fn(),
   wsListener: null as ((event: {
     type?: string;
     conversation_id?: string;
@@ -21,7 +22,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('$lib/api/client', () => ({
-  api: { notifications: { list: mocks.list, resolve: mocks.resolve } },
+  api: {
+    notifications: { list: mocks.list, resolve: mocks.resolve },
+    tools: { completeMcpOAuth: mocks.completeMcpOAuth },
+  },
   asApiError: (error: unknown) => ({
     message: error instanceof Error ? error.message : 'Request failed',
   }),
@@ -496,7 +500,7 @@ describe('ConversationPendingInteractions', () => {
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
   });
 
-  it('renders device-code and executor-loopback OAuth instructions', async () => {
+  it('renders a device-code link with its user code', async () => {
     mocks.list.mockResolvedValueOnce([{
       ...escalation(),
       notification_id: 'notification-device-code',
@@ -506,16 +510,45 @@ describe('ConversationPendingInteractions', () => {
         metadata: {
           verification_uri: 'https://auth.example.test/device',
           user_code: 'ABCD-1234',
-          callback_mode: 'executor_loopback',
-          oauth_executor_name: 'workstation-one',
         },
       },
     }]);
     render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
 
-    expect(await screen.findByText(/Open this URL on executor workstation-one/)).toBeInTheDocument();
-    expect(screen.getByText('https://auth.example.test/device')).toBeInTheDocument();
+    const open = await screen.findByRole('link', { name: 'Open authorization' });
+    expect(open).toHaveAttribute('href', 'https://auth.example.test/device');
+    expect(open).toHaveAttribute('target', '_blank');
     expect(screen.getByText('ABCD-1234')).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Open authorization' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Complete' })).not.toBeInTheDocument();
+  });
+
+  it('completes a localhost authorization from the pasted browser address', async () => {
+    const callback = 'http://127.0.0.1:8976/oauth/callback?code=c&state=s';
+    mocks.list.mockResolvedValueOnce([{
+      ...escalation(),
+      notification_id: 'notification-loopback',
+      notification_type: 'auth_challenge',
+      payload: {
+        kind: 'oauth_authorization',
+        metadata: {
+          authorization_url: 'https://auth.example.test/authorize?state=s',
+          callback_mode: 'loopback_manual',
+          provider: 'mcp',
+          subject_id: 'mcp-1',
+          redirect_uri: 'http://127.0.0.1:8976/oauth/callback',
+        },
+      },
+    }]);
+    mocks.list.mockResolvedValue([]);
+    mocks.completeMcpOAuth.mockResolvedValueOnce({ connected: true });
+    render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
+
+    expect(await screen.findByRole('link', { name: 'Open authorization' }))
+      .toHaveAttribute('href', 'https://auth.example.test/authorize?state=s');
+    await fireEvent.input(screen.getByRole('textbox'), { target: { value: callback } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Complete' }));
+
+    await waitFor(() => expect(mocks.completeMcpOAuth).toHaveBeenCalledWith('mcp-1', callback));
+    await waitFor(() => expect(screen.queryByRole('link', { name: 'Open authorization' })).not.toBeInTheDocument());
   });
 });

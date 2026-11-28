@@ -7,11 +7,14 @@ from typing import Literal
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
+from starlette.responses import Response
 
+from cognis.api.artifact_responses import private_artifact_response
 from cognis.api.common import api_exception, require_current_user
+from cognis.artifacts import preview as artifact_preview
 from cognis.channels.app_contact import AppContactService, AppContactView
-from cognis.store import queries
-from cognis.store.models import AppChannelDeliveryRow, ChannelDeliveryOutboxRow
+from cognis.core.app_contact_access import get_app_contact_attachment
+from cognis.store.models import ArtifactRecordRow
 
 router = APIRouter(prefix="/api/v1/app-contacts", tags=["app-contacts"])
 
@@ -43,40 +46,75 @@ class AppContactEndResponse(BaseModel):
 
 @router.get("/messages/{delivery_id}/attachments/{artifact_id}")
 async def download_contact_attachment(
-    request: Request, delivery_id: str, artifact_id: str
+    request: Request,
+    delivery_id: str,
+    artifact_id: str,
+    mode: Literal["download", "view"] = "download",
 ) -> dict[str, str]:
     """Authorize only an attachment explicitly published to the authenticated recipient."""
-    user = require_current_user(request)
-    async with request.app.state.session_factory() as db:
-        publication = await db.get(AppChannelDeliveryRow, delivery_id)
-        outbox = await db.get(ChannelDeliveryOutboxRow, delivery_id)
-        if (
-            publication is None
-            or publication.recipient_email != user.email
-            or publication.published_at is None
-            or outbox is None
-        ):
-            raise api_exception(404, "not_found", "Attachment not found")
-        attachment = next(
-            (
-                raw
-                for raw in (outbox.attachments_json or [])
-                if isinstance(raw, dict) and raw.get("artifact_id") == artifact_id
+    artifact = await _attachment(request, delivery_id, artifact_id)
+    if mode == "download":
+        return {
+            "url": str(
+                request.url_for(
+                    "contact_attachment_bytes", delivery_id=delivery_id, artifact_id=artifact_id
+                )
             ),
-            None,
-        )
-        artifact = await queries.get_artifact_record(db, artifact_id) if attachment else None
-        if artifact is None or artifact.status == "deleted" or artifact.deleted_at is not None:
-            raise api_exception(404, "not_found", "Attachment not found")
-        expires_at = artifact.expires_at
-        if expires_at is not None:
-            expires_at = expires_at.replace(tzinfo=UTC) if expires_at.tzinfo is None else expires_at
-            if expires_at <= datetime.now(UTC):
-                raise api_exception(404, "not_found", "Attachment not found")
+        }
+    if mode == "view" and not artifact_preview.supports_artifact_view(
+        artifact.filename, artifact.mime_type
+    ):
+        raise api_exception(415, "unsupported_media_type", "Artifact cannot be previewed")
+    ttl = 60
+    if artifact.expires_at is not None:
+        expires = artifact.expires_at
+        expires = expires.replace(tzinfo=UTC) if expires.tzinfo is None else expires
+        ttl = max(1, min(ttl, int((expires - datetime.now(UTC)).total_seconds())))
     url = await request.app.state.artifact_store.async_get_public_url(
-        artifact.namespace, artifact.object_id, artifact.filename, ttl_seconds=60, mode="download"
+        artifact.namespace, artifact.object_id, artifact.filename, ttl_seconds=ttl, mode=mode
     )
     return {"url": url}
+
+
+@router.get("/messages/{delivery_id}/attachments/{artifact_id}/bytes")
+async def contact_attachment_bytes(
+    request: Request, delivery_id: str, artifact_id: str
+) -> Response:
+    """Recheck the published receipt whenever a recipient reads delivered bytes."""
+    artifact = await _attachment(request, delivery_id, artifact_id)
+    try:
+        content, mime_type = await request.app.state.artifact_store.async_load(
+            artifact.namespace, artifact.object_id, artifact.filename
+        )
+    except FileNotFoundError as exc:
+        raise api_exception(404, "not_found", "Attachment not found") from exc
+    return private_artifact_response(content, mime_type, artifact.filename)
+
+
+@router.get("/messages/{delivery_id}/attachments/{artifact_id}/text-preview")
+async def preview_contact_attachment(
+    request: Request, delivery_id: str, artifact_id: str
+) -> dict[str, object]:
+    """Use the normal text preview policy with the exact delivery entitlement."""
+    artifact = await _attachment(request, delivery_id, artifact_id)
+    content, content_type = await request.app.state.artifact_store.async_load(
+        artifact.namespace, artifact.object_id, artifact.filename
+    )
+    return {
+        "artifact_id": artifact_id,
+        **artifact_preview.artifact_preview_payload(
+            filename=artifact.filename, content_type=content_type, content=content
+        ),
+    }
+
+
+async def _attachment(request: Request, delivery_id: str, artifact_id: str) -> ArtifactRecordRow:
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as db:
+        artifact = await get_app_contact_attachment(db, delivery_id, artifact_id, user.email)
+    if artifact is None:
+        raise api_exception(404, "not_found", "Attachment not found")
+    return artifact
 
 
 @router.get("/{contact_id}", response_model=AppContactView)

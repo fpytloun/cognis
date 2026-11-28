@@ -32,6 +32,13 @@ export function entityActivityState(status: string | null | undefined): Activity
   return neutralState();
 }
 
+/** The title-bar status line: never a document's lifecycle value, and never a raw enum spelling. */
+export function workspaceWindowStatusLabel(window: Pick<WorkspaceWindowState, 'kind' | 'status'>): string | null {
+  if (window.kind === 'artifact' || window.kind === 'deliverable') return null;
+  const text = window.status?.replace(/[_-]+/g, ' ').trim();
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : null;
+}
+
 export function workspaceWindowActivityState(
   window: WorkspaceWindowState,
   conversation: Conversation | null,

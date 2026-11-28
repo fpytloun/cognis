@@ -3,7 +3,7 @@ import { CoordinationUnavailableError, type DocumentLease } from '$lib/document-
 import type { DocumentDrafts, CompositeSubmission } from '$lib/offline/document-drafts';
 import { compositeDraftKey } from '$lib/offline/document-drafts';
 import type { ChatV2Outbox, OutboxEntry } from './outbox';
-import { attachmentUploads } from './attachment-uploads';
+import { attachmentUploads, isUnsendableAttachment, type AttachmentPreparation } from './attachment-uploads';
 import { snapshotPersistedMetadata } from './persisted-metadata';
 import { sameSubmissionInput } from './submission-input';
 import type { ChatMode } from './types';
@@ -27,6 +27,45 @@ function attachmentInput(refs: AttachmentRef[]): string {
   return JSON.stringify(refs.map(({ upload_state, upload_progress, upload_error, ...ref }) => ref));
 }
 
+/** Composer attachments that failed or were rejected and cannot go out. */
+export function unsendableAttachments(attachments: AttachmentRef[]): AttachmentRef[] {
+  return attachments.filter(isUnsendableAttachment);
+}
+
+/**
+ * Whether excluding `exclude` still leaves something to send. A message
+ * without text, feedback or any remaining attachment would be rejected.
+ */
+export function hasSendableInput(view: Pick<ComposerView, 'text' | 'attachments' | 'feedback'>,
+  exclude: ReadonlySet<string>): boolean {
+  return Boolean(view.text.trim()) || Boolean(view.feedback)
+    || view.attachments.some((ref) => !exclude.has(ref.artifact_id));
+}
+
+/**
+ * Split a send's attachments by the user's "send without" consent: `outgoing`
+ * go with the message, reply or command; `held` stay in the composer after
+ * it is cleared.
+ */
+export function partitionExcluded(attachments: AttachmentRef[], exclude: ReadonlySet<string>): {
+  outgoing: AttachmentRef[];
+  held: AttachmentRef[];
+} {
+  return {
+    outgoing: attachments.filter((ref) => !exclude.has(ref.artifact_id)),
+    held: attachments.filter((ref) => exclude.has(ref.artifact_id)),
+  };
+}
+
+/** Some attachments cannot go out; the input and outbox reservation are kept. */
+export class AttachmentPreparationError extends Error {
+  constructor(readonly failed: AttachmentPreparation[]) {
+    super(`${failed.length === 1 ? `"${failed[0].ref.filename}" cannot be sent`
+      : `${failed.length} attachments cannot be sent`}: ${failed[0].error?.message ?? 'unavailable'}. Input retained.`);
+    this.name = 'AttachmentPreparationError';
+  }
+}
+
 /** The normal composer's persistence/consumption boundary. */
 export class ComposerSubmission {
   readonly view: ComposerView;
@@ -39,10 +78,16 @@ export class ComposerSubmission {
     this.view = snapshotPersistedMetadata(view);
     this.entry = snapshotPersistedMetadata(entry);
   }
+  /**
+   * Pin the draft, reserve the outbox entry and activate it with the
+   * attachments that can go out. `exclude` (artifact ids) leaves attachments
+   * the user chose to send without in the draft, but out of the message.
+   */
   async prepare(
     drafts: DocumentDrafts,
     outbox: ChatV2Outbox,
     flushPendingDraft?: () => void,
+    exclude: ReadonlySet<string> = new Set(),
   ): Promise<OutboxEntry> {
     // Drain view-owned autosave before pinning a revision across durable writes.
     flushPendingDraft?.();
@@ -58,9 +103,17 @@ export class ComposerSubmission {
         text: this.view.text, attachments: this.view.attachments, chat_mode: this.view.chat_mode, feedback: this.view.feedback,
       } });
     if (this.entry.status === 'preparing') {
-      await this.uploads.prepare(this.entry.attachments, this.lease);
+      const outgoing = this.entry.attachments.filter((ref) => !exclude.has(ref.artifact_id));
+      // The entry carries the outgoing text, which can differ from the view:
+      // a voice-only message sends its transcript, not the empty composer.
+      if (!hasSendableInput({ text: this.entry.content, attachments: outgoing, feedback: this.view.feedback }, new Set())) {
+        throw new Error('Nothing left to send. Retry or remove the attachments that failed to upload.');
+      }
+      const prepared = await this.uploads.prepare(outgoing, this.lease);
       await this.lease.validate();
-      this.entry = await outbox.activate(this.entry.client_txn_id, this.entry.attachments);
+      const failed = prepared.filter((result) => result.error);
+      if (failed.length > 0) throw new AttachmentPreparationError(failed);
+      this.entry = await outbox.activate(this.entry.client_txn_id, outgoing);
     }
     await this.lease.validate();
     if (!outbox.isDurable()) throw new CoordinationUnavailableError();
@@ -77,7 +130,9 @@ export class ComposerSubmission {
   }
   canResize(current: ComposerView): boolean {
     return this.clearedRevision !== null && this.isCurrentView(current)
-      && current.revision === this.clearedRevision && current.text === '' && current.attachments.length === 0 && !current.feedback;
+      // Held (unsendable) attachments may stay after the clear.
+      && current.revision === this.clearedRevision && current.text === ''
+      && current.attachments.every(isUnsendableAttachment) && !current.feedback;
   }
   isCurrentView(current: ComposerView): boolean {
     try { this.lease.assertCurrent(); } catch { return false; }

@@ -55,7 +55,7 @@ function contentSubstance(value: unknown): { characters: number; structures: num
   }
   if (!value || typeof value !== 'object') return { characters: 0, structures: 0 };
   const record = value as Record<string, unknown>;
-  const ownStructure = ['table', 'comparison_matrix', 'decision_matrix', 'figure', 'chart', 'code', 'mermaid']
+  const ownStructure = ['table', 'comparison_matrix', 'decision_matrix', 'product_comparison', 'figure', 'chart', 'code', 'mermaid']
     .includes(String(record.type ?? '')) ? 1 : 0;
   return Object.entries(record).reduce(
     (total, [key, item]) => {

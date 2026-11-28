@@ -106,6 +106,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
   value: {{ .Values.artifacts.backend | quote }}
 - name: COGNIS_ARTIFACT_PATH
   value: {{ .Values.artifacts.filesystemPath | quote }}
+- name: COGNIS_ARTIFACT_COMPRESSION
+  value: {{ .Values.artifacts.compression | default "none" | quote }}
 - name: COGNIS_TOOL_OUTPUT_BACKEND
   value: {{ .Values.toolOutputs.backend | quote }}
 {{- if .Values.database.existingSecret }}

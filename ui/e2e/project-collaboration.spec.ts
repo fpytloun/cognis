@@ -164,8 +164,12 @@ test('Home project: owner assigns agent, shares, and partner reads and continues
   await sendAndWait(page, sharedConversationId, 'scenario:single-phase-stream');
   await page.reload();
   await expect(page.getByTestId('conversation-project-chip')).toContainText(`Home ${RUN}`);
-  await expect(page.getByTestId('conversation-visibility-project')).toBeVisible();
+  // Visibility lives in the conversation sidebar, not the header.
+  await page.getByTestId('chat-header-info').click();
+  await expect(page.getByTestId('conversation-sidebar-metadata').getByTestId('conversation-visibility-project')).toBeVisible();
   await shot(page, '04-owner-chat-project-chip-shared');
+  await page.getByTestId('chat-header-info').click();
+  await expect(page.getByTestId('conversation-sidebar-metadata')).toHaveCount(0);
 
   // Project chip dropdown to move the chat between projects.
   await page.getByTestId('conversation-project-chip').click();

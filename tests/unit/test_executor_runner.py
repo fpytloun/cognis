@@ -9,8 +9,11 @@ import json
 import logging
 import os
 import sys
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
@@ -343,7 +346,9 @@ def test_event_loop_watchdog_acknowledges_responsive_loop() -> None:
     assert exits == []
 
 
-def test_event_loop_watchdog_forces_restart_after_timeout() -> None:
+def test_event_loop_watchdog_forces_restart_after_timeout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     exits: list[int] = []
     clock_values = iter((10.0, 16.0))
     watchdog = _EventLoopWatchdog(
@@ -354,8 +359,21 @@ def test_event_loop_watchdog_forces_restart_after_timeout() -> None:
         clock=lambda: next(clock_values),
     )
 
-    assert watchdog.poll_once() is False
+    thread = threading.Thread(target=watchdog.poll_once)
+    thread.start()
+    thread.join(timeout=1)
+    assert not thread.is_alive()
     assert exits == [70]
+    record = next(record for record in caplog.records if record.levelno == logging.CRITICAL)
+    formatted = logging.Formatter("%(message)s").format(record)
+    stack = json.loads(formatted.split("event_loop_stack=", 1)[1])
+    assert 0 < len(stack) <= 64
+    assert all(set(frame) == {"file", "line", "function"} for frame in stack)
+    assert all(isinstance(frame["line"], int) and frame["line"] > 0 for frame in stack)
+    assert any(
+        frame["function"] == "test_event_loop_watchdog_forces_restart_after_timeout"
+        for frame in stack
+    )
 
 
 @pytest.mark.asyncio
@@ -484,6 +502,42 @@ async def test_oauth_loopback_listener_relays_callback_and_cleans_up() -> None:
         "error_description": None,
     }
     assert listener_id not in runner._oauth_loopback_listeners
+
+
+@pytest.mark.asyncio
+async def test_oauth_loopback_listener_reports_provider_error_and_relays_it() -> None:
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+
+    await runner._handle_oauth_loopback_start(
+        ws,
+        "rpc-1",
+        {"state": "state-1", "ttl_seconds": 30, "callback_path": "/oauth/callback"},
+    )
+    redirect_uri = ws.sent[0]["result"]["redirect_uri"]
+    listener_id = ws.sent[0]["result"]["listener_id"]
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", urlsplit(redirect_uri).port)
+    writer.write(
+        b"GET /oauth/callback?error=invalid_request"
+        b"&error_description=Missing+parameter%3A+response_type&state=state-1 HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n\r\n"
+    )
+    await writer.drain()
+    response = await reader.read(1024)
+    writer.close()
+    await writer.wait_closed()
+
+    assert b"400 Bad Request" in response
+    assert b"MCP authorization failed: Missing parameter: response_type" in response
+    assert ws.sent[1]["params"] == {
+        "listener_id": listener_id,
+        "redirect_uri": redirect_uri,
+        "state": "state-1",
+        "code": "",
+        "error": "invalid_request",
+        "error_description": "Missing parameter: response_type",
+    }
 
 
 @pytest.mark.asyncio
@@ -1100,6 +1154,21 @@ async def test_background_handler_closed_websocket_exception_is_consumed(
 
     assert task.done()
     assert "could not reply because websocket closed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_background_shell_stop_requires_exact_target() -> None:
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+
+    await runner._handle_background_shell_stop(ws, "rpc-1", {"shell_id": "shell_1"})
+    assert ws.sent[-1]["error"]["code"] == -32602
+
+    await runner._handle_background_shell_stop(
+        ws, "rpc-2", {"shell_id": "shell_1", "conversation_id": "conv-1", "incarnation": "inc-1"}
+    )
+    assert ws.sent[-1]["id"] == "rpc-2"
+    assert ws.sent[-1]["result"] == {"stopped": False, "reason": "not_found"}
 
 
 def test_executor_runner_uses_explicit_ping_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2413,6 +2482,113 @@ async def test_reconfigure_closes_stale_clients_inline() -> None:
     assert runner._running is True  # critical: runner must not exit
     assert ws.sent[-1]["result"]["applied_version"] == 2
     assert closed_in_task == [configure_task]
+
+
+@pytest.mark.asyncio
+async def test_ready_and_configure_keep_tls_setup_and_probes_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssl
+    import subprocess
+
+    from cognis.executor import runtime_capability_probe
+
+    loop_thread = threading.get_ident()
+    tls_threads: list[int] = []
+    probe_threads: list[int] = []
+    real_create_default_context = ssl.create_default_context
+    real_run = subprocess.run
+
+    def _recording_create_default_context(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+        tls_threads.append(threading.get_ident())
+        return real_create_default_context(*args, **kwargs)
+
+    def _recording_run(*args: Any, **kwargs: Any) -> Any:
+        probe_threads.append(threading.get_ident())
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", _recording_create_default_context)
+    monkeypatch.setattr(runtime_capability_probe.subprocess, "run", _recording_run)
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+    try:
+        ready = runner._build_ready_params(None, await runner._current_capability_report())
+        await runner._handle_configure(
+            ws, "cfg-1", {"enabled_tools": [], "config": {"browser": {"enabled": False}}}
+        )
+        await runner._refresh_resource_snapshot(force=True)
+    finally:
+        await runner._resource_collector.aclose()
+        if runner._ollama_runtime_handler is not None:
+            await runner._ollama_runtime_handler.close()
+
+    assert ready["observed_capabilities"]["schema_version"]
+    assert ws.sent[-1]["result"]["applied_version"] == 1
+    # Version probes ran for the ready report and for configure; the managed
+    # Ollama and resource clients each built a TLS context.
+    assert probe_threads
+    assert len(tls_threads) >= 2
+    assert loop_thread not in probe_threads
+    assert loop_thread not in tls_threads
+
+
+@pytest.mark.asyncio
+async def test_configure_keeps_event_loop_responsive_while_scanning_browser_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    profile_base_dir = tmp_path / "browser-profiles"
+    (profile_base_dir / "account").mkdir(parents=True)
+    scan_started = threading.Event()
+    loop_progressed = threading.Event()
+    progressed_during_scan: list[bool] = []
+    real_scandir = os.scandir
+
+    def _slow_scandir(path: int | str | os.PathLike[str] = ".") -> Iterator[os.DirEntry[str]]:
+        if path == profile_base_dir:
+            # Model a cold profile tree on a busy disk: the listing returns
+            # only after the event loop has run other work meanwhile.
+            scan_started.set()
+            progressed_during_scan.append(loop_progressed.wait(timeout=5))
+        return real_scandir(path)
+
+    stop_heartbeat = asyncio.Event()
+
+    async def _heartbeat() -> None:
+        ticks_during_scan = 0
+        while not stop_heartbeat.is_set():
+            if scan_started.is_set():
+                ticks_during_scan += 1
+                if ticks_during_scan >= 3:
+                    loop_progressed.set()
+            await asyncio.sleep(0.001)
+
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", _slow_scandir)
+        heartbeat = asyncio.create_task(_heartbeat())
+        try:
+            await runner._handle_configure(
+                ws,
+                "cfg-1",
+                {
+                    "enabled_tools": [],
+                    "config": {
+                        "browser": {"enabled": True, "profile_base_dir": str(profile_base_dir)}
+                    },
+                },
+            )
+        finally:
+            stop_heartbeat.set()
+            await heartbeat
+
+    assert progressed_during_scan
+    assert all(progressed_during_scan)
+    manager = runner._runtime_metadata[BROWSER_MANAGER_KEY]
+    assert isinstance(manager, BrowserManager)
+    assert manager.profile_base_dir == profile_base_dir
+    assert ws.sent[-1]["result"]["applied_version"] == 1
 
 
 @pytest.mark.asyncio

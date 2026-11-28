@@ -8,7 +8,7 @@ function source(relativePath: string): string {
 describe('todo renderer inventory', () => {
   it.each([
     ['chat todo drawer', './components/timeline/TimelineTodoDrawer.svelte'],
-    ['ongoing work drawer', './components/timeline/TimelineOngoingWorkDrawer.svelte'],
+    ['ongoing work drawer', './components/timeline/OngoingWorkDrawerBody.svelte'],
     ['todo progress popover', './components/TodoProgressPopover.svelte'],
     ['task cockpit progress', './components/task-cockpit/TaskProgressPanel.svelte'],
     ['todo tool result', './components/ToolCallDetails.svelte'],

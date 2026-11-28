@@ -32,6 +32,7 @@ from cognis.core.task_execution import (
 )
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.task_tool_recovery import recover_task_tools
+from cognis.core.untrusted_content import unwrap_untrusted_tool_output
 from cognis.models.session import EventAppendResult, EventReadResult, SessionModel
 from cognis.models.tool import ToolCall, ToolResult
 from cognis.models.workflow import StepOutput
@@ -693,7 +694,7 @@ async def test_orphan_attachment_requires_current_same_turn_provenance_and_can_c
     ctx.tool_registry.register(RegisteredTool(definition=DELEGATE_TOOL))
     loop = SimpleNamespace(
         _session_factory=database,
-        providers=SimpleNamespace(guardrails=ledger),
+        providers=SimpleNamespace(guardrails=ledger, llm=SimpleNamespace()),
     )
     if proof_kind == "complete":
         # Stop at canonical dispatch after the durable attachment was restored;
@@ -1080,7 +1081,7 @@ async def test_actual_nested_run_steps_settle_after_repeated_append_interruption
             await _expire(database)
             fence = await _claim(database, task_id, owner)
         loop = AgentLoop(
-            providers=SimpleNamespace(guardrails=ledger),
+            providers=SimpleNamespace(guardrails=ledger, llm=SimpleNamespace()),
             session_manager=AsyncMock(),
             session_cache=AsyncMock(),
             context_assembler=AsyncMock(),
@@ -1221,7 +1222,7 @@ async def test_reserved_delegation_recovers_exact_input_from_canonical_history(d
         return ToolResult(output="Reserved reviewer completed")
 
     loop = SimpleNamespace(
-        providers=SimpleNamespace(guardrails=ledger),
+        providers=SimpleNamespace(guardrails=ledger, llm=SimpleNamespace()),
         session_cache=SimpleNamespace(append_recorded_events=AsyncMock()),
         _handle_orchestration_tool=rejoin,
     )
@@ -1245,7 +1246,82 @@ async def test_reserved_delegation_recovers_exact_input_from_canonical_history(d
         assert await fence.recovery_batches() == {}
         results = [e for e in ledger.events[parent_id] if e["type"] == "tool_result"]
         assert len(results) == 1
-        assert results[0]["data"]["output"] == "Reserved reviewer completed"
+        recorded = results[0]["data"]["output"]
+        assert recorded.startswith("<tool_result id=")
+        assert unwrap_untrusted_tool_output(recorded) == "Reserved reviewer completed"
+
+
+@pytest.mark.asyncio
+async def test_delegate_queued_behind_parallel_limit_runs_fresh_after_takeover(database):
+    # A parallel delegate batch records every call before the bounded run reserves
+    # children, so a crash leaves the queued call recorded but never reserved.
+    task_id, parent_id, _, turn_id, _ = await _seed(database)
+    fence = await _claim(database, task_id, "controller-one")
+    started, queued = uuid4().hex, uuid4().hex
+    arguments = {
+        started: {"agent_id": "system:explore", "task": "First", "expected_output": "Notes"},
+        queued: {"agent_id": "system:explore", "task": "Fourth", "expected_output": "Notes"},
+    }
+    await fence.record_tool_dispatch(
+        session_id=parent_id,
+        turn_id=turn_id,
+        descriptors=[
+            {"call_id": call_id, "tool_name": "delegate", "dispatch_state": "pending"}
+            for call_id in arguments
+        ],
+    )
+    started_child = await fence.reserve_delegation(
+        session_id=parent_id,
+        turn_id=turn_id,
+        call_id=started,
+        binding=delegation_arguments_binding(arguments[started]),
+    )
+    ledger = _Ledger(started_child[0], parent_id)
+    ledger.interrupt.clear()
+    for call_id, call_arguments in arguments.items():
+        events = []
+        _append_tool_call_event(
+            events, ToolCall(call_id=call_id, name="delegate", arguments=call_arguments)
+        )
+        events[0].data["turn_id"] = turn_id
+        await ledger.record_events(parent_id, events)
+
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-two")
+    children = {}
+
+    async def delegate(tc, **kwargs):
+        children[tc.call_id] = await fence.reserve_delegation(
+            session_id=parent_id,
+            turn_id=turn_id,
+            call_id=tc.call_id,
+            binding=delegation_arguments_binding(tc.arguments),
+        )
+        return ToolResult(output=f"{tc.arguments['task']} completed")
+
+    loop = SimpleNamespace(
+        providers=SimpleNamespace(guardrails=ledger, llm=SimpleNamespace()),
+        session_cache=SimpleNamespace(append_recorded_events=AsyncMock()),
+        _handle_orchestration_tool=delegate,
+    )
+    ctx = _parallel_group_ctx()
+    ctx.session = SimpleNamespace(session_id=parent_id, intaris_session_id=parent_id)
+    ctx.turn_id = turn_id
+    ctx.execution_fence = fence
+    ctx.tool_registry = ToolRegistry()
+    ctx.tool_registry.register(RegisteredTool(definition=DELEGATE_TOOL))
+
+    await recover_task_tools(loop, ctx, await fence.recovery_batches())
+
+    assert children[started] == started_child
+    assert children[queued][0] not in {None, started_child[0]}
+    assert await fence.recovery_batches() == {}
+    outputs = {
+        e["data"]["call_id"]: unwrap_untrusted_tool_output(e["data"]["output"])
+        for e in ledger.events[parent_id]
+        if e["type"] == "tool_result"
+    }
+    assert outputs == {started: "First completed", queued: "Fourth completed"}
 
 
 @pytest.mark.asyncio
@@ -1268,7 +1344,7 @@ async def test_restarted_executor_resumes_agent_after_interrupted_result_settlem
     task_id, session_id, call_id, turn_id, conversation_id = await _seed(database)
     fence = await _claim(database, task_id, "controller-one")
     executor_id, accepted_instance, replacement = (uuid4().hex for _ in range(3))
-    arguments = {"command": "printf 'once'"}
+    arguments = {"command": "printf 'once'", "retryable": False}
     await fence.record_tool_dispatch(
         session_id=session_id,
         turn_id=turn_id,

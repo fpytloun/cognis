@@ -25,6 +25,24 @@ export function provideDocumentPeopleLoader(loader: PeopleLoader): void {
 export function getDocumentPeopleLoader(): PeopleLoader | undefined {
   return getContext<PeopleLoader | undefined>(PEOPLE_LOADER_CONTEXT);
 }
+/**
+ * The app shell's Chat v2 renderer for the document chat panel, loaded lazily. Hosts
+ * without it (the standalone viewer, which cannot load the app's API client) keep
+ * the panel's light transcript.
+ */
+export type DocumentChatV2Loader = () => Promise<typeof import('./components/rich/document-chat-v2.svelte')>;
+const CHAT_V2_LOADER_CONTEXT = Symbol('document-chat-v2-loader');
+export function provideDocumentChatV2(loader: DocumentChatV2Loader): void {
+  setContext(CHAT_V2_LOADER_CONTEXT, loader);
+}
+export function getDocumentChatV2(): DocumentChatV2Loader | undefined {
+  return getContext<DocumentChatV2Loader | undefined>(CHAT_V2_LOADER_CONTEXT);
+}
+/** Fired after a confirmed people-grant or public-link change so access summaries can reload. */
+export const DOCUMENT_ACCESS_CHANGED = 'document-access-changed';
+export function notifyDocumentAccessChanged(): void {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(DOCUMENT_ACCESS_CHANGED));
+}
 export function captureSharingLease(context: DocumentSharingContext | undefined): DocumentLease {
   return context ? context.capture() : documentCoordination().capture();
 }

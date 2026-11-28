@@ -389,6 +389,47 @@ async def test_retry_wait_is_visible_in_public_queries_until_cancelled(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_cancel_active_turn_cancels_only_the_named_turn_and_keeps_the_queue(
+    tmp_path: Path,
+) -> None:
+    from collections import defaultdict, deque
+    from unittest.mock import AsyncMock
+
+    from cognis.core.turn_scheduler import TurnScheduler
+
+    harness = await _harness(tmp_path)
+    try:
+        active = (await _admit(harness, key="active", content="first")).request
+        assert await harness.store.claim(
+            active.request_id,
+            lease=await _lease(harness),
+            controller_id="controller-a",
+            incarnation_id="boot-a",
+        )
+        queued = (await _admit(harness, key="queued", content="second")).request
+        scheduler = object.__new__(TurnScheduler)
+        scheduler._direct_turn_store = harness.store
+        scheduler._durable_request_by_conversation = {}
+        scheduler._turn_locks = {}
+        scheduler._turn_controls = {}
+        scheduler._queued_messages = defaultdict(deque)
+        scheduler._turn_sessions = {}
+        scheduler._publish_durable_turn_change = AsyncMock()
+        scheduler.cluster_signals = None
+
+        # A stop aimed at a turn that is no longer active changes nothing.
+        assert await scheduler.cancel_active_turn("conv-a", turn_id="turn-finished") is False
+        assert (await harness.store.get(active.request_id)).cancel_requested_at is None
+
+        assert await scheduler.cancel_active_turn("conv-a", turn_id=active.turn_id) is True
+        assert (await harness.store.get(active.request_id)).cancel_requested_at is not None
+        assert (await harness.store.get(queued.request_id)).status == "queued"
+        assert (await harness.store.get(queued.request_id)).cancel_requested_at is None
+    finally:
+        await harness.engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_active_reads_reuse_caller_session_without_factory_checkout(tmp_path: Path) -> None:
     harness = await _harness(tmp_path)
     try:
@@ -460,6 +501,54 @@ async def test_metadata_origin_controls_admission_identity(tmp_path, generated, 
                 await harness.store.admit(**args, payload=changed_payload)
         assert len(await harness.store.list_conversation_pending("conv-a")) == 1
         assert metadata["ts"] == "2026-01-01T00:00:00Z"
+    finally:
+        await harness.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("app_delivery_id", [None, "delivery-input"])
+async def test_admit_serialized_attachment_ref(tmp_path, app_delivery_id):
+    from cognis.models.artifact import AttachmentRef
+
+    harness = await _harness(tmp_path)
+    attachment = AttachmentRef(
+        artifact_id="art_input",
+        kind="image",
+        mime_type="image/png",
+        filename="input.png",
+        size_bytes=123,
+        app_delivery_id=app_delivery_id,
+    )
+    args = {
+        "conversation_id": "conv-a",
+        "session_id": None,
+        "agent_id": "agent-1",
+        "user_id": "user@example.com",
+        "idempotency_scope": "web:conv-a:user@example.com",
+        "idempotency_key": "attachment-message",
+    }
+    try:
+        payload = {
+            "schema_version": 1,
+            "content": "review this",
+            "attachments": [attachment.model_dump(mode="json")],
+        }
+        admitted = await harness.store.admit(**args, payload=payload)
+        stored = await harness.store.get(admitted.request.request_id)
+        assert stored is not None
+        expected = {
+            "artifact_id": "art_input",
+            "kind": "image",
+            "mime_type": "image/png",
+            "filename": "input.png",
+            "size_bytes": 123,
+        }
+        if app_delivery_id is not None:
+            expected["app_delivery_id"] = "delivery-input"
+        assert stored.payload["attachments"] == [expected]
+        replay = await harness.store.admit(**args, payload={**payload, "attachments": [expected]})
+        assert replay.created is False
+        assert replay.request.request_id == admitted.request.request_id
     finally:
         await harness.engine.dispose()
 

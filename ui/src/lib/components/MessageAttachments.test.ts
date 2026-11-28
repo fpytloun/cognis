@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import MessageAttachments from './MessageAttachments.svelte';
+import { resetSignedArtifactUrlsForTest } from '$lib/attachments/signed-urls';
 // Lazily imported by the component under test; load it during collection.
 import '$lib/components/AttachmentPreviewModal.svelte';
 import '$lib/components/HtmlPreview.svelte';
@@ -11,10 +12,20 @@ const mocks = vi.hoisted(() => ({
   signedUrl: vi.fn(),
   textPreview: vi.fn(),
   capture: vi.fn(),
+  owner: 'reader' as string | null,
+  sharedEpoch: '1',
+  invalidated: new Set<() => void>(),
 }));
 vi.mock('$lib/config', () => ({ apiUrl: (path: string) => `https://cognis.test${path}` }));
 vi.mock('$lib/document-coordination', () => ({
-  documentCoordination: () => ({ capture: mocks.capture, owner: 'reader', onInvalidated: () => () => {} }),
+  documentCoordination: () => ({
+    capture: mocks.capture,
+    get owner() { return mocks.owner; },
+    onInvalidated: (listener: () => void) => {
+      mocks.invalidated.add(listener);
+      return () => mocks.invalidated.delete(listener);
+    },
+  }),
 }));
 
 const uploads = vi.hoisted(() => {
@@ -49,11 +60,15 @@ vi.mock('$lib/api/client', () => ({
 
 describe('MessageAttachments', () => {
   beforeEach(() => {
+    resetSignedArtifactUrlsForTest();
+    mocks.owner = 'reader';
+    mocks.sharedEpoch = '1';
     mocks.signedUrl.mockReset();
     mocks.textPreview.mockReset().mockResolvedValue({ content: '', truncated: false, rich_payload: null });
     mocks.capture.mockReset().mockImplementation(() => ({
       owner: 'reader', epoch: '1', signal: new AbortController().signal,
-      assertCurrent() {}, async validate() {},
+      assertCurrent() {},
+      async validate() { if (mocks.sharedEpoch !== '1') throw new Error('Document account changed'); },
     }));
   });
 
@@ -86,6 +101,80 @@ describe('MessageAttachments', () => {
       expect(screen.queryByTitle('Artifact preview')).toBeNull();
     },
   );
+
+  it('shows a remounted image from the URL it was already given', async () => {
+    let minted = 0;
+    mocks.signedUrl.mockImplementation(async (id: string) => ({
+      artifact_id: id,
+      url: `https://cognis.test/content/${id}?token=${++minted}`,
+      expires_at: null,
+    }));
+    const attachments = [{ artifact_id: 'att_png', kind: 'image', mime_type: 'image/png', filename: 'shot.png', size_bytes: 42 }];
+
+    const first = render(MessageAttachments, { attachments });
+    const firstSrc = await vi.waitFor(() => {
+      const image = first.container.querySelector('img');
+      expect(image).toBeTruthy();
+      return image!.getAttribute('src');
+    });
+    first.unmount();
+    const second = render(MessageAttachments, { attachments });
+    const secondSrc = await vi.waitFor(() => {
+      const image = second.container.querySelector('img');
+      expect(image).toBeTruthy();
+      return image!.getAttribute('src');
+    });
+
+    expect(firstSrc).toBe('https://cognis.test/content/att_png?token=1');
+    expect(secondSrc).toBe(firstSrc);
+  });
+
+  it('signs again for another account, also when the earlier signing was still pending', async () => {
+    let minted = 0;
+    let releasePending!: () => void;
+    mocks.signedUrl.mockImplementationOnce(async (id: string) => {
+      const token = ++minted;
+      await new Promise<void>((resolve) => { releasePending = resolve; });
+      return { artifact_id: id, url: `https://cognis.test/content/${id}?token=${token}`, expires_at: null };
+    }).mockImplementation(async (id: string) => (
+      { artifact_id: id, url: `https://cognis.test/content/${id}?token=${++minted}`, expires_at: null }
+    ));
+    const attachments = [{ artifact_id: 'att_png', kind: 'image', mime_type: 'image/png', filename: 'shot.png', size_bytes: 42 }];
+    const imageSrc = (container: HTMLElement) => vi.waitFor(() => {
+      const image = container.querySelector('img');
+      expect(image).toBeTruthy();
+      return image!.getAttribute('src');
+    });
+
+    const formerAccount = render(MessageAttachments, { attachments });
+    await vi.waitFor(() => expect(mocks.signedUrl).toHaveBeenCalledOnce());
+    mocks.owner = 'next-account';
+    for (const listener of mocks.invalidated) listener();
+    const nextAccount = render(MessageAttachments, { attachments });
+    releasePending();
+
+    expect(await imageSrc(formerAccount.container)).toBe('https://cognis.test/content/att_png?token=1');
+    expect(await imageSrc(nextAccount.container)).toBe('https://cognis.test/content/att_png?token=2');
+    expect(mocks.signedUrl).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not hand out a kept URL after another tab signed out', async () => {
+    mocks.signedUrl.mockImplementation(async (id: string) => (
+      { artifact_id: id, url: `https://cognis.test/content/${id}?token=1`, expires_at: null }
+    ));
+    const attachments = [{ artifact_id: 'att_png', kind: 'image', mime_type: 'image/png', filename: 'shot.png', size_bytes: 42 }];
+    const first = render(MessageAttachments, { attachments });
+    await vi.waitFor(() => expect(first.container.querySelector('img')).toBeTruthy());
+    first.unmount();
+
+    // The shared epoch moved; this tab has not processed the change yet.
+    mocks.sharedEpoch = '2';
+    const second = render(MessageAttachments, { attachments });
+
+    await vi.waitFor(() => expect(second.container.textContent).toContain('shot.png'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(second.container.querySelector('img[src*="token=1"]')).toBeNull();
+  });
 
   it('preserves unavailable-preview fallback if capturing the account lease fails', async () => {
     mocks.capture.mockImplementationOnce(() => { throw new Error('Document lease is unavailable'); });

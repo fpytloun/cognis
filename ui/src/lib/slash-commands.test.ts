@@ -47,6 +47,7 @@ describe('slash command helpers', () => {
     ];
     const prefixCommands = [
       '/fork',
+      '/goal',
       '/model',
       '/thinking',
       '/fast',
@@ -65,7 +66,8 @@ describe('slash command helpers', () => {
       '/continue',
       '/stop',
       '/cancel',
-      '/benchmark'
+      '/benchmark',
+      '/loop'
     ];
 
     for (const command of exactOnlyCommands) {
@@ -147,5 +149,27 @@ describe('project slash command', () => {
     expect(isSystemSlashCommand('/project Home')).toBe(true);
     expect(isSystemSlashCommand('/project none')).toBe(true);
     expect(isSystemSlashCommand('/projects')).toBe(false);
+  });
+});
+
+describe('loop slash command', () => {
+  it('routes every /loop form to the backend and suggests its subcommands', () => {
+    expect(isSystemSlashCommand('/loop')).toBe(true);
+    expect(isSystemSlashCommand('/loop 30m check the deploy')).toBe(true);
+    expect(isSystemSlashCommand('/loop stop all')).toBe(true);
+    expect(slashParameterSuggestionCommand('/loop ')).toBe('/loop');
+    expect(slashParameterSuggestionCommand('/loop stop lo')).toBe('/loop');
+    expect(localSlashCommandSuggestions('/lo')[0]).toMatchObject({
+      command: '/loop', insert_text: '/loop ', suffix: 'space'
+    });
+  });
+});
+
+describe('btw slash command', () => {
+  it('is a system command that takes the side question as its argument and is suggested', () => {
+    expect(isSystemSlashCommand('/btw why Postgres?')).toBe(true);
+    expect(isSystemSlashCommand('/btwx')).toBe(false);
+    expect(localSlashCommandSuggestions('/bt').map((item) => item.command)).toContain('/btw');
+    expect(localSlashCommandSuggestions('/btw')[0].insert_text).toBe('/btw ');
   });
 });

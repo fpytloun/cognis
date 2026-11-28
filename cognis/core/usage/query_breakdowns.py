@@ -9,6 +9,7 @@ from sqlalchemy import literal, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
 
+from cognis.core.usage import query_limits
 from cognis.core.usage.access import AuthorizedUsageScope
 from cognis.core.usage.query_labels import group_labels
 from cognis.core.usage.query_models import (
@@ -63,11 +64,13 @@ async def cost_breakdowns(
             .select_from(rows)
             .group_by(group, rows.c.currency, rows.c.basis, kind)
         )
-    statement = union_all(*arms).limit(1001)
+    budget = query_limits.MAX_RESULT_ROWS
+    statement = union_all(*arms).limit(budget + 1)
     values = list((await session.execute(statement)).mappings())
-    if len(values) > 1000:
+    if len(values) > budget:
         raise UsageQueryError(
-            "query_budget_exceeded", "Total and four complete cost marginals exceed 1000 strata"
+            "query_budget_exceeded",
+            f"Total and four complete cost marginals exceed {budget} strata",
         )
     if any(value["record_kind"] not in {"attempt", "request"} for value in values):
         raise UsageQueryError("usage_population_mismatch", "Unknown summary population", 503)

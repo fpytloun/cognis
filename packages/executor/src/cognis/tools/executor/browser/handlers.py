@@ -1533,20 +1533,64 @@ async def handle_browser_select(
     else:
         raise ValueError("Provide either ref or selector")
 
-    options: list[dict[str, Any]] = []
-    options.extend({"value": item} for item in _coerce_string_list(arguments.get("values")))
-    options.extend({"label": item} for item in _coerce_string_list(arguments.get("labels")))
-    options.extend({"index": item} for item in _coerce_int_list(arguments.get("indexes")))
-    if not options:
+    requests: list[tuple[str, str | int]] = []
+    for field in ("value", "label"):
+        raw = arguments.get(f"{field}s")
+        items = raw if isinstance(raw, list) else [raw]
+        requests.extend((field, item) for item in items if isinstance(item, str))
+    requests.extend(("index", item) for item in _coerce_int_list(arguments.get("indexes")))
+    if not requests:
         raise ValueError("browser_select requires values, labels, or indexes")
-    selected = await chosen.select_option(options)
+
+    # Resolve and apply together: a later select-by-index call could pick a
+    # different option if the page reorders its options in between.
+    result = await chosen.evaluate(
+        """(el, requests) => {
+          if (!(el instanceof HTMLSelectElement)) {
+            return { error: 'browser_select requires a native <select> element' };
+          }
+          const options = Array.from(el.options);
+          const selected = new Set();
+          for (const [field, item] of requests) {
+            const option = field === 'index'
+              ? options[item]
+              : options.find(option => option[field] === item);
+            if (!option) {
+              return { missing: [field, item] };
+            }
+            if (option.matches(':disabled')) {
+              return { error: `browser_select: option ${field} ${JSON.stringify(item)} is disabled` };
+            }
+            selected.add(option);
+          }
+          if (requests.length > 1 && !el.multiple) {
+            return { error: 'browser_select cannot select several options in a single-select element' };
+          }
+          if (el.matches(':disabled')) {
+            return { error: 'browser_select cannot select options in a disabled element' };
+          }
+          el.selectedIndex = -1;
+          for (const option of selected) {
+            option.selected = true;
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { selected_count: selected.size };
+        }""",
+        requests,
+    )
+    if missing := result.get("missing"):
+        field, item = missing
+        raise ValueError(f"browser_select: option {field} {item!r} not found")
+    if error := result.get("error"):
+        raise ValueError(error)
     await _wait_after(session.page, arguments)
     return ToolResult(
         output=json.dumps(
             {
                 "action": "select",
                 "source": source,
-                "selected_count": len(selected) if isinstance(selected, list) else None,
+                "selected_count": result["selected_count"],
                 "target": _candidate_summary(info),
             },
             ensure_ascii=False,

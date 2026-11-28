@@ -406,6 +406,7 @@ class AuthProvider(Protocol):
         role: str,
         *,
         auth_version: int = 0,
+        expires_in: int | None = None,
     ) -> str: ...
     def sign_refresh_token(self, subject: str) -> str: ...
     def sign_service_jwt(

@@ -31,6 +31,8 @@ export function mountFindBar(node: HTMLElement) {
       .find(candidate => candidate.closest('[data-find-container]') === container);
     container = container.parentElement?.closest('[data-find-container]') ?? null;
   }
+  // A document in a workspace window keeps its controls in the window's title bar, outside the reader.
+  toolbar ??= node.closest('[data-window-key]')?.querySelector<HTMLElement>('[data-find-toolbar][data-hosted-controls]') ?? undefined;
   if (!toolbar) return;
   const host = toolbar;
   const height = host.style.height;

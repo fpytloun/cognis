@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -365,6 +366,103 @@ async def test_context_loading_and_cold_build_perform_no_work_calls(
         await engine.dispose()
 
     assert snapshot.activity_overview is None
+
+
+class _PendingScheduler:
+    def __init__(self, *, queued: bool, running: bool) -> None:
+        self._queued = queued
+        self._running = running
+
+    async def get_queued_messages(self, _conversation_id: str) -> list[dict]:
+        if not self._queued:
+            return []
+        return [{"queue_id": "req-1", "content": "hello", "position": 1, "status": "queued"}]
+
+    def running_turn_state(self, _conversation_id: str) -> dict | None:
+        if not self._running:
+            return None
+        return {"turn_id": "turn-1", "session_id": "session-a", "status": "running"}
+
+    def active_turn_checkpoint(self, _conversation_id: str) -> None:
+        return None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("queued", "running", "rotated", "expected"),
+    [
+        (True, False, False, False),
+        (False, True, False, False),
+        (False, False, False, True),
+        (True, False, True, True),
+    ],
+    ids=["first-queued", "first-running", "idle", "rotated-history"],
+)
+async def test_admitted_first_message_does_not_require_existing_history(
+    tmp_path: Path,
+    queued: bool,
+    running: bool,
+    rotated: bool,
+    expected: bool,
+) -> None:
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / 'first-turn.db'}")
+    session_factory = create_session_factory(engine)
+    await run_schema_bootstrap(engine)
+    created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    async with session_factory() as session:
+        session.add(User(email="user@example.com", name="User", role="user"))
+        await session.flush()
+        session.add(Agent(agent_id="agent-a", owner_email="user@example.com", name="Agent"))
+        await session.flush()
+        session.add(
+            Conversation(
+                conversation_id="conversation-a",
+                user_email="user@example.com",
+                agent_id="agent-a",
+                context_type="web",
+                title_source="unset",
+                active_session_id="session-b" if rotated else "session-a",
+                created_at=created_at,
+                last_message_at=created_at + timedelta(seconds=5),
+            )
+        )
+        await session.flush()
+        session_ids = ["session-a", "session-b"] if rotated else ["session-a"]
+        for index, session_id in enumerate(session_ids):
+            session.add(
+                Session(
+                    session_id=session_id,
+                    conversation_id="conversation-a",
+                    user_email="user@example.com",
+                    agent_id="agent-a",
+                    intaris_session_id=session_id,
+                    previous_session_id=session_ids[index - 1] if index else None,
+                    delegation_metadata={},
+                )
+            )
+            await session.flush()
+        await session.commit()
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            session_factory=session_factory,
+            agent_registry=SimpleNamespace(get_system_agent=lambda _agent_id: None),
+            cached_event_store=make_cache(Delegate(), FakeRedis(FakeClock()), FakeClock()),
+            chat_v2_cursor_secret="cursor-secret",
+            turn_scheduler=_PendingScheduler(queued=queued, running=running),
+            session_cache=None,
+        )
+    )
+    try:
+        context = await coordinator.load_conversation_snapshot_context(
+            app,
+            user_email="user@example.com",
+            conversation_id="conversation-a",
+        )
+    finally:
+        await engine.dispose()
+
+    assert context.conversation.has_message_history is expected
 
 
 @pytest.mark.anyio

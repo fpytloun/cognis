@@ -5,6 +5,7 @@ from cognis.api.chat_v2.schemas import (
     SourceRef,
     TimelineScope,
     ToolCallTimelineItem,
+    WorkstreamRef,
 )
 from cognis.api.chat_v2.work_projection import _diff_totals, build_work_projection
 from cognis.models.tool import (
@@ -113,6 +114,66 @@ def test_recent_projection_can_preserve_cross_session_chronology() -> None:
     )
 
     assert [command.id for command in projection.commands] == [newer.id, older.id]
+
+
+def test_work_projection_attributes_rotation_members_without_crossing_workstreams() -> None:
+    nodes = [
+        WorkstreamRef(
+            key=key,
+            kind="root" if key == "root" else "managed",
+            root_key="root",
+            parent_key=None if key == "root" else "root",
+            edge_kind="root" if key == "root" else "managed",
+            ordinal=ordinal,
+            session_id=f"{key}-current",
+            event_store_session_id=f"store-{key}-current",
+            backing_session_ids=[f"{key}-old", f"{key}-current"],
+            backing_session_count=2,
+            title=key,
+            agent_id=f"agent-{key}",
+            status="completed" if key == "child" else "active",
+        )
+        for ordinal, key in enumerate(["root", "child", "sibling"])
+    ]
+    streams = {member: f"store-{member}" for node in nodes for member in node.backing_session_ids}
+    items = [
+        _call("bash", seq=seq, arguments={"command": "pwd"}).model_copy(
+            update={
+                "source_refs": [
+                    SourceRef(store="intaris", session_id=stream, seq=seq, event_type="tool_call")
+                ]
+            }
+        )
+        for seq, stream in enumerate([*streams.values(), "store-unrelated"], 1)
+    ]
+    projection = build_work_projection(
+        scope=TimelineScope(
+            key="conversation:conversation-1", kind="conversation", conversation_id="conversation-1"
+        ),
+        projection_version="chat-v2-test",
+        items=items,
+        tool_definitions={"bash": _tool("bash", read_only=False, category="shell")},
+        has_more_before=False,
+        before_cursor=None,
+        server_time="2026-01-01T00:00:10Z",
+        workstreams=nodes,
+        session_stream_ids=streams,
+    )
+    assert len(projection.commands) == 7
+    assert [command.source_workstream for command in projection.commands] == [
+        nodes[0],
+        nodes[0],
+        nodes[1],
+        nodes[1],
+        nodes[2],
+        nodes[2],
+        None,
+    ]
+    assert [
+        command.call_id
+        for command in projection.commands
+        if command.source_workstream and command.source_workstream.key == "child"
+    ] == ["call-3", "call-4"]
 
 
 def test_complete_files_projects_internal_current_file_snapshot_items() -> None:

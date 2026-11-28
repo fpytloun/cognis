@@ -40,6 +40,11 @@ export interface ChatV2ClientState {
   projectionVersion: string | null;
   cursor: string | null;
   hasMoreBefore: boolean;
+  /** A controller that counts root-session events dropped by its window
+   * (history_start_exact) reported no older history. It certifies only that
+   * claim, so an older client preserving it while paging cannot certify a
+   * different one. Remove with history_start_exact. */
+  historyStartConfirmed?: boolean;
   historyWindowReduced?: boolean;
   beforeCursor: string | null;
   conversation: ConversationSummary | null;
@@ -76,6 +81,16 @@ export function isConfirmedUserEcho(admission: LocalAdmissionPlacement | undefin
   return admission?.historyConfirmed === true
     || admission?.processingOutcome?.status === 'completed'
     || admission?.processingOutcome?.status === 'absorbed';
+}
+
+/** The server accepted this input: its HTTP acknowledgement arrived, or the
+ * runtime admitted it into a turn even though that acknowledgement was lost.
+ */
+export function isAcceptedUserInput(
+  item: TimelineItem, admission: LocalAdmissionPlacement | undefined,
+): boolean {
+  return (admission?.status ?? item.status) === 'complete'
+    || (item.status === 'complete' && itemTurnIdOf(item) !== null);
 }
 
 function responseScope(scope: TimelineScope | undefined, conversationId: string): TimelineScope {
@@ -275,6 +290,8 @@ export function applySnapshot(
     projectionVersion: snapshot.projection_version,
     cursor: snapshot.cursor,
     hasMoreBefore: snapshot.timeline.has_more_before && Boolean(snapshot.timeline.before_cursor),
+    historyStartConfirmed: snapshot.timeline.history_start_exact === true
+      && !(snapshot.timeline.has_more_before && snapshot.timeline.before_cursor),
     historyWindowReduced: snapshot.timeline.history_window_reduced ?? false,
     beforeCursor: snapshot.timeline.before_cursor ?? null,
     conversation: snapshot.conversation,
@@ -395,6 +412,8 @@ export function applyBackfillResult(
       ...state,
       timelineItems,
       hasMoreBefore: response.has_more_before && Boolean(response.before_cursor),
+      historyStartConfirmed: response.history_start_exact === true
+        && !(response.has_more_before && response.before_cursor),
       historyWindowReduced: state.historyWindowReduced || (response.history_window_reduced ?? false),
       beforeCursor: response.before_cursor ?? null,
       cycleStates: mergeCycleStates(state.cycleStates ?? [], response.cycle_states ?? []),
@@ -441,7 +460,7 @@ export function applyMessageAdmission(
     || canonicalUserClientMessageIds(state.timelineItems).has(response.client_message_id)) return state;
   const item = state.localItems.find(item => item.kind === 'message' && item.role === 'user'
     && item.client_message_id === response.client_message_id);
-  if (!item || item.stable !== false || (prior ? prior.status : item.status) !== 'complete'
+  if (!item || item.stable !== false || !isAcceptedUserInput(item, prior)
     || (response.status !== 'absorbed' && itemTurnIdOf(item) && itemTurnIdOf(item) !== response.turn_id)
     || (item.kind === 'message' && item.client_txn_id && item.client_txn_id !== response.client_txn_id)) return state;
   const processingOutcome = {
@@ -454,7 +473,8 @@ export function applyMessageAdmission(
     admissionPlacements: {
       ...state.admissionPlacements,
       [response.client_message_id]: {
-        ...(prior ?? { placement: 'timeline', status: 'complete' }),
+        ...(prior ?? { placement: 'timeline' }),
+        status: 'complete',
         historyConfirmed: prior?.historyConfirmed === true || response.input_persisted === true,
         clientTxnId: response.client_txn_id, processingOutcome,
       },
@@ -569,14 +589,17 @@ export function addOptimisticUserMessage(
 export function markOptimisticUserMessageFailed(
   state: ChatV2ClientState,
   clientMessageId: string,
+  /** The outbox entry's current attachments, carrying per-attachment failures. */
+  attachments?: AttachmentRef[],
 ): ChatV2ClientState {
   if (state.admissionPlacements[clientMessageId]?.status === 'complete'
     || state.localItems.some((item) => item.kind === 'message'
       && item.client_message_id === clientMessageId && item.status === 'complete')
     || canonicalUserClientMessageIds(state.timelineItems).has(clientMessageId)) return state;
+  const refreshed = attachments ? { attachments } : {};
   const localItems = state.localItems.map((item) => (
     item.kind === 'message' && item.client_message_id === clientMessageId && item.status !== 'complete'
-      ? { ...item, status: 'failed' as const, stable: true, updated_at: new Date().toISOString() }
+      ? { ...item, ...refreshed, status: 'failed' as const, stable: true, updated_at: new Date().toISOString() }
       : item
   ));
   return cacheClientState({
@@ -586,10 +609,34 @@ export function markOptimisticUserMessageFailed(
       ...state.admissionPlacements,
       [clientMessageId]: {
         ...(state.admissionPlacements[clientMessageId] ?? { placement: 'timeline' }),
+        ...refreshed,
         placement: 'timeline',
         status: 'failed'
       }
     }
+  }, getTimelineById(state));
+}
+
+export function discardFailedOptimisticUserMessage(
+  state: ChatV2ClientState,
+  clientMessageId: string,
+): ChatV2ClientState {
+  if (state.admissionPlacements[clientMessageId]?.status !== 'failed'
+    || state.localItems.some(item => item.kind === 'message'
+      && item.client_message_id === clientMessageId && item.turn_id)
+    || canonicalUserClientMessageIds(state.timelineItems).has(clientMessageId)) return state;
+  const admissionPlacements = { ...state.admissionPlacements };
+  admissionPlacements[clientMessageId] = {
+    ...admissionPlacements[clientMessageId],
+    placement: 'deleted',
+    status: 'complete',
+    updatedAt: new Date().toISOString(),
+  };
+  return cacheClientState({
+    ...state,
+    localItems: state.localItems.filter((item) => item.kind !== 'message'
+      || item.client_message_id !== clientMessageId),
+    admissionPlacements,
   }, getTimelineById(state));
 }
 
@@ -1096,11 +1143,13 @@ export function visibleTimelineItems(state: ChatV2ClientState): TimelineItem[] {
   const derived = getDerivedState(state);
   if (derived.visibleItems) return derived.visibleItems;
 
+  // A local discard must not hide a later canonical admission of the same input.
   const baseItems = runtimeAdjustedCanonicalItems(state).filter((item) => !(
     item.kind === 'message'
     && item.role === 'user'
     && item.client_message_id
     && state.admissionPlacements[item.client_message_id]?.placement === 'deleted'
+    && state.admissionPlacements[item.client_message_id]?.queueId
   ));
   const runtimeItems = state.runtime?.has_active_turn ? state.runtime.volatile_items : [];
   const canonicalClientMessageIds = canonicalUserClientMessageIds(state.timelineItems);
@@ -1724,7 +1773,7 @@ function reconcileAdmissionPlacements(
   let next = placements;
   for (const clientMessageId of canonicalClientMessageIds) {
     const current = placements[clientMessageId];
-    if (!current || current.placement === 'deleted' || current.placement === 'timeline') continue;
+    if (!current || (current.placement === 'deleted' && current.queueId) || current.placement === 'timeline') continue;
     if (next === placements) next = { ...placements };
     next[clientMessageId] = {
       ...current,

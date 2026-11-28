@@ -208,7 +208,7 @@ export function usageErrorMessage(error: unknown): string {
   return 'Load usage failed: Cognis could not be reached. Check the connection and try again.';
 }
 export function createUsageDataSource(send: UsageTransport = request): UsageDataSource {
-  const post = <T>(path: string, body: unknown, signal: AbortSignal) => send<T>(path, { method: 'POST', body: JSON.stringify(body), signal });
+  const post = <T>(path: string, body: unknown, signal: AbortSignal) => send<T>(path, { method: 'POST', readOnly: true, body: JSON.stringify(body), signal });
   const queryCall = async (body: W.Query, signal: AbortSignal) => {
     signal.throwIfAborted();
     const response = await post<W.QueryResponse>('/api/v1/usage/query', body, signal);
@@ -334,6 +334,26 @@ export function createUsageDataSource(send: UsageTransport = request): UsageData
             tokens: Object.entries(response.forecast.tokens).map(([field, value]) => ({ field, value: value!.available ? value!.projected_tokens : null, reason: value!.reason })),
             cost: response.forecast.cost.available && response.forecast.cost.projected_cost ? mapCost(response.forecast.cost.projected_cost) : null, costReason: response.forecast.cost.reason, limitations: response.forecast.limitations } : null
         };
+        if (surface === 'forecast') {
+          view.groupBy = undefined;
+          // Per-provider history is a second observation of the same window; the
+          // total forecast above stands even when it is unavailable.
+          if (catalog.grouping_dimensions.includes('provider')) {
+            try {
+              const grouped = await queryCall({ ...primary, group_by: 'provider', metric: 'attempts' }, signal);
+              checkScope(grouped.meta, query);
+              const byStart = new Map(grouped.buckets.map((bucket) => [bucket.start, bucket]));
+              view.groupBy = 'provider';
+              view.buckets = view.buckets.map((bucket) => ({ ...bucket, groups: (byStart.get(bucket.start)?.groups ?? []).map((item) => ({
+                id: item.key, label: item.label ?? item.key ?? emptyGroupLabel('provider'), totals: mapTotals(item.metrics),
+                performance: mapPerformance(item.label ?? item.key ?? emptyGroupLabel('provider'), item.metrics),
+                costComplete: item.metrics.costs.length === 1 && item.metrics.costs[0].quality === 'complete' })) }));
+            } catch (error) {
+              if (signal.aborted || error instanceof ApiError && [401, 403].includes(error.status)) throw error;
+              view.sectionErrors = [...(view.sectionErrors ?? []), `Provider projections unavailable: ${usageErrorMessage(error)}`];
+            }
+          }
+        }
         if (surface === 'overview') {
           view.groupBy = undefined;
           view.costBreakdowns = mapBreakdowns(response, catalog);

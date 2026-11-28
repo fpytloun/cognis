@@ -213,7 +213,7 @@ async def test_discovered_controller_preflight_then_rich_write_is_session_local(
         for schemas in llm.schemas
     )
 
-    # Even in the same conversation, another session has no local receipt.
+    # A fresh session can write without a receipt.
     other = _context()
     other.session.session_id = "session-other"
     other.session.intaris_session_id = "session-other"
@@ -229,9 +229,8 @@ async def test_discovered_controller_preflight_then_rich_write_is_session_local(
     other_loop = _loop(other_llm)
     with patch.object(other_loop, "_write_step_deliverable", writer):
         await other_loop.run_step(other)
-    assert other_llm.results["write-other"]["reason"] == "missing_validation"
-    assert "missing_preflight_validation" in json.dumps(other_llm.results["write-other"])
-    writer.assert_awaited_once()
+    assert other_llm.results["write-other"]["status"] == "buffered"
+    assert writer.await_count == 2
 
 
 @pytest.mark.asyncio

@@ -3,10 +3,19 @@
   import { blockSpan } from './block-helpers';
   import RichBlockView from './RichBlockView.svelte';
   import RichAnnotations from '../feedback/annotations/RichAnnotations.svelte';
+  import FilterGroup from './FilterGroup.svelte';
+  import { RICH_FILTER_BLOCK_TYPES } from '$lib/rich-deliverable';
 
   export let blocks: RichBlock[] = [];
   export let sources: Record<string, unknown>[] = [];
   export let mediaUrlFor: RichMediaUrlFor = () => '';
+  $: groups = blocks.reduce<{ filters: boolean; items: { block: RichBlock; index: number }[] }[]>((groups, block, index) => {
+    const filters = RICH_FILTER_BLOCK_TYPES.has(String(block.type));
+    const previous = groups.at(-1);
+    if (filters && previous?.filters) previous.items.push({ block, index });
+    else groups.push({ filters, items: [{ block, index }] });
+    return groups;
+  }, []);
 
   function spanStyle(block: RichBlock): string | undefined {
     const span = blockSpan(block);
@@ -15,7 +24,18 @@
 </script>
 
 <div class="rich-block-list">
-  {#each blocks as block, index}
+  {#each groups as group}
+    {#if group.filters}
+      <FilterGroup saveDefaults={group.items.some(({ block }) => block.__filter_defaults === true)}>
+        {#each group.items as { block, index }}{@render annotated(block, index)}{/each}
+      </FilterGroup>
+    {:else}
+      {#each group.items as { block, index }}{@render annotated(block, index)}{/each}
+    {/if}
+  {/each}
+</div>
+
+{#snippet annotated(block: RichBlock, index: number)}
     {#if typeof block.__legacy_anchor === 'string'}
       <span class="rich-legacy-anchor" id={block.__legacy_anchor} aria-hidden="true"></span>
     {/if}
@@ -24,8 +44,7 @@
       gridColumn={spanStyle(block)}>
       <RichBlockView {block} {sources} {mediaUrlFor} />
     </RichAnnotations>
-  {/each}
-</div>
+{/snippet}
 
 <style>
   .rich-legacy-anchor {

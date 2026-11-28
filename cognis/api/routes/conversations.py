@@ -35,6 +35,7 @@ from cognis.api.datetimes import utc_datetime
 from cognis.api.models import (
     AgentDirectChatResponse,
     BackgroundCommandDetailResponse,
+    BackgroundWorkActionResponse,
     BackgroundWorkItemResponse,
     BackgroundWorkProjectionResponse,
     BackgroundWorkReadResponse,
@@ -66,13 +67,19 @@ from cognis.api.serializers import (
 from cognis.core.agent_profiles import resolve_agent_profile
 from cognis.core.app_contact_access import app_contact_binding_id
 from cognis.core.attachment_utils import hydrate_attachment_ref_groups
+from cognis.core.background_work_control import BackgroundWorkActionError, BackgroundWorkControl
 from cognis.core.chat_modes import ChatMode
+from cognis.core.conversation_drivers import list_loop_work_items
+from cognis.core.conversation_goal import list_open_goal_summaries
 from cognis.core.conversation_state import snapshot_for_conversation, snapshots_for_conversations
+from cognis.core.document_chat_policy import DOCUMENT_CHAT_READ_ONLY, is_document_chat
 from cognis.core.managed_conversations import (
     ManagedConversationAdmissionConflict,
     ManagedConversationRetryMessage,
     ManagedConversationTurnObserver,
     last_managed_conversation_user_message_for_retry,
+    managed_control_metadata,
+    managed_control_metadata_for_new_turn,
     new_managed_turn_id,
     project_managed_conversation_state,
 )
@@ -84,6 +91,7 @@ from cognis.core.project_access import (
     default_project_id_for_new_topic,
     project_assignment_refusal,
 )
+from cognis.core.step_profile_management import require_step_profile
 from cognis.core.title_policy import latest_intaris_title_from_platform_data
 from cognis.core.turn_scheduler import TurnError
 from cognis.logging import get_logger
@@ -182,6 +190,11 @@ async def _background_work_projection(
         for child in delegated_sessions
     )
     candidates.extend((task.updated_at or task.created_at, "task", task) for task in active_tasks)
+    open_goals = await list_open_goal_summaries(session, user_email=user_email, now=generated_at)
+    candidates.extend((goal.updated_at, "goal", goal) for goal in open_goals)
+    candidates.extend(
+        (loop.updated_at, "loop", loop) for loop in await list_loop_work_items(session, user_email)
+    )
     conversation_assignments: dict[tuple[str, str], bool] = {}
     for shell in background_shells or []:
         conversation_id = str(shell.get("conversation_id") or "")
@@ -200,7 +213,7 @@ async def _background_work_projection(
             continue
         timestamp = _background_shell_timestamp(shell.get("created_at")) or generated_at
         candidates.append((timestamp, "background_command", shell))
-    candidates.sort(key=lambda item: item[0], reverse=True)
+    candidates.sort(key=lambda item: utc_datetime(item[0]), reverse=True)
     truncated = len(candidates) > _BACKGROUND_WORK_LIMIT
     selected = candidates[:_BACKGROUND_WORK_LIMIT]
     managed_target_ids = [
@@ -214,23 +227,44 @@ async def _background_work_projection(
     running_turn_states = await scheduler_running_turn_states(managed_target_ids)
     items: list[BackgroundWorkItemResponse] = []
     for _, kind, item in selected:
+        if kind == "loop":
+            items.append(
+                BackgroundWorkItemResponse(
+                    kind="loop",
+                    work_id=item.driver_id,
+                    actions=list(item.actions),
+                    subtitle=item.subtitle,
+                    next_run_at=item.next_fire_at,
+                    expires_at=item.expires_at,
+                    controller_conversation_id=item.conversation_id,
+                    controller_session_id=item.session_id,
+                    title=item.title,
+                    agent_id=item.agent_id,
+                    status=item.status,
+                    started_at=item.created_at,
+                    updated_at=item.updated_at,
+                )
+            )
+            continue
         if kind == "background_command":
             shell_id = str(item.get("shell_id") or "")
             conversation_id = str(item.get("conversation_id") or "")
             session_id = str(item.get("session_id") or "") or None
             if not shell_id or not conversation_id:
                 continue
+            shell_status = str(item.get("status") or "running")
             items.append(
                 BackgroundWorkItemResponse(
                     kind="background_command",
                     work_id=shell_id,
+                    actions=["stop"] if shell_status == "running" else [],
                     controller_conversation_id=conversation_id,
                     controller_session_id=session_id,
                     session_id=session_id,
                     executor_id=str(item.get("executor_id") or "") or None,
                     title=str(item.get("description") or "").strip() or "Background command",
                     agent_id=str(item.get("agent_id") or "").strip() or "agent",
-                    status=str(item.get("status") or "running"),
+                    status=shell_status,
                     started_at=_background_shell_timestamp(item.get("created_at")),
                     updated_at=_background_shell_timestamp(item.get("last_activity_at")),
                 )
@@ -265,6 +299,11 @@ async def _background_work_projection(
                 BackgroundWorkItemResponse(
                     kind="managed_conversation",
                     work_id=item.link_id,
+                    actions=(
+                        ["stop"]
+                        if background_status == "running" and item.kind != "channel"
+                        else []
+                    ),
                     controller_conversation_id=item.controller_conversation_id,
                     controller_session_id=item.controller_session_id,
                     target_conversation_id=item.target_conversation_id,
@@ -278,11 +317,33 @@ async def _background_work_projection(
                 )
             )
             continue
+        if kind == "goal":
+            items.append(
+                BackgroundWorkItemResponse(
+                    kind="goal",
+                    work_id=item.conversation_id,
+                    # Stop clears the goal, paused or active.
+                    actions=["stop"],
+                    controller_conversation_id=item.conversation_id,
+                    controller_session_id=item.session_id,
+                    title=item.title,
+                    subtitle=item.subtitle,
+                    expires_at=item.expires_at,
+                    agent_id=item.agent_id,
+                    status=item.status,
+                    started_at=item.started_at,
+                    updated_at=item.updated_at,
+                )
+            )
+            continue
         if kind == "task":
             items.append(
                 BackgroundWorkItemResponse(
                     kind="task",
                     work_id=item.task_id,
+                    actions=(
+                        ["stop"] if item.status not in {"completed", "failed", "cancelled"} else []
+                    ),
                     controller_conversation_id=item.source_ref,
                     controller_session_id=item.source_session_id,
                     task_id=item.task_id,
@@ -299,6 +360,7 @@ async def _background_work_projection(
             BackgroundWorkItemResponse(
                 kind="delegated_session",
                 work_id=item.session_id,
+                actions=[],
                 controller_conversation_id=item.conversation_id,
                 session_id=item.session_id,
                 parent_session_id=item.parent_session_id,
@@ -315,7 +377,8 @@ async def _background_work_projection(
         items=items,
         active_count=sum(
             item.kind in {"task", "delegated_session", "background_command"}
-            or item.status in {"queued", "running"}
+            or (item.kind == "goal" and item.status == "active")
+            or item.status in {"queued", "running", "waiting", "blocked"}
             for item in items
         ),
         truncated=truncated,
@@ -758,6 +821,8 @@ async def _require_mutable_conversation(
     require_resource_owner(request, row.user_email)
     if row.status == "archived":
         raise api_exception(409, "conflict", "Conversation is not active")
+    if is_document_chat(row):
+        raise api_exception(409, "managed_conversation_read_only", DOCUMENT_CHAT_READ_ONLY)
     if row.context_type in _MANAGED_CONVERSATION_CONTEXT_TYPES and not allow_managed_conversation:
         raise api_exception(
             409,
@@ -1198,6 +1263,32 @@ async def background_command_detail(
         ):
             return BackgroundCommandDetailResponse.model_validate(shell)
     raise api_exception(404, "not_found", "Background command is no longer available")
+
+
+@router.post(
+    "/{conversation_id}/background-work/{kind}/{work_id}/{action}",
+    response_model=BackgroundWorkActionResponse,
+)
+async def background_work_action(
+    request: Request, conversation_id: str, kind: str, work_id: str, action: str
+) -> BackgroundWorkActionResponse:
+    """Apply an Ongoing-work control for the conversation owner."""
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    control: BackgroundWorkControl = request.app.state.background_work_control
+    try:
+        result = await control.perform_background_work_action(
+            kind,
+            work_id,
+            action,
+            user_email=user.email,
+            conversation_id=conversation_id,
+        )
+    except BackgroundWorkActionError as exc:
+        raise api_exception(exc.status_code, exc.code, exc.message) from exc
+    return BackgroundWorkActionResponse.model_validate(
+        {"kind": kind, "work_id": work_id, "action": action, "status": result.status}
+    )
 
 
 @router.get("", response_model=CursorPage[ConversationResponse])
@@ -2025,6 +2116,8 @@ async def update_conversation(
 ) -> ConversationResponse:
     forbid_mutation_for_viewer(request)
     manager = request.app.state.session_manager
+    if "step_profile_id" in payload.model_fields_set:
+        await require_step_profile(request.app.state.step_profile_registry, payload.step_profile_id)
     async with request.app.state.session_factory() as session:
         row = await get_conversation(session, conversation_id)
         if row is None:
@@ -2054,6 +2147,10 @@ async def update_conversation(
             await change_conversation_visibility(session, row, visibility=payload.visibility)
         if "starred_at" in payload.model_fields_set:
             row.starred_at = payload.starred_at
+        if "step_profile_id" in payload.model_fields_set:
+            # Applies from the next turn; an explicit null clears it. A channel's
+            # creation allowlist still bounds every turn whatever is set here.
+            row.step_profile_id = payload.step_profile_id
         await session.commit()
         await session.refresh(row)
         active_session = (
@@ -2416,26 +2513,6 @@ async def _managed_action_response(
     )
 
 
-def _managed_control_metadata(link: Any, **updates: Any) -> dict[str, Any]:
-    """Return link control metadata with updates merged in."""
-
-    metadata = getattr(link, "control_metadata", None)
-    base = dict(metadata) if isinstance(metadata, dict) else {}
-    for key, value in updates.items():
-        if value is not None:
-            base[key] = value
-    return base
-
-
-def _managed_control_metadata_for_new_turn(link: Any) -> dict[str, Any]:
-    """Return control metadata with transient manual-cancel flags removed."""
-
-    metadata = _managed_control_metadata(link)
-    for key in ("cancelled_by_user", "cancel_source", "cancelled_at"):
-        metadata.pop(key, None)
-    return metadata
-
-
 def _managed_conversation_has_active_work(
     request: Request, link: Any, conversation_id: str
 ) -> bool:
@@ -2582,7 +2659,7 @@ async def _send_managed_conversation_message(
                 turn_id=admitted_turn_id,
                 turn_state="queued" if queued else "running",
                 notify_on_completion=not wait,
-                control_metadata=_managed_control_metadata_for_new_turn(link),
+                control_metadata=managed_control_metadata_for_new_turn(link),
             )
             await session.commit()
         if admitted is None:
@@ -2601,7 +2678,7 @@ async def _send_managed_conversation_message(
                 turn_id=turn_id,
                 wait=wait,
                 turn_observers=(_ManagedApiTurnObserver(),),
-                control_metadata=_managed_control_metadata_for_new_turn(link),
+                control_metadata=managed_control_metadata_for_new_turn(link),
             )
         except ValueError as exc:
             raise api_exception(409, "managed_channel_conflict", str(exc)) from exc
@@ -2718,7 +2795,7 @@ async def managed_conversation_stop(
             link.link_id,
             notify_on_completion=True,
             last_error=payload.reason or "Stopped by user from managed conversation UI",
-            control_metadata=_managed_control_metadata(
+            control_metadata=managed_control_metadata(
                 link,
                 cancelled_by_user=True,
                 cancel_source="managed_ui",
@@ -3008,7 +3085,7 @@ async def managed_conversation_take_control(
             notify_on_completion=False,
             last_result_summary="User took control in a follow-up conversation.",
             last_error="Taken over by user",
-            control_metadata=_managed_control_metadata(
+            control_metadata=managed_control_metadata(
                 link,
                 follow_up_conversation_id=new_conversation.conversation_id,
                 follow_up_session_id=new_session.session_id,

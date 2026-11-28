@@ -1,5 +1,10 @@
 import { isActiveToolStatus } from './timeline-render-model';
 
+/** Tool result text for people; the server already removed router framing. */
+function cleanToolResult(raw: string | null | undefined): string {
+  return raw ?? '';
+}
+
 export interface ToolCallSummaryInput {
   toolName: string;
   status?: string;
@@ -31,12 +36,7 @@ function normalizedToolName(toolName: string): string {
   return toolName.toLowerCase().replace(/_/g, '');
 }
 
-function cleanToolResult(raw: string | null | undefined): string {
-  if (raw == null) return '';
-  return raw
-    .replace(/^<tool_result[^>]*>\n?/, '')
-    .replace(/\n?<\/tool_result>\s*$/, '');
-}
+
 
 function parsedToolResult(raw: string | null | undefined): Record<string, unknown> | null {
   const cleaned = cleanToolResult(raw);

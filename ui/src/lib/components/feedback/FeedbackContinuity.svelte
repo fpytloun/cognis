@@ -40,14 +40,14 @@
   }
 </script>
 {#if preferred || history.length || (subject && disclose)}
-  <nav class="flex flex-wrap items-center gap-x-3 border-b border-separator px-3 py-1 text-xs" aria-label="Document follow-up and results">
+  <nav class="flex flex-wrap items-center gap-x-3 text-xs" aria-label="Document follow-up and results">
     {#if preferred}<ConversationLink class="inline-flex min-h-11 items-center text-accent" conversationId={preferred}>Open follow-up</ConversationLink>{/if}
     {#each history as item}{#if item.result_ref}<a class="inline-flex min-h-11 items-center text-accent" href={libraryHref({ kind: item.result_ref.startsWith('dlv_') ? 'deliverable' : 'artifact', id: item.result_ref })}>Result revision · {new Date(item.created_at).toLocaleDateString()}</a>{/if}{/each}
     {#if disclose}<button type="button" class="min-h-11 text-muted" onclick={() => managing = !managing}>Change follow-up</button>{/if}
   </nav>
 {/if}
 {#if managing}
-  <div class="space-y-2 border-b border-separator p-3">
+  <div class="space-y-2">
     <label class="block text-sm">Internal conversation link<input class="mt-1 min-h-11 w-full rounded border border-separator bg-surface p-2" bind:value={conversationLink} /></label>
     <p class="text-xs text-muted">Leave empty to clear the preference. This does not send feedback or change its source.</p>
     <button type="button" class="min-h-11 text-accent" onclick={save}>Save follow-up</button>

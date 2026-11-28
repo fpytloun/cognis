@@ -189,3 +189,53 @@ describe('compact audio controls', () => {
     expect(screen.getByLabelText('Audio part 1 of 2')).toHaveProperty('playbackRate', 1.5);
   });
 });
+
+describe('timeline seeking', () => {
+  it('seeks across parts on the recording timeline', async () => {
+    const view = render(AudioPlaylist, { parts, playbackKey: 'timeline', rich: true, offsets: [0, 30_000] });
+    const audio = view.container.querySelector('audio')!;
+    await load(audio, 30);
+    await act(() => (view.component as unknown as { seekTo: (ms: number) => void }).seekTo(42_000));
+    await waitFor(() => expect(audio.getAttribute('src')).toBe('/second.mp3'));
+    await load(audio, 20);
+    expect(audio.currentTime).toBe(12);
+    await act(() => (view.component as unknown as { seekTo: (ms: number) => void }).seekTo(5_000));
+    await waitFor(() => expect(audio.getAttribute('src')).toBe('/first.mp3'));
+    await load(audio, 30);
+    expect(audio.currentTime).toBe(5);
+  });
+});
+
+describe('refreshed links', () => {
+  const fresh = parts.map((part) => ({ ...part, audio_url: `${part.audio_url}?sig=2` }));
+
+  it('swaps a refreshed link into paused audio at the same position', async () => {
+    const view = render(AudioPlaylist, { parts, playbackKey: 'refresh-paused', rich: true });
+    const audio = view.container.querySelector('audio')!;
+    await load(audio, 30);
+    audio.currentTime = 12;
+    await fireEvent.timeUpdate(audio);
+    await view.rerender({ parts: fresh, playbackKey: 'refresh-paused', rich: true });
+    await waitFor(() => expect(audio.getAttribute('src')).toBe('/first.mp3?sig=2'));
+    await load(audio, 30);
+    expect(audio.currentTime).toBe(12);
+  });
+
+  it('resumes playing audio at its position after its old link expired', async () => {
+    const view = render(AudioPlaylist, { parts, playbackKey: 'refresh-playing', rich: true });
+    const audio = view.container.querySelector('audio')!;
+    await load(audio, 30);
+    await fireEvent.click(screen.getByRole('button', { name: 'Play audio' }));
+    audio.currentTime = 20;
+    await fireEvent.timeUpdate(audio);
+    // Playing audio keeps its link; a refresh does not interrupt it.
+    await view.rerender({ parts: fresh, playbackKey: 'refresh-playing', rich: true });
+    expect(audio.getAttribute('src')).toBe('/first.mp3');
+    await fireEvent.error(audio);
+    await waitFor(() => expect(audio.getAttribute('src')).toBe('/first.mp3?sig=2'));
+    await load(audio, 30);
+    expect(audio.currentTime).toBe(20);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});

@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { onMount, tick, type Snippet } from 'svelte';
+  import { onMount, setContext, tick, type Snippet } from 'svelte';
+  import { DOCUMENT_ACTION_CLIENT, type DocumentActionClient } from '../rich/actions';
+  import { DOCUMENT_DATA_CLIENT, type DocumentDataClient } from '../rich/live-data';
+  import { DOCUMENT_CHAT_CLIENT, type DocumentChatClient } from '../rich/document-chat';
   import { toStore } from 'svelte/store';
   import { FeedbackPresenterSession, registerPresenterAdapter } from '$lib/feedback/presenter-session';
   import { surfaceIdentity } from '$lib/feedback/annotations/surface-identity';
@@ -16,7 +19,39 @@
   let { shareToken = '', capability = '', contentRef = '', children, onExchange }: {
     shareToken?: string; capability?: string; contentRef?: string; children?: Snippet; onExchange?: () => void;
   } = $props();
-  const client = new PublicFeedbackClient();
+  const client = new PublicFeedbackClient(fetch, true);
+  setContext<DocumentDataClient>(DOCUMENT_DATA_CLIENT, {
+    details: () => client.data().details!(),
+    evaluate: (params, page) => client.data().evaluate(params, page),
+    definition: () => client.data().definition(),
+    customSource: artifactId => client.data().customSource!(artifactId),
+    watch: changed => client.data().watch(changed),
+  });
+  setContext<DocumentActionClient>(DOCUMENT_ACTION_CLIENT, {
+    list: id => client.actions().list(id),
+    upload: (id, name, input, key, slot, file, progress) => client.actions().upload(id, name, input, key, slot, file, progress),
+    file: (id, run, artifact) => client.actions().file(id, run, artifact),
+    run: async (id, name, input) => {
+      if (!client.guest) {
+        await client.join(null);
+        joined = true;
+        if (access) savePublicFeedbackSession({ access, guest: client.guest });
+      }
+      return client.actions().run(id, name, input);
+    },
+  });
+  // Chatting, like running actions, needs a guest session; the first message joins one.
+  setContext<DocumentChatClient>(DOCUMENT_CHAT_CLIENT, {
+    state: id => client.chat().state(id),
+    send: async (id, message) => {
+      if (!client.guest) {
+        await client.join(null);
+        joined = true;
+        if (access) savePublicFeedbackSession({ access, guest: client.guest });
+      }
+      return client.chat().send(id, message);
+    },
+  });
   const presenter = new FeedbackPresenterSession();
   const presentation = presenter.state;
   let access = $state<PublicFeedbackAccess | null>(null);
@@ -66,7 +101,7 @@
     content_digest: access.source.content_digest, lineage_id: null, revision: null, latest_content_ref: null,
     format: access.source.format, title: access.source.title, availability: 'available',
     canonical_text: access.source.canonical_text, permitted_locator_kinds: access.permitted_locator_kinds,
-    capabilities: { read: true, comment: access.allow_comments && joined, moderate: false, dispatch: false, disclose: false },
+    capabilities: { read: true, comment: access.allow_comments && joined, act: access.allow_actions && joined, moderate: false, dispatch: false, disclose: false },
   } : null);
   const binding = $derived.by((): FeedbackSurfaceBinding | null => source && resolveText ? {
     source, context: { kind: 'standalone' }, mode, completeness: 'available',
@@ -116,6 +151,7 @@
       if (current !== generation) return;
       access = value;
       if (cached?.access.share_id === value.share_id && cached.guest) client.resume(value, cached.guest);
+      if (value.allow_actions && !client.guest) await client.join(null);
       joined = Boolean(client.guest);
       savePublicFeedbackSession({ access: value, guest: client.guest });
       onExchange?.();

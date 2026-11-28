@@ -1,13 +1,18 @@
 <script lang="ts">
   import { api } from '$lib/api/client';
-  import type { AppContactView, AppContactAttachment } from '$lib/app-contacts';
+  import type { AppContactView } from '$lib/app-contacts';
   import type { Agent } from '$lib/types/api';
-  import ChatMessage from '$lib/components/ChatMessage.svelte';
+  import TimelineItemRenderer from '$lib/components/timeline/TimelineItemRenderer.svelte';
   import ChatV2Composer from '$lib/components/chat-v2/ChatV2Composer.svelte';
   import SessionLogHeader from '$lib/components/chat-v2/SessionLogHeader.svelte';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import UserIdentity from '$lib/components/UserIdentity.svelte';
   import Menu from 'lucide-svelte/icons/menu';
-  import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import ArrowLeft from 'lucide-svelte/icons/arrow-left';
+  import ChatHeaderMenu from '$lib/components/chat/ChatHeaderMenu.svelte';
+  import SessionDetailsButton from '$lib/components/session/SessionDetailsButton.svelte';
+  import { requestOpenMobileNav } from '$lib/stores/mobileNav';
+  import Button from '$lib/components/ui/Button.svelte';
   import { renderMarkdown } from '$lib/markdown';
   import { confirmAction } from '$lib/stores/confirm';
   import { tick } from 'svelte';
@@ -16,6 +21,7 @@
     contactId: string; standalone?: boolean; agent?: Agent | null; onOpenSidebar?: () => void;
     onInitialLoaded?: () => void;
   } = $props();
+  const infoId = $props.id();
 
   let contact = $state<AppContactView | null>(null);
   let error = $state('');
@@ -23,7 +29,7 @@
   let draft = $state('');
   let busy = $state(false);
   let editingTitle = $state(false);
-  let actionsOpen = $state(false);
+  let infoOpen = $state(false);
   let titleDraft = $state('');
   let viewport = $state<HTMLDivElement | null>(null);
   let readSequence = 0;
@@ -40,7 +46,7 @@
     error = '';
     loadError = '';
     editingTitle = false;
-    actionsOpen = false;
+    infoOpen = false;
     busy = false;
     async function refresh(): Promise<void> {
       const sequence = ++readSequence;
@@ -97,7 +103,6 @@
 
   async function end(block: boolean): Promise<void> {
     if (busy) return;
-    actionsOpen = false;
     const id = contactId;
     if (!await confirmAction({
       title: block ? 'Block sender?' : 'End conversation?',
@@ -143,44 +148,45 @@
     }
   }
 
-  async function download(attachment: AppContactAttachment): Promise<void> {
-    try {
-      const { url } = await api.appContacts.attachment(attachment.href);
-      window.location.assign(url);
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'This attachment is no longer available.';
-    }
-  }
 </script>
 
 <svelte:head><title>{contact?.title ?? 'Conversation'} · Cognis</title></svelte:head>
 <div class="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden" data-testid="app-contact-chat">
-  <SessionLogHeader title={contact?.title ?? 'Conversation'} testId="app-contact-header">
+  <SessionLogHeader title={contact?.title ?? 'Conversation'} testId="app-contact-header" conversation>
     {#snippet leading()}
-      {#if onOpenSidebar}<button type="button" class="touch-target-compact inline-flex items-center justify-center rounded-lg text-muted hover:bg-surface-hover sm:hidden" aria-label="Open conversations" onclick={onOpenSidebar}><Menu class="h-5 w-5" /></button>{/if}
-      {#if standalone}<a href="/notifications" class="text-sm text-accent hover:underline">Back to inbox</a>{/if}
+      {#if onOpenSidebar || standalone}
+        <div class={standalone ? 'flex shrink-0 items-center gap-1.5' : 'flex shrink-0 items-center gap-1.5 lg:hidden'}>
+          <Button variant="ghost" size="icon-mobile" class="w-10 shrink-0 lg:hidden" aria-label="Navigation" title="Navigation" onclick={requestOpenMobileNav}><Menu class="h-5 w-5" strokeWidth={1.6} /></Button>
+          {#if onOpenSidebar}<Button variant="ghost" size="icon-mobile" class="w-10 shrink-0" aria-label="Open conversations" onclick={onOpenSidebar}><ArrowLeft class="h-4 w-4" /></Button>
+          {:else}<a href="/notifications" aria-label="Back to inbox" class="flex h-11 w-10 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface-hover hover:text-foreground"><ArrowLeft class="h-4 w-4" /></a>{/if}
+        </div>
+      {/if}
     {/snippet}
     {#snippet metadata()}
       {#if contact}
         <div class="flex min-w-0 items-center gap-1.5">
-          <AgentAvatar name={contact.agent_name} avatarUrl={agent?.avatar_url} class="h-4 w-4 shrink-0" />
-          <span class="truncate">{contact.agent_name} · On behalf of {contact.sender_email}</span>
+          <AgentAvatar name={contact.agent_name} avatarUrl={contact.agent_avatar_url} class="h-4 w-4 shrink-0" />
+          <span class="truncate">{contact.agent_name}<span class="hidden sm:inline"> · On behalf of <UserIdentity label={contact.sender_email} disabled={contact.sender_disabled} /></span></span>
         </div>
       {/if}
     {/snippet}
     {#snippet actions()}
       {#if contact}
-        <details class="relative" bind:open={actionsOpen}>
-          <summary class="touch-target-compact inline-flex cursor-pointer list-none items-center justify-center rounded-lg border border-control-border text-muted hover:bg-surface-hover" aria-label="Conversation actions"><ChevronDown class="h-4 w-4" /></summary>
-          <div class="absolute right-0 z-30 mt-2 w-56 rounded-xl border border-control-border bg-surface p-2 shadow-card">
-            {#if contact.conversation_id}<button type="button" disabled={busy} class="min-h-11 w-full rounded-lg px-3 text-left text-sm hover:bg-surface-hover" onclick={() => { titleDraft = contact?.title ?? ''; actionsOpen = false; editingTitle = true; }}>Rename conversation</button>{/if}
-            {#if contact.can_reply}<button type="button" disabled={busy} class="min-h-11 w-full rounded-lg px-3 text-left text-sm hover:bg-surface-hover" onclick={() => void end(false)}>End conversation</button>{/if}
-            {#if !contact.blocked}<button type="button" disabled={busy} class="min-h-11 w-full rounded-lg px-3 text-left text-sm text-danger hover:bg-surface-hover" onclick={() => void end(true)}>Block sender</button>{/if}
-          </div>
-        </details>
+        <ChatHeaderMenu mobileOnly={false} items={[
+          ...(contact.conversation_id ? [{ label: 'Rename conversation', icon: 'rename' as const, disabled: busy, run: () => { titleDraft = contact?.title ?? ''; editingTitle = true; } }] : []),
+          ...(contact.can_reply ? [{ label: 'End conversation', icon: 'end' as const, disabled: busy, run: () => void end(false) }] : []),
+          ...(!contact.blocked ? [{ label: 'Block sender', icon: 'block' as const, disabled: busy, run: () => void end(true) }] : []),
+        ]} />
+        <SessionDetailsButton compact open={infoOpen} ariaControls={infoId} testId="app-contact-info-toggle" onclick={() => infoOpen = !infoOpen} />
       {/if}
     {/snippet}
   </SessionLogHeader>
+  {#if infoOpen && contact}
+    <section id={infoId} aria-label="Conversation details" class="shrink-0 border-b border-separator px-4 py-3 text-sm text-muted">
+      <p>{contact.agent_name} · On behalf of <UserIdentity label={contact.sender_email} disabled={contact.sender_disabled} /></p>
+      <p>{contact.blocked ? 'Sender blocked' : contact.can_reply ? 'Accepting replies' : 'Not accepting replies'}</p>
+    </section>
+  {/if}
   {#if editingTitle}
     <form class="flex shrink-0 flex-wrap items-center gap-2 border-b border-separator p-3" onsubmit={rename}>
       <label class="sr-only" for="app-contact-title">Conversation title</label>
@@ -195,13 +201,20 @@
     <ol class="mx-auto w-full max-w-4xl space-y-5" aria-label="Conversation messages">
       {#each contact.messages as message (message.id)}
         <li>
-          <ChatMessage {agent} item={{
+          <TimelineItemRenderer {agent} avatarUrl={contact.agent_avatar_url} item={{
             id: message.id, kind: 'message', role: message.direction === 'outgoing' ? 'user' : 'assistant',
             content: message.content, html: renderMarkdown(message.content), seq: null,
             timestamp: message.occurred_at, runtime: { agent_name: contact.agent_name },
+            attachments: message.attachments,
           }} />
-          {#each message.attachments as attachment (attachment.artifact_id)}
-            <button type="button" class="mt-2 min-h-11 break-all text-left text-sm text-accent hover:underline" onclick={() => void download(attachment)}>Download {attachment.filename}</button>
+          {#each message.deliverables as sent (sent.deliverable_id)}
+            <div class="mt-3">
+              <TimelineItemRenderer {agent} avatarUrl={contact.agent_avatar_url} item={{
+                id: `assistant-deliverable:${message.id}:${sent.deliverable_id}`, kind: 'assistant_deliverable',
+                deliverableId: sent.deliverable_id, lineageId: sent.lineage_id,
+                revision: sent.revision, format: sent.format, title: sent.title,
+              }} />
+            </div>
           {/each}
         </li>
       {/each}

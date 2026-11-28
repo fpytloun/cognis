@@ -1,5 +1,7 @@
 """Delivery and replay invariants for controller-owned context messages."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 from copy import deepcopy
@@ -8,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.agent_loop import AgentLoop, replace_orchestration_capability_guidance
 from cognis.core.context import (
     ContextAssembler,
@@ -32,6 +35,8 @@ from cognis.models.session import (
     SessionModel,
 )
 from cognis.providers.llm.message_projection import project_messages_for_provider
+from cognis.store.database import create_engine, create_session_factory
+from cognis.store.queries import upsert_setting
 
 
 def _executor_pool() -> ExecutorPool:
@@ -323,7 +328,6 @@ async def test_routing_notice_survives_real_assembly_and_repeated_cold_replay(
                 llm=_LLM(),
                 session_cache=cache,
                 session_manager=_SessionManager(),
-                compaction_threshold=0.85,
             )
             kwargs = dict(
                 session=session,
@@ -378,6 +382,299 @@ async def test_routing_notice_survives_real_assembly_and_repeated_cold_replay(
     finally:
         for cache in caches:
             await cache.aclose()
+
+
+FOLLOW_UP_SOURCES = {"follow_up_guidance", "follow_up_boundary"}
+
+
+@pytest.fixture
+async def replay_setting(tmp_path):
+    """A real settings table; tests set the follow-up replay rollout flag."""
+
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / 'settings.db'}")
+    await run_schema_bootstrap(engine)
+    factory = create_session_factory(engine)
+
+    async def set_enabled(value: bool) -> None:
+        async with factory() as db_session:
+            await upsert_setting(
+                db_session, "session.follow_up_context_replay_enabled", value, "session"
+            )
+            await db_session.commit()
+
+    yield SimpleNamespace(factory=factory, set_enabled=set_enabled)
+    await engine.dispose()
+
+
+def _task_result(summary: str):
+    from cognis.core.followups import (
+        FollowUpMode,
+        FollowUpOriginKind,
+        FollowUpRequiredAction,
+        FollowUpStatus,
+        TaskResultFollowUp,
+    )
+
+    return TaskResultFollowUp(
+        follow_up_id="fup_1",
+        mode=FollowUpMode.INTEGRATE,
+        origin_kind=FollowUpOriginKind.TASK_RESULT,
+        relevance_hint="same_thread",
+        required_action=FollowUpRequiredAction.INTEGRATE_RESULT,
+        topic_ref="task-1",
+        status=FollowUpStatus.COMPLETED,
+        task_id="task-1",
+        task_title="Implement auth",
+        source_type="chat",
+        delivery_mode="same_conversation",
+        result_summary=summary,
+        description="Auth work",
+    )
+
+
+def _anthropic_wire(messages):
+    return project_messages_for_provider(
+        messages, provider=SimpleNamespace(config={"preset": "anthropic"}), llm_api="chat"
+    ).messages
+
+
+def _text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        return "".join(block.get("text", "") for block in content if isinstance(block, dict))
+    return content if isinstance(content, str) else ""
+
+
+def _count(wire: list[dict], text: str) -> int:
+    return sum(text in _text(message) for message in wire)
+
+
+def _roles_of(wire: list[dict], text: str) -> list[str]:
+    return [message["role"] for message in wire if text in _text(message)]
+
+
+class _Turns:
+    """Assemble every request on a fresh replica (cold cache) and record what the
+    live loop records: the delivered audit messages and the model response."""
+
+    def __init__(self, store: _EventStore, settings) -> None:
+        self.store = store
+        self.settings = settings
+        self.caches: list[SessionCache] = []
+        self.loop = object.__new__(AgentLoop)
+
+        async def record(_ctx, events, **kwargs):
+            return await store.record_events(
+                events=events, idempotency_key=f"audits_{len(store.events)}"
+            )
+
+        self.loop._record_events_strict = record
+
+    @classmethod
+    async def start(cls, settings, store: _EventStore | None = None) -> _Turns:
+        store = store or _EventStore()
+        store.get_session = AsyncMock(
+            return_value=SimpleNamespace(
+                intention=None, title=None, status="active", updated_at=None
+            )
+        )
+        turns = cls(store, settings)
+        turns.session, turns.agent, cache, _ = await _projection_runtime(store)
+        turns.caches.append(cache)
+        return turns
+
+    async def assemble(self, turn_id: str, **kwargs):
+        from tests.unit.test_context_assembler import (
+            _LLM,
+            _conversation,
+            _Memory,
+            _SessionManager,
+        )
+
+        replica = SessionCache(self.store)
+        self.caches.append(replica)
+        return await ContextAssembler(
+            memory=_Memory(),
+            guardrails=self.store,
+            llm=_LLM(),
+            session_cache=replica,
+            session_manager=_SessionManager(),
+            session_factory=self.settings.factory,
+        ).assemble(
+            session=self.session,
+            agent=self.agent,
+            conversation=_conversation(),
+            required_turn_id=turn_id,
+            skip_memory=True,
+            tool_definitions=[],
+            **kwargs,
+        )
+
+    async def follow_up(self, turn_id: str, summary: str):
+        return await self.assemble(
+            turn_id,
+            user_message="",
+            user_message_role="system",
+            follow_up=_task_result(summary),
+            require_user_event=False,
+        )
+
+    async def user(self, turn_id: str, text: str, ts: str, **kwargs):
+        await self.store.record_events(
+            events=[
+                SessionEvent(
+                    type="user_message",
+                    data={"content": text, "turn_id": turn_id, "message_metadata": {"ts": ts}},
+                )
+            ],
+            idempotency_key=f"admission_{turn_id}",
+        )
+        return await self.assemble(
+            turn_id, user_message=text, user_message_metadata={"ts": ts}, **kwargs
+        )
+
+    async def deliver(self, turn_id: str, result, response: str) -> list[dict]:
+        """Record the request like the live loop; return its wire plus the response."""
+
+        await self.loop._record_outgoing_audit_messages(
+            SimpleNamespace(turn_id=turn_id), audit_messages=result.audit_messages
+        )
+        await self.store.record_events(
+            events=[SessionEvent(type="assistant_message", data={"content": response})],
+            idempotency_key=f"response_{turn_id}",
+        )
+        return _anthropic_wire([*result.messages, {"role": "assistant", "content": response}])
+
+    async def aclose(self) -> None:
+        for cache in self.caches:
+            await cache.aclose()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_notices_keep_their_wire_place_through_turn_three(replay_setting) -> None:
+    """Production: the next turn's replay lost a follow-up notice that every later
+    request of its own turn had carried, so later messages moved up and the cache
+    was rewritten there. A follow-up that opens the session also keeps its wire
+    role on replay instead of becoming top-level system. The setting is on by
+    default, so nothing is stored."""
+    turns = await _Turns.start(replay_setting)
+    try:
+        first = await turns.follow_up("turn_1", "Refresh token support implemented.")
+        live_1 = await turns.deliver("turn_1", first, "Integrated.")
+
+        retried = await turns.follow_up("turn_1", "Refresh token support implemented.")
+        assert not [item for item in retried.audit_messages if item["source"] in FOLLOW_UP_SOURCES]
+        assert _anthropic_wire(retried.messages)[: len(live_1)] == live_1
+
+        second = await turns.user("turn_2", "Next request", "2026-01-01T10:00:00Z")
+        assert _anthropic_wire(second.messages)[: len(live_1)] == live_1
+        live_2 = await turns.deliver("turn_2", second, "Done.")
+
+        third = await turns.user("turn_3", "Third request", "2026-01-01T11:00:00Z")
+    finally:
+        await turns.aclose()
+
+    wire_3 = _anthropic_wire(third.messages)
+    assert wire_3[: len(live_2)] == live_2
+    assert _count(wire_3, "Refresh token support implemented.") == 1
+    guidance = next(
+        event["data"]["content"]
+        for event in turns.store.events
+        if event["data"].get("source") == "follow_up_guidance"
+    )
+    # Live, the opening follow-up guidance went into messages, not top-level system.
+    assert _roles_of(live_1, guidance) == ["user"]
+    assert _roles_of(wire_3, guidance) == ["user"]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_notices_stay_turn_local_while_the_setting_is_off(
+    replay_setting,
+) -> None:
+    await replay_setting.set_enabled(False)
+    turns = await _Turns.start(replay_setting)
+    try:
+        first = await turns.follow_up("turn_1", "Refresh token support implemented.")
+        await turns.deliver("turn_1", first, "Integrated.")
+        second = await turns.user("turn_2", "Next request", "2026-01-01T10:00:00Z")
+    finally:
+        await turns.aclose()
+
+    assert not [event for event in turns.store.events if event["data"].get("replayable")]
+    assert _count(_anthropic_wire(second.messages), "Refresh token support implemented.") == 0
+
+
+@pytest.mark.asyncio
+async def test_task_control_context_never_outlives_its_turn(replay_setting) -> None:
+    """Task-control snapshots and interruption recovery are refreshed per turn
+    and are not transcript history."""
+    await replay_setting.set_enabled(True)
+    turns = await _Turns.start(replay_setting)
+    recovery = "The previous attempt of this same turn was interrupted because shutdown."
+
+    def snapshot(n: int) -> list[dict]:
+        return [{"role": "system", "content": f"<task_control>state {n}</task_control>"}]
+
+    try:
+        first = await turns.user(
+            "turn_1",
+            "Status?",
+            "2026-01-01T09:00:00Z",
+            prior_context=[*snapshot(1), {"role": "system", "content": recovery}],
+        )
+        assert _count(_anthropic_wire(first.messages), "state 1") == 1
+        await turns.deliver("turn_1", first, "Running.")
+
+        second = await turns.user(
+            "turn_2", "And now?", "2026-01-01T10:00:00Z", prior_context=snapshot(2)
+        )
+        wire_2 = _anthropic_wire(second.messages)
+        await turns.deliver("turn_2", second, "Still running.")
+
+        third = await turns.user("turn_3", "Done?", "2026-01-01T11:00:00Z")
+    finally:
+        await turns.aclose()
+
+    assert [_count(wire_2, text) for text in ("state 2", "state 1", recovery)] == [1, 0, 0]
+    wire_3 = _anthropic_wire(third.messages)
+    assert [_count(wire_3, text) for text in ("state 1", "state 2", recovery)] == [0, 0, 0]
+
+
+@pytest.mark.asyncio
+async def test_resume_after_rotation_kept_part_of_the_follow_up_notices(replay_setting) -> None:
+    """A rotation cut inside the follow-up turn copied only its first notice; the
+    resumed turn adds the rest once and does not repeat the copied one."""
+    await replay_setting.set_enabled(True)
+    source = await _Turns.start(replay_setting)
+    try:
+        first = await source.follow_up("turn_1", "Refresh token support implemented.")
+        await source.deliver("turn_1", first, "Integrated.")
+    finally:
+        await source.aclose()
+    guidance = next(
+        event
+        for event in source.store.events
+        if event["data"].get("source") == "follow_up_guidance"
+    )
+
+    rotated = _EventStore()
+    await rotated.record_events(
+        events=[SessionEvent(type=guidance["type"], data=guidance["data"])],
+        idempotency_key="rotation_copy",
+    )
+    turns = await _Turns.start(replay_setting, rotated)
+    try:
+        resumed = await turns.follow_up("turn_1", "Refresh token support implemented.")
+    finally:
+        await turns.aclose()
+
+    wire = _anthropic_wire(resumed.messages)
+    assert _count(wire, guidance["data"]["content"]) == 1
+    assert _count(wire, "Refresh token support implemented.") == 1
+    resumed_sources = [
+        item["source"] for item in resumed.audit_messages if item["source"] in FOLLOW_UP_SOURCES
+    ]
+    assert resumed_sources == ["follow_up_boundary", "follow_up_boundary"]
 
 
 @pytest.mark.asyncio
@@ -547,7 +844,6 @@ async def test_actual_live_threshold_selection_survives_restart_and_next_under_t
             resolved_model="test-model",
             max_context_tokens=1_000_000,
             available_prompt_tokens=1_000_000,
-            max_prompt_tokens=1_000_000,
             tool_schema_tokens=0,
         )[0]
     ctx = SimpleNamespace(
@@ -556,12 +852,12 @@ async def test_actual_live_threshold_selection_survives_restart_and_next_under_t
         turn_id="turn_live_threshold",
         pending_events=[],
         current_model="test-model",
+        context_window_limit=None,
         current_model_info=SimpleNamespace(
             max_input_tokens=100_000,
             max_output_tokens=0,
         ),
         current_provider_id=None,
-        projection_state=None,
         execution_fence=None,
     )
     projected = loop._project_model_messages_for_budget(
@@ -583,7 +879,7 @@ async def test_actual_live_threshold_selection_survives_restart_and_next_under_t
             )
         assembler.persist_projection_decisions = persist
         previous = projected
-        skips = ctx.projection_state.skip_count
+        # The projection is a pure function of the transcript: a retry re-derives it.
         projected = await loop._project_model_messages_for_budget_offloaded(
             ctx,
             messages=deepcopy(original),
@@ -591,10 +887,9 @@ async def test_actual_live_threshold_selection_survives_restart_and_next_under_t
             resolved_model="test-model",
             max_context_tokens=100_000,
         )
-        assert ctx.projection_state.skip_count > skips
         assert projected.messages == previous.messages
         assert projected.decisions == previous.decisions, (
-            "A cached retry must retain the decisions needed to persist its rendering"
+            "A retry must carry the decisions needed to persist its rendering"
         )
     await loop._commit_context_delivery(
         ctx,
@@ -620,8 +915,7 @@ async def test_actual_live_threshold_selection_survives_restart_and_next_under_t
             ).messages
             == project_messages_for_provider(replay, provider=provider, llm_api=api).messages
         )
-    # A new turn seeds from canonical decisions, not from the previous rich list.
-    ctx.projection_state = None
+    # Below the trigger after the projection, the next request only extends the prefix.
     replay.append({"role": "user", "content": "Continue after projection."})
     unchanged = loop._project_model_messages_for_budget(
         ctx,

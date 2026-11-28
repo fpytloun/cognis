@@ -78,7 +78,7 @@ def _target(
         selection_source="explicit",
         description=None,
         state=state,
-        observed_tools=[{"name": "bash"}, {"name": "read"}],
+        observed_tool_names=frozenset({"bash", "read"}),
     )
 
 

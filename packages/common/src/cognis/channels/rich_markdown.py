@@ -11,11 +11,21 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cognis.core.deliverable_links import DeliverableViewLink
+from cognis.rendering.rich_pages import rich_export_blocks
 from cognis.rendering.rich_visuals import (
     chart_trend_text,
     icon_symbol,
     media_reference,
     normalize_chart,
+    product_criterion_text,
+    product_price_text,
+)
+from cognis.rendering.value_format import (
+    format_column_value,
+    format_metric_value,
+    metric_unit_spec,
+    resolve_number_format,
+    table_footer,
 )
 
 RICH_MARKDOWN_MAX_CHARS = 120_000
@@ -45,6 +55,7 @@ class ProjectionContext:
     assets: list[dict[str, Any]] | None = None
     rendered_source_urls: set[str] = field(default_factory=set)
     primary_urls: set[str] = field(default_factory=set)
+    number_format: dict[str, Any] = field(default_factory=dict)
 
 
 class PresentationProjector(Protocol):
@@ -133,10 +144,18 @@ def rich_media_manifest(payload: dict[str, Any]) -> list[dict[str, Any]]:
                         }
                     )
             visit(_child_blocks(block))
+            if block.get("type") == "product_comparison":
+                visit(
+                    [
+                        {"type": "figure", "media": media, "title": product.get("title")}
+                        for product in _objects(block.get("products"))
+                        for media in _objects(product.get("media"))
+                    ]
+                )
             if block.get("type") in _ITEM_CONTAINER_TYPES:
                 visit(_objects(block.get("items") or block.get("data") or block.get("entries")))
 
-    visit(_objects(payload.get("blocks")))
+    visit(rich_export_blocks(payload))
     return result
 
 
@@ -167,7 +186,10 @@ def render_rich_markdown(
         sources=sources,
         full_view_link=full_view_link,
         assets=_objects(payload.get("assets")),
-        primary_urls=_primary_block_urls(_objects(payload.get("blocks"))),
+        primary_urls=_primary_block_urls(rich_export_blocks(payload)),
+        number_format=(
+            payload["number_format"] if isinstance(payload.get("number_format"), dict) else {}
+        ),
     )
     metadata = payload.get("metadata")
     presentation = (
@@ -249,7 +271,7 @@ class GenericRichProjector:
         title: str,
         context: ProjectionContext,
     ) -> list[str]:
-        blocks = _objects(payload.get("blocks"))
+        blocks = rich_export_blocks(payload)
         sections: list[str] = []
         viewer_identity = _viewer_identity_text(payload.get("metadata"))
         if viewer_identity:
@@ -369,8 +391,14 @@ def _render_block(
                 parts.append(_media_marker(reference.ref_id, reference.alt or reference.ref_id))
     elif block_type == "metric":
         label = _text(block.get("label")) or title
-        value = _scalar(block.get("value")) or content
+        raw_value = block.get("value")
         unit = _scalar(block.get("unit"))
+        formatted = format_metric_value(
+            block, resolve_number_format(context.number_format, block.get("number_format"))
+        )
+        value = formatted if formatted is not None else _scalar(raw_value) or content
+        if metric_unit_spec(block) is not None:
+            unit = ""
         delta = _scalar(block.get("delta") or block.get("trend"))
         description = _text(block.get("description"))
         metric = f"{label}: " if label else ""
@@ -430,6 +458,13 @@ def _render_block(
         elif image_url:
             parts.append(_link("Image", image_url, context))
         parts.extend(_source_metadata(block, context=context))
+    elif block_type == "product_comparison":
+        if heading:
+            parts.append(heading)
+        dek = _text(block.get("dek"))
+        if dek:
+            parts.append(dek)
+        parts.extend(_render_products(block, context=context, depth=depth + 1))
     elif block_type in _TABLE_TYPES:
         if heading:
             parts.append(heading)
@@ -443,7 +478,7 @@ def _render_block(
         description = _text(block.get("description"))
         if description:
             parts.append(description)
-        model = normalize_chart(block)
+        model = normalize_chart(block, context.number_format)
         if model is not None:
             trend = chart_trend_text(model)
             if trend:
@@ -521,6 +556,19 @@ def _render_block(
         if description:
             parts.append(description)
         parts.extend(_render_claims(block, context=context, depth=depth + 1))
+    elif block_type == "custom":
+        # Only the declared fallback leaves the live viewer; custom source never does.
+        if heading:
+            parts.append(heading)
+        fallback = _text(block.get("fallback"))
+        parts.append(
+            _markdown_or_plain(fallback, context)
+            if fallback
+            else "Interactive view. Open the live document to use it."
+        )
+        reference = media_reference(block, context.assets or [])
+        if reference:
+            parts.append(_media_marker(reference.ref_id, reference.alt or reference.ref_id))
     else:
         if heading:
             parts.append(heading)
@@ -703,6 +751,78 @@ def _render_incident(
     return parts
 
 
+def _render_products(block: dict[str, Any], *, context: ProjectionContext, depth: int) -> list[str]:
+    """Product cards (image first) followed by the comparison table, as Markdown."""
+
+    criteria = _objects(block.get("criteria"))
+    products = _objects(block.get("products"))
+    parts: list[str] = []
+    for product in products:
+        name = _text(product.get("title"))
+        badge = _text(product.get("badge")) or ("Recommended" if product.get("recommended") else "")
+        card: list[str] = [_heading(f"{name} — {badge}" if badge else name, min(depth, 6), context)]
+        media = _objects(product.get("media"))
+        if media:
+            reference = media_reference({"media": media[0]}, context.assets or [])
+            if reference:
+                card.append(_media_marker(reference.ref_id, reference.alt or name))
+        facts = [_text(product.get("brand"))]
+        price = product_price_text(product.get("price"))
+        if price:
+            note = _text((product.get("price") or {}).get("note"))
+            facts.append(f"**{price}**" + (f" ({note})" if note else ""))
+        href = _text(product.get("href"))
+        if href:
+            shop = (
+                _text(product.get("shop"))
+                or (urlsplit(href).hostname or "").removeprefix("www.")
+                or "Shop"
+            )
+            facts.append(_link(f"{shop} ↗", href, context))
+            context.rendered_source_urls.add(href)
+        card.append(" · ".join(fact for fact in facts if fact))
+        summary = _text(product.get("summary"))
+        if summary:
+            card.append(_markdown_or_plain(summary, context))
+        lines = []
+        for criterion in criteria:
+            value = product_criterion_text(product, criterion)
+            if criterion.get("kind") == "price" or not value:
+                continue
+            raw = (product.get("values") or {}).get(_text(criterion.get("key")))
+            note = _text(raw.get("note")) if isinstance(raw, dict) else ""
+            lines.append(
+                f"- {_escape_markdown_inline(_text(criterion.get('label')))}: "
+                f"{_escape_markdown_inline(value)}"
+                + (f" — {_escape_markdown_inline(note)}" if note else "")
+            )
+        lines.extend(
+            f"- ✓ {_escape_markdown_inline(_text(item))}" for item in product.get("pros") or []
+        )
+        lines.extend(
+            f"- ✗ {_escape_markdown_inline(_text(item))}" for item in product.get("cons") or []
+        )
+        if lines:
+            card.append("\n".join(lines))
+        parts.append("\n\n".join(item for item in card if item))
+    if criteria and len(products) > 1:
+        header = ["", *(_text(product.get("title")) for product in products)]
+        rows = [
+            [
+                _text(criterion.get("label")),
+                *(product_criterion_text(product, criterion) or "—" for product in products),
+            ]
+            for criterion in criteria
+        ]
+        table = [
+            "| " + " | ".join(_escape_table_cell(cell) for cell in header) + " |",
+            "| " + " | ".join("---" for _ in header) + " |",
+            *("| " + " | ".join(_escape_table_cell(cell) for cell in row) + " |" for row in rows),
+        ]
+        parts.append("\n".join(table))
+    return parts
+
+
 def _render_table(block: dict[str, Any], *, context: ProjectionContext) -> str:
     rows = block.get("rows") or block.get("data")
     if not isinstance(rows, list) or not rows:
@@ -711,6 +831,7 @@ def _render_table(block: dict[str, Any], *, context: ProjectionContext) -> str:
     headers = block.get("columns")
     keys: list[str] = []
     labels: list[str] = []
+    keyed_columns: list[dict[str, Any]] = []
     if isinstance(headers, list):
         for header in headers:
             if isinstance(header, dict):
@@ -727,33 +848,42 @@ def _render_table(block: dict[str, Any], *, context: ProjectionContext) -> str:
             if key:
                 keys.append(key)
                 labels.append(label or _humanize(key))
+                keyed_columns.append(header if isinstance(header, dict) else {})
     elif isinstance(rows[0], dict):
         keys = [str(key) for key in rows[0]]
         labels = [_humanize(key) for key in keys]
 
-    normalized_rows: list[list[str]] = []
+    number_format = resolve_number_format(context.number_format, block.get("number_format"))
+
+    def cell(value: object, index: int) -> str:
+        column = keyed_columns[index] if index < len(keyed_columns) else {}
+        formatted = format_column_value(value, column, number_format)
+        return formatted if formatted is not None else _table_cell_text(value)
+
+    raw_rows: list[list[object]] = []
     for row in rows:
         if isinstance(row, dict):
             positional_values = row.get("values")
-            normalized_rows.append(
+            raw_rows.append(
                 [
-                    _table_cell_text(
-                        row.get(key)
-                        if key in row
-                        else (
-                            positional_values[index]
-                            if isinstance(positional_values, list)
-                            and index < len(positional_values)
-                            else None
-                        )
+                    row.get(key)
+                    if key in row
+                    else (
+                        positional_values[index]
+                        if isinstance(positional_values, list) and index < len(positional_values)
+                        else None
                     )
                     for index, key in enumerate(keys)
                 ]
             )
         elif isinstance(row, list):
-            normalized_rows.append([_table_cell_text(value) for value in row])
+            raw_rows.append(list(row))
         else:
-            normalized_rows.append([_table_cell_text(row)])
+            raw_rows.append([row])
+    normalized_rows = [[cell(value, index) for index, value in enumerate(row)] for row in raw_rows]
+    footer = table_footer(keyed_columns, raw_rows, number_format)
+    if footer is not None:
+        normalized_rows.append(footer)
     if not labels:
         width = max((len(row) for row in normalized_rows), default=1)
         labels = [f"Value {index}" for index in range(1, width + 1)]
@@ -773,6 +903,14 @@ def _render_table(block: dict[str, Any], *, context: ProjectionContext) -> str:
         for row in normalized_rows
     )
     return "\n".join(lines)
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _decimals(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value <= 10 else None
 
 
 def _progress_text(value: object) -> str:

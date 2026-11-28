@@ -271,6 +271,7 @@ def test_middleware_uses_current_user_role_and_name(monkeypatch: object, tmp_pat
             "email": "user@example.com",
             "name": "Current Name",
             "role": "user",
+            "avatar_url": None,
         }
 
 

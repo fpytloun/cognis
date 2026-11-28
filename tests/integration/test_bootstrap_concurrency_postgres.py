@@ -134,7 +134,7 @@ async def test_concurrent_controller_startup_seeds_are_idempotent() -> None:
             async with factory() as session:
                 await upsert_setting(
                     session,
-                    "session.compaction_threshold",
+                    "session.compaction_preserve_turns",
                     value,
                     "session",
                 )
@@ -143,7 +143,7 @@ async def test_concurrent_controller_startup_seeds_are_idempotent() -> None:
         await asyncio.gather(_upsert(111), _upsert(222))
         async with factory() as session:
             value = await session.scalar(
-                sa.select(Setting.value).where(Setting.key == "session.compaction_threshold")
+                sa.select(Setting.value).where(Setting.key == "session.compaction_preserve_turns")
             )
             assert value in {111, 222}
 

@@ -9,14 +9,27 @@ retries append the same idempotent event even after session rotation.
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cognis.channels.constants import (
+    CHANNEL_RECIPIENT_MESSAGE_SOURCE,
+    CHANNEL_TOOL_MESSAGE_SOURCE,
+)
+from cognis.core.artifact_inputs import is_deliverable_attachment, safe_attachment_metadata
+from cognis.core.deliverable_presentation import assistant_deliverable_event
+from cognis.core.document_people import (
+    grant_person_on_send,
+    person_share_target,
+    revoked_person_refs,
+)
 from cognis.core.events import Event, EventType
+from cognis.core.image_variants import avatar_image_url
 from cognis.core.inbox import publish_notification, stage_notification
 from cognis.core.message_envelope import message_metadata
 from cognis.models.channel import InboundMessage
@@ -26,6 +39,7 @@ from cognis.store import queries
 from cognis.store.models import (
     AppChannelDeliveryRow,
     AppContactBlockRow,
+    ArtifactRecordRow,
     ChannelAccountRow,
     ChannelDeliveryOutboxRow,
     ChannelInboundLedgerRow,
@@ -35,6 +49,49 @@ from cognis.store.models import (
     ManagedConversationLink,
     User,
 )
+
+_DOCUMENT_SHARING_SOURCES = frozenset(
+    {CHANNEL_TOOL_MESSAGE_SOURCE, CHANNEL_RECIPIENT_MESSAGE_SOURCE}
+)
+
+
+class RecipientAccessRevoked(ValueError):
+    """The owner revoked the recipient's access before anything was published."""
+
+
+@dataclass(frozen=True)
+class AppPublication:
+    """A published app message and the attachments its recipient cannot open."""
+
+    message_id: str
+    withheld_refs: tuple[str, ...] = ()
+
+
+async def _share_on_send(
+    db: AsyncSession,
+    sender_email: str,
+    agent_id: str,
+    recipient_email: str,
+    attachments: list[dict[str, Any]],
+    delivery_id: str,
+) -> None:
+    """Grant the recipient the sent documents, each under its lineage lock.
+
+    A revoked grant is never reopened; that document stays withheld.
+    """
+    for attachment in attachments:
+        target = await person_share_target(db, sender_email, attachment)
+        if target is not None:
+            await grant_person_on_send(
+                db,
+                owner_email=sender_email,
+                agent_id=agent_id,
+                kind=target[0],
+                ref=target[1],
+                principal_email=recipient_email,
+                delivery_id=delivery_id,
+            )
+
 
 if TYPE_CHECKING:
     from cognis.channels.managed import ManagedChannelService
@@ -51,6 +108,20 @@ class AppContactAttachment(BaseModel):
     artifact_id: str
     filename: str
     href: str
+    kind: str = "file"
+    mime_type: str = "application/octet-stream"
+    size_bytes: int = 0
+    app_delivery_id: str | None = None
+
+
+class AppContactDeliverable(BaseModel):
+    """A sent deliverable revision; opening it applies normal document access."""
+
+    deliverable_id: str
+    lineage_id: str
+    revision: int
+    title: str | None = None
+    format: str
 
 
 async def _managed_contact_title(
@@ -73,6 +144,7 @@ class AppContactMessage(BaseModel):
     content: str
     occurred_at: datetime
     attachments: list[AppContactAttachment] = Field(default_factory=list)
+    deliverables: list[AppContactDeliverable] = Field(default_factory=list)
 
 
 class AppContactView(BaseModel):
@@ -81,7 +153,9 @@ class AppContactView(BaseModel):
     id: str
     conversation_id: str | None = None
     agent_name: str
+    agent_avatar_url: str | None = None
     sender_email: str
+    sender_disabled: bool = False
     title: str
     state: str
     expires_at: datetime | None = None
@@ -113,8 +187,14 @@ class AppContactService:
         self._turn_scheduler = turn_scheduler
         self._session_cache = session_cache
 
-    async def deliver(self, delivery_id: str) -> str:
-        """Publish an existing web outbox item exactly once to its recipient."""
+    async def deliver(self, delivery_id: str) -> AppPublication:
+        """Publish an existing web outbox item exactly once to its recipient.
+
+        Raises ``RecipientAccessRevoked`` without publishing anything when the owner
+        revoked the recipient's access to an attachment before publication started.
+        A revocation that lands later withholds only that attachment: the message is
+        published, no grant is written, and the publication reports it.
+        """
         async with self._session_factory() as db:
             outbox = await db.get(ChannelDeliveryOutboxRow, delivery_id)
             if outbox is None or outbox.channel_type != "web":
@@ -170,6 +250,11 @@ class AppContactService:
             agent_name = agent.display_name or agent.name
             text = outbox.fallback_text or ""
             attachments = list(outbox.attachments_json or [])
+            # Explicit sends share the attached documents with the recipient; other app
+            # traffic keeps delivery-scoped attachment access.
+            shares_documents = (
+                outbox.source_type in _DOCUMENT_SHARING_SOURCES and recipient_email != sender_email
+            )
             if not already_published:
                 from cognis.core.artifact_inputs import outbound_artifact_grant_is_valid
 
@@ -181,6 +266,33 @@ class AppContactService:
                         db, attachment=attachment, artifact=artifact, owner_email=sender_email
                     ):
                         raise ValueError("App attachment is no longer available")
+                # Refusal is possible only before the projection exists: from then on a
+                # main-chat append may already be visible, so a later revocation
+                # withholds that document instead.
+                if (
+                    projection is None
+                    and shares_documents
+                    and await revoked_person_refs(db, sender_email, recipient_email, attachments)
+                ):
+                    raise RecipientAccessRevoked(
+                        "Recipient access to an app attachment was revoked"
+                    )
+            document_events = []
+            for attachment in attachments:
+                if is_deliverable_attachment(attachment):
+                    document = await queries.get_deliverable(db, attachment["artifact_id"])
+                    if document is None:
+                        raise ValueError("App attachment is no longer available")
+                    # The recipient's chat shows the sent revision in the normal
+                    # deliverable viewer; its revision bar reaches newer ones.
+                    event = assistant_deliverable_event(document)
+                    event.data["app_delivery_id"] = delivery_id
+                    document_events.append(event)
+            file_attachments = [
+                attachment
+                for attachment in attachments
+                if not is_deliverable_attachment(attachment)
+            ]
             needs_main = projection is None and binding is None and shared
 
         destination_conversation_id = None
@@ -215,16 +327,21 @@ class AppContactService:
             # The channel outbox lease serializes publishers for this delivery.
             projection = await db.get(AppChannelDeliveryRow, delivery_id)
             if projection is None:
-                if binding is not None:
+                if binding is not None or not shared:
                     # This is a recipient-facing index, not another agent runtime.
-                    # Lock the binding only over metadata work, never external I/O.
-                    await db.get(ManagedChannelBinding, binding.binding_id, with_for_update=True)
+                    # The outbox lease owns one-shot creation; managed exchanges
+                    # also lock their binding over metadata work, never I/O.
+                    contact_id = binding.binding_id if binding else delivery_id
+                    if binding is not None:
+                        await db.get(
+                            ManagedChannelBinding, binding.binding_id, with_for_update=True
+                        )
                     contact = (
                         await db.execute(
                             select(Conversation).where(
                                 Conversation.user_email == recipient_email,
                                 Conversation.context_type == "web",
-                                Conversation.context_ref == binding.binding_id,
+                                Conversation.context_ref == contact_id,
                             )
                         )
                     ).scalar_one_or_none()
@@ -234,16 +351,27 @@ class AppContactService:
                             recipient_email,
                             agent_id,
                             "web",
-                            context_ref=binding.binding_id,
-                            title=await _managed_contact_title(db, binding, agent_name),
+                            context_ref=contact_id,
+                            title=(
+                                await _managed_contact_title(db, binding, agent_name)
+                                if binding
+                                else f"Message from {agent_name}"[:200]
+                            ),
                             title_source="app_contact",
                             context_data={
                                 "sender_email": sender_email,
                                 "agent_name": agent_name,
-                                "app_contact_binding_id": binding.binding_id,
+                                "app_contact_binding_id": contact_id,
                             },
                         )
                     destination_conversation_id = contact.conversation_id
+                # Last point where a revocation refuses the whole message.
+                if shares_documents and await revoked_person_refs(
+                    db, sender_email, recipient_email, attachments
+                ):
+                    raise RecipientAccessRevoked(
+                        "Recipient access to an app attachment was revoked"
+                    )
                 projection = AppChannelDeliveryRow(
                     delivery_id=delivery_id,
                     recipient_email=recipient_email,
@@ -282,12 +410,7 @@ class AppContactService:
                                 timestamp=_utc(outbox.created_at),
                                 data={
                                     "role": "assistant",
-                                    "content": f"Message from {agent_name} on behalf of {sender_email}:\n\n{text}"
-                                    + (
-                                        f"\n\n[View attachments](/contacts/{delivery_id})"
-                                        if attachments
-                                        else ""
-                                    ),
+                                    "content": f"Message from {agent_name} on behalf of {sender_email}:\n\n{text}",
                                     "source": "app_contact",
                                     "channel": "web",
                                     "sender": sender_email,
@@ -299,9 +422,13 @@ class AppContactService:
                                         untrusted=True,
                                     ),
                                     "app_delivery_id": delivery_id,
-                                    "attachments": [],
+                                    "attachments": [
+                                        {**attachment, "app_delivery_id": delivery_id}
+                                        for attachment in safe_attachment_metadata(file_attachments)
+                                    ],
                                 },
-                            )
+                            ),
+                            *document_events,
                         ],
                         None,
                     ),
@@ -325,6 +452,19 @@ class AppContactService:
         async with self._session_factory() as db:
             projection = await db.get(AppChannelDeliveryRow, delivery_id)
             assert projection is not None
+            if shares_documents and projection.published_at is None:
+                # Sharing commits with ``published_at``. The main-chat events were appended
+                # just before, so a revocation that won a lineage lock since the admission
+                # check cannot stop the message any more: that document is withheld (no
+                # grant) and reported, exactly as if the owner revoked right after sharing.
+                await _share_on_send(
+                    db, sender_email, agent_id, recipient_email, attachments, delivery_id
+                )
+            withheld_refs = (
+                tuple(await revoked_person_refs(db, sender_email, recipient_email, attachments))
+                if shares_documents
+                else ()
+            )
             projection.published_at = projection.published_at or now
             inbox_id = f"inbox_app_{uuid.uuid5(uuid.NAMESPACE_URL, delivery_id).hex}"
             notification = None
@@ -350,10 +490,11 @@ class AppContactService:
                 if contact is not None:
                     contact.last_message_at = now
                     contact.updated_at = now
-                if outbox.managed_binding_id and not await db.scalar(
+                if destination_session_id is None and not await db.scalar(
                     select(AppChannelDeliveryRow.delivery_id)
                     .where(
-                        AppChannelDeliveryRow.binding_id == outbox.managed_binding_id,
+                        AppChannelDeliveryRow.destination_conversation_id
+                        == destination_conversation_id,
                         AppChannelDeliveryRow.delivery_id != delivery_id,
                         AppChannelDeliveryRow.published_at.is_not(None),
                     )
@@ -372,7 +513,7 @@ class AppContactService:
                     },
                 )
             )
-        return delivery_id
+        return AppPublication(message_id=delivery_id, withheld_refs=withheld_refs)
 
     async def view(self, contact_id: str, recipient_email: str) -> AppContactView:
         """Authorize an exact recipient and project delivered traffic only."""
@@ -431,6 +572,23 @@ class AppContactService:
                 and agent.status == "active"
                 and not blocked
             )
+            attachment_ids = {
+                raw["artifact_id"]
+                for _, outbound in publications
+                for raw in (outbound.attachments_json or [])
+                if isinstance(raw, dict) and isinstance(raw.get("artifact_id"), str)
+            }
+            # Older published outboxes did not carry the metadata required by chat previews.
+            artifacts = {
+                row.artifact_id: row
+                for row in (
+                    await db.scalars(
+                        select(ArtifactRecordRow).where(
+                            ArtifactRecordRow.artifact_id.in_(attachment_ids)
+                        )
+                    )
+                )
+            }
             messages = [
                 AppContactMessage(
                     id=outbound.delivery_id,
@@ -442,9 +600,28 @@ class AppContactService:
                             artifact_id=raw["artifact_id"],
                             filename=raw.get("filename") or raw["artifact_id"],
                             href=f"/api/v1/app-contacts/messages/{outbound.delivery_id}/attachments/{raw['artifact_id']}",
+                            kind=artifacts[raw["artifact_id"]].kind
+                            if raw["artifact_id"] in artifacts
+                            else raw.get("kind") or "file",
+                            mime_type=artifacts[raw["artifact_id"]].mime_type
+                            if raw["artifact_id"] in artifacts
+                            else raw.get("mime_type") or "application/octet-stream",
+                            size_bytes=artifacts[raw["artifact_id"]].size_bytes
+                            if raw["artifact_id"] in artifacts
+                            else raw.get("size_bytes") or 0,
+                            app_delivery_id=outbound.delivery_id,
                         )
                         for raw in (outbound.attachments_json or [])
-                        if isinstance(raw, dict) and isinstance(raw.get("artifact_id"), str)
+                        if isinstance(raw, dict)
+                        and isinstance(raw.get("artifact_id"), str)
+                        and not is_deliverable_attachment(raw)
+                    ],
+                    deliverables=[
+                        AppContactDeliverable(
+                            deliverable_id=raw["artifact_id"], **raw["deliverable"]
+                        )
+                        for raw in (outbound.attachments_json or [])
+                        if is_deliverable_attachment(raw)
                     ],
                 )
                 for publication, outbound in publications
@@ -472,17 +649,30 @@ class AppContactService:
                     for row in inbound
                 )
             messages.sort(key=lambda message: (_utc(message.occurred_at), message.id))
+            sender = await db.get(User, first_outbox.user_email)
             return AppContactView(
+                sender_disabled=sender is not None and not sender.is_active,
                 id=first.binding_id or first.delivery_id,
                 conversation_id=first.destination_conversation_id,
                 agent_name=agent.display_name or agent.name,
+                agent_avatar_url=(
+                    avatar_image_url(
+                        agent.avatar_image_id, conversation_id=first.destination_conversation_id
+                    )
+                    if agent.avatar_image_id and first.destination_conversation_id
+                    else avatar_image_url(agent.avatar_image_id, contact_id=first.delivery_id)
+                    if agent.avatar_image_id
+                    else agent.avatar_url
+                ),
                 sender_email=first_outbox.user_email,
                 title=title,
                 state=binding.state if binding else "one_shot",
                 expires_at=binding.expires_at if binding else None,
                 can_reply=bool(active),
                 blocked=bool(blocked),
-                main_conversation_id=first.destination_conversation_id if not binding else None,
+                main_conversation_id=(
+                    first.destination_conversation_id if first.destination_session_id else None
+                ),
                 messages=messages,
             )
 

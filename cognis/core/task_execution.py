@@ -78,12 +78,14 @@ def task_lease_key(task_id: str) -> str:
     return f"workflow-task:{task_id}"
 
 
-def global_capacity_key(slot: int) -> str:
-    return f"workflow-capacity:global:{slot}"
+def global_capacity_key(slot: int, queue_name: str = "default") -> str:
+    lane = ":actions" if queue_name == "actions" else ""
+    return f"workflow-capacity{lane}:global:{slot}"
 
 
-def agent_capacity_key(agent_id: str, slot: int) -> str:
-    return f"workflow-capacity:agent:{agent_id}:{slot}"
+def agent_capacity_key(agent_id: str, slot: int, queue_name: str = "default") -> str:
+    lane = ":actions" if queue_name == "actions" else ""
+    return f"workflow-capacity{lane}:agent:{agent_id}:{slot}"
 
 
 async def _acquire_in_session(
@@ -201,7 +203,10 @@ class TaskExecutionStore:
                 return None
             global_lease = await self._acquire_capacity(
                 session,
-                (global_capacity_key(slot) for slot in range(self.max_active_global)),
+                (
+                    global_capacity_key(slot, task.queue_name)
+                    for slot in range(4 if task.queue_name == "actions" else self.max_active_global)
+                ),
                 owner_id=claim_owner_id,
             )
             if global_lease is None:
@@ -210,8 +215,10 @@ class TaskExecutionStore:
             agent_lease = await self._acquire_capacity(
                 session,
                 (
-                    agent_capacity_key(task.agent_id, slot)
-                    for slot in range(self.max_active_per_agent)
+                    agent_capacity_key(task.agent_id, slot, task.queue_name)
+                    for slot in range(
+                        2 if task.queue_name == "actions" else self.max_active_per_agent
+                    )
                 ),
                 owner_id=claim_owner_id,
             )
@@ -279,7 +286,12 @@ class TaskExecutionStore:
             global_lease = (
                 await self._acquire_capacity(
                     session,
-                    (global_capacity_key(slot) for slot in range(self.max_active_global)),
+                    (
+                        global_capacity_key(slot, task.queue_name)
+                        for slot in range(
+                            4 if task.queue_name == "actions" else self.max_active_global
+                        )
+                    ),
                     owner_id=claim_owner_id,
                 )
                 if task_lease is not None
@@ -289,8 +301,10 @@ class TaskExecutionStore:
                 await self._acquire_capacity(
                     session,
                     (
-                        agent_capacity_key(task.agent_id, slot)
-                        for slot in range(self.max_active_per_agent)
+                        agent_capacity_key(task.agent_id, slot, task.queue_name)
+                        for slot in range(
+                            2 if task.queue_name == "actions" else self.max_active_per_agent
+                        )
                     ),
                     owner_id=claim_owner_id,
                 )
@@ -639,6 +653,7 @@ class TaskExecutionFence:
         session_id: str,
         turn_id: str | None,
         dispatch_state: str,
+        executor_retry_attempt: int = 0,
     ) -> None:
         """Commit dispatch identity or proven non-delivery within the current call scope."""
         async with self._claim_lock, self.store._session_factory() as db:
@@ -658,9 +673,44 @@ class TaskExecutionFence:
                 executor_instance_id=executor_instance_id,
                 dispatch_state=dispatch_state,
             )
+            if executor_retry_attempt:
+                descriptor["executor_retry_attempt"] = executor_retry_attempt
             batches[key] = {**batch, "tool_calls": calls}
             task.result_data = {**data, "execution_recovery": batches}
             await db.commit()
+
+    async def reserve_admission_replay(
+        self,
+        *,
+        session_id: str,
+        turn_id: str | None,
+        call_id: str,
+    ) -> int:
+        """Reserve a fresh admission attempt for a replay that reconciliation allowed.
+
+        Intaris admits each logical call once, so a replay needs its own admission.
+        The attempt is committed before admission: a crash after Intaris admits it
+        can never reuse it, and the next replay must reconcile again. Descriptors
+        written before this field existed may already have admitted attempt 0.
+        """
+        async with self._claim_lock, self.store._session_factory() as db:
+            await self.assert_current(db)
+            task = await db.get(Task, self.claim.task_id, with_for_update=True)
+            assert task is not None
+            data = dict(task.result_data or {})
+            batches = dict(data.get("execution_recovery") or {})
+            key = f"{session_id}:{turn_id}"
+            batch = dict(batches.get(key) or {})
+            calls = [dict(d) for d in batch.get("tool_calls", [])]
+            descriptor = next((d for d in calls if d["call_id"] == call_id), None)
+            if descriptor is None:
+                raise StaleTaskExecutionOwner("Missing durable task dispatch descriptor")
+            attempt = int(descriptor.get("admission_attempt", 0)) + 1
+            descriptor["admission_attempt"] = attempt
+            batches[key] = {**batch, "tool_calls": calls}
+            task.result_data = {**data, "execution_recovery": batches}
+            await db.commit()
+            return attempt
 
     async def recovery_batches(self) -> dict[str, Any]:
         """Read current attempt metadata, not a stale task-model snapshot."""

@@ -41,7 +41,17 @@
   // Charts use a continuous time axis: hours/days without requests are zero, not skipped.
   const ready = $derived.by(() => {
     if (result.state !== 'ready') return null;
-    if (surface === 'forecast' || !limitWindow) return result.view;
+    if (surface === 'forecast') {
+      // The fit indexes buckets by position, so days without requests must be
+      // zeros, not skipped. History starts at the first observation: earlier
+      // empty buckets are usually retention or capture start, not idle days.
+      // A missing bucket is only a zero once the projection has caught up.
+      const first = result.view.buckets[0];
+      if (!first || result.view.status !== 'ready') return result.view;
+      const now = Date.now();
+      return { ...result.view, buckets: fillBuckets(result.view.buckets, first.start, new Date(now).toISOString(), bucketUnit(result.view.buckets), now, 'utc') };
+    }
+    if (!limitWindow) return result.view;
     const unit = bucketFor(new Date(limitWindow.start), new Date(limitWindow.end));
     // Hourly server buckets are summed into the browser's local days for longer ranges.
     const local = unit === 'day' && bucketGrain(result.view.buckets) === 'hour';
@@ -187,6 +197,7 @@
         <PerformancePanel view={current} {query} {onquery} onpoint={point} onrow={row}/>
       {:else if surface === 'forecast'}
         <ForecastPanel view={current}/>
+        {#if query.mode !== 'project' && limitWindow}<div class="mt-4"><SubscriptionLimits start={limitWindow.start} end={limitWindow.end}/></div>{/if}
       {:else if surface === 'companions'}
         <ServicesPanel view={current} {query} {onquery} onpoint={point} onrow={row}/>
       {:else if surface === 'work'}

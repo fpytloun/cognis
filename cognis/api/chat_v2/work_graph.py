@@ -11,13 +11,14 @@ from hashlib import sha256
 from typing import Any, Literal
 
 from prometheus_client import Counter, Histogram
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import ColumnElement, and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from cognis.api.chat_v2.schemas import TimelineScope, WorkstreamRef
 from cognis.api.chat_v2.sync import ChatV2SyncError
 from cognis.logging import get_logger
+from cognis.models.session import SIDE_THREAD_DELEGATION_MODE
 from cognis.store.models import (
     Conversation,
     ManagedConversationLink,
@@ -44,8 +45,20 @@ WORK_STRUCTURAL_EDGE_PRECEDENCE = {
     "managed": 60,
     "root": 70,
 }
+# A workstream title is a label. Untitled delegations fall back to the full
+# delegated brief, which can be kilobytes and is repeated in every response
+# that carries the graph.
+WORKSTREAM_TITLE_MAX_CHARS = 200
 
 logger = get_logger(__name__)
+
+
+def _workstream_title(value: str) -> str:
+    if len(value) <= WORKSTREAM_TITLE_MAX_CHARS:
+        return value
+    return f"{value[: WORKSTREAM_TITLE_MAX_CHARS - 1]}…"
+
+
 WORK_GRAPH_REQUESTS = Counter(
     "cognis_chat_work_graph_requests_total",
     "Authorized Work graph resolutions.",
@@ -412,12 +425,15 @@ def _latest_session_per_conversation_statement(
         .where(
             Session.user_email == user_email,
             Session.conversation_id.in_(list(conversation_ids) or [""]),
+            # A private side thread is never a conversation's Work root.
+            Session.delegation_mode.is_distinct_from(SIDE_THREAD_DELEGATION_MODE),
             ~exists(
                 select(1)
                 .select_from(newer)
                 .where(
                     newer.user_email == Session.user_email,
                     newer.conversation_id == Session.conversation_id,
+                    newer.delegation_mode.is_distinct_from(SIDE_THREAD_DELEGATION_MODE),
                     recency,
                 )
             ),
@@ -612,7 +628,7 @@ def canonical_workstream_refs(
                 task_id=node_step.task_id if node_step else None,
                 step_run_id=node_step.step_run_id if node_step else None,
                 link_id=node_link.link_id if node_link else None,
-                title=(
+                title=_workstream_title(
                     (node_link.title if node_link else None)
                     or (node_step.step_name if node_step else None)
                     or row.delegation_task
@@ -779,6 +795,17 @@ class _Frontier:
     identifier: str
     parent_session_id: str | None
     edge_kind: str
+
+
+_NOT_SIDE_THREAD = Session.delegation_mode.is_distinct_from(SIDE_THREAD_DELEGATION_MODE)
+
+
+def _is_private_side_thread_edge(row: Any, frontier: _Frontier) -> bool:
+    """Side threads share their parent's lineage and scope but are never its Work."""
+    return (
+        frontier.edge_kind == "delegate"
+        and getattr(row, "delegation_mode", None) == SIDE_THREAD_DELEGATION_MODE
+    )
 
 
 async def _resolve_authorized_work_graph_sequential(
@@ -993,6 +1020,8 @@ async def _resolve_authorized_work_graph_sequential(
                 .where(
                     Session.user_email == user_email,
                     Session.conversation_id == root_conversation.conversation_id,
+                    # A private side thread is never the conversation's Work root.
+                    Session.delegation_mode.is_distinct_from(SIDE_THREAD_DELEGATION_MODE),
                 )
                 .order_by(
                     Session.updated_at.desc(),
@@ -1082,7 +1111,7 @@ async def _resolve_authorized_work_graph_sequential(
 
         if frontier.kind == "session":
             row = sessions.get(frontier.identifier) or await exact_session(frontier.identifier)
-            if row is None:
+            if row is None or _is_private_side_thread_edge(row, frontier):
                 continue
             sessions[row.session_id] = row
             merge_work_session_edge(
@@ -1188,6 +1217,7 @@ async def _resolve_authorized_work_graph_sequential(
                         Session.conversation_id == conversation_row.conversation_id,
                         Session.status.in_(_LIVE_DESCENDANT_SESSION_STATUSES),
                         Session.parent_session_id.in_(lineage_ids),
+                        _NOT_SIDE_THREAD,
                     ),
                     identity=session_id,
                 )
@@ -1498,6 +1528,8 @@ async def resolve_authorized_work_graph(
                 .where(
                     Session.user_email == user_email,
                     Session.conversation_id == root.conversation_id,
+                    # A private side thread is never the conversation's Work root.
+                    Session.delegation_mode.is_distinct_from(SIDE_THREAD_DELEGATION_MODE),
                 )
                 .order_by(
                     Session.updated_at.desc(),
@@ -1520,6 +1552,7 @@ async def resolve_authorized_work_graph(
             select(Session).where(
                 Session.user_email == user_email,
                 Session.conversation_id == root.conversation_id,
+                Session.delegation_mode.is_distinct_from(SIDE_THREAD_DELEGATION_MODE),
                 (
                     Session.activity_scope_id == active_scope_id
                     if active_scope_id is not None
@@ -1766,7 +1799,7 @@ async def resolve_authorized_work_graph(
             loaded_by_id = {row.session_id: row for row in loaded}
             for item in session_frontier:
                 row = sessions.get(item.identifier) or loaded_by_id.get(item.identifier)
-                if row is None:
+                if row is None or _is_private_side_thread_edge(row, item):
                     continue
                 sessions[row.session_id] = row
                 if row.conversation_id in scope_by_conversation and same_work_activity_scope(
@@ -1824,7 +1857,6 @@ async def resolve_authorized_work_graph(
                         ),
                     ),
                     Session.session_id,
-                    limit=max_nodes,
                 )
                 loaded_scope_conversations.update(newly_reached_scopes)
                 current_scope_session_ids.update(row.session_id for row in scoped_sessions)
@@ -1855,6 +1887,9 @@ async def resolve_authorized_work_graph(
                     column,
                     Session.session_id,
                     Session.user_email == user_email,
+                    # Filtered before the batch limit so private threads never
+                    # crowd out real delegates.
+                    _NOT_SIDE_THREAD,
                 )
                 for child in children:
                     if (
@@ -2008,6 +2043,7 @@ async def resolve_authorized_work_graph(
                     Session.session_id,
                     Session.user_email == user_email,
                     Session.status.in_(_LIVE_DESCENDANT_SESSION_STATUSES),
+                    _NOT_SIDE_THREAD,
                 )
                 next_live_parents: set[str] = set()
                 for child in children:
@@ -2050,15 +2086,20 @@ async def resolve_authorized_work_graph(
                 for conversation_id, scope_id in scope_by_conversation.items()
                 if conversation_id in conversation_ids
             ]
+            # Load whole scopes: a node cap here would cut by session ID across
+            # conversations and keep delegates of an omitted compacted parent.
+            # canonical_work_session_order applies the ancestor-closed cap.
             scoped_sessions = (
                 await fetch(
                     Session,
                     select(Session).where(
                         Session.user_email == user_email,
                         or_(*scope_predicates),
+                        # Before the shared result budget: private threads are
+                        # never Work and must not consume it.
+                        _NOT_SIDE_THREAD,
                     ),
                     Session.session_id,
-                    limit=max_nodes,
                 )
                 if scope_predicates
                 else []
@@ -2072,7 +2113,9 @@ async def resolve_authorized_work_graph(
                 ]
                 if row.session_id in root_ids
                 or (
-                    scope_by_conversation.get(row.conversation_id) is not None
+                    # Side threads inherit the activity scope but are never its Work.
+                    getattr(row, "delegation_mode", None) != SIDE_THREAD_DELEGATION_MODE
+                    and scope_by_conversation.get(row.conversation_id) is not None
                     and same_work_activity_scope(
                         scope_by_conversation[row.conversation_id],
                         row.activity_scope_id,
@@ -2472,10 +2515,12 @@ async def _resolve_authorized_work_graph_legacy(
             Conversation.lineage_task_id.in_(task_ids or {""}),
             Conversation.lineage_step_run_id.in_(step_ids or {""}),
         ]
-        session_queries = [
+        session_queries: list[ColumnElement[bool]] = [
             Session.session_id.in_(session_ids or {""}),
-            Session.conversation_id.in_(conversation_ids or {""}),
-            Session.parent_session_id.in_(session_ids or {""}),
+            # Related-session discovery never loads private side threads, so
+            # they cannot fill a query limit.
+            and_(Session.conversation_id.in_(conversation_ids or {""}), _NOT_SIDE_THREAD),
+            and_(Session.parent_session_id.in_(session_ids or {""}), _NOT_SIDE_THREAD),
             Session.previous_session_id.in_(session_ids or {""}),
             Session.source_session_id.in_(session_ids or {""}),
         ]
@@ -2506,9 +2551,9 @@ async def _resolve_authorized_work_graph_legacy(
                 )
             ):
                 conversation_rows[row.conversation_id] = row
-        for predicate in session_queries:
+        for session_predicate in session_queries:
             for row in await fetch(
-                select(Session).where(Session.user_email == user_email, predicate)
+                select(Session).where(Session.user_email == user_email, session_predicate)
             ):
                 session_rows[row.session_id] = row
         for predicate in link_queries:
@@ -2746,7 +2791,7 @@ async def _resolve_authorized_work_graph_legacy(
                 task_id=session_step.task_id if session_step else None,
                 step_run_id=session_step.step_run_id if session_step else None,
                 link_id=session_link.link_id if session_link else None,
-                title=title,
+                title=_workstream_title(title),
                 agent_id=row.agent_id,
                 agent_profile_id=row.agent_profile_id,
                 status=(session_step.status if session_step else row.status) or "unknown",

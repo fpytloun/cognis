@@ -222,6 +222,38 @@ def request(source: dto.ResolvedFeedbackSource) -> dto.ThreadCreateRequest:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("identity", ["semantic", "revision_local"])
+async def test_page_table_feedback_roundtrip(harness: Harness, identity: str) -> None:
+    h = harness
+    source = await rich_source(
+        h,
+        payload={
+            "pages": [
+                {
+                    "id": "overview",
+                    "title": "Overview",
+                    "blocks": [
+                        {"type": "markdown", "content": "Release overview."},
+                    ],
+                },
+                {"id": "data", "title": "Data", "blocks": [TABLE]},
+            ]
+        },
+    )
+    selection = locator().model_copy(
+        update={
+            "identity": identity,
+            "block_id": "release-table" if identity == "semantic" else "/pages/1/blocks/0",
+        }
+    )
+    body = request(source)
+    body.anchor.locator = selection
+    created = await h.service.threads.create(h.actor, body)
+    saved = await h.service.threads.thread(h.actor, created.thread_id)
+    assert saved.anchor.locator == selection
+
+
+@pytest.mark.asyncio
 async def test_roundtrip_manifest_and_conservative_continuity(harness: Harness) -> None:
     h = harness
     source = await rich_source(h)

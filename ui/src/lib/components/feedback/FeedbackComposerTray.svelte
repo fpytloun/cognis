@@ -61,14 +61,14 @@
     ];
     const refresh = () => { void current.refresh(); };
     refresh();
+    // Changes made in another window are picked up on focus. Do not listen to
+    // `storage`: every composer keystroke in any window fires it here.
     window.addEventListener('feedback-changed', refresh);
     window.addEventListener('focus', refresh);
-    window.addEventListener('storage', refresh);
     return () => {
       for (const stop of stops) stop();
       window.removeEventListener('feedback-changed', refresh);
       window.removeEventListener('focus', refresh);
-      window.removeEventListener('storage', refresh);
     };
   });
   $effect(() => {

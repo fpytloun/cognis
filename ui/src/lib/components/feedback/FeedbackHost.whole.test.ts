@@ -13,7 +13,7 @@ const source: ResolvedFeedbackSource = {
   subject_id: crypto.randomUUID(), source_token: crypto.randomUUID(), content_digest: 'a'.repeat(64),
   context: { kind: 'standalone' }, availability: 'available', permitted_locator_kinds: ['whole'],
   lineage_id: null, revision: 1, latest_content_ref: null, title: 'Library report', format: 'text',
-  canonical_text: null, capabilities: { read: true, comment: true, dispatch: false, moderate: false, disclose: false },
+  canonical_text: null, capabilities: { read: true, comment: true, act: false, dispatch: false, moderate: false, disclose: false },
 };
 beforeAll(async () => { await Promise.all([inlineChrome.load(), panelChrome.load()]); });
 beforeEach(async () => {

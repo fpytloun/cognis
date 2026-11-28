@@ -49,6 +49,11 @@
   let elapsedSeconds = $state(0);
   let voiceLevel = $state(0);
   let cancelling = $state(false);
+
+  /** True when unmounting loses no recording: idle, not starting, not uploading. */
+  export function isIdle(): boolean {
+    return !recording && !busy && !uploading;
+  }
   let timerHandle: ReturnType<typeof setInterval> | null = null;
   let meterHandle: ReturnType<typeof setInterval> | null = null;
   let startedAt = 0;

@@ -12,7 +12,9 @@ const guideFor = (blockType: string): 'layout' | 'data' =>
 export const richScenarioDocPreviews: RichScenarioPreview[] = [
   ...Array.from(SUPPORTED_RICH_BLOCK_TYPES, (blockType) => ({
     id: blockType,
-    scenario_id: blockType === 'section_header' ? 'docs-preview-variants' : 'every-block-reference',
+    scenario_id: blockType === 'section_header' ? 'docs-preview-variants'
+      : ['select', 'date_range', 'toggle', 'search', 'segmented', 'data_table'].includes(blockType)
+        ? 'parameter-controls' : 'every-block-reference',
     block_type: blockType,
     guide: guideFor(blockType),
     filename: `${blockType}.png`,

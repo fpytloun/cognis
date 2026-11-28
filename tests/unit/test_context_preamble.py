@@ -81,7 +81,6 @@ async def test_preamble_prefix_extension_and_cold_replay(
             llm=_LLM(),
             session_cache=active_cache,
             session_manager=_SessionManager(),
-            compaction_threshold=0.85,
         )
 
     async def append(kind: str, data: dict) -> None:
@@ -191,7 +190,6 @@ async def test_recovered_policy_supersedes_mid_turn_unknown(cold: bool) -> None:
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     await cache.refresh(session)
     policy = await current_policy_message(guardrails, session)
@@ -250,7 +248,6 @@ async def test_preamble_cancellation_reconciles_and_preview_never_writes(
         llm=_LLM(),
         session_cache=cache,
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     await cache.refresh(session)
     snapshot = await cache.acquire_context_snapshot(session)

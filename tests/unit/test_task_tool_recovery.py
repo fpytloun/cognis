@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -16,6 +16,7 @@ from cognis.core.harness_guards import SameTurnToolCallLedger
 from cognis.core.runtime import TransientExecutorUnavailable
 from cognis.core.task_execution import TaskExecutionFence
 from cognis.core.task_tool_recovery import acknowledge_task_receipts, recover_task_tools
+from cognis.core.untrusted_content import unwrap_untrusted_tool_output
 from cognis.models.tool import ToolCall, ToolResult
 from cognis.tools.builtin.orchestration import DELEGATE_TOOL
 from cognis.tools.executor.definitions import BASH_TOOL
@@ -63,6 +64,9 @@ def _recovery():
             )
         ),
         _tool_safe_for_same_executor_retry=Mock(return_value=False),
+        _tool_call_can_replay_unknown=AsyncMock(
+            side_effect=lambda *_args: loop._tool_safe_for_same_executor_retry()
+        ),
     )
     events = []
     _append_tool_call_event(
@@ -106,22 +110,42 @@ async def test_reserved_delegate_rejoins_without_executor_dispatch_identity(monk
     await recover_task_tools(loop, ctx, batches)
     loop._handle_orchestration_tool.assert_awaited_once()
     loop._reconcile_accepted_tool_call.assert_not_awaited()
-    assert append.await_args.kwargs["event"].data["output"] == "child result"
+    recorded = append.await_args.kwargs["event"].data["output"]
+    assert recorded.startswith("<tool_result id=")
+    assert unwrap_untrusted_tool_output(recorded) == "child result"
 
 
 @pytest.mark.asyncio
-async def test_legacy_delegate_without_child_identity_pauses_without_spawn(monkeypatch):
+@pytest.mark.parametrize("partial", [{}, {"child_turn_id": "turn_x"}, {"child_session_id": "s"}])
+async def test_legacy_or_partial_delegate_reservation_pauses_without_spawn(monkeypatch, partial):
     from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 
     loop, ctx, batches, pairs = _recovery()
     descriptor = next(iter(batches.values()))["tool_calls"][0]
     descriptor["tool_name"] = "delegate"
+    if partial:
+        descriptor.update(partial, canonical_turn_id=ctx.turn_id)
     loop._handle_orchestration_tool = AsyncMock()
     monkeypatch.setattr(
         "cognis.core.task_tool_recovery.read_canonical_tool_pairs", AsyncMock(return_value=pairs)
     )
     with pytest.raises(TaskRecoveryBlocked, match="Legacy delegation"):
         await recover_task_tools(loop, ctx, batches)
+    loop._handle_orchestration_tool.assert_not_awaited()
+    ctx.execution_fence.complete_tool_dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unreserved_delegate_settlement_defers_to_fresh_continuation(monkeypatch):
+    loop, ctx, batches, pairs = _recovery()
+    descriptor = next(iter(batches.values()))["tool_calls"][0]
+    descriptor.update(tool_name="delegate", canonical_turn_id=ctx.turn_id)
+    loop._handle_orchestration_tool = AsyncMock()
+    monkeypatch.setattr(
+        "cognis.core.task_tool_recovery.read_canonical_tool_pairs", AsyncMock(return_value=pairs)
+    )
+    recovery = await recover_task_tools(loop, ctx, batches, settlement_only=True)
+    assert recovery.requires_delegation_continuation
     loop._handle_orchestration_tool.assert_not_awaited()
     ctx.execution_fence.complete_tool_dispatch.assert_not_awaited()
 
@@ -144,6 +168,55 @@ async def test_read_replay_uses_normal_authorized_execution(monkeypatch):
     await recover_task_tools(loop, ctx, batches)
     loop.execute_controller_tool.assert_awaited_once()
     assert append.await_args.kwargs["event"].data["output"] == "authorized read"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "attempt", "retryable", "expected"),
+    [
+        ("interrupted", 0, True, "scan complete"),
+        ("unresolved", 1, True, "scan complete"),
+        ("interrupted", 2, True, None),
+        ("interrupted", 0, False, None),
+    ],
+)
+async def test_task_bash_replay_preserves_canonical_identity_and_bound(
+    monkeypatch, state, attempt, retryable, expected
+):
+    from cognis.core.task_recovery_errors import TaskRecoveryBlocked
+
+    loop, ctx, batches, pairs = _recovery()
+    descriptor = next(iter(batches.values()))["tool_calls"][0]
+    descriptor["executor_retry_attempt"] = attempt
+    call_id = descriptor["call_id"]
+    pairs[call_id][0]["data"]["arguments"] = json.dumps(
+        {"command": "git status --short", "retryable": retryable}
+    )
+    loop._tool_call_can_replay_unknown = MethodType(AgentLoop._tool_call_can_replay_unknown, loop)
+    loop._reconcile_accepted_tool_call.return_value = (
+        state,
+        None,
+        "executor_shutdown" if state == "interrupted" else "instance_mismatch",
+    )
+
+    async def execute(_ctx, call, **_kwargs):
+        assert call.call_id == call_id
+        assert call.executor_call_id != call_id
+        assert call.runtime_metadata["executor_retry_attempt"] == attempt + 1
+        return ToolResult(output="scan complete")
+
+    loop.execute_controller_tool = execute
+    monkeypatch.setattr(
+        "cognis.core.task_tool_recovery.read_canonical_tool_pairs", AsyncMock(return_value=pairs)
+    )
+    if expected is None:
+        with pytest.raises(TaskRecoveryBlocked, match="is uncertain"):
+            await recover_task_tools(loop, ctx, batches, collect_results=True, record_results=False)
+    else:
+        recovered = await recover_task_tools(
+            loop, ctx, batches, collect_results=True, record_results=False
+        )
+        assert recovered.results[call_id].output == "scan complete"
 
 
 @pytest.mark.asyncio

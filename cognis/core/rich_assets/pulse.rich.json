@@ -1,0 +1,42 @@
+{
+  "type": "pulse",
+  "title": "Engineering pulse · illustrative edition",
+  "metadata": {"pulse_variant": "daily", "pulse_version": 2},
+  "actions": {"prepare": {"label": "Prepare today's focus", "chat": "Prepare a baseline and rollback checklist for the queue-latency pilot. Do not make operational changes."}},
+  "blocks": [
+    {"type": "hero", "eyebrow": "Illustrative engineering pulse", "title": "Make the pilot decision first.", "subtitle": "A worked editorial example, not today's agenda or a live status report."},
+    {"type": "dashboard", "blocks": [
+      {"type": "metric", "label": "Decision", "value": "Pilot scope", "icon": "check"},
+      {"type": "metric", "label": "Focus", "value": "Queue latency", "icon": "activity"},
+      {"type": "metric", "label": "Constraint", "value": "One change", "icon": "layers"}
+    ]},
+    {"type": "day_agenda", "title": "Illustrative schedule", "compact": true, "date": "2026-01-01", "timezone": "UTC", "now": "2026-01-01T08:00:00Z", "items": [
+      {"title": "Review the baseline", "start": "2026-01-01T09:00:00Z", "end": "2026-01-01T09:30:00Z"},
+      {"title": "Agree the pilot gate", "start": "2026-01-01T10:00:00Z", "end": "2026-01-01T10:30:00Z"}
+    ]},
+    {"type": "columns", "blocks": [
+      {"type": "research_answer", "title": "Bound concurrency, then observe it", "answer": "A semaphore limits concurrent access. It does not establish that storage can sustain the admitted workload. Pair the bound with queue and completion measurements.", "source_ids": ["asyncio"]},
+      {"type": "stack", "title": "Prepare", "blocks": [
+        {"type": "action", "title": "Hold request mix constant", "content": "Prepare a baseline and rollback checklist before changing worker count.", "run": "prepare"},
+        {"type": "card", "variant": "status", "title": "Keep rollback explicit", "content": "Record the current limit and the stop condition before running the trial."}
+      ]}
+    ]},
+    {"type": "section", "title": "Reference notes", "blocks": [
+      {"type": "accordion", "title": "Synchronization", "items": [
+        {"type": "card", "variant": "editorial", "title": "A lock protects access, not throughput", "content": "Use synchronization to preserve correctness; measure capacity separately. [Python synchronization primitives](https://docs.python.org/3/library/asyncio-sync.html).", "source_id": "asyncio", "citations": ["asyncio"], "url": "https://docs.python.org/3/library/asyncio-sync.html"}
+      ]},
+      {"type": "accordion", "title": "Tasks and cancellation", "items": [
+        {"type": "card", "variant": "editorial", "title": "Timeouts need a cleanup owner", "content": "Cancellation and timeout behavior belong in the trial's failure plan. [Python tasks and cancellation](https://docs.python.org/3/library/asyncio-task.html).", "source_id": "tasks", "citations": ["tasks"], "url": "https://docs.python.org/3/library/asyncio-task.html"}
+      ]}
+    ]},
+    {"type": "section", "title": "Worked monitoring scenario", "blocks": [
+      {"type": "chart", "title": "Queue depth in four illustrative windows", "spec_version": "cognis.chart.v1", "chart_type": "line", "series": [{"label": "Waiting requests", "points": [{"x": "1", "y": 4}, {"x": "2", "y": 7}, {"x": "3", "y": 12}, {"x": "4", "y": 18}]}], "source": "Synthetic values for an authoring example; not observed telemetry.", "observed_at": "2026-01-01T08:00:00Z"}
+    ]},
+    {"type": "callout", "title": "Closing decision", "content": "Agree the stop condition and owner before admitting more work."},
+    {"type": "source_list", "title": "Reference sources", "numbered": true}
+  ],
+  "sources": [
+    {"id": "asyncio", "number": 1, "title": "Python: synchronization primitives", "url": "https://docs.python.org/3/library/asyncio-sync.html"},
+    {"id": "tasks", "number": 2, "title": "Python: coroutines and tasks", "url": "https://docs.python.org/3/library/asyncio-task.html"}
+  ]
+}

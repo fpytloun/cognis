@@ -5,8 +5,10 @@ async function sameOriginRequest<T>(path: string, options: RequestInit = {}): Pr
     headers: { ...(typeof options.body === 'string' ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
-    const error = new Error(typeof payload?.detail === 'string' ? payload.detail : `Feedback request failed (${response.status}).`);
-    throw Object.assign(error, { status: response.status });
+    const detail = payload?.detail ?? payload?.error;
+    const error = new Error(typeof detail === 'string' ? detail : detail?.message ?? `Feedback request failed (${response.status}).`);
+    throw Object.assign(error, { status: response.status, code: detail?.code,
+      details: detail?.details, retryAfter: response.headers.get('Retry-After') });
   }
   if (response.status === 204) return undefined as T;
   return response.json();

@@ -63,6 +63,7 @@ function detail(overrides: Partial<AttentionActionDetail> = {}): AttentionAction
       user_code: null,
       callback_mode: null,
       executor_name: null,
+      mcp_server_id: null,
     },
     allowed_actions: [
       { action: 'approve', label: 'Approve', intent: 'primary', input: 'note' },

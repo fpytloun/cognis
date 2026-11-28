@@ -55,12 +55,6 @@ Memory presets require an enabled memory backend; assignment never grants tools
 or permissions. Obsidian, Todoist, and other external integrations are custom
 recipes, not bundled dependencies.
 
-Detached bundled memory and self-improvement hooks expose their small, fixed
-memory/skill tool sets before the first model request. These are startup exposure
-hints filtered through the existing effective inventory, permissions and step
-profile, not grants. Discovery remains available for other tools. Custom hooks
-are unchanged; their prompt text does not implicitly select additional tools.
-
 ### Self-improvement
 
 Enable **Learn reusable skills** to preserve procedural learning for future work.
@@ -156,10 +150,15 @@ operations; use supported tests rather than arithmetic syntax.
 It does not create a user message or an extra model call. Completion and idle
 triggers cannot inject into a turn that has ended.
 
-**Prompt / fork** creates an internal child session from source history and the
-immutable prefix pinned when the hook matched. The hook instruction is appended
-only to the child. Stable provider-visible prefixes permit prompt-cache reuse,
-subject to the provider's model, tool schema, and cache lifetime.
+**Prompt / fork** creates an internal child session from an exact copy of the
+source history pinned when the hook matched. The child sends its source chat's
+request unchanged, on the model and provider account that answered the source's
+last message, with the same system prompt and tools, and appends the hook
+instruction after it. It therefore reads the source chat's prompt cache while
+that is still warm, and on Anthropic never caches its own turns. ChatGPT/Codex
+providers cache automatically, so a fork there shares the cache route only.
+It can see tools such as `delegate` or `write_deliverable`, but calling one is
+rejected; it may use the same tools as any internal child.
 
 **Prompt / fresh** starts an internal child session without copying history.
 

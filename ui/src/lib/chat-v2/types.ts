@@ -312,6 +312,7 @@ export interface ActivityRecentItem {
 }
 
 export interface ActivityOverviewResponse {
+  action_trigger?: { triggered_by: string; surface: string; deliverable_id: string; action: string } | null;
   schema_version: ChatV2SchemaVersion;
   detail?: 'lightweight' | 'full';
   projection_version: string;
@@ -765,6 +766,8 @@ export interface TimelineWindow {
   cycle_states?: TurnCycleState[];
   has_more_before: boolean;
   before_cursor?: string | null;
+  /** Set by controllers whose has_more_before counts root-session events dropped by the window budget. */
+  history_start_exact?: boolean;
 }
 
 export interface RuntimeActiveTurn {
@@ -918,6 +921,76 @@ export interface SendMessageV2Request {
   feedback?: import('$lib/feedback/types').IncludedFeedback | null;
 }
 
+export type SideThreadKind = 'explain' | 'btw';
+export type SideThreadStatus = 'running' | 'completed' | 'failed';
+
+/** UTF-16 offsets on canonical transcript text, same locator model as feedback chat transcript targets. */
+export interface SideThreadAnchor {
+  source_item_id: string;
+  source_event_id: string | null;
+  field_path: string[];
+  start: number;
+  end: number;
+  text_digest: string;
+}
+
+export interface SideThread {
+  /** Equals the side thread's child session id. */
+  thread_id: string;
+  conversation_id: string;
+  kind: SideThreadKind;
+  status: SideThreadStatus;
+  /** Explain only. */
+  anchor: SideThreadAnchor | null;
+  /** btw: Chat v2 timeline item the card follows. */
+  after_item_id: string | null;
+  /** explain: optional question or ''. */
+  question: string;
+  answer_preview: string | null;
+  turn_count: number;
+  follow_up_allowed: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SideThreadCreateRequest {
+  kind: 'explain';
+  anchor: SideThreadAnchor;
+  quote: string;
+  context_before?: string;
+  context_after?: string;
+  question?: string;
+}
+
+export interface SideThreadMessageRequest {
+  content: string;
+}
+
+export interface SideThreadListResponse {
+  threads: SideThread[];
+}
+
+/** Conversation WebSocket message, delivered only to the requester. */
+export interface SideThreadUpdatedMessage {
+  type: 'side_thread_updated';
+  thread: SideThread;
+}
+
+/** Conversation WebSocket message, sent only to the requester (same delivery as side_thread_updated). */
+export interface SideThreadDeltaMessage {
+  type: 'side_thread_delta';
+  thread_id: string;
+  conversation_id: string;
+  /** The side-thread turn producing the text. */
+  turn_id: string;
+  /** Model response index within the turn; a new cycle starts a new text. */
+  cycle: number;
+  /** Full accumulated assistant text of this cycle so far (replace, not append). */
+  text: string;
+  /** Monotonic per thread, for ordering and dropping stale messages. */
+  seq: number;
+}
+
 export interface CommandV2Response {
   conversation_id: string;
   client_txn_id: string;
@@ -1006,5 +1079,7 @@ export interface TimelineBackfillResponse {
   cycle_states?: TurnCycleState[];
   has_more_before: boolean;
   before_cursor?: string | null;
+  /** Same contract as TimelineWindow.history_start_exact. */
+  history_start_exact?: boolean;
   server_time: string;
 }

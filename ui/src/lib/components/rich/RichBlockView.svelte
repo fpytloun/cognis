@@ -1,32 +1,31 @@
 <script lang="ts">
   import { blockType, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { getRichViewerContext } from './viewer-context';
+  import { tableNeedsValueFormat, tableRows } from './block-helpers';
   import CalloutBlock from './blocks/CalloutBlock.svelte';
   import CardBlock from './blocks/CardBlock.svelte';
   import ChartBlock from './blocks/ChartBlock.svelte';
   import CodeBlock from './blocks/CodeBlock.svelte';
+  // Passed to the lazy view, which must not import it: that would split its media helpers
+  // into an extra chunk on the chat's critical path.
+  import CustomFallback from './blocks/CustomFallback.svelte';
   import DashboardBlock from './blocks/DashboardBlock.svelte';
-  import DayAgendaBlock from './blocks/DayAgendaBlock.svelte';
   import DisclosureBlock from './blocks/DisclosureBlock.svelte';
   import DividerBlock from './blocks/DividerBlock.svelte';
   import FigureBlock from './blocks/FigureBlock.svelte';
-  import GalleryBlock from './blocks/GalleryBlock.svelte';
+  import RichBlockView from './RichBlockView.svelte';
   import GridBlock from './blocks/GridBlock.svelte';
   import HeroBlock from './blocks/HeroBlock.svelte';
-  import IncidentBlock from './blocks/IncidentBlock.svelte';
   import KeyValueBlock from './blocks/KeyValueBlock.svelte';
   import LinkBlock from './blocks/LinkBlock.svelte';
   import MarkdownBlock from './blocks/MarkdownBlock.svelte';
   import MermaidBlock from './blocks/MermaidBlock.svelte';
-  import MetricBlock from './blocks/MetricBlock.svelte';
   import ModalBlock from './blocks/ModalBlock.svelte';
   import QuoteBlock from './blocks/QuoteBlock.svelte';
   import RawHtmlBlock from './blocks/RawHtmlBlock.svelte';
-  import DecisionMatrixBlock from './blocks/DecisionMatrixBlock.svelte';
-  import EvidenceReportBlock from './blocks/EvidenceReportBlock.svelte';
-  import ResearchAnswerBlock from './blocks/ResearchAnswerBlock.svelte';
+  import { isSpecializedBlockType, loadedSpecializedBlock, loadSpecializedBlock } from './specialized-blocks';
   import SectionBlock from './blocks/SectionBlock.svelte';
   import SectionHeaderBlock from './blocks/SectionHeaderBlock.svelte';
-  import SourceListBlock from './blocks/SourceListBlock.svelte';
   import TableBlock from './blocks/TableBlock.svelte';
   import TimelineBlock from './blocks/TimelineBlock.svelte';
   import UnsupportedBlock from './blocks/UnsupportedBlock.svelte';
@@ -36,9 +35,75 @@
   export let mediaUrlFor: RichMediaUrlFor = () => '';
 
   $: type = blockType(block);
+  $: analyticsComponent = type === 'metric' ? import('./blocks/MetricBlock.svelte')
+    : type === 'data_table' ? import('./blocks/DataTableBlock.svelte')
+    : ['select', 'date_range', 'toggle', 'search', 'segmented'].includes(type) ? import('./blocks/FilterBlock.svelte') : null;
+  // Image-heavy blocks load on demand to keep the standalone entry small.
+  $: mediaComponent = type === 'product_comparison' ? import('./blocks/ProductComparisonBlock.svelte')
+    : type === 'gallery' ? import('./blocks/GalleryBlock.svelte') : null;
+  // Research, decision, agenda and checklist renderers are bundled with the app viewer. The
+  // standalone page loads the ones a document uses before it shows it; only a block whose
+  // renderer is not loaded yet waits here.
+  $: specialized = isSpecializedBlockType(type) ? loadedSpecializedBlock(type) ?? null : null;
+  $: specializedLoad = isSpecializedBlockType(type) && !specialized ? loadSpecializedBlock(type) : null;
+  // The unit catalog and value formatter load only for tables that format values. The app
+  // cancels vite:preloadError to show its recovery screen, and Vite then resolves the import
+  // to undefined: treat that as a failure so the table never renders unformatted.
+  $: tableValueFormat = type === 'table' && tableNeedsValueFormat(block)
+    ? import('$lib/rich-value-format').then(module => module ?? Promise.reject(new Error('The value formatter did not load')))
+    : null;
+  const viewer = getRichViewerContext();
 </script>
 
-{#if type === 'hero'}
+{#if type === 'custom'}
+  <!-- The view, its frame and bridge load only for documents that contain a custom block. -->
+  {#await import('./blocks/CustomView.svelte')}
+    <CustomFallback {block} {mediaUrlFor} notice="Loading the interactive view…" />
+  {:then module}
+    <svelte:component this={module.default} {block} {mediaUrlFor} {viewer} fallback={CustomFallback} />
+  {:catch}
+    <CustomFallback {block} {mediaUrlFor} notice="The interactive view could not be loaded." />
+  {/await}
+{:else}
+{#if block.__data_status === 'stale'}
+  <p role="status">Data is stale · {String(block.__data_error ?? 'Evaluation failed')} · {String(block.__source_time ?? '')}</p>
+{/if}
+{#if block.__data_status === 'loading' && !['metric', 'dashboard'].includes(type)}
+  <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading data"
+    style:--rich-loading-rows={Array.isArray(block.items) ? Math.max(1, block.items.length) : 1}>
+    <span>Loading data…</span>
+  </div>
+{:else if block.__data_status === 'unavailable' || block.__data_status === 'failed' || block.__data_status === 'empty'}
+  <p role="status">{block.__data_status === 'empty' ? 'No data for this selection.' : block.__data_status === 'unavailable' ? 'Source unavailable.' : 'Data evaluation failed.'}</p>
+{:else if analyticsComponent}
+  {#await analyticsComponent}
+    {#if type === 'metric'}<p role="status">Loading metric…</p>{/if}
+  {:then component}
+    <svelte:component this={component.default} {block} />
+  {/await}
+{:else if mediaComponent}
+  {#await mediaComponent}
+    <p role="status">Loading images…</p>
+  {:then component}
+    {#if type === 'gallery'}
+      <svelte:component this={component.default} {block} {sources} {mediaUrlFor} blockView={RichBlockView} />
+    {:else}
+      <svelte:component this={component.default} {block} {mediaUrlFor} />
+    {/if}
+  {/await}
+{:else if specialized}
+  <svelte:component this={specialized} {block} {sources} {type} />
+{:else if specializedLoad}
+  {#await specializedLoad}
+    <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading block">
+      <span>Loading…</span>
+    </div>
+  {:then component}
+    <svelte:component this={component} {block} {sources} {type} />
+  {:catch}
+    <p role="status" data-rich-block-error>This block could not be loaded. Reload the page to try again.</p>
+  {/await}
+{:else if type === 'hero'}
   <HeroBlock {block} {sources} {mediaUrlFor} />
 {:else if type === 'section' || type === 'stack'}
   <SectionBlock {block} {sources} {type} {mediaUrlFor} />
@@ -58,6 +123,8 @@
   <CalloutBlock {block} />
 {:else if type === 'card'}
   <CardBlock {block} {sources} {mediaUrlFor} />
+{:else if type === 'actions'}
+  {#await import('./blocks/ActionsBlock.svelte') then module}<svelte:component this={module.default} {block} />{/await}
 {:else if type === 'action'}
   <CardBlock
     block={{ ...block, variant: typeof block.variant === 'string' ? block.variant : 'action' }}
@@ -67,30 +134,27 @@
   />
 {:else if type === 'dashboard' || type === 'status' || type === 'status_grid'}
   <DashboardBlock {block} type={type} />
-{:else if type === 'metric'}
-  <MetricBlock {block} />
 {:else if type === 'kv' || type === 'key_value'}
   <KeyValueBlock {block} {type} />
 {:else if type === 'timeline' || type === 'steps'}
   <TimelineBlock {block} {type} />
-{:else if type === 'day_agenda'}
-  <DayAgendaBlock {block} />
-{:else if type === 'incident_timeline' || type === 'incident_checklist' || type === 'checklist'}
-  <IncidentBlock {block} type={type} />
 {:else if type === 'quote'}
   <QuoteBlock {block} />
 {:else if type === 'divider'}
   <DividerBlock {block} {sources} {mediaUrlFor} />
 {:else if type === 'figure'}
   <FigureBlock {block} {mediaUrlFor} />
-{:else if type === 'gallery'}
-  <GalleryBlock {block} {sources} {mediaUrlFor} />
-{:else if type === 'research_answer'}
-  <ResearchAnswerBlock {block} {sources} />
-{:else if type === 'evidence_report' || type === 'claim_cards'}
-  <EvidenceReportBlock {block} {sources} />
-{:else if type === 'decision_matrix' || type === 'comparison_matrix'}
-  <DecisionMatrixBlock {block} {sources} {type} />
+{:else if type === 'table' && tableValueFormat}
+  {#await tableValueFormat}
+    <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading table"
+      style:--rich-loading-rows={Math.max(1, tableRows(block).length)}>
+      <span>Loading table…</span>
+    </div>
+  {:then valueFormat}
+    <TableBlock {block} {type} {valueFormat} />
+  {:catch}
+    <p role="status" data-rich-table-error>The table could not be loaded. Reload the page to try again.</p>
+  {/await}
 {:else if type === 'table'}
   <TableBlock {block} {type} />
 {:else if type === 'chart'}
@@ -101,8 +165,7 @@
   <CodeBlock {block} />
 {:else if type === 'link' || type === 'link_preview'}
   <LinkBlock {block} {type} />
-{:else if type === 'source_list'}
-  <SourceListBlock {block} {sources} />
 {:else}
   <UnsupportedBlock {block} {type} />
+{/if}
 {/if}

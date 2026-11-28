@@ -715,6 +715,8 @@ def _matches(value: Any, expression: Any) -> bool:
         return left is expected
     if expression.operator is operators.is_not:
         return left is not expected
+    if expression.operator is operators.is_distinct_from:
+        return left != expected
     raise AssertionError(f"Unsupported test predicate: {expression}")
 
 
@@ -752,6 +754,7 @@ def _session(identifier: str, conversation_id: str, **updates: Any) -> Any:
         agent_id="worker",
         agent_profile_id=None,
         delegation_task=None,
+        delegation_mode=None,
         status="active",
         completion_reason=None,
         intaris_session_id=f"store-{identifier}",
@@ -828,6 +831,36 @@ def test_delegate_sharing_activity_scope_remains_a_separate_workstream(successor
     assert delegate_node.parent_key == root_node.key
     assert sibling_node.backing_session_ids == [sibling_delegate.session_id]
     assert sibling_node.parent_key == root_node.key
+
+
+def test_untitled_delegate_title_is_a_bounded_label_of_its_brief() -> None:
+    root = _session("s-root", "root", activity_scope_id="scope-root")
+    brief = "Review the diff. " + "Context line. " * 200
+    delegate = _session(
+        "s-delegate",
+        "root",
+        parent_session_id=root.session_id,
+        activity_scope_id="scope-delegate",
+        delegation_mode="delegate",
+        delegation_task=brief,
+    )
+
+    nodes = canonical_workstream_refs(
+        [root, delegate],
+        session_parent={
+            root.session_id: (None, "root"),
+            delegate.session_id: (root.session_id, "delegate"),
+        },
+        root_session_id=root.session_id,
+        steps=[],
+        tasks={},
+        links=[],
+        conversations={"root": _conversation("root", active_session_id=root.session_id)},
+    )
+
+    delegate_node = next(node for node in nodes if node.session_id == delegate.session_id)
+    assert len(delegate_node.title) == 200
+    assert delegate_node.title == brief[:199] + "\u2026"
 
 
 def test_delegate_inside_managed_conversation_keeps_parent_and_title() -> None:
@@ -1902,6 +1935,79 @@ async def test_exact_exhaustive_node_cap_is_not_truncated() -> None:
 
 
 @pytest.mark.asyncio
+async def test_node_cap_never_publishes_delegates_of_an_omitted_compacted_session() -> None:
+    # The managed conversation was compacted: its delegates hang off the
+    # pre-compaction session, whose ID sorts after theirs.
+    conversations = [
+        _conversation("root", active_session_id="s-root"),
+        _conversation("managed", active_session_id="m-current"),
+    ]
+    sessions = [
+        _session("s-root", "root", activity_scope_id="s-root"),
+        _session("m-original", "managed", activity_scope_id="m-original", status="completed"),
+        _session(
+            "m-current",
+            "managed",
+            previous_session_id="m-original",
+            activity_scope_id="m-original",
+        ),
+    ]
+    sessions.extend(
+        _session(
+            f"m-delegate-{index}",
+            "managed",
+            parent_session_id="m-original",
+            delegation_mode="delegate_sync",
+            activity_scope_id="m-original",
+            status="completed",
+        )
+        for index in range(6)
+    )
+    link = SimpleNamespace(
+        link_id="link-managed",
+        user_email="owner@example.com",
+        controller_conversation_id="root",
+        controller_session_id="s-root",
+        parent_link_id=None,
+        root_link_id=None,
+        target_conversation_id="managed",
+        target_agent_id="worker",
+        target_agent_profile_id=None,
+        title="Managed",
+        conversation_state="open",
+    )
+    graph = await resolve_authorized_work_graph(
+        _Db(
+            {
+                Conversation: conversations,
+                Session: sessions,
+                ManagedConversationLink: [link],
+                Task: [],
+                StepRun: [],
+            }
+        ),  # type: ignore[arg-type]
+        user_email="owner@example.com",
+        scope=TimelineScope(
+            key="conversation:root",
+            kind="conversation",
+            conversation_id="root",
+        ),
+        max_nodes=6,
+    )
+
+    assert graph.truncated is True
+    assert [node.parent_key for node in graph.nodes].count(None) == 1
+    keys = {node.key for node in graph.nodes}
+    assert all(node.parent_key in keys for node in graph.nodes if node.parent_key)
+    managed = next(node for node in graph.nodes if node.conversation_id == "managed")
+    assert managed.kind == "managed"
+    assert "m-current" in managed.backing_session_ids
+    delegates = [node for node in graph.nodes if node.kind == "delegate"]
+    assert delegates
+    assert all(node.parent_key == managed.key for node in delegates)
+
+
+@pytest.mark.asyncio
 async def test_root_is_reserved_before_a_maximum_managed_link_frontier() -> None:
     conversations = [_conversation("root", active_session_id="s-root")]
     sessions = [_session("s-root", "root")]
@@ -2479,5 +2585,98 @@ async def test_database_delegate_rotation_retains_external_parent(tmp_path: Path
         delegate = next(node for node in graph.nodes if node.kind == "delegate")
         assert delegate.parent_key == "scope-current"
         assert delegate.backing_session_ids == ["z-delegate", "z-successor"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_private_side_threads_are_not_parent_work(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / 'side-thread.db'}")
+    factory = create_session_factory(engine)
+    await run_schema_bootstrap(engine)
+    try:
+        async with factory() as db:
+            db.add(User(email="owner@example.com", name="Owner", password_hash="x", role="user"))
+            await db.flush()
+            db.add(Agent(agent_id="agent-1", owner_email="owner@example.com", name="Agent"))
+            await db.flush()
+            db.add(
+                Conversation(
+                    conversation_id="root",
+                    user_email="owner@example.com",
+                    agent_id="agent-1",
+                    context_type="web",
+                    active_session_id="a-root",
+                )
+            )
+            await db.flush()
+            # Live side threads sort before a live delegate from another
+            # activity scope and outnumber the node cap: they must not push the
+            # delegate out of the graph.
+            for identifier, parent, mode, scope in [
+                ("a-root", None, None, "scope-current"),
+                *(
+                    (f"b-side-{index}", "a-root", "side_thread", "scope-current")
+                    for index in range(4)
+                ),
+                ("z-delegate", "a-root", "delegate", "scope-earlier"),
+                ("z-side-thread", "a-root", "side_thread", "scope-current"),
+            ]:
+                db.add(
+                    Session(
+                        session_id=identifier,
+                        activity_scope_id=scope,
+                        conversation_id="root",
+                        user_email="owner@example.com",
+                        agent_id="agent-1",
+                        intaris_session_id=f"stream-{identifier}",
+                        parent_session_id=parent,
+                        delegation_mode=mode,
+                        delegation_metadata={},
+                        status="active",
+                    )
+                )
+                await db.flush()
+            await db.commit()
+        for resolver in (resolve_authorized_work_graph, _resolve_authorized_work_graph_sequential):
+            async with factory() as db:
+                graph = await resolver(
+                    db,
+                    user_email="owner@example.com",
+                    scope=TimelineScope(
+                        key="conversation:root", kind="conversation", conversation_id="root"
+                    ),
+                    max_nodes=3,
+                )
+            backing = {session for node in graph.nodes for session in node.backing_session_ids}
+            assert "z-delegate" in backing, resolver
+            assert not {"z-side-thread", *(f"b-side-{i}" for i in range(4))} & backing
+
+        # Without an active session pointer the newest session seeds the root;
+        # a more recently updated side thread must not.
+        async with factory() as db:
+            conversation = await db.get(Conversation, "root")
+            assert conversation is not None
+            conversation.active_session_id = None
+            for session_id, updated_at in (
+                ("a-root", datetime(2029, 1, 1, tzinfo=UTC)),
+                ("z-side-thread", datetime(2030, 1, 1, tzinfo=UTC)),
+            ):
+                row = await db.get(Session, session_id)
+                assert row is not None
+                row.updated_at = updated_at
+            await db.delete(await db.get(Session, "z-delegate"))
+            await db.commit()
+        for resolver in (resolve_authorized_work_graph, _resolve_authorized_work_graph_sequential):
+            async with factory() as db:
+                graph = await resolver(
+                    db,
+                    user_email="owner@example.com",
+                    scope=TimelineScope(
+                        key="conversation:root", kind="conversation", conversation_id="root"
+                    ),
+                )
+            backing = {session for node in graph.nodes for session in node.backing_session_ids}
+            assert "z-side-thread" not in backing, resolver
     finally:
         await engine.dispose()

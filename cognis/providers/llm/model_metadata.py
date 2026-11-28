@@ -217,6 +217,25 @@ def normalize_model_metadata(info: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _drop_undeclared_prices(catalog: dict[str, Any], entry: dict[str, Any]) -> None:
+    """Keep only prices the catalog entry declares.
+
+    ``litellm.get_model_info`` reports 0.0 for cost keys an entry omits, for
+    example the capability-only entries registered for Codex models. A missing
+    price must stay unknown, never become a free model.
+    """
+    for field, alias in TOKEN_PRICES.items():
+        if entry.get(field) is None and entry.get(alias) is None:
+            catalog.pop(field, None)
+    pricing = catalog.get("pricing")
+    if isinstance(pricing, dict):
+        declared = {key: value for key, value in pricing.items() if entry.get(key) is not None}
+        if declared:
+            catalog["pricing"] = declared
+        else:
+            catalog.pop("pricing", None)
+
+
 def resolve_model_metadata(
     model_id: str,
     *,
@@ -250,6 +269,10 @@ def resolve_model_metadata(
             )
             if isinstance(info, dict) and info.get("litellm_provider") in {None, hosting}:
                 catalog = normalize_model_metadata(info)
+                # LiteLLM may match an alias; check the entry it actually read.
+                matched = litellm.model_cost.get(info.get("key")) or entry
+                if isinstance(matched, dict):
+                    _drop_undeclared_prices(catalog, matched)
                 status = "matched"
                 params = catalog.get("supported_openai_params")
                 if isinstance(params, list) and "stream" in params:

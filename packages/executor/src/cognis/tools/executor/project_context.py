@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +62,12 @@ _HINT_STOPWORDS = {
     "workdir",
     "workspace",
 }
-_MAX_PROJECT_INSTRUCTION_BYTES = 32_000
+# Encoded UTF-8 bytes of one instruction file shown to the model (about 13k
+# tokens). Repository AGENTS.md files are ~40 KB; larger files are cut at a line
+# boundary with a marker that names the rest.
+_MAX_PROJECT_INSTRUCTION_BYTES = 64_000
+# Git pointer files (.git, gitdir, commondir) hold one path.
+_MAX_GIT_POINTER_BYTES = 4096
 
 
 async def handle_project_context_probe(
@@ -73,16 +81,20 @@ async def handle_project_context_probe(
     fallback_cwd = normalize_project_path(arguments.get("fallback_cwd"))
     fallback_home = normalize_project_path(arguments.get("fallback_home"))
 
-    anchor = _resolve_anchor(
-        raw_path=raw_path if isinstance(raw_path, str) else None,
-        path_kind=path_kind,
-        context=context,
-        fallback_cwd=fallback_cwd,
-        fallback_home=fallback_home,
-    )
-    result = _discover_project_context(
-        anchor=anchor, hint_text=hint_text, fallback_home=fallback_home
-    )
+    def discover() -> dict[str, Any]:
+        anchor = _resolve_anchor(
+            raw_path=raw_path if isinstance(raw_path, str) else None,
+            path_kind=path_kind,
+            context=context,
+            fallback_cwd=fallback_cwd,
+            fallback_home=fallback_home,
+        )
+        return _discover_project_context(
+            anchor=anchor, hint_text=hint_text, fallback_home=fallback_home
+        )
+
+    # Discovery is synchronous filesystem I/O; keep it off the event loop.
+    result = await asyncio.to_thread(discover)
     if result["status"] == "loaded":
         return ToolResult(
             output=f"Loaded project instructions for {result['project_root']}",
@@ -216,10 +228,12 @@ def _extract_project_hints(text: str) -> list[str]:
 
 def _loaded_result(project_root: Path, anchor: Path, source_path: Path) -> dict[str, Any]:
     try:
-        raw_content = source_path.read_text(encoding="utf-8", errors="replace")
+        with source_path.open("rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            head = handle.read(_MAX_PROJECT_INSTRUCTION_BYTES + 1)
     except OSError:
         return _missing_result(project_root, anchor)
-    content = raw_content[:_MAX_PROJECT_INSTRUCTION_BYTES].strip()
+    content = _bounded_instructions(head, size=size, source_path=source_path)
     if not content:
         return _missing_result(project_root, anchor)
     message = build_project_instruction_message(
@@ -235,7 +249,119 @@ def _loaded_result(project_root: Path, anchor: Path, source_path: Path) -> dict[
         "source_path": str(source_path),
         "content": message,
         "content_hash": project_instruction_hash(message),
+        "repo_identity": _git_common_dir(project_root),
     }
+
+
+def _git_common_dir(project_root: Path) -> str | None:
+    """Return the git common directory shared by all worktrees of a repository.
+
+    Reads ``.git`` (a directory, or a ``gitdir:`` file for a linked worktree)
+    and the linked worktree's ``gitdir``/``commondir`` files without starting
+    git. A symlinked ``.git`` or linked-worktree metadata that does not point
+    back at this worktree yields no identity.
+    """
+
+    for directory in (project_root, *project_root.parents):
+        dot_git = directory / ".git"
+        mode = _lstat_mode(dot_git)
+        if mode is None:
+            continue
+        if stat.S_ISDIR(mode):
+            return str(dot_git) if _is_regular(dot_git / "HEAD") else None
+        if stat.S_ISREG(mode):
+            return _linked_worktree_common_dir(dot_git)
+        return None
+    return None
+
+
+def _linked_worktree_common_dir(dot_git: Path) -> str | None:
+    pointer = _read_pointer(dot_git)
+    if pointer is None or not pointer.startswith("gitdir:"):
+        return None
+    git_dir = (dot_git.parent / pointer.removeprefix("gitdir:").strip()).resolve(strict=False)
+    # Check the layout git creates (<common>/worktrees/<name>, <common>/HEAD)
+    # with lstat only, before reading anything from the pointer target.
+    common = git_dir.parent.parent
+    if git_dir.parent.name != "worktrees" or not _is_regular(common / "HEAD"):
+        return None
+    back_pointer = _read_pointer(git_dir / "gitdir")
+    if back_pointer is None:
+        return None
+    if (git_dir / back_pointer).resolve(strict=False) != dot_git.resolve(strict=False):
+        return None
+    common_pointer = _read_pointer(git_dir / "commondir")
+    if common_pointer is None or (git_dir / common_pointer).resolve(strict=False) != common:
+        return None
+    return str(common)
+
+
+def _lstat_mode(path: Path) -> int | None:
+    try:
+        return path.lstat().st_mode
+    except (OSError, ValueError):
+        return None
+
+
+def _is_regular(path: Path) -> bool:
+    mode = _lstat_mode(path)
+    return mode is not None and stat.S_ISREG(mode)
+
+
+def _read_pointer(path: Path) -> str | None:
+    """Read one small regular UTF-8 pointer file, or ``None``."""
+
+    if not _is_regular(path):
+        return None
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(_MAX_GIT_POINTER_BYTES + 1)
+        text = data.decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if len(data) > _MAX_GIT_POINTER_BYTES or not text or "\n" in text or "\0" in text:
+        return None
+    return text
+
+
+def _bounded_instructions(head: bytes, *, size: int, source_path: Path) -> str:
+    """Decode the shown part of an instruction file read as its first bytes.
+
+    ``head`` holds up to one byte more than the cap and ``size`` is the file
+    size on disk. A larger file is cut at the last line break within the cap,
+    or inside a first line longer than the cap at a UTF-8 character boundary;
+    the marker names the on-disk sizes and the line where reading continues.
+    """
+
+    if size <= _MAX_PROJECT_INSTRUCTION_BYTES and len(head) <= _MAX_PROJECT_INSTRUCTION_BYTES:
+        return _decode_instructions(head).strip()
+    window = head[:_MAX_PROJECT_INSTRUCTION_BYTES]
+    line_break = window.rfind(b"\n")
+    if line_break >= 0:
+        shown = window[:line_break]
+        continuation = (
+            f"Read the rest with read(file_path='{source_path}', offset={shown.count(b'\n') + 2})."
+        )
+    else:
+        cut = _MAX_PROJECT_INSTRUCTION_BYTES
+        while cut > 0 and head[cut] & 0xC0 == 0x80:
+            cut -= 1
+        shown = window[:cut]
+        # read() clips each line to its first 2,000 characters, so the omitted
+        # part of this line cannot be reached through read(); say so.
+        continuation = (
+            "Line 1 is longer than that and its remainder is not shown; read() shows "
+            "only the first 2,000 characters of a line. The following lines start at "
+            f"read(file_path='{source_path}', offset=2)."
+        )
+    return (
+        f"{_decode_instructions(shown).strip()}\n\n[Truncated: {source_path} is {size:,} "
+        f"bytes; only the first {len(shown):,} bytes are shown above. {continuation}]"
+    )
+
+
+def _decode_instructions(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
 def _missing_result(project_root: Path, anchor: Path) -> dict[str, Any]:

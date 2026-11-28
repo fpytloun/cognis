@@ -182,6 +182,186 @@ def test_image_decoder_bomb_degrades_to_invalid_dimensions(
 
 
 @pytest.mark.asyncio
+async def test_page_media_manifest_resolves_authorized_bytes(task_continuation_db) -> None:
+    await _seed_managed_rich_deliverable(task_continuation_db)
+    await _artifact(
+        task_continuation_db,
+        artifact_id="att_page_photo",
+        owner="owner@example.com",
+        conversation_id="conv-controller",
+    )
+    async with task_continuation_db() as session:
+        document = await create_deliverable(
+            session,
+            conversation_id="conv-controller",
+            content="Two pages",
+            format="rich",
+            rich={
+                "pages": [
+                    {
+                        "id": "notes",
+                        "title": "Notes",
+                        "blocks": [
+                            {"type": "markdown", "content": "A content page."},
+                        ],
+                    },
+                    {
+                        "id": "photos",
+                        "title": "Photos",
+                        "blocks": [
+                            {
+                                "type": "figure",
+                                "media": {"ref": "att_page_photo", "alt": "Page photo"},
+                            }
+                        ],
+                    },
+                ]
+            },
+            artifact_store=task_continuation_db.artifact_store,
+        )
+        photo = document.rich_payload["pages"][1]["blocks"][0]["media"]
+        assert "ref" not in photo
+        resolved = await resolve_deliverable_media(
+            session,
+            task_continuation_db.artifact_store,
+            document,
+            photo["key"],
+        )
+        assert resolved is not None
+        assert resolved[0] == _png()
+        assert resolved[1]["artifact_ref"] == "att_page_photo"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "conversation_id", "content", "reason"),
+    [
+        ("owner@example.com", "conv-controller", None, None),
+        ("other@example.com", None, None, "rich_media_not_accessible"),
+        ("owner@example.com", "conv-controller", b"not an image", "invalid_rich_media_dimensions"),
+    ],
+)
+async def test_data_table_image_columns_use_authorized_media_manifest(
+    task_continuation_db, owner, conversation_id, content, reason
+) -> None:
+    await _seed_managed_rich_deliverable(task_continuation_db)
+    await _artifact(
+        task_continuation_db,
+        artifact_id="att_table_label",
+        owner=owner,
+        conversation_id=conversation_id,
+        content=content,
+    )
+    async with task_continuation_db() as session:
+
+        async def publish():
+            return await create_deliverable(
+                session,
+                conversation_id="conv-controller",
+                content="Label photos",
+                format="rich",
+                rich={
+                    "blocks": [
+                        {
+                            "type": "data_table",
+                            "row_key": "id",
+                            "columns": [
+                                {
+                                    "key": "photo_artifact",
+                                    "format": "image",
+                                    "images": [{"ref": "att_table_label", "alt": "Label photo"}],
+                                }
+                            ],
+                            "rows": [
+                                {"id": "photo", "photo_artifact": "att_table_label"},
+                                {"id": "empty", "photo_artifact": None},
+                            ],
+                        }
+                    ]
+                },
+                artifact_store=task_continuation_db.artifact_store,
+            )
+
+        if reason:
+            with pytest.raises(RichPayloadValidationError) as error:
+                await publish()
+            assert error.value.reason == reason
+        else:
+            document = await publish()
+            image = document.rich_payload["blocks"][0]["columns"][0]["images"][0]
+            assert "ref" not in image
+            assert image["alt"] == "Label photo"
+            resolved = await resolve_deliverable_media(
+                session, task_continuation_db.artifact_store, document, image["key"]
+            )
+            assert resolved is not None
+            assert resolved[0] == _png()
+            assert resolved[1]["artifact_ref"] == "att_table_label"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "conversation_id", "reason"),
+    [
+        ("owner@example.com", "conv-controller", None),
+        ("other@example.com", None, "rich_media_not_accessible"),
+    ],
+)
+async def test_product_comparison_media_uses_authorized_media_manifest(
+    task_continuation_db, owner, conversation_id, reason
+) -> None:
+    await _seed_managed_rich_deliverable(task_continuation_db)
+    await _artifact(
+        task_continuation_db,
+        artifact_id="att_product_photo",
+        owner=owner,
+        conversation_id=conversation_id,
+        content=_png(4, 3),
+    )
+    async with task_continuation_db() as session:
+
+        async def publish():
+            return await create_deliverable(
+                session,
+                conversation_id="conv-controller",
+                content="Beds",
+                format="rich",
+                rich={
+                    "blocks": [
+                        {
+                            "type": "product_comparison",
+                            "products": [
+                                {
+                                    "id": "lucky",
+                                    "title": "Benlemi LUCKY",
+                                    "media": [{"ref": "att_product_photo", "alt": "House bed"}],
+                                }
+                            ],
+                        }
+                    ]
+                },
+                artifact_store=task_continuation_db.artifact_store,
+            )
+
+        if reason:
+            with pytest.raises(RichPayloadValidationError) as error:
+                await publish()
+            assert error.value.reason == reason
+            assert error.value.path == "$.blocks[0].products[0].media[0].ref"
+            return
+        document = await publish()
+        image = document.rich_payload["blocks"][0]["products"][0]["media"][0]
+        assert set(image) == {"key", "alt"}
+        manifest = document.rich_payload["media_manifest"][image["key"]]
+        assert (manifest["width"], manifest["height"]) == (4, 3)
+        resolved = await resolve_deliverable_media(
+            session, task_continuation_db.artifact_store, document, image["key"]
+        )
+        assert resolved is not None
+        assert resolved[0] == _png(4, 3)
+
+
+@pytest.mark.asyncio
 async def test_media_authorization_denies_cross_tenant_before_loading_bytes(
     task_continuation_db,
     monkeypatch: pytest.MonkeyPatch,
@@ -463,12 +643,14 @@ async def test_private_media_forwards_accessor_conversation_to_authorization(
         media_key: str,
         *,
         cache_control: str,
+        width: str | None,
     ):
         captured.update(
             media_request=received_request,
             row=received_row,
             media_key=media_key,
             cache_control=cache_control,
+            width=width,
         )
         return SimpleNamespace(status_code=200)
 
@@ -492,6 +674,7 @@ async def test_private_media_forwards_accessor_conversation_to_authorization(
         "row": row,
         "media_key": "media_0123456789abcdef01234567",
         "cache_control": "private, max-age=60",
+        "width": None,
     }
 
 
@@ -741,6 +924,7 @@ async def test_private_and_public_media_proxy_security(
         artifact_id="att_proxy_media",
         owner="owner@example.com",
         conversation_id="conv-controller",
+        content=_png(800, 600),
     )
     async with task_continuation_db() as session:
         row = await create_deliverable(
@@ -766,6 +950,14 @@ async def test_private_and_public_media_proxy_security(
     token = _token(share.url)
     with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
         private = client.get(f"/api/v1/deliverables/dlv_media_proxy/media/{media_key}")
+        sized = client.get(f"/api/v1/deliverables/dlv_media_proxy/media/{media_key}?w=320")
+        unlisted_width = client.get(f"/api/v1/deliverables/dlv_media_proxy/media/{media_key}?w=333")
+        malformed_width = client.get(
+            f"/api/v1/deliverables/dlv_media_proxy/media/{media_key}?w=wide"
+        )
+        wider_than_source = client.get(
+            f"/api/v1/deliverables/dlv_media_proxy/media/{media_key}?w=1280"
+        )
         missing = client.get(
             "/api/v1/deliverables/dlv_media_proxy/media/media_000000000000000000000000"
         )
@@ -773,6 +965,7 @@ async def test_private_and_public_media_proxy_security(
             f"/api/v1/deliverables/dlv_media_proxy/media/{media_key}%2F..%2Fcontent.md"
         )
         public = client.get(f"/api/v1/deliverables/share/{token}/media/{media_key}")
+        public_sized = client.get(f"/api/v1/deliverables/share/{token}/media/{media_key}?w=160")
         tamper_index = len(token) // 2
         replacement = "A" if token[tamper_index] != "A" else "B"
         tampered_token = f"{token[:tamper_index]}{replacement}{token[tamper_index + 1 :]}"
@@ -784,9 +977,15 @@ async def test_private_and_public_media_proxy_security(
         )
 
     assert private.status_code == 200
-    assert private.content == _png()
+    assert private.content == _png(800, 600)
     assert private.headers["x-content-type-options"] == "nosniff"
     assert private.headers["cache-control"] == "private, max-age=60"
+    assert sized.headers["content-type"] == "image/webp"
+    assert Image.open(BytesIO(sized.content)).size == (320, 240)
+    assert unlisted_width.status_code == 400
+    assert malformed_width.status_code == 400
+    assert wider_than_source.content == _png(800, 600)
+    assert Image.open(BytesIO(public_sized.content)).size == (160, 120)
     assert missing.status_code == 404
     assert traversal.status_code == 404
     assert public.status_code == 200

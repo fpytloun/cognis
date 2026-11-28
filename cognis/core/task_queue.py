@@ -21,6 +21,7 @@ from cognis.core.agent_loop import PauseResolution
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.feedback.admission import FeedbackTaskAdmission
 from cognis.core.feedback.primitives import FeedbackError, affected
+from cognis.core.step_profiles import SEED_STEP_PROFILES, StepProfileUnavailableError
 from cognis.core.task_execution import (
     StaleTaskExecutionOwner,
     TaskExecutionClaim,
@@ -30,7 +31,7 @@ from cognis.core.task_execution import (
     bind_task_execution_fence,
     reset_task_execution_fence,
 )
-from cognis.core.workflow_engine import WorkflowEngine
+from cognis.core.workflow_engine import WorkflowEngine, reset_steps_for_reentry
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.logging import get_logger
 from cognis.models.session import next_event_page_after_seq
@@ -41,10 +42,11 @@ from cognis.models.workflow import (
     Workflow,
     WorkflowState,
     pin_effective_workflow,
+    resolve_source_names,
 )
 from cognis.runtime_context import scoped_runtime_context
 from cognis.store.feedback_models import TaskRevisionReceiptRow
-from cognis.store.models import NotificationRow, Task
+from cognis.store.models import NotificationRow, StepProfileRow, Task
 from cognis.store.queries import (
     add_task_dependency,
     assert_task_attempt_current,
@@ -53,6 +55,7 @@ from cognis.store.queries import (
     fail_orphaned_running_step_runs,
     fail_running_step_runs_for_task,
     get_dependent_tasks,
+    get_latest_step_run_for_task_step,
     get_setting_value,
     get_task,
     get_task_dependencies,
@@ -341,11 +344,13 @@ class TaskQueue:
         created_by_agent_id: str | None = None,
         creation_origin: str | None = None,
         source_type: str = "api",
+        queue_name: str = "default",
         source_ref: str | None = None,
         source_session_id: str | None = None,
         delivery: TaskDelivery | None = None,
         completion_delivery: CompletionDeliveryPolicy | None = None,
         interaction_mode_override: str | None = None,
+        step_profile_id: str | None = None,
         escalation_timeout_seconds: int | None = None,
         session_policy: SessionPolicy | dict[str, Any] | None = None,
         workflow_id: str | None = None,
@@ -409,6 +414,7 @@ class TaskQueue:
                 created_by_agent_id=created_by_agent_id,
                 creation_origin="agent_composed" if created_by_agent_id else creation_origin,
                 source_type=source_type,
+                queue_name=queue_name,
                 source_ref=source_ref,
                 source_session_id=source_session_id,
                 delivery_mode=delivery.mode,
@@ -417,6 +423,7 @@ class TaskQueue:
                 allow_silent_completion=completion_delivery.allow_silent_completion,
                 on_finish_instructions=completion_delivery.on_finish_instructions,
                 interaction_mode_override=interaction_mode_override,
+                step_profile_id=step_profile_id,
                 escalation_timeout_seconds=escalation_timeout_seconds,
                 session_policy=(
                     session_policy.model_dump()
@@ -520,6 +527,7 @@ class TaskQueue:
         delivery: TaskDelivery | None = None,
         completion_delivery: CompletionDeliveryPolicy | None = None,
         interaction_mode_override: str | None = None,
+        step_profile_id: str | None = None,
         escalation_timeout_seconds: int | None = None,
         session_policy: SessionPolicy | dict[str, Any] | None = None,
         workflow_id: str | None = None,
@@ -544,6 +552,7 @@ class TaskQueue:
             delivery=delivery,
             completion_delivery=completion_delivery,
             interaction_mode_override=interaction_mode_override,
+            step_profile_id=step_profile_id,
             escalation_timeout_seconds=escalation_timeout_seconds,
             session_policy=session_policy,
             workflow_id=workflow_id,
@@ -690,7 +699,12 @@ class TaskQueue:
         return task
 
     async def retry_failed_task(
-        self, task_id: str, *, preserve_step_context: bool = True
+        self,
+        task_id: str,
+        *,
+        preserve_step_context: bool = True,
+        from_step: str | None = None,
+        instruction: str | None = None,
     ) -> TaskModel:
         """Reset a failed task's workflow state and re-launch it.
 
@@ -698,13 +712,28 @@ class TaskQueue:
         method handles tasks in ``failed`` status. Recovery retains the
         logical attempt and saved step history by default; explicit
         fresh-attempt callers can disable context preservation.
+
+        ``instruction`` resumes with a one-shot operator instruction for an
+        agent ``run`` step, like a gate ``revise(...)`` note. ``from_step``
+        (which requires an instruction) re-enters the failed step or an earlier
+        step; outputs before it, deliverables, step runs and the task attempt
+        are kept, and the re-entered steps run again as after a backward route.
         """
+        instruction = (instruction or "").strip() or None
+        if from_step is not None and instruction is None:
+            raise ValueError("An instruction is required to resume from a step")
+        if instruction is not None and not preserve_step_context:
+            raise ValueError("A resume instruction requires preserved step context")
         async with self._session_factory() as db_session:
             task_row = await get_task(db_session, task_id)
             if task_row is None:
                 raise ValueError("Task not found")
             if task_row.status != "failed":
                 raise ValueError("Only failed tasks can be retried via retry_failed_task")
+            resume_task = _row_to_task_model(task_row)
+        workflow: Workflow | None = None
+        if instruction is not None:
+            workflow = await self._task_workflow(resume_task)
         claim = await self._execution_store.claim_existing(task_id, statuses={"failed"})
         if claim is None:
             raise ValueError("Task execution ownership is unavailable")
@@ -727,8 +756,91 @@ class TaskQueue:
                     if task_row.workflow_state
                     else WorkflowState()
                 )
+                failed_index = ws.current_step_index
+                target_index = failed_index
+                if workflow is not None:
+                    step_names = [step.name for step in workflow.steps]
+                    if from_step is not None:
+                        if from_step not in step_names:
+                            raise ValueError("Target step not found")
+                        target_index = step_names.index(from_step)
+                    if target_index > failed_index or target_index >= len(step_names):
+                        raise ValueError(
+                            "from_step must be the failed step or an earlier workflow step"
+                        )
+                    if workflow.steps[target_index].type != "run":
+                        raise ValueError(
+                            "An instruction can only resume an agent run step; "
+                            f"'{step_names[target_index]}' is a "
+                            f"{workflow.steps[target_index].type} step"
+                        )
+                    if target_index < failed_index and recovery:
+                        raise ValueError(
+                            "recovery_required: reconcile outstanding tool calls of the "
+                            "failed step before resuming from an earlier step."
+                        )
+                    rewind_range = (
+                        range(target_index, min(failed_index, len(step_names) - 1) + 1)
+                        if target_index < failed_index
+                        else range(0)
+                    )
+                    for index in rewind_range:
+                        step = workflow.steps[index]
+                        if step.type not in {"tool_call", "program"}:
+                            continue
+                        latest = await get_latest_step_run_for_task_step(
+                            db_session,
+                            task_id,
+                            step.name,
+                            attempt_number=task_row.attempt_number,
+                        )
+                        if not _tool_run_reentry_safe(latest):
+                            raise ValueError(
+                                f"Step '{step.name}' executes tools and did not complete "
+                                "cleanly; retry without an instruction or reconcile its "
+                                "effects before resuming from an earlier step."
+                            )
+                generations = {
+                    key: value
+                    for key, value in ws.loop_iterations.items()
+                    if key.startswith("deterministic_generation:")
+                }
                 ws.loop_iterations = {}
                 ws.resume_failed_step = preserve_step_context
+                if workflow is not None and target_index < failed_index:
+                    # Backward re-entry keeps step generations so re-entered
+                    # deterministic steps get new identities, never a settled
+                    # result or branch from before the jump.
+                    ws.loop_iterations.update(generations)
+                    reset_steps_for_reentry(
+                        ws,
+                        workflow,
+                        target_index=target_index,
+                        source_index=min(failed_index, len(workflow.steps) - 1),
+                    )
+                    reentered = {step.name for step in workflow.steps[target_index:]}
+                    ws.skipped_steps = [name for name in ws.skipped_steps if name not in reentered]
+                    ws.current_step_index = target_index
+                    ws.resume_failed_step = False
+                if workflow is not None:
+                    # The engine skips a step whose input source was skipped; the
+                    # instruction would then reach a later step instead.
+                    skipped_sources = [
+                        name
+                        for name in resolve_source_names(
+                            workflow.steps[target_index], target_index, workflow.steps
+                        )
+                        if name in ws.skipped_steps
+                    ]
+                    if skipped_sources:
+                        raise ValueError(
+                            f"Step '{workflow.steps[target_index].name}' would be skipped "
+                            f"because its input {', '.join(skipped_sources)} was skipped; "
+                            "resume from that step instead."
+                        )
+                if instruction is not None:
+                    ws.last_operator_instruction = instruction
+                    ws.last_revision_context = instruction
                 ws.status = "running"
                 ws.current_step_status = None
                 ws.pending_pause_type = None
@@ -769,6 +881,14 @@ class TaskQueue:
             if task_row is None:
                 raise ValueError("Task not found")
             task = _row_to_task_model(task_row)
+            # A finished task keeps its historical profile; a fresh run needs it
+            # to still exist rather than silently running without the limit.
+            profile_missing = (
+                task.step_profile_id is not None
+                and task.status in _RERUN_CLONE_STATUSES
+                and task.step_profile_id not in SEED_STEP_PROFILES
+                and await db_session.get(StepProfileRow, task.step_profile_id) is None
+            )
 
         if task.status == TaskStatus.PAUSED:
             resumed = await self.resume_task(task_id)
@@ -776,6 +896,13 @@ class TaskQueue:
 
         if task.status not in _RERUN_CLONE_STATUSES:
             raise ValueError(f"Cannot rerun task in '{task.status}' status.")
+        if profile_missing:
+            assert task.step_profile_id is not None
+            raise StepProfileUnavailableError(
+                task.step_profile_id,
+                "task",
+                detail="a rerun needs it; create a new task with another profile.",
+            )
 
         cloned = await self._clone_task_for_rerun(task)
         return TaskRerunResult(source_task_id=task_id, task=cloned, created_new=True)
@@ -879,21 +1006,7 @@ class TaskQueue:
             task = _row_to_task_model(task_row)
             if task.status == TaskStatus.CANCELLED:
                 raise ValueError("Cancelled tasks cannot be revised")
-            if task.workflow_id is None:
-                raise ValueError("Task has no workflow to revise")
-            workflow = self._pinned_workflow(task)
-            if workflow is None:
-                workflow = await self._workflow_registry.get(
-                    task.workflow_id,
-                    owner_email=task.created_by,
-                    project_id=task.project_id,
-                    include_disabled=True,
-                )
-            if workflow is None:
-                raise ValueError("Workflow not found")
-            step_names = [step.name for step in workflow.steps]
-            if not step_names:
-                raise ValueError("Workflow has no steps")
+            step_names = await self._workflow_step_names(task)
             if not target_step:
                 raise ValueError("A target step is required for revision")
             if target_step not in step_names:
@@ -1026,6 +1139,7 @@ class TaskQueue:
             working_directory=source_task.working_directory,
             source_type=source_task.source_type,
             source_ref=source_task.source_ref,
+            step_profile_id=source_task.step_profile_id,
         )
 
         async with self._session_factory() as db_session:
@@ -1669,11 +1783,20 @@ class TaskQueue:
                 # Read the next deadline before claiming so a deadline crossed
                 # during this read is covered by the following durable claim.
                 deadline_base = asyncio.get_running_loop().time()
-                scheduled_delay = await self._execution_store.next_scheduled_delay()
+                delays = [
+                    delay
+                    for delay in (
+                        await self._execution_store.next_scheduled_delay(),
+                        await self._execution_store.next_scheduled_delay(queue_name="actions"),
+                    )
+                    if delay is not None
+                ]
+                scheduled_delay = min(delays) if delays else None
                 next_scheduled = (
                     deadline_base + scheduled_delay if scheduled_delay is not None else None
                 )
                 await self._try_pick_and_run()
+                await self._try_pick_and_run(queue_name="actions")
 
             except Exception:
                 logger.exception("Task queue drain loop error")
@@ -1685,11 +1808,11 @@ class TaskQueue:
                 next_scheduled = None
                 self._wake_event.set()
 
-    async def _try_pick_and_run(self) -> None:
+    async def _try_pick_and_run(self, *, queue_name: str = "default") -> None:
         """Try to pick the next ready task and start executing it."""
         async with self._pick_lock:
             QUEUE_CLAIM_ATTEMPTS.inc()
-            claim = await self._execution_store.claim_ready()
+            claim = await self._execution_store.claim_ready(queue_name=queue_name)
         if claim is None:
             return
         try:
@@ -1891,6 +2014,30 @@ class TaskQueue:
                     queued = await list_tasks_by_status(db_session, ["queued", "ready"])
                 QUEUE_DEPTH.labels(queue="default").set(len(queued))
 
+    async def _workflow_step_names(self, task: TaskModel) -> list[str]:
+        """Return step names of the task's pinned, or else registered, workflow."""
+
+        return [step.name for step in (await self._task_workflow(task)).steps]
+
+    async def _task_workflow(self, task: TaskModel) -> Workflow:
+        """Return the task's pinned, or else registered, non-empty workflow."""
+
+        if task.workflow_id is None:
+            raise ValueError("Task has no workflow to revise")
+        workflow = self._pinned_workflow(task)
+        if workflow is None:
+            workflow = await self._workflow_registry.get(
+                task.workflow_id,
+                owner_email=task.created_by,
+                project_id=task.project_id,
+                include_disabled=True,
+            )
+        if workflow is None:
+            raise ValueError("Workflow not found")
+        if not workflow.steps:
+            raise ValueError("Workflow has no steps")
+        return workflow
+
     @staticmethod
     def _pinned_workflow(task: TaskModel) -> Workflow | None:
         """Return the persisted effective definition for this task attempt."""
@@ -1985,6 +2132,31 @@ class TaskQueue:
         return run_task is not None and not run_task.done()
 
 
+def _tool_run_reentry_safe(latest: Any | None) -> bool:
+    """Return whether an operator rewind may run a tool or program step again.
+
+    Re-entry gives the step a new call identity, so it is allowed only when
+    the latest run never dispatched, was read-only (the engine's replay rule
+    for retrying a failed deterministic step), or completed without any error.
+    Every other run may have applied effects that only reconciliation can
+    account for.
+    """
+
+    if latest is None:
+        return True
+    runtime = latest.runtime_info if isinstance(latest.runtime_info, dict) else {}
+    if runtime.get("dispatch_started") is False:
+        return True
+    if runtime.get("tool_read_only") is True and not runtime.get("program_execution"):
+        return True
+    return (
+        latest.status == "approved"
+        and not runtime.get("error")
+        and not runtime.get("tool_error")
+        and not runtime.get("ambiguous_side_effect")
+    )
+
+
 def _row_to_task_model(row: Any) -> TaskModel:
     """Convert a DB Task row to a TaskModel."""
     return TaskModel(
@@ -2012,6 +2184,7 @@ def _row_to_task_model(row: Any) -> TaskModel:
             on_finish_instructions=getattr(row, "on_finish_instructions", None),
         ),
         interaction_mode_override=getattr(row, "interaction_mode_override", None),
+        step_profile_id=getattr(row, "step_profile_id", None),
         escalation_timeout_seconds=getattr(row, "escalation_timeout_seconds", None),
         session_policy=SessionPolicy.model_validate(getattr(row, "session_policy", None) or {}),
         workflow_id=row.workflow_id,

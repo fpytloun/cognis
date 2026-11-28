@@ -131,7 +131,7 @@ for (const family of ['classic', 'paper'] as const) {
       await expect(footer.getByTitle('More document actions')).toBeFocused();
       await footer.getByRole('button', { name: 'Open fullscreen' }).click();
       const full = page.getByTestId('rich-deliverable-full-view');
-      await expect(full.getByTestId('rich-viewer-chrome')).toBeVisible();
+      await expect(full.getByTestId('document-toolbar')).toBeVisible();
       expect(await full.locator('[data-rich-block-type="markdown"]').evaluate(element => {
         const style = getComputedStyle(element);
         return [style.fontFamily, style.fontSize, style.color];

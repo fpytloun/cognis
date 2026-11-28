@@ -1,4 +1,12 @@
 import type { TimelineScope } from '$lib/chat-v2/types';
+import type { AuthState } from '$lib/stores/auth';
+
+/** Who usage is read for; null without a verified online sign-in. */
+export function usageActor(state: AuthState): string | null {
+  return state.initialized && state.status === 'authenticated' && !state.offline && state.user
+    ? `${state.user.email}:${state.user.role}`
+    : null;
+}
 
 /** Presentation boundary, separate from the backend-owned raw API DTO. */
 export type UsageTarget =

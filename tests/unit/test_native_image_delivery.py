@@ -290,7 +290,7 @@ async def test_undeliverable_images_never_reach_wire_or_leak_diagnostics(
     logs = [
         r.extra_data
         for r in caplog.records
-        if r.getMessage() == "Native image materialization rejected"
+        if r.getMessage() == "Native attachment materialization rejected"
     ]
     expected = {
         "wrong_session": "unauthorized",
@@ -301,6 +301,7 @@ async def test_undeliverable_images_never_reach_wire_or_leak_diagnostics(
     assert logs == [
         {
             "artifact_id": ref["artifact_id"],
+            "input_kind": "image",
             "conversation_id": "conv-owner",
             "session_id": session,
             "llm_request_id": "llmr_image_delivery",

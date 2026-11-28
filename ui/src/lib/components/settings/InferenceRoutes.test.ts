@@ -36,7 +36,8 @@ describe('route target editor', () => {
     };
     routes.list.mockResolvedValue({ routes: [route] });
     render(InferenceRoutes, { providers });
-    await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit cognis/chat' }));
+    expect(screen.getByRole('dialog', { name: 'Edit cognis/chat' })).toBeInTheDocument();
     expect(screen.getByLabelText('Route name')).toHaveValue('chat');
     await fireEvent.input(screen.getByLabelText('Route name'), { target: { value: 'updated' } });
     expect(route.config.name).toBe('chat');
@@ -121,7 +122,7 @@ describe('route target editor', () => {
     await fireEvent.click(screen.getAllByRole('option')[0]);
     expect(screen.getByLabelText('Route name')).toHaveValue('');
     await fireEvent.input(screen.getByLabelText('Route name'), { target: { value: 'incomplete' } });
-    await fireEvent.submit(screen.getByRole('button', { name: 'Save route' }).closest('form')!);
+    await fireEvent.submit(screen.getByRole('dialog', { name: 'New inference route' }).querySelector('form')!);
     expect(routes.create).not.toHaveBeenCalled();
     expect(screen.getByRole('alert')).toHaveTextContent('Choose a model for every target');
   });

@@ -350,3 +350,15 @@ it('cannot continue excluding versions after account invalidation during staging
   await expect(exclusion).rejects.toThrow();
   expect(calls.stage).not.toHaveBeenCalled();
 });
+
+it('does not reload staging when another window saves a composer draft', async () => {
+  const f = fixture();
+  render(FeedbackComposerTray, { conversationId: f.conversationId, included: null });
+  await waitFor(() => expect(calls.staging).toHaveBeenCalledTimes(1));
+  // Typing in another window persists its draft on every keystroke.
+  for (let i = 0; i < 5; i++) {
+    window.dispatchEvent(new StorageEvent('storage', { key: `composer-v3:cognis-chat-draft:${f.conversationId}`, newValue: String(i) }));
+  }
+  await tick();
+  expect(calls.staging).toHaveBeenCalledTimes(1);
+});

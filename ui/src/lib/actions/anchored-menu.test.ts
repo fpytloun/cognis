@@ -37,4 +37,13 @@ describe('anchoredMenu', () => {
     expect(details.open).toBe(false);
     action.destroy?.();
   });
+
+  it('stays open when a nested disclosure inside it opens its own dialog panel', () => {
+    const { details, menu, action } = setup();
+    menu.insertAdjacentHTML('beforeend', '<details><summary aria-haspopup="dialog">Dates</summary><div>Calendar</div></details>');
+    details.open = true;
+    menu.querySelector<HTMLElement>('details summary')!.click();
+    expect(details.open).toBe(true);
+    action.destroy?.();
+  });
 });

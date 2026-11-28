@@ -21,7 +21,7 @@ export function statusPresentation(status: string): StatusPresentation {
       return presentation(status === 'partial' ? 'Partial data' : 'Degraded', '!', 'warning');
     case 'at_risk':
       return presentation('Near limit', '!', 'warning');
-    case 'ready': case 'completed': case 'succeeded':
+    case 'ready': case 'completed': case 'complete': case 'succeeded':
       return presentation(status === 'ready' ? 'Ready' : 'Completed', '✓', 'success');
     case 'observed_start':
       return presentation('Outcome unknown', '?', 'unknown');
@@ -37,6 +37,14 @@ export function statusPresentation(status: string): StatusPresentation {
       return presentation('Paused', '‖', 'warning');
     case 'waiting':
       return presentation('Waiting', '‖', 'warning');
+    case 'blocked':
+      return presentation('Blocked', '!', 'warning');
+    case 'interrupted':
+      return presentation('Interrupted', '–', 'unknown');
+    case 'killed': case 'stopped':
+      return presentation('Stopped', '–', 'unknown');
+    case 'idle':
+      return presentation('Idle', '·', 'unknown');
     case 'queued':
       return presentation('Queued', '·', 'unknown');
     case 'draft':
@@ -53,6 +61,11 @@ export function statusPresentation(status: string): StatusPresentation {
     case 'stale': return presentation('Stale', '–', 'unknown');
     case 'disabled': return presentation('Disabled', '–', 'unknown');
     case 'cancelled': return presentation('Cancelled', '–', 'unknown');
+    // Recordings.
+    case 'awaiting_audio': return presentation('Waiting for audio', '·', 'unknown');
+    case 'transcribing': return presentation('Transcribing', '↻', 'info');
+    case 'transcribed': return presentation('Transcribed', '✓', 'success');
+    case 'interrupted': return presentation('Interrupted', '!', 'warning');
     default: return presentation('Unknown', '?', 'unknown');
   }
 }

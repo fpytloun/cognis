@@ -17,6 +17,7 @@
   let {
     item,
     agent = null,
+    avatarUrl,
     compact = false,
     searchQuery = '',
     searchMatched = false,
@@ -31,6 +32,7 @@
     item: TimelineItem;
     taskFreshness?: TaskDeliverableFreshness | null;
     agent?: Agent | null;
+    avatarUrl?: string | null;
     compact?: boolean;
     searchQuery?: string;
     searchMatched?: boolean;
@@ -116,6 +118,7 @@
     <ChatMessage
       item={item as MessageTimelineItem}
       {agent}
+      {avatarUrl}
       {compact}
       {searchQuery}
       searchActive={searchMatched}
@@ -137,7 +140,7 @@
     </div>
 {:else if item.kind === 'assistant_deliverable'}
   <div data-kind="assistant_deliverable" class="flex min-w-0 w-full max-w-full justify-start">
-    <AssistantDeliverableBlock item={item as AssistantDeliverableTimelineItem} {agent} {taskFreshness} showMessageIdentity conversational />
+    <AssistantDeliverableBlock item={item as AssistantDeliverableTimelineItem} conversationId={scope?.conversation_id ?? ''} {agent} {taskFreshness} showMessageIdentity conversational />
   </div>
 {:else if item.kind === 'user_interaction'}
   <div data-kind="user_interaction" class="flex min-w-0 justify-end">

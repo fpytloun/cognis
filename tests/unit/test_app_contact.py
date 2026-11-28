@@ -199,12 +199,14 @@ async def test_one_shot_uses_main_only_when_shared_and_is_idempotent(contact_env
             )
             await db.commit()
     outbox, _ = await enqueue(env)
-    assert await env.service.deliver(outbox.delivery_id) == outbox.delivery_id
-    assert await env.service.deliver(outbox.delivery_id) == outbox.delivery_id
+    for _ in range(2):
+        assert (await env.service.deliver(outbox.delivery_id)).message_id == outbox.delivery_id
     view = await env.service.view(outbox.delivery_id, RECIPIENT)
     assert view.messages[0].content == "Would Tuesday work?"
+    assert len(view.messages) == 1
     assert not view.can_reply
     assert view.main_conversation_id == (env.main.conversation_id if shared else None)
+    assert view.conversation_id
     assert len(env.recorded) == (1 if shared else 0)
     if shared:
         user, session_id, events = env.recorded[0]
@@ -214,12 +216,24 @@ async def test_one_shot_uses_main_only_when_shared_and_is_idempotent(contact_env
         assert events[0].data["turn_id"] is None
     env.scheduler.submit_turn.assert_not_called()
     async with env.factory() as db:
-        assert await db.scalar(select(func.count()).select_from(InboxNotificationRow)) == (
-            0 if shared else 1
-        )
+        assert await db.scalar(select(func.count()).select_from(InboxNotificationRow)) == 0
+        recipient_chat = await db.get(Conversation, view.conversation_id)
+        assert recipient_chat.user_email == RECIPIENT
+        assert recipient_chat.last_read_at is None
+        assert recipient_chat.last_message_at is not None
         if not shared:
-            notification = (await db.execute(select(InboxNotificationRow))).scalar_one()
-            assert notification.user_email == RECIPIENT
+            assert recipient_chat.active_session_id is None
+            assert recipient_chat.context_data["app_contact_binding_id"] == outbox.delivery_id
+            assert await queries.get_active_agent_grant(db, "contact-agent", RECIPIENT) is None
+            assert await db.scalar(select(func.count()).select_from(ManagedChannelBinding)) == 0
+            assert (
+                await db.scalar(
+                    select(func.count())
+                    .select_from(Conversation)
+                    .where(Conversation.context_ref == outbox.delivery_id)
+                )
+                == 1
+            )
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -469,7 +483,8 @@ async def test_app_schema_bootstrap_is_idempotent(contact_env):
         assert await db.scalar(select(func.count()).select_from(AppChannelDeliveryRow)) == 0
 
 
-async def test_normal_chat_discovery_does_not_grant_agent_or_session_access(contact_env):
+@pytest.mark.parametrize("managed", [False, True])
+async def test_normal_chat_discovery_does_not_grant_agent_or_session_access(contact_env, managed):
     import httpx
     from fastapi import FastAPI, Request
 
@@ -481,13 +496,16 @@ async def test_normal_chat_discovery_does_not_grant_agent_or_session_access(cont
     from cognis.core.session import SessionManager
 
     env = contact_env
-    outbox, binding = await enqueue(env, managed=True)
+    outbox, binding = await enqueue(env, managed=managed)
+    contact_id = binding.binding_id if binding else outbox.delivery_id
     await env.service.deliver(outbox.delivery_id)
     async with env.factory() as db:
         projection = await db.get(AppChannelDeliveryRow, outbox.delivery_id)
         conversation_id = projection.destination_conversation_id
-        target = await queries.get_managed_conversation_link(db, binding.link_id)
-        target_id = target.target_conversation_id
+        target = (
+            await queries.get_managed_conversation_link(db, binding.link_id) if binding else None
+        )
+        target_id = target.target_conversation_id if target else env.source.conversation_id
     env.scheduler.running_turn_state = lambda _: None
     app = FastAPI()
     app.state.session_factory = env.factory
@@ -518,14 +536,15 @@ async def test_normal_chat_discovery_does_not_grant_agent_or_session_access(cont
         assert identity["system_prompt"] is None
         assert identity["tools"] is None
         assert identity["permissions"] is None
+        sidebar = await client.get("/api/v1/conversations/agent-direct")
+        assert sidebar.status_code == 200, sidebar.text
+        assert sidebar.json()[0]["conversation"]["conversation_id"] == conversation_id
+        assert sidebar.json()[0]["conversation"]["has_unread"] is True
         assert (await client.get("/api/v1/agents/contact-agent")).status_code == 403
         detail = await client.get(f"/api/v1/conversations/{conversation_id}?include_state=false")
         assert detail.status_code == 200, detail.text
         assert detail.json()["active_session_id"] is None
-        assert (
-            detail.json()["context"]["platform_data"]["app_contact_binding_id"]
-            == binding.binding_id
-        )
+        assert detail.json()["context"]["platform_data"]["app_contact_binding_id"] == contact_id
         assert (await client.get(f"/api/v1/conversations/{target_id}")).status_code in {403, 404}
         forbidden = await client.put(
             f"/api/v1/chat/v2/conversations/{conversation_id}/messages/contact-txn",
@@ -533,16 +552,16 @@ async def test_normal_chat_discovery_does_not_grant_agent_or_session_access(cont
         )
         assert forbidden.status_code == 409
         reply = await client.post(
-            f"/api/v1/app-contacts/{binding.binding_id}/replies",
+            f"/api/v1/app-contacts/{contact_id}/replies",
             json={"content": "Hello", "client_message_id": "api-reply-1"},
         )
-        assert reply.status_code == 200, reply.text
+        assert reply.status_code == (200 if managed else 409), reply.text
         other = await client.get(
-            f"/api/v1/app-contacts/{binding.binding_id}", headers={"X-User": "other@example.com"}
+            f"/api/v1/app-contacts/{contact_id}", headers={"X-User": "other@example.com"}
         )
         assert other.status_code == 404
         viewer = await client.post(
-            f"/api/v1/app-contacts/{binding.binding_id}/replies",
+            f"/api/v1/app-contacts/{contact_id}/replies",
             headers={"X-Role": "viewer"},
             json={"content": "Hello", "client_message_id": "viewer-reply"},
         )
@@ -555,6 +574,61 @@ async def test_normal_chat_discovery_does_not_grant_agent_or_session_access(cont
             agent_id="contact-agent",
             intention="Not a runtime",
         )
+
+
+@pytest.mark.parametrize("managed", [False, True])
+async def test_recipient_can_load_sender_avatar_without_agent_access(
+    contact_env, recipient_app, tmp_path, managed
+):
+    import httpx
+
+    from cognis.api.routes.images import router as images_router
+    from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
+
+    env = contact_env
+    store = ArtifactStore(
+        ArtifactStoreConfig(
+            path=str(tmp_path / "avatar-store"),
+            base_url="https://cognis.test",
+            signing_secret="test-signing-key",
+        )
+    )
+    image_id = f"img_{uuid.uuid4().hex}"
+    other_image_id = f"img_{uuid.uuid4().hex}"
+    for reference in (image_id, other_image_id):
+        await store.async_save(
+            "avatars", reference, "image", b"\x89PNG\r\navatar", "image/png", owner_email=OWNER
+        )
+    async with env.factory() as db:
+        agent = await queries.get_agent(db, "contact-agent")
+        agent.avatar_image_id = image_id
+        await db.commit()
+    outbox, binding = await enqueue(env, managed=managed)
+    await env.service.deliver(outbox.delivery_id)
+    recipient_app.state.artifact_store = store
+    recipient_app.state.app_contact_service = env.service
+    recipient_app.include_router(images_router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=recipient_app), base_url="http://test"
+    ) as client:
+        contact_id = binding.binding_id if binding else outbox.delivery_id
+        response = await client.get(f"/api/v1/app-contacts/{contact_id}")
+        assert response.status_code == 200
+        view = response.json()
+        avatar_url = view["agent_avatar_url"]
+        scope = f"conversation_id={view['conversation_id']}"
+        assert avatar_url == f"/api/v1/images/{image_id}?size=256&{scope}"
+        image = await client.get(avatar_url)
+        assert image.status_code == 200
+        assert image.content == b"\x89PNG\r\navatar"
+        assert image.headers["cache-control"] == "private, max-age=31536000, immutable"
+        assert (await client.get(f"/api/v1/images/{image_id}")).status_code == 404
+        assert (
+            await client.get(avatar_url, headers={"X-User": "other@example.com"})
+        ).status_code == 404
+        assert (await client.get(f"/api/v1/images/{other_image_id}?{scope}")).status_code == 404
+    async with env.factory() as db:
+        assert await queries.get_active_agent_grant(db, "contact-agent", RECIPIENT) is None
 
 
 async def test_stale_contact_reply_never_attaches_to_a_new_exchange(contact_env):
@@ -596,7 +670,10 @@ def recipient_app(contact_env):
     app = FastAPI()
     app.state.session_factory = contact_env.factory
     app.state.artifact_store = SimpleNamespace(
-        async_get_public_url=AsyncMock(return_value="https://assets.cognis.test/contact-attachment")
+        async_get_public_url=AsyncMock(
+            return_value="https://assets.cognis.test/contact-attachment"
+        ),
+        async_load=AsyncMock(return_value=(b"note", "text/plain")),
     )
     app.state.turn_scheduler = SimpleNamespace(running_turn_state=lambda _: None)
 
@@ -641,16 +718,19 @@ async def test_sidebar_delta_preserves_an_unchanged_shared_main_chat(contact_env
     assert delta == []
 
 
-async def test_contact_attachment_download_is_bound_to_published_recipient_and_lifetime(
-    contact_env, recipient_app
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("suffix", ["", "?mode=view", "/text-preview", "/bytes"])
+async def test_contact_attachment_reads_are_bound_to_published_recipient_and_lifetime(
+    contact_env, recipient_app, managed, suffix
 ):
     import httpx
 
     from cognis.core.artifact_inputs import authorize_outbound_artifact_refs_in_session
 
     env = contact_env
-    outbox, _ = await enqueue(env)
+    outbox, binding = await enqueue(env, managed=managed)
     artifact_id = f"art_{uuid.uuid4().hex}"
+    sibling_id = f"art_{uuid.uuid4().hex}"
     async with env.factory() as db:
         row = await db.get(ChannelDeliveryOutboxRow, outbox.delivery_id)
         await queries.create_artifact_record(
@@ -658,23 +738,39 @@ async def test_contact_attachment_download_is_bound_to_published_recipient_and_l
             artifact_id=artifact_id,
             namespace="contact-test",
             object_id=uuid.uuid4().hex,
-            filename="note.pdf",
+            filename="note.txt",
             owner_email=OWNER,
             purpose="attachment",
-            kind="pdf",
-            mime_type="application/pdf",
+            kind="file",
+            mime_type="text/plain",
             size_bytes=4,
             status="attached",
             conversation_id=env.source.conversation_id,
+        )
+        await queries.create_artifact_record(
+            db,
+            artifact_id=sibling_id,
+            namespace="contact-test",
+            object_id=uuid.uuid4().hex,
+            filename="private-next-revision.txt",
+            owner_email=OWNER,
+            purpose="attachment",
+            kind="file",
+            mime_type="text/plain",
+            size_bytes=500,
+            status="attached",
+            conversation_id=env.source.conversation_id,
+            lineage_id=artifact_id,
+            revision=2,
         )
         row.attachments_json = await authorize_outbound_artifact_refs_in_session(
             db,
             [
                 {
                     "artifact_id": artifact_id,
-                    "filename": "note.pdf",
-                    "kind": "pdf",
-                    "mime_type": "application/pdf",
+                    "filename": "note.txt",
+                    "kind": "file",
+                    "mime_type": "text/plain",
                     "size_bytes": 4,
                 }
             ],
@@ -683,16 +779,42 @@ async def test_contact_attachment_download_is_bound_to_published_recipient_and_l
         )
         await db.commit()
     await env.service.deliver(outbox.delivery_id)
-    url = f"/api/v1/app-contacts/messages/{outbox.delivery_id}/attachments/{artifact_id}"
-    store = recipient_app.state.artifact_store.async_get_public_url
+    # Existing publications may have only an ID and filename in their outbox.
+    async with env.factory() as db:
+        row = await db.get(ChannelDeliveryOutboxRow, outbox.delivery_id)
+        row.attachments_json = [{"artifact_id": artifact_id, "filename": "note.txt"}]
+        await db.commit()
+    view = await env.service.view(binding.binding_id if binding else outbox.delivery_id, RECIPIENT)
+    attachment = view.messages[0].attachments[0]
+    assert attachment.model_dump() == {
+        "artifact_id": artifact_id,
+        "filename": "note.txt",
+        "href": f"/api/v1/app-contacts/messages/{outbox.delivery_id}/attachments/{artifact_id}",
+        "kind": "file",
+        "mime_type": "text/plain",
+        "size_bytes": 4,
+        "app_delivery_id": outbox.delivery_id,
+    }
+    url = attachment.href + suffix
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=recipient_app), base_url="http://test"
     ) as client:
-        assert (await client.get(url)).status_code == 200
+        response = await client.get(url)
+        assert response.status_code == 200
+        if suffix == "/text-preview":
+            assert response.json()["content"] == "note"
+            assert response.json()["preview_kind"] == "text"
+        elif suffix == "/bytes":
+            assert response.text == "note"
+            assert response.headers["cache-control"] == "private, no-store"
+        elif suffix == "":
+            assert response.json()["url"] == f"http://test{attachment.href}/bytes"
+        else:
+            assert response.json()["url"] == "https://assets.cognis.test/contact-attachment"
         assert (await client.get(url, headers={"X-User": "other@example.com"})).status_code == 404
         assert (
             await client.get(
-                f"/api/v1/app-contacts/messages/{outbox.delivery_id}/attachments/art_{uuid.uuid4().hex}"
+                f"/api/v1/app-contacts/messages/{outbox.delivery_id}/attachments/{sibling_id}{suffix}"
             )
         ).status_code == 404
         async with env.factory() as db:
@@ -719,4 +841,5 @@ async def test_contact_attachment_download_is_bound_to_published_recipient_and_l
             await db.delete(artifact)
             await db.commit()
         assert (await client.get(url)).status_code == 404
-    assert store.await_count == 1
+    async with env.factory() as db:
+        assert await queries.get_active_agent_grant(db, "contact-agent", RECIPIENT) is None

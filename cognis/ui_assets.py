@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import mimetypes
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,40 @@ class StandaloneAssetManifest:
     directory: Path
     script: str
     styles: tuple[str, ...]
+    chunks: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+    def lazy_chunk_assets(self, source: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Scripts and styles a dynamically imported module adds beyond the entry.
+
+        Unknown sources and assets outside the build directory are skipped, so a shell
+        never names a file the asset route would refuse.
+        """
+
+        def closure(key: str, seen: set[str]) -> set[str]:
+            if key in seen or not isinstance(self.chunks.get(key), dict):
+                return seen
+            seen.add(key)
+            imports = self.chunks[key].get("imports")
+            for imported in imports if isinstance(imports, list) else []:
+                if isinstance(imported, str):
+                    closure(imported, seen)
+            return seen
+
+        loaded = closure(_STANDALONE_ENTRY_KEY, set())
+        scripts: list[str] = []
+        styles: list[str] = []
+        for key in sorted(closure(source, set()) - loaded):
+            chunk = self.chunks[key]
+            file = chunk.get("file")
+            if isinstance(file, str) and _resolve_confined_standalone_asset(self.directory, file):
+                scripts.append(file)
+            css = chunk.get("css")
+            for style in css if isinstance(css, list) else []:
+                if isinstance(style, str) and _resolve_confined_standalone_asset(
+                    self.directory, style
+                ):
+                    styles.append(style)
+        return tuple(scripts), tuple(styles)
 
 
 def resolve_standalone_build_dir() -> Path | None:
@@ -80,7 +114,9 @@ def resolve_standalone_manifest(*, offline: bool = False) -> StandaloneAssetMani
     paths = (script, *styles)
     if any(_resolve_confined_standalone_asset(directory, path) is None for path in paths):
         return None
-    return StandaloneAssetManifest(directory=directory, script=script, styles=tuple(styles))
+    return StandaloneAssetManifest(
+        directory=directory, script=script, styles=tuple(styles), chunks=raw
+    )
 
 
 def standalone_asset_url(relative_path: str) -> str:

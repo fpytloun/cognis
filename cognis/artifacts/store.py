@@ -3,7 +3,8 @@
 Follows the same pattern as Mnemory's ArtifactBackend — a Protocol
 interface with pluggable backends selected by configuration.
 
-Storage layout: {namespace}/{object_id}/{filename}
+Storage layout: {namespace}/{object_id}/{filename}; compressed objects use
+{namespace}/{object_id}/{filename}~zst (see ``cognis.artifacts.encoding``).
 """
 
 from __future__ import annotations
@@ -25,8 +26,10 @@ from typing import Any, BinaryIO, Protocol, runtime_checkable
 from urllib.parse import quote
 
 from cognis import json_codec as json
+from cognis.artifacts import encoding as codec
 from cognis.artifacts.json_validation import JSONStreamValidator, is_json_mime_type
 from cognis.artifacts.streaming import (
+    EncodingStreamWriter,
     FilesystemStreamWriter,
     S3StreamWriter,
     StreamWriter,
@@ -57,6 +60,8 @@ class ArtifactStoreConfig:
     base_url: str = ""
     signing_secret: str = ""
     signed_url_ttl_seconds: int = 3600
+    # Encoding for new writes: "none" or "zstd". Reads decode either form.
+    compression: str = "none"
 
 
 @dataclass(frozen=True)
@@ -120,6 +125,13 @@ class ArtifactBackend(Protocol):
     """Protocol for artifact storage backends.
 
     Storage path: {namespace}/{object_id}/{filename}
+
+    Write methods receive bytes already in the stored ``encoding`` (``None`` is
+    raw); ``size`` is always the logical size. Publishing one form removes the
+    other form of the same file. Read methods resolve either form and return
+    logical bytes. ``save_file`` reads a seekable ``source`` from offset 0 and
+    may read it twice. ``stream_writer`` destinations are freshly reserved
+    upload slots: an aborted stream removes what it published.
     """
 
     def stream_writer(
@@ -129,6 +141,7 @@ class ArtifactBackend(Protocol):
         filename: str,
         size: int,
         content_type: str = "application/octet-stream",
+        encoding: str | None = None,
     ) -> StreamWriter: ...
 
     def save(
@@ -138,11 +151,14 @@ class ArtifactBackend(Protocol):
         filename: str,
         content: bytes,
         content_type: str,
-        owner_email: str | None = None,
+        owner_email: str | None,
+        *,
+        size: int,
+        encoding: str | None = None,
     ) -> None: ...
 
     def load(self, namespace: str, object_id: str, filename: str) -> tuple[bytes, str]:
-        """Load artifact content and content_type."""
+        """Load logical artifact content and content_type."""
         ...
 
     def load_metadata(
@@ -160,6 +176,7 @@ class ArtifactBackend(Protocol):
         size: int,
         content_type: str,
         owner_email: str | None,
+        encoding: str | None = None,
     ) -> None: ...
 
     def open_range(
@@ -172,11 +189,52 @@ class ArtifactBackend(Protocol):
         """Delete all files for an object."""
         ...
 
-    def abort_uploads(self, namespace: str, object_id: str) -> None:
-        """Abort incomplete uploads for an unpublished storage object."""
+    def abort_uploads(self, namespace: str, object_id: str, keep: str | None = None) -> None:
+        """Abort incomplete uploads for a storage object, except the ``keep`` upload id."""
         ...
 
     def exists(self, namespace: str, object_id: str, filename: str) -> bool: ...
+
+    def object_size(self, namespace: str, object_id: str, filename: str) -> int | None:
+        """Return the raw-form stored size, or None when it does not exist.
+
+        Part uploads are never encoded, so their objects always have a raw form.
+        """
+        ...
+
+    def create_part_upload(
+        self, namespace: str, object_id: str, filename: str, content_type: str
+    ) -> str:
+        """Start a resumable part upload and return its upload id."""
+        ...
+
+    def put_part(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        upload_id: str,
+        part_number: int,
+        source: BinaryIO,
+        size: int,
+        sha256: str,
+    ) -> str:
+        """Store one part whose bytes must match sha256; return its ETag."""
+        ...
+
+    def complete_part_upload(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        upload_id: str,
+        parts: list[UploadedPart],
+        content_type: str,
+        owner_email: str | None,
+        size: int,
+    ) -> None:
+        """Publish the parts, in order, as the object."""
+        ...
 
     def get_signed_url(
         self,
@@ -186,6 +244,19 @@ class ArtifactBackend(Protocol):
         *,
         ttl_seconds: int,
     ) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class UploadedPart:
+    """A stored part of a resumable upload."""
+
+    number: int
+    etag: str
+    sha256: str
+
+
+def _part_filename(upload_id: str, part_number: int) -> str:
+    return f"part-{upload_id}-{part_number:05d}"
 
 
 class FilesystemArtifactBackend:
@@ -212,6 +283,32 @@ class FilesystemArtifactBackend:
     def _metadata_path(self, namespace: str, object_id: str) -> Path:
         return self._base / namespace / object_id / ".metadata.json"
 
+    def _forms(
+        self, namespace: str, object_id: str, filename: str, encoding: str | None
+    ) -> tuple[Path, Path | None]:
+        """Return the (target, stale) paths for a write in ``encoding``.
+
+        A raw name too long for an encoded sibling has no encoded form (``None``).
+        """
+        raw = self._resolve_path(namespace, object_id, filename)
+        if not codec.has_encoded_form(namespace, object_id, filename):
+            return raw, None
+        encoded = raw.with_name(codec.encoded_filename(raw.name))
+        return (encoded, raw) if encoding == codec.ZSTD else (raw, encoded)
+
+    def _publish(self, path: Path, stale: Path | None, write: Callable[[], None]) -> None:
+        """Write one form, remove the other, and keep at least one form under races.
+
+        A concurrent writer of the opposite form may delete ours after we delete
+        theirs; republishing once leaves the last finishing writer's form in place.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write()
+        if stale is not None:
+            stale.unlink(missing_ok=True)
+            if not path.exists():
+                write()
+
     def stream_writer(
         self,
         namespace: str,
@@ -219,12 +316,11 @@ class FilesystemArtifactBackend:
         filename: str,
         size: int,
         content_type: str = "application/octet-stream",
+        encoding: str | None = None,
     ) -> StreamWriter:
         """Create a private, atomically committed streaming destination."""
-        return FilesystemStreamWriter(
-            self._resolve_path(namespace, object_id, filename),
-            self._metadata_path(namespace, object_id),
-        )
+        target, stale = self._forms(namespace, object_id, filename, encoding)
+        return FilesystemStreamWriter(target, self._metadata_path(namespace, object_id), stale)
 
     def save(
         self,
@@ -233,25 +329,42 @@ class FilesystemArtifactBackend:
         filename: str,
         content: bytes,
         content_type: str,
-        owner_email: str | None = None,
+        owner_email: str | None,
+        *,
+        size: int,
+        encoding: str | None = None,
     ) -> None:
-        path = self._resolve_path(namespace, object_id, filename)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
+        path, stale = self._forms(namespace, object_id, filename, encoding)
+
+        def write() -> None:
+            path.write_bytes(content)
+
+        self._publish(path, stale, write)
         # Write metadata sidecar
         meta = ArtifactMetadata(
             content_type=content_type,
-            size=len(content),
+            size=size,
             owner_email=owner_email,
         )
         meta_path = self._metadata_path(namespace, object_id)
         meta_path.write_text(json.dumps(meta.to_dict()), encoding="utf-8")
 
     def load(self, namespace: str, object_id: str, filename: str) -> tuple[bytes, str]:
-        path = self._resolve_path(namespace, object_id, filename)
-        if not path.exists():
-            raise FileNotFoundError(f"Artifact not found: {namespace}/{object_id}/{filename}")
-        content = path.read_bytes()
+        raw, encoded = self._forms(namespace, object_id, filename, None)
+        logical = f"{namespace}/{object_id}/{filename}"
+        try:
+            content = raw.read_bytes()
+        except FileNotFoundError:
+            if encoded is None:
+                raise FileNotFoundError(f"Artifact not found: {logical}") from None
+            try:
+                content = codec.decompress_bytes(encoded.read_bytes(), key=logical)
+            except FileNotFoundError:
+                # An encoded-to-raw rewrite may have published raw meanwhile.
+                try:
+                    content = raw.read_bytes()
+                except FileNotFoundError:
+                    raise FileNotFoundError(f"Artifact not found: {logical}") from None
         meta = self.load_metadata(namespace, object_id, filename)
         content_type = meta.content_type if meta else "application/octet-stream"
         return content, content_type
@@ -265,26 +378,45 @@ class FilesystemArtifactBackend:
         size: int,
         content_type: str,
         owner_email: str | None,
+        encoding: str | None = None,
     ) -> None:
-        path = self._resolve_path(namespace, object_id, filename)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staging:
-            staging_path = Path(staging.name)
-            try:
-                shutil.copyfileobj(source, staging, 256 * 1024)
-                staging.flush()
-                os.fsync(staging.fileno())
-                staging.close()
-                staging_path.replace(path)
-            finally:
-                staging_path.unlink(missing_ok=True)
+        path, stale = self._forms(namespace, object_id, filename, encoding)
+
+        def write() -> None:
+            source.seek(0)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staging:
+                staging_path = Path(staging.name)
+                try:
+                    shutil.copyfileobj(source, staging, 256 * 1024)
+                    staging.flush()
+                    os.fsync(staging.fileno())
+                    staging.close()
+                    staging_path.replace(path)
+                finally:
+                    staging_path.unlink(missing_ok=True)
+
+        self._publish(path, stale, write)
         meta = ArtifactMetadata(content_type=content_type, size=size, owner_email=owner_email)
         self._metadata_path(namespace, object_id).write_text(json.dumps(meta.to_dict()))
 
     def open_range(
         self, namespace: str, object_id: str, filename: str, start: int, end: int
     ) -> RangeReader:
-        source = self._resolve_path(namespace, object_id, filename).open("rb")
+        raw, encoded = self._forms(namespace, object_id, filename, None)
+        try:
+            source = raw.open("rb")
+        except FileNotFoundError:
+            if encoded is None:
+                raise
+            try:
+                stored = encoded.open("rb")
+            except FileNotFoundError:
+                # An encoded-to-raw rewrite may have published raw meanwhile.
+                source = raw.open("rb")
+            else:
+                return codec.DecodingRangeReader(
+                    stored, start, key=f"{namespace}/{object_id}/{filename}"
+                )
         source.seek(start)
         return source
 
@@ -303,9 +435,9 @@ class FilesystemArtifactBackend:
             return None
 
     def delete(self, namespace: str, object_id: str, filename: str) -> None:
-        path = self._resolve_path(namespace, object_id, filename)
-        if path.exists():
-            path.unlink()
+        for path in self._forms(namespace, object_id, filename, None):
+            if path is not None:
+                path.unlink(missing_ok=True)
 
     def delete_object(self, namespace: str, object_id: str) -> None:
         _validate_path_component(namespace)
@@ -315,15 +447,96 @@ class FilesystemArtifactBackend:
         if resolved.is_relative_to(self._base.resolve()) and resolved.is_dir():
             shutil.rmtree(resolved)
 
-    def abort_uploads(self, namespace: str, object_id: str) -> None:
-        """Partial files are reclaimed by the following object-directory deletion."""
+    def abort_uploads(self, namespace: str, object_id: str, keep: str | None = None) -> None:
+        """Remove the part files of every upload but ``keep``."""
+        directory = self._resolve_path(namespace, object_id, "x").parent
+        if not directory.is_dir():
+            return
+        for path in directory.glob("part-*"):
+            if keep is None or not path.name.startswith(f"part-{keep}-"):
+                path.unlink(missing_ok=True)
 
     def exists(self, namespace: str, object_id: str, filename: str) -> bool:
         try:
-            path = self._resolve_path(namespace, object_id, filename)
-            return path.exists()
+            raw, encoded = self._forms(namespace, object_id, filename, None)
         except ValueError:
             return False
+        return raw.exists() or (encoded is not None and encoded.exists())
+
+    def object_size(self, namespace: str, object_id: str, filename: str) -> int | None:
+        path = self._resolve_path(namespace, object_id, filename)
+        return path.stat().st_size if path.is_file() else None
+
+    def create_part_upload(
+        self, namespace: str, object_id: str, filename: str, content_type: str
+    ) -> str:
+        """Part files live in the object directory, so deleting the object reclaims them."""
+        self._resolve_path(namespace, object_id, filename).parent.mkdir(parents=True, exist_ok=True)
+        return f"fs{uuid.uuid4().hex}"
+
+    def put_part(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        upload_id: str,
+        part_number: int,
+        source: BinaryIO,
+        size: int,
+        sha256: str,
+    ) -> str:
+        path = self._resolve_path(namespace, object_id, _part_filename(upload_id, part_number))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staging:
+            staging_path = Path(staging.name)
+            try:
+                while block := source.read(256 * 1024):
+                    digest.update(block)
+                    staging.write(block)
+                staging.flush()
+                os.fsync(staging.fileno())
+                staging.close()
+                if digest.hexdigest() != sha256:
+                    raise ValueError("Part content does not match its reserved hash")
+                # Same-hash writers race only to publish identical bytes.
+                staging_path.replace(path)
+            finally:
+                staging_path.unlink(missing_ok=True)
+        return sha256
+
+    def complete_part_upload(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        upload_id: str,
+        parts: list[UploadedPart],
+        content_type: str,
+        owner_email: str | None,
+        size: int,
+    ) -> None:
+        path = self._resolve_path(namespace, object_id, filename)
+        part_paths = [
+            self._resolve_path(namespace, object_id, _part_filename(upload_id, part.number))
+            for part in parts
+        ]
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staging:
+            staging_path = Path(staging.name)
+            try:
+                for part_path in part_paths:
+                    with part_path.open("rb") as source:
+                        shutil.copyfileobj(source, staging, 1024 * 1024)
+                staging.flush()
+                os.fsync(staging.fileno())
+                staging.close()
+                staging_path.replace(path)
+            finally:
+                staging_path.unlink(missing_ok=True)
+        meta = ArtifactMetadata(content_type=content_type, size=size, owner_email=owner_email)
+        self._metadata_path(namespace, object_id).write_text(json.dumps(meta.to_dict()))
+        for part_path in part_paths:
+            part_path.unlink(missing_ok=True)
 
     def get_signed_url(
         self,
@@ -382,6 +595,52 @@ class S3ArtifactBackend:
     def _meta_key(self, namespace: str, object_id: str) -> str:
         return f"{namespace}/{object_id}/.metadata.json"
 
+    def _forms(
+        self, namespace: str, object_id: str, filename: str, encoding: str | None
+    ) -> tuple[str, str | None]:
+        """Return the (target, stale) keys for a write in ``encoding``.
+
+        A raw name too long for an encoded sibling has no encoded form (``None``).
+        """
+        raw = self._key(namespace, object_id, filename)
+        if not codec.has_encoded_form(namespace, object_id, filename):
+            return raw, None
+        encoded = codec.encoded_filename(raw)
+        return (encoded, raw) if encoding == codec.ZSTD else (raw, encoded)
+
+    def _publish(self, key: str, stale: str | None, write: Callable[[], None]) -> None:
+        """Write one form, remove the other, and keep at least one form under races.
+
+        A concurrent writer of the opposite form may delete ours after we delete
+        theirs; republishing once leaves the last finishing writer's form in place.
+        """
+        write()
+        if stale is None:
+            return
+        self._client.delete_object(Bucket=self._bucket, Key=stale)
+        try:
+            self._client.head_object(Bucket=self._bucket, Key=key)
+        except Exception as exc:
+            if not self._is_missing(exc):
+                raise
+            write()
+
+    @staticmethod
+    def _object_args(content_type: str, encoding: str | None) -> dict[str, Any]:
+        args: dict[str, Any] = {"ContentType": content_type}
+        if encoding is not None:
+            args["ContentEncoding"] = encoding
+        return args
+
+    def _is_missing(self, exc: Exception) -> bool:
+        from botocore.exceptions import ClientError
+
+        return isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") in {
+            "404",
+            "NoSuchKey",
+            "NotFound",
+        }
+
     def stream_writer(
         self,
         namespace: str,
@@ -389,15 +648,19 @@ class S3ArtifactBackend:
         filename: str,
         size: int,
         content_type: str = "application/octet-stream",
+        encoding: str | None = None,
     ) -> StreamWriter:
         """Create a bounded-memory parallel multipart destination."""
+        target, stale = self._forms(namespace, object_id, filename, encoding)
         return S3StreamWriter(
             self._client,
             self._bucket,
-            self._key(namespace, object_id, filename),
+            target,
             self._meta_key(namespace, object_id),
             size,
             content_type,
+            stale_key=stale,
+            content_encoding=encoding,
         )
 
     def save(
@@ -407,19 +670,26 @@ class S3ArtifactBackend:
         filename: str,
         content: bytes,
         content_type: str,
-        owner_email: str | None = None,
+        owner_email: str | None,
+        *,
+        size: int,
+        encoding: str | None = None,
     ) -> None:
-        key = self._key(namespace, object_id, filename)
-        self._client.put_object(
-            Bucket=self._bucket,
-            Key=key,
-            Body=content,
-            ContentType=content_type,
-        )
+        key, stale = self._forms(namespace, object_id, filename, encoding)
+
+        def write() -> None:
+            self._client.put_object(
+                Bucket=self._bucket,
+                Key=key,
+                Body=content,
+                **self._object_args(content_type, encoding),
+            )
+
+        self._publish(key, stale, write)
         # Store metadata as separate JSON object
         meta = ArtifactMetadata(
             content_type=content_type,
-            size=len(content),
+            size=size,
             owner_email=owner_email,
         )
         self._client.put_object(
@@ -430,14 +700,26 @@ class S3ArtifactBackend:
         )
 
     def load(self, namespace: str, object_id: str, filename: str) -> tuple[bytes, str]:
-        key = self._key(namespace, object_id, filename)
+        key, encoded_key = self._forms(namespace, object_id, filename, None)
+        missing = self._client.exceptions.NoSuchKey
         try:
             response = self._client.get_object(Bucket=self._bucket, Key=key)
             content = response["Body"].read()
-            content_type = response.get("ContentType", "application/octet-stream")
-            return content, content_type
-        except self._client.exceptions.NoSuchKey:
-            raise FileNotFoundError(f"Artifact not found: {key}") from None
+        except missing:
+            if encoded_key is None:
+                raise FileNotFoundError(f"Artifact not found: {key}") from None
+            try:
+                response = self._client.get_object(Bucket=self._bucket, Key=encoded_key)
+                content = codec.decompress_bytes(response["Body"].read(), key=key)
+            except missing:
+                # An encoded-to-raw rewrite may have published raw meanwhile.
+                try:
+                    response = self._client.get_object(Bucket=self._bucket, Key=key)
+                except missing:
+                    raise FileNotFoundError(f"Artifact not found: {key}") from None
+                content = response["Body"].read()
+        content_type = response.get("ContentType", "application/octet-stream")
+        return content, content_type
 
     def save_file(
         self,
@@ -448,13 +730,23 @@ class S3ArtifactBackend:
         size: int,
         content_type: str,
         owner_email: str | None,
+        encoding: str | None = None,
     ) -> None:
-        self._client.upload_fileobj(
-            source,
-            self._bucket,
-            self._key(namespace, object_id, filename),
-            ExtraArgs={"ContentType": content_type},
-        )
+        key, stale = self._forms(namespace, object_id, filename, encoding)
+
+        def write() -> None:
+            # The transfer manager closes the file it is given; hand it a
+            # duplicate descriptor so a republish can read the source again.
+            with os.fdopen(os.dup(source.fileno()), "rb") as handle:
+                handle.seek(0)
+                self._client.upload_fileobj(
+                    handle,
+                    self._bucket,
+                    key,
+                    ExtraArgs=self._object_args(content_type, encoding),
+                )
+
+        self._publish(key, stale, write)
         meta = ArtifactMetadata(content_type=content_type, size=size, owner_email=owner_email)
         self._client.put_object(
             Bucket=self._bucket,
@@ -466,11 +758,22 @@ class S3ArtifactBackend:
     def open_range(
         self, namespace: str, object_id: str, filename: str, start: int, end: int
     ) -> RangeReader:
-        return self._client.get_object(
-            Bucket=self._bucket,
-            Key=self._key(namespace, object_id, filename),
-            Range=f"bytes={start}-{end}",
-        )["Body"]
+        key, encoded_key = self._forms(namespace, object_id, filename, None)
+        try:
+            return self._client.get_object(
+                Bucket=self._bucket, Key=key, Range=f"bytes={start}-{end}"
+            )["Body"]
+        except self._client.exceptions.NoSuchKey:
+            if encoded_key is None:
+                raise
+            try:
+                body = self._client.get_object(Bucket=self._bucket, Key=encoded_key)["Body"]
+            except self._client.exceptions.NoSuchKey:
+                # An encoded-to-raw rewrite may have published raw meanwhile.
+                return self._client.get_object(
+                    Bucket=self._bucket, Key=key, Range=f"bytes={start}-{end}"
+                )["Body"]
+            return codec.DecodingRangeReader(body, start, key=key)
 
     def load_metadata(
         self, namespace: str, object_id: str, filename: str
@@ -484,8 +787,9 @@ class S3ArtifactBackend:
             return None
 
     def delete(self, namespace: str, object_id: str, filename: str) -> None:
-        key = self._key(namespace, object_id, filename)
-        self._client.delete_object(Bucket=self._bucket, Key=key)
+        for key in self._forms(namespace, object_id, filename, None):
+            if key is not None:
+                self._client.delete_object(Bucket=self._bucket, Key=key)
 
     def delete_object(self, namespace: str, object_id: str) -> None:
         _validate_path_component(namespace)
@@ -499,7 +803,7 @@ class S3ArtifactBackend:
             for obj in objects:
                 self._client.delete_object(Bucket=self._bucket, Key=obj["Key"])
 
-    def abort_uploads(self, namespace: str, object_id: str) -> None:
+    def abort_uploads(self, namespace: str, object_id: str, keep: str | None = None) -> None:
         """Reclaim multipart state even when its creating controller has crashed."""
         from botocore.exceptions import ClientError
 
@@ -509,7 +813,7 @@ class S3ArtifactBackend:
         paginator = self._client.get_paginator("list_multipart_uploads")
         for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
             for upload in page.get("Uploads", []):
-                if not upload["Key"].startswith(prefix):
+                if not upload["Key"].startswith(prefix) or upload["UploadId"] == keep:
                     continue
                 try:
                     self._client.abort_multipart_upload(
@@ -520,12 +824,97 @@ class S3ArtifactBackend:
                         raise
 
     def exists(self, namespace: str, object_id: str, filename: str) -> bool:
-        key = self._key(namespace, object_id, filename)
+        for key in self._forms(namespace, object_id, filename, None):
+            if key is None:
+                continue
+            try:
+                self._client.head_object(Bucket=self._bucket, Key=key)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def object_size(self, namespace: str, object_id: str, filename: str) -> int | None:
+        from botocore.exceptions import ClientError
+
         try:
-            self._client.head_object(Bucket=self._bucket, Key=key)
-            return True
-        except Exception:
-            return False
+            head = self._client.head_object(
+                Bucket=self._bucket, Key=self._key(namespace, object_id, filename)
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                return None
+            raise
+        return int(head["ContentLength"])
+
+    def create_part_upload(
+        self, namespace: str, object_id: str, filename: str, content_type: str
+    ) -> str:
+        """S3 itself rejects a part whose bytes do not match the declared SHA-256."""
+        response = self._client.create_multipart_upload(
+            Bucket=self._bucket,
+            Key=self._key(namespace, object_id, filename),
+            ContentType=content_type,
+            ChecksumAlgorithm="SHA256",
+        )
+        return str(response["UploadId"])
+
+    def put_part(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        upload_id: str,
+        part_number: int,
+        source: BinaryIO,
+        size: int,
+        sha256: str,
+    ) -> str:
+        response = self._client.upload_part(
+            Bucket=self._bucket,
+            Key=self._key(namespace, object_id, filename),
+            UploadId=upload_id,
+            PartNumber=part_number,
+            Body=source,
+            ContentLength=size,
+            ChecksumAlgorithm="SHA256",
+            ChecksumSHA256=_b64_sha256(sha256),
+        )
+        return str(response["ETag"])
+
+    def complete_part_upload(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        upload_id: str,
+        parts: list[UploadedPart],
+        content_type: str,
+        owner_email: str | None,
+        size: int,
+    ) -> None:
+        self._client.complete_multipart_upload(
+            Bucket=self._bucket,
+            Key=self._key(namespace, object_id, filename),
+            UploadId=upload_id,
+            MultipartUpload={
+                "Parts": [
+                    {
+                        "PartNumber": part.number,
+                        "ETag": part.etag,
+                        "ChecksumSHA256": _b64_sha256(part.sha256),
+                    }
+                    for part in parts
+                ]
+            },
+        )
+        meta = ArtifactMetadata(content_type=content_type, size=size, owner_email=owner_email)
+        self._client.put_object(
+            Bucket=self._bucket,
+            Key=self._meta_key(namespace, object_id),
+            Body=json.dumps(meta.to_dict()).encode(),
+            ContentType="application/json",
+        )
 
     def get_signed_url(
         self,
@@ -535,12 +924,25 @@ class S3ArtifactBackend:
         *,
         ttl_seconds: int,
     ) -> str | None:
+        """Presign the raw form; encoded objects must be decoded by the controller."""
         key = self._key(namespace, object_id, filename)
+        try:
+            self._client.head_object(Bucket=self._bucket, Key=key)
+        except Exception as exc:
+            if self._is_missing(exc):
+                return None
+            raise
         return self._client.generate_presigned_url(
             "get_object",
             Params={"Bucket": self._bucket, "Key": key},
             ExpiresIn=ttl_seconds,
         )
+
+
+def _b64_sha256(hex_digest: str) -> str:
+    import base64
+
+    return base64.b64encode(bytes.fromhex(hex_digest)).decode()
 
 
 class ArtifactStore:
@@ -553,6 +955,8 @@ class ArtifactStore:
 
     def __init__(self, config: ArtifactStoreConfig) -> None:
         self._config = config
+        if config.compression not in codec.COMPRESSION_MODES:
+            raise ValueError(f"Unsupported artifact compression: {config.compression}")
         if config.backend == "s3":
             self._backend: ArtifactBackend = S3ArtifactBackend(config)
         elif config.backend == "filesystem":
@@ -570,10 +974,35 @@ class ArtifactStore:
         """Default lifetime used when generating artifact URLs."""
         return self._config.signed_url_ttl_seconds
 
+    def sign_sql_session(self, body: bytes) -> str:
+        """Authenticate a controller-issued working-copy binding, not access to bytes."""
+        if not self._config.signing_secret:
+            raise ValueError("SQL sessions require the artifact signing secret")
+        return hmac.new(
+            self._config.signing_secret.encode(), b"cognis-data-sql\0" + body, hashlib.sha256
+        ).hexdigest()
+
     @staticmethod
     def generate_id(prefix: str = "img") -> str:
         """Generate a unique artifact ID."""
         return f"{prefix}_{uuid.uuid4().hex}"
+
+    def _eligible(
+        self, namespace: str, object_id: str, filename: str, content_type: str, size: int
+    ) -> bool:
+        """Whether a write should try compression; records skipped outcomes."""
+        if self._config.compression != codec.ZSTD:
+            return False
+        if not codec.is_compressible_type(content_type):
+            codec.record_write(namespace, "not_compressible")
+            return False
+        if size < codec.MIN_COMPRESS_BYTES:
+            codec.record_write(namespace, "too_small")
+            return False
+        if not codec.has_encoded_form(namespace, object_id, filename):
+            codec.record_write(namespace, "name_too_long")
+            return False
+        return True
 
     def save(
         self,
@@ -585,7 +1014,62 @@ class ArtifactStore:
         owner_email: str | None = None,
     ) -> None:
         """Save an already materialized artifact (sync), without a size ceiling."""
-        self._backend.save(namespace, object_id, filename, content, content_type, owner_email)
+        stored, encoding = content, None
+        if self._eligible(namespace, object_id, filename, content_type, len(content)):
+            encoded = codec.compress_bytes(content)
+            if codec.is_worth_storing(len(content), len(encoded)):
+                stored, encoding = encoded, codec.ZSTD
+                codec.record_write(namespace, codec.ZSTD, len(content), len(encoded))
+            else:
+                codec.record_write(namespace, "low_ratio")
+        self._backend.save(
+            namespace,
+            object_id,
+            filename,
+            stored,
+            content_type,
+            owner_email,
+            size=len(content),
+            encoding=encoding,
+        )
+
+    def _save_file(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        source: BinaryIO,
+        size: int,
+        content_type: str,
+        owner_email: str | None,
+    ) -> None:
+        """Publish a seekable local file, compressing it through a second spool if eligible."""
+        if not self._eligible(namespace, object_id, filename, content_type, size):
+            self._backend.save_file(
+                namespace, object_id, filename, source, size, content_type, owner_email
+            )
+            return
+        with tempfile.TemporaryFile() as encoded:
+            stored = codec.compress_file(source, encoded, size)
+            if codec.is_worth_storing(size, stored):
+                codec.record_write(namespace, codec.ZSTD, size, stored)
+                encoded.seek(0)
+                self._backend.save_file(
+                    namespace,
+                    object_id,
+                    filename,
+                    encoded,
+                    size,
+                    content_type,
+                    owner_email,
+                    encoding=codec.ZSTD,
+                )
+                return
+        codec.record_write(namespace, "low_ratio")
+        source.seek(0)
+        self._backend.save_file(
+            namespace, object_id, filename, source, size, content_type, owner_email
+        )
 
     def load(self, namespace: str, object_id: str, filename: str) -> tuple[bytes, str]:
         """Load artifact content and content_type (sync)."""
@@ -766,6 +1250,12 @@ class ArtifactStore:
 
         return await asyncio.to_thread(self.load, namespace, object_id, filename)
 
+    async def async_abort_superseded_uploads(
+        self, namespace: str, object_id: str, keep: str | None
+    ) -> None:
+        """Abort every incomplete upload of an object but the live one (none if ``keep`` is None)."""
+        await storage_io(self._backend.abort_uploads, namespace, object_id, keep)
+
     async def async_discard_staged_object(self, namespace: str, object_id: str) -> None:
         """Reclaim abandoned streams and bytes after durable deletion fencing."""
         await storage_io(self._backend.abort_uploads, namespace, object_id)
@@ -797,7 +1287,7 @@ class ArtifactStore:
                 raise ValueError("Empty artifact stream")
             await asyncio.to_thread(source.seek, 0)
             await asyncio.to_thread(
-                self._backend.save_file,
+                self._save_file,
                 namespace,
                 object_id,
                 filename,
@@ -824,9 +1314,26 @@ class ArtifactStore:
         validate_json: bool = False,
     ) -> tuple[int, str]:
         """Store exact raw bytes without a file-size ceiling or whole-file buffers."""
-        writer = self._backend.stream_writer(
-            namespace, object_id, filename, expected_size, content_type
-        )
+        writer: StreamWriter
+        if self._eligible(namespace, object_id, filename, content_type, expected_size):
+
+            def open_writer(encoding: str | None) -> StreamWriter:
+                return self._backend.stream_writer(
+                    namespace, object_id, filename, expected_size, content_type, encoding
+                )
+
+            writer = EncodingStreamWriter(
+                open_writer, namespace=namespace, expected_size=expected_size
+            )
+        else:
+            writer = await storage_io(
+                self._backend.stream_writer,
+                namespace,
+                object_id,
+                filename,
+                expected_size,
+                content_type,
+            )
         return await write_stream(
             writer,
             content,
@@ -867,6 +1374,75 @@ class ArtifactStore:
         finally:
             if source is not None:
                 await storage_io(source.close)
+
+    async def async_create_part_upload(
+        self, namespace: str, object_id: str, filename: str, content_type: str
+    ) -> str:
+        """Start a resumable upload; callers reserve its generation in the DB first."""
+        return await storage_io(
+            self._backend.create_part_upload, namespace, object_id, filename, content_type
+        )
+
+    async def async_put_part(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        upload_id: str,
+        part_number: int,
+        source: BinaryIO,
+        size: int,
+        sha256: str,
+    ) -> str:
+        """Store a hash-verified part from a seekable local file; returns its ETag."""
+        return await storage_io(
+            self._backend.put_part,
+            namespace,
+            object_id,
+            filename,
+            upload_id,
+            part_number,
+            source,
+            size,
+            sha256,
+        )
+
+    async def async_complete_part_upload(
+        self,
+        namespace: str,
+        object_id: str,
+        filename: str,
+        upload_id: str,
+        parts: list[UploadedPart],
+        content_type: str,
+        owner_email: str | None,
+        size: int,
+    ) -> None:
+        """Publish the parts; a lost acknowledgment is resolved by async_object_digest."""
+        await storage_io(
+            self._backend.complete_part_upload,
+            namespace,
+            object_id,
+            filename,
+            upload_id,
+            parts,
+            content_type,
+            owner_email,
+            size,
+        )
+
+    async def async_object_digest(
+        self, namespace: str, object_id: str, filename: str
+    ) -> tuple[int, str] | None:
+        """Size and SHA-256 of the stored object in one streamed pass, or None if absent."""
+        size = await storage_io(self._backend.object_size, namespace, object_id, filename)
+        if size is None:
+            return None
+        digest = hashlib.sha256()
+        if size:
+            async for block in self.async_read_range(namespace, object_id, filename, 0, size - 1):
+                digest.update(block)
+        return size, digest.hexdigest()
 
     async def async_load_metadata(
         self, namespace: str, object_id: str, filename: str

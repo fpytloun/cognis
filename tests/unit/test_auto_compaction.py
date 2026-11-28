@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock
@@ -17,7 +18,7 @@ from cognis.core.agent_loop import (
     SessionLock,
     StepContext,
 )
-from cognis.core.compaction import CompactionModelContext, CompactionResult
+from cognis.core.compaction import CompactionResult, LiveSummaryRequest
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.session_cache import CachedEvent, CachedSessionState
 from cognis.models.agent import AgentDefinition
@@ -44,7 +45,7 @@ class _FakeCompactionStrategy:
         fail: bool = False,
         slow: float = 0.0,
     ) -> None:
-        self.calls: list[tuple[str, str, bool]] = []  # (session_id, trigger, long_lived_chat)
+        self.calls: list[tuple[str, str]] = []  # (session_id, trigger)
         self.preserve_turns = 2
         self._result = result or CompactionResult(
             compacted=True,
@@ -57,18 +58,20 @@ class _FakeCompactionStrategy:
         self._fail = fail
         self._slow = slow
         self.fallback_calls: list[tuple[str, str]] = []
-        self.model_contexts: list[object | None] = []
+        self.summary_requests: list[LiveSummaryRequest] = []
 
     async def compact(
         self,
         session: SessionModel,
         *,
+        prepare_summary_request: Callable[[], Awaitable[LiveSummaryRequest]],
         trigger: str = "manual",
-        model_context: object | None = None,
-        long_lived_chat: bool = False,
+        compaction_id: str | None = None,
     ) -> CompactionResult:
-        self.model_contexts.append(model_context)
-        self.calls.append((session.session_id, trigger, long_lived_chat))
+        del compaction_id
+        self.calls.append((session.session_id, trigger))
+        # Like the real strategy: the request is prepared inside the attempt.
+        self.summary_requests.append(await prepare_summary_request())
         if self._slow:
             await asyncio.sleep(self._slow)
         if self._fail:
@@ -80,9 +83,9 @@ class _FakeCompactionStrategy:
         session: SessionModel,
         *,
         trigger: str = "manual",
-        model_context: object | None = None,
+        compaction_id: str | None = None,
     ) -> CompactionResult:
-        del model_context
+        del compaction_id
         self.fallback_calls.append((session.session_id, trigger))
         return CompactionResult(
             compacted=True,
@@ -92,6 +95,19 @@ class _FakeCompactionStrategy:
             turns_compacted=5,
             events_compacted=40,
         )
+
+
+async def _summary_text() -> str:
+    return "Auto-compaction summary text"
+
+
+SUMMARY_REQUEST = LiveSummaryRequest(
+    summarize=_summary_text, model="session-model", provider_id="provider-1", prompt_budget_tokens=0
+)
+
+
+async def PREPARE() -> LiveSummaryRequest:  # noqa: N802
+    return SUMMARY_REQUEST
 
 
 class _FakeGuardrails:
@@ -241,6 +257,9 @@ class _FakeSessionCache:
             initialized=True,
         )
 
+    async def acquire_context_snapshot(self, session: SessionModel) -> CachedSessionState | None:
+        return self.get_entry(session.session_id)
+
     async def apply_compaction(
         self, session: SessionModel, *, summary: str, compaction_seq: int
     ) -> None:
@@ -369,7 +388,9 @@ async def test_compaction_bounds_only_consecutive_recovery_attempts(
     ctx.compaction_recursion_depth = depth
     run = CompactionRunContext(trigger=trigger, reason="context_pressure")
 
-    result = await loop._auto_compact(ctx, run=run, trigger=trigger)
+    result = await loop._auto_compact(
+        ctx, prepare_summary_request=PREPARE, run=run, trigger=trigger
+    )
 
     if depth == 2:
         assert result is None
@@ -401,6 +422,7 @@ async def test_compaction_without_summarized_events_publishes_terminal_status(
     )
     result = await loop._auto_compact(
         _step_context(),
+        prepare_summary_request=PREPARE,
         run=CompactionRunContext(trigger="pre_turn_auto", reason="context_compaction_threshold")
         if explicit_run
         else None,
@@ -446,6 +468,7 @@ async def test_rejected_compaction_append_is_not_published(reject_start: bool) -
     with pytest.raises(RuntimeError, match="rejected compaction event"):
         await loop._auto_compact(  # noqa: SLF001
             _step_context(),
+            prepare_summary_request=PREPARE,
             run=CompactionRunContext(
                 trigger="pre_turn_auto",
                 reason="context_compaction_threshold",
@@ -458,7 +481,7 @@ async def test_rejected_compaction_append_is_not_published(reject_start: bool) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["summary", "model_context", "fallback"])
+@pytest.mark.parametrize("stage", ["summary", "fallback"])
 async def test_cancelling_compaction_persists_terminal_occurrence(
     monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
@@ -483,14 +506,13 @@ async def test_cancelling_compaction_persists_terminal_occurrence(
         entered.set()
         await asyncio.Event().wait()
 
-    if stage == "model_context":
-        monkeypatch.setattr(loop, "_resolve_compaction_model_context", block)
-    elif stage == "fallback":
+    if stage == "fallback":
         monkeypatch.setattr("cognis.core.agent_loop.AUTO_COMPACTION_TIMEOUT_SECONDS", 0.01)
         monkeypatch.setattr(loop.compaction_strategy, "compact_with_fallback", block)
     task = asyncio.create_task(
         loop._auto_compact(
             _step_context(),
+            prepare_summary_request=PREPARE,
             run=CompactionRunContext(trigger="tool_loop_pressure", reason="pressure"),
             emit_timeout_notice=False,
         )
@@ -542,13 +564,14 @@ async def test_auto_compact_triggers_rotation_and_caches() -> None:
     )
 
     ctx = _step_context()
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
     assert result is not None
     await loop._rotate_after_compaction(ctx, result, trigger="automatic")
 
     # Compaction was called with trigger="automatic"
     assert len(compaction.calls) == 1
-    assert compaction.calls[0] == ("session-1", "automatic", False)
+    assert compaction.calls[0] == ("session-1", "automatic")
+    assert compaction.summary_requests == [SUMMARY_REQUEST]
 
     # Session was rotated
     assert len(session_mgr.rotations) == 1
@@ -741,35 +764,6 @@ async def test_terminal_session_is_blocked_at_each_tool_dispatch() -> None:
 
 
 @pytest.mark.asyncio
-async def test_auto_compact_resolves_model_context_before_cycle_model_call() -> None:
-    """Pre-turn auto-compaction has a concrete model for same-session routing."""
-
-    compaction = _FakeCompactionStrategy()
-    cache = _FakeSessionCache(entry=_cache_entry_with_events(5))
-    llm = _FakeLLM()
-    loop = _minimal_agent_loop(compaction=compaction, session_cache=cache, llm=llm)
-
-    ctx = _step_context()
-    result = await loop._auto_compact(ctx)
-
-    assert result is not None
-    assert llm.resolve_calls == [
-        {
-            "explicit_model": None,
-            "task_type": "default",
-            "explicit_provider_id": None,
-            "acting_user_email": "user@example.com",
-        }
-    ]
-    model_context = compaction.model_contexts[0]
-    assert isinstance(model_context, CompactionModelContext)
-    assert model_context.model == "default-model"
-    assert model_context.provider_id == "default-provider"
-    assert ctx.current_model == "default-model"
-    assert ctx.current_provider_id == "default-provider"
-
-
-@pytest.mark.asyncio
 async def test_auto_compact_skips_when_few_events() -> None:
     """Early exit when user event count <= preserve_turns."""
     compaction = _FakeCompactionStrategy()
@@ -778,7 +772,7 @@ async def test_auto_compact_skips_when_few_events() -> None:
 
     loop = _minimal_agent_loop(compaction=compaction, session_cache=cache)
     ctx = _step_context()
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
 
     # Compaction should not be called
     assert result is None
@@ -810,7 +804,7 @@ async def test_auto_compact_does_not_skip_large_tool_heavy_single_turn() -> None
     cache = _FakeSessionCache(entry=entry)
     loop = _minimal_agent_loop(compaction=compaction, session_cache=cache)
 
-    result = await loop._auto_compact(_step_context())
+    result = await loop._auto_compact(_step_context(), prepare_summary_request=PREPARE)
 
     assert result is not None
     assert result.compacted
@@ -832,7 +826,7 @@ async def test_auto_compact_skips_when_noop() -> None:
         session_cache=cache,
     )
     ctx = _step_context()
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
 
     assert result is not None
     assert result.compacted is False
@@ -860,7 +854,7 @@ async def test_auto_compact_compaction_failure_returns_none() -> None:
     ctx = _step_context()
 
     # Should not raise; compact() already handled its own fallback internally.
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
 
     assert result is None
     assert len(compaction.calls) == 1
@@ -883,7 +877,7 @@ async def test_auto_compact_rotation_failure_is_graceful() -> None:
     ctx = _step_context()
 
     # Should not raise
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
     assert result is not None
     rotated = await loop._rotate_after_compaction(ctx, result, trigger="automatic")
 
@@ -916,7 +910,7 @@ async def test_auto_compact_timeout_is_graceful() -> None:
     original_timeout = agent_loop_mod.AUTO_COMPACTION_TIMEOUT_SECONDS
     agent_loop_mod.AUTO_COMPACTION_TIMEOUT_SECONDS = 0.05
     try:
-        result = await loop._auto_compact(ctx, run=run)
+        result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE, run=run)
     finally:
         agent_loop_mod.AUTO_COMPACTION_TIMEOUT_SECONDS = original_timeout
 
@@ -943,7 +937,7 @@ async def test_auto_compact_no_cache_entry_runs_normally() -> None:
         session_cache=cache,
     )
     ctx = _step_context()
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
     assert result is not None
     await loop._rotate_after_compaction(ctx, result, trigger="automatic")
 
@@ -953,7 +947,12 @@ async def test_auto_compact_no_cache_entry_runs_normally() -> None:
 
 
 @pytest.mark.asyncio
-async def test_idle_checkpoint_compacts_with_ambient_prompt_and_trigger() -> None:
+async def test_idle_checkpoint_compacts_with_ambient_prompt_and_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core.compaction.strategy import IDLE_RENEWAL_COMPACTION_ADDENDUM
+    from cognis.core.inference_preparation import AuxiliaryInference
+
     compaction = _FakeCompactionStrategy()
     session_mgr = _FakeSessionManager()
     cache = _FakeSessionCache(entry=_cache_entry_with_events(11))
@@ -964,6 +963,21 @@ async def test_idle_checkpoint_compacts_with_ambient_prompt_and_trigger() -> Non
         published.append(event)
 
     bus.subscribe_all(capture)
+    instructions: list[str] = []
+
+    async def prepare(**kwargs: Any) -> AuxiliaryInference:
+        # Between turns the conversation's own request is prepared with the
+        # compaction instruction appended.
+        instructions.append(kwargs["instruction"])
+        return AuxiliaryInference(
+            messages=[{"role": "user", "content": kwargs["instruction"]}],
+            tools=[],
+            model="session-model",
+            provider_id="provider-1",
+            request_kwargs={},
+        )
+
+    monkeypatch.setattr("cognis.core.detached_inference.prepare_detached_inference", prepare)
     loop = _minimal_agent_loop(
         compaction=compaction,
         session_manager=session_mgr,
@@ -983,10 +997,51 @@ async def test_idle_checkpoint_compacts_with_ambient_prompt_and_trigger() -> Non
     )
 
     assert new_session is not None
-    assert compaction.calls == [("session-1", "idle_checkpoint", True)]
+    assert compaction.calls == [("session-1", "idle_checkpoint")]
+    assert len(instructions) == 1
+    assert IDLE_RENEWAL_COMPACTION_ADDENDUM in instructions[0]
+    request = compaction.summary_requests[0]
+    assert (request.model, request.provider_id) == ("session-model", "provider-1")
     assert len(session_mgr.rotations) == 1
     assert session_mgr.rotations[0]["transition"] is SessionTransition.RENEW
     assert published[0].data["trigger"] == "idle_checkpoint"
+
+
+@pytest.mark.asyncio
+async def test_idle_checkpoint_stalled_preparation_times_out_into_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: the detached request was prepared before the compaction timeout."""
+
+    compaction = _FakeCompactionStrategy()
+    session_mgr = _FakeSessionManager()
+
+    async def stall(**_: Any) -> Any:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("cognis.core.detached_inference.prepare_detached_inference", stall)
+    monkeypatch.setattr("cognis.core.agent_loop.AUTO_COMPACTION_TIMEOUT_SECONDS", 0.05)
+    loop = _minimal_agent_loop(
+        compaction=compaction,
+        session_manager=session_mgr,
+        session_cache=_FakeSessionCache(entry=_cache_entry_with_events(11)),
+    )
+
+    new_session = await asyncio.wait_for(
+        loop.run_idle_checkpoint_compaction(
+            conversation=_conversation(),
+            session=_session(),
+            agent=AgentDefinition(
+                agent_id="agent-1", name="Test Agent", owner_email="user@example.com"
+            ),
+            min_events=20,
+        ),
+        timeout=10,
+    )
+
+    assert new_session is not None
+    assert compaction.fallback_calls == [("session-1", "idle_checkpoint_timeout_fallback")]
+    assert len(session_mgr.rotations) == 1
 
 
 @pytest.mark.asyncio
@@ -1075,7 +1130,7 @@ async def test_auto_compact_skips_when_another_controller_holds_the_lease() -> N
     leases.busy.add("compaction:session:session-1")
     loop = _fenced_loop(leases, compaction=compaction)
 
-    result = await loop._auto_compact(_step_context())
+    result = await loop._auto_compact(_step_context(), prepare_summary_request=PREPARE)
 
     assert result is None
     assert compaction.calls == [], "no LLM compaction while another owner compacts"
@@ -1090,7 +1145,7 @@ async def test_auto_compact_holds_lease_through_rotation_and_fences_it() -> None
     loop = _fenced_loop(leases, compaction=compaction, session_manager=session_mgr)
     ctx = _step_context()
 
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
     assert result is not None and result.compacted
     assert leases.acquired == ["compaction:session:session-1"]
     assert ctx.compaction_lease is not None, "lease must survive until rotation"
@@ -1114,7 +1169,7 @@ async def test_auto_compact_releases_lease_when_nothing_is_compacted() -> None:
     loop = _fenced_loop(leases, compaction=compaction)
     ctx = _step_context()
 
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
     assert result is not None and not result.compacted
     assert ctx.compaction_lease is None
     assert leases.released == ["compaction:session:session-1"]
@@ -1129,7 +1184,7 @@ async def test_rotation_refuses_after_takeover_between_check_and_commit() -> Non
     leases = _FakeLeaseStore()
     loop = _fenced_loop(leases, compaction=compaction, session_manager=session_mgr)
     ctx = _step_context()
-    result = await loop._auto_compact(ctx)
+    result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
     assert result is not None and result.compacted
 
     # Ownership changes after the entry check passed.
@@ -1158,7 +1213,7 @@ async def test_lost_direct_turn_fence_stops_compaction_before_any_work() -> None
 
     ctx.execution_fence = _LostFence()
     with pytest.raises(StaleDirectTurnOwner):
-        await loop._auto_compact(ctx)
+        await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
     assert compaction.calls == []
     assert leases.acquired == []
 

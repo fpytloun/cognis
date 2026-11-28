@@ -6,6 +6,93 @@ import { installTaskCockpitFixture } from './task-cockpit-fixture';
 
 test.use({ serviceWorkers: 'block' });
 
+for (const width of [1440, 390]) {
+  test(`Actions more menu opens runs in normal and fullscreen viewers at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    await installTaskCockpitFixture(page);
+    await page.route('**/api/auth/me', route => route.fulfill({ json: {
+      email: 'reviewer@cognis.test', name: 'Reviewer', role: 'user', is_active: true,
+    } }));
+    const id = 'dlv_0123456789abcdef0123456789abcdef';
+    const document = {
+      ...deliverable(id), format: 'rich', rich_payload: { type: 'report', version: 1, title: 'Action report',
+        blocks: [{ type: 'markdown', content: 'Action report contents.' }],
+        actions: { check: { label: 'Check the ledger' } } },
+    };
+    await page.route('**/api/v1/library/items/deliverable/*', route => route.fulfill({ json: { ...libraryItem('deliverable', id), format: 'rich' } }));
+    await page.route(/\/api\/v1\/(?:library\/)?deliverables\/[^/]+\/content$/, route => route.fulfill({ json: document }));
+    await page.route('**/api/v1/deliverables/*/revisions', route => route.fulfill({ json: { revisions: [] } }));
+    await page.route('**/api/v1/deliverables/*/data?*', route => route.fulfill({ json: {
+      deliverable_id: id, source_vector: {}, params: {}, options: {}, invalid_params: [], blocks: {},
+      evaluated_at: '2026-11-14T00:00:00Z', evaluator_version: 'rich-data-1',
+    } }));
+    await page.route('**/api/v1/library/items/deliverable/*/sharing', route => route.fulfill({ json: {
+      agents: [], project_id: null, owner_agent_id: null,
+    } }));
+    await page.route('**/api/v1/library/items/deliverable/*/people', route => route.fulfill({ json: {
+      kind: 'deliverable', lineage_id: id, items: [],
+    } }));
+    await page.route('**/api/v1/library/agents', route => route.fulfill({ json: [] }));
+    await page.route(`**/api/v1/deliverables/${id}`, route => route.fulfill({ json: document }));
+    await page.route('**/api/v1/deliverables/*/action-runs', route => route.fulfill({ json: {
+      can_act: true, can_inspect: true, items: [{
+        run_id: 'run-ledger', action: 'check', triggered_by: 'user:reviewer@cognis.test',
+        surface: 'owner', status: 'completed', created_at: '2026-11-04T12:00:00Z',
+        inputs: {}, params: {}, steps: [], outcome_summary: 'Ledger checked',
+      }],
+    } }));
+    // Enter through the authenticated app shell before opening the chat-only fixture.
+    await page.goto(`/library/deliverable/${id}`);
+    await expect(page.getByTestId('document-toolbar').first()).toBeVisible();
+    let expectedHeader: string[] | undefined;
+    for (const surface of ['chat', 'library']) {
+      await page.goto(surface === 'chat' ? `/chat-deliverable-fixture?api&favorites&ref=${id}` : `/library/deliverable/${id}`);
+      if (surface === 'chat') {
+        await page.getByLabel('More document actions', { exact: true }).click();
+        await page.getByRole('button', { name: 'Actions', exact: true }).click();
+        const panel = page.getByRole('dialog', { name: 'Actions', exact: true });
+        await expect(panel).toContainText('Ledger checked');
+        await panel.getByRole('button', { name: 'Close', exact: true }).click();
+        await page.getByRole('button', { name: 'Open fullscreen', exact: true }).click();
+      }
+      const viewer = surface === 'chat' || width === 390 ? page.locator('.rich-full') : page.locator('.rich-deliverable');
+      const header = viewer.getByTestId('document-toolbar');
+      await expect(header.getByLabel('More document actions', { exact: true })).toBeVisible();
+      await expect(header.getByRole('button', { name: 'Listen to this document' })).toBeVisible();
+      // Revisions live in the toolbar's ⋯ menu.
+      await header.getByLabel('More document actions', { exact: true }).click();
+      await expect(page.getByText('Revision 2 of 2')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(viewer).toContainText('Action report contents.');
+      await expect(viewer.getByText('Error: Data is unavailable.', { exact: false })).toHaveCount(0);
+      const names = await header.locator('button:visible, summary:visible').evaluateAll(nodes =>
+        nodes.map(node => node.getAttribute('aria-label') || node.textContent?.trim() || ''));
+      if (expectedHeader) expect(names).toEqual(expectedHeader);
+      else expectedHeader = names;
+      if (surface === 'library' && width === 390) {
+        const bounds = await viewer.boundingBox();
+        expect(bounds).toEqual({ x: 0, y: 0, width: 390, height: 900 });
+      }
+      await page.screenshot({ path: info.outputPath(`viewer-${width}-${surface}.png`) });
+      await viewer.getByLabel('More document actions', { exact: true }).click();
+      await viewer.getByRole('button', { name: 'Actions', exact: true }).click();
+      const panel = page.getByRole('dialog', { name: 'Actions', exact: true });
+      await expect(panel).toBeVisible();
+      await expect(panel).toContainText('Ledger checked');
+      // Clicking catches a visible sheet obscured by the fullscreen stacking context.
+      await panel.getByRole('button', { name: 'Refresh', exact: true }).click();
+      await page.screenshot({ path: info.outputPath(`actions-${width}-${surface}.png`) });
+      await panel.getByRole('button', { name: 'Close', exact: true }).click();
+      if (surface === 'library') {
+        await page.setViewportSize({ width: width === 390 ? 1440 : 390, height: 900 });
+        const resized = width === 390 ? page.locator('.rich-deliverable') : page.locator('.rich-full');
+        await expect(resized.getByTestId('document-toolbar')).toBeVisible();
+        await expect(resized).toContainText('Action report contents.');
+      }
+    }
+  });
+}
+
 for (const width of [390, 1440]) {
   test.describe(`${width}px`, () => {
     test.use({ viewport: { width, height: 900 }, isMobile: width === 390, hasTouch: width === 390 });
@@ -28,7 +115,7 @@ for (const width of [390, 1440]) {
           lineage_id: contentRef, revision: 2, latest_content_ref: contentRef,
           title: 'Release readiness report', format: kind === 'artifact' ? 'text' : 'markdown',
           canonical_text: { representation: 'feedback-text-v1', text_digest: digest, length: text.length, available_ranges: [[0, text.length]] },
-          capabilities: { read: true, comment: true, dispatch: true, moderate: false, disclose: false },
+          capabilities: { read: true, comment: true, dispatch: true, act: true, moderate: false, disclose: false },
         };
         function thread(locator: FeedbackAnchor['locator'], body: string): FeedbackThread {
           const id = randomUUID();

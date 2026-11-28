@@ -368,5 +368,5 @@ def test_contract_collections_are_immutable_and_reject_non_string_json_keys() ->
             wire_tools=({1: "not permitted"},),
             bindings=(),
         )
-    with pytest.raises(TypeError, match="keys must be strings"):
+    with pytest.raises(TypeError, match="key at \\$ must be a string"):
         sha256_fingerprint({1: "not permitted"})

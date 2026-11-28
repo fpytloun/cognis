@@ -28,6 +28,12 @@ again. A mutation with an unknown outcome is never replayed automatically;
 inspect its external effects before explicitly retrying it. Cancelling a task
 remains distinct from controller shutdown.
 
+Intaris admits each logical tool call once. When reconciliation shows that an
+interrupted deterministic step may run again (the call was never delivered, or
+the tool is read-only), the replay asks Intaris for a new admission under its
+own identity (`<call>.a1`, `.a2`, ...) instead of presenting the admitted call
+again. Events and executor receipts keep the original call ID.
+
 Task delegation reserves its child session and turn before creation. Recovery
 rejoins that child under its own configuration and tool scope; it does not launch
 a replacement child under the parent's authority. Completed child results are
@@ -140,7 +146,29 @@ after the retry delay without consuming workflow quality attempts. Automatic
 recovery is bounded; if it is exhausted, the task retains the actual failure
 cause and offers a gate or a manual recovery action. **Continue task** resumes
 a paused task; **Retry task** resumes a failed task at its saved workflow
-position. It does not clone the task or repeat already accepted steps.
+position. It does not clone the task or repeat already accepted steps. A failed
+deterministic step runs again as a new step run with a new call identity when its
+call is settled and either its tool is read-only or the step failed before
+dispatching the call. Otherwise Retry keeps the failure and says so: the call
+ran, may have run, or its dispatch is still unsettled. Reconcile its effects,
+then start a new run of the task.
+
+When you know why a task failed, your primary agent can continue the same task
+with an instruction instead: `retry_task` with `instruction`, and optionally
+`from_step` naming the failed step or an earlier one. The target must be an
+agent step, and the instruction reaches it once, like a gate **Request
+Changes** note. Outputs of steps before `from_step`, deliverables, step history,
+and the task attempt are kept. `from_step` and the steps after it run again, as
+after a review route back: their old outputs are dropped, and condition and tool
+steps among them are evaluated again instead of reusing an earlier decision.
+Resuming the failed step itself continues its recorded session. Resuming an
+earlier step is refused while the failed step still has unsettled tool calls,
+and when it would re-enter a tool or program step that changed something and
+did not finish cleanly, including tool errors the workflow tolerated; retry
+without an instruction, or resume
+from a step after it. The REST endpoint `POST /api/v1/tasks/{task_id}/retry`
+accepts the same optional `instruction` and `from_step` body. Authorization is
+the same as for a plain retry.
 
 When a step runs more than once, the displayed accumulated duration includes all
 attempts. Latest-attempt timing remains available as secondary detail where the

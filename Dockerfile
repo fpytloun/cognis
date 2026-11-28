@@ -21,7 +21,8 @@ WORKDIR /src/packages/common
 
 COPY packages/common/ ./
 RUN pip install --no-cache-dir build \
-    && python -m build --wheel --outdir /dist
+    && python -m build --wheel --outdir /dist \
+    && sha256sum /dist/* > /dist.sha256
 
 
 FROM python:3.12-slim AS controller-wheel
@@ -41,7 +42,8 @@ RUN pip install --no-cache-dir build hatchling uv \
         --package cognis-controller \
         --extra postgres --extra s3 --extra redis --extra knowledgebase \
         --format requirements-txt --no-hashes --output-file /constraints.txt \
-    && pyproject-build --wheel --sdist --no-isolation --outdir /dist
+    && pyproject-build --wheel --sdist --no-isolation --outdir /dist \
+    && sha256sum /dist/* > /dist.sha256
 
 
 FROM python:3.12-slim AS runtime
@@ -70,6 +72,11 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1
 
+# Bind-mounted stage content is not part of a RUN's layer cache key. Copying the
+# wheel digests first makes the install below follow the wheels, so a rebuild
+# from cached wheel stages cannot reuse another commit's installed packages.
+COPY --from=common-wheel /dist.sha256 /tmp/common-wheels.sha256
+COPY --from=controller-wheel /dist.sha256 /tmp/controller-wheels.sha256
 RUN --mount=type=bind,from=common-wheel,source=/dist,target=/tmp/common-wheels \
     --mount=type=bind,from=controller-wheel,source=/dist,target=/tmp/controller-wheels \
     controller_wheel="$(find /tmp/controller-wheels -maxdepth 1 -name 'cognis_controller-*.whl' -print -quit)" \
@@ -81,6 +88,10 @@ RUN --mount=type=bind,from=common-wheel,source=/dist,target=/tmp/common-wheels \
     && python -c "import asyncpg, boto3, redis, qdrant_client" \
     && rm -rf /opt/venv/lib/python3.12/site-packages/pip* \
     && find /opt/venv -type d -name __pycache__ -prune -exec rm -rf '{}' +
+
+# Bundle the signed, version-specific SQLite extension before runtime lockdown.
+ENV COGNIS_DUCKDB_EXTENSION_DIRECTORY=/opt/cognis/duckdb-extensions
+RUN python -c "import duckdb; c=duckdb.connect(config={'extension_directory':'/opt/cognis/duckdb-extensions'}); c.execute(\"INSTALL sqlite FROM 'https://extensions.duckdb.org'\"); c.execute('LOAD sqlite')"
 
 # The controller must never download runtime assets. Tokenizer data ships in
 # the LiteLLM wheel; the LiteLLM cost map uses its bundled copy; the

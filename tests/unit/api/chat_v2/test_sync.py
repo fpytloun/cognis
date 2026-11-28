@@ -713,7 +713,8 @@ def test_latest_window_equal_timestamps_preserves_lineage_seq_event_id_order() -
         (2, 1, "event-1"),
         (2, 2, "event-0"),
     ]
-    assert actual.has_more_before is False
+    # Root-session seq 1 did not fit in the five-event window.
+    assert actual.has_more_before is True
 
 
 @pytest.mark.parametrize("seed", range(20))
@@ -884,6 +885,60 @@ def test_adaptive_snapshot_before_cursor_backfills_without_gap(
     assert [item.id for item in page.items] == ["user:1-1", "user:1-2"]
     assert page.has_more_before is True
     assert page.before_cursor
+
+
+def test_snapshot_window_ending_inside_root_session_backfills_its_older_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The root page fits within the read limit, so the store reports no older
+    # events, but the window budget keeps only its newest event.
+    monkeypatch.setattr(sync_module, "SNAPSHOT_WINDOW_EVENT_LIMIT", 3)
+    refs = _many_lineage(2)
+    store = FakeEventStore(
+        {
+            "intaris_0": [
+                _event_for("intaris_0", seq, "user_message", {"client_message_id": f"0-{seq}"})
+                for seq in (1, 2, 3)
+            ],
+            "intaris_1": [
+                _event_for("intaris_1", seq, "user_message", {"client_message_id": f"1-{seq}"})
+                for seq in (1, 2)
+            ],
+        }
+    )
+
+    snapshot = _run(
+        build_chat_snapshot(
+            conversation=_conversation(),
+            session_refs=refs,
+            event_store=store,
+            cursor_secret=SECRET,
+            now=NOW,
+        )
+    )
+    assert [item.id for item in snapshot.timeline.items] == ["user:0-3", "user:1-1", "user:1-2"]
+    assert snapshot.timeline.has_more_before is True
+    assert snapshot.timeline.before_cursor
+    assert snapshot.timeline.history_start_exact is True
+
+    pages = []
+    before = snapshot.timeline.before_cursor
+    while before:
+        page = _run(
+            build_timeline_backfill_response(
+                before=before,
+                session_refs=refs,
+                event_store=store,
+                cursor_secret=SECRET,
+                limit=1,
+                now=NOW,
+            )
+        )
+        pages.append(([item.id for item in page.items], page.has_more_before))
+        assert page.history_start_exact is True
+        before = page.before_cursor
+
+    assert pages == [(["user:0-2"], True), (["user:0-1"], False)]
 
 
 def test_child_snapshot_reads_newest_200_events_and_backfills_complete_history() -> None:
@@ -2256,10 +2311,10 @@ async def _read_latest_window_eager(
             break
         ref = session_refs[lineage_index]
         page = pages[lineage_index]
-        tagged = sync_module._tag_events(page.events[-remaining:], ref)  # noqa: SLF001
-        raw_events.extend(tagged)
-        remaining -= len(tagged)
-        if page.has_more_before:
+        selected = page.events[-remaining:]
+        raw_events.extend(sync_module._tag_events(selected, ref))  # noqa: SLF001
+        remaining -= len(selected)
+        if page.has_more_before or len(selected) < len(page.events):
             has_more_before = True
             break
         if remaining <= 0 and lineage_index > 0:

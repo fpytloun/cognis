@@ -73,7 +73,7 @@ function source(disclose = true): ResolvedFeedbackSource {
     context: { kind: 'standalone' }, availability: 'available', format: 'plain',
     permitted_locator_kinds: ['whole'], lineage_id: null, revision: 1, latest_content_ref: null,
     canonical_text: null, title: 'Review document',
-    capabilities: { read: true, comment: true, moderate: true, dispatch: false, disclose },
+    capabilities: { read: true, comment: true, act: false, moderate: true, dispatch: false, disclose },
   };
 }
 
@@ -100,7 +100,7 @@ it('selects a public viewer and sends explicit comment permission only on creati
   await fireEvent.click(screen.getByRole('checkbox', { name: 'Allow comments' }));
   expect(createLink).not.toHaveBeenCalled();
   await fireEvent.click(screen.getByRole('button', { name: 'Create public link' }));
-  await waitFor(() => expect(createLink).toHaveBeenCalledWith({ ttl_seconds: 604800, mode: 'view', allow_comments: true }));
+  await waitFor(() => expect(createLink).toHaveBeenCalledWith({ ttl_seconds: 604800, mode: 'view', allow_comments: true, allow_actions: false }));
 });
 
 it('removes comment permission for downloads without changing internal recipient permissions', async () => {

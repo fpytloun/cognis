@@ -71,10 +71,14 @@ def artifact_access(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def authorize(*args: object, **kwargs: object) -> bool:
         return bool(state["authorized"])
 
+    async def no_denial_reason(*args: object, **kwargs: object) -> None:
+        return None
+
     monkeypatch.setattr("cognis.core.deliverable_authoring.get_artifact_record", get_record)
     monkeypatch.setattr(
         "cognis.core.deliverable_authoring.artifact_authorized_for_conversation", authorize
     )
+    monkeypatch.setattr("cognis.core.deliverable_authoring.content_access_denial", no_denial_reason)
     return state
 
 
@@ -163,6 +167,9 @@ async def test_dashboard_action_injects_and_normalizes_presentation() -> None:
         (b'{"title":"A","title":"B","blocks":[]}', "invalid_json"),
         (b'{"title":"A","blocks":[],"value":NaN}', "invalid_json"),
         (b"[]", "invalid_payload"),
+        pytest.param(
+            b'{"blocks":' + b"[" * 100_000 + b"]" * 100_000 + b"}", "invalid_json", id="deep"
+        ),
     ],
 )
 async def test_artifact_json_failures_are_closed(
@@ -191,6 +198,13 @@ async def test_artifact_access_and_lifecycle_fail_closed(
     with pytest.raises(DeliverableAuthoringError) as exc_info:
         await _resolve_artifact(_Store(json.dumps(_PAYLOAD).encode()))
     assert exc_info.value.code == "artifact_unavailable"
+
+    # A readable payload published under a custom purpose says what to change.
+    artifact_access["record"] = _record(purpose="rich_payload")
+    with pytest.raises(DeliverableAuthoringError) as exc_info:
+        await _resolve_artifact(_Store(json.dumps(_PAYLOAD).encode()))
+    assert exc_info.value.code == "invalid_payload_artifact_purpose"
+    assert "purpose 'rich_payload'" in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -242,17 +256,17 @@ async def test_rich_rejects_removed_shapes_and_authored_presentation() -> None:
             )
 
     payload = deepcopy(_PAYLOAD)
-    payload["metadata"]["presentation"] = "pulse"
+    payload["type"] = "report"
     with pytest.raises(DeliverableAuthoringError) as exc_info:
         await resolve_deliverable_authoring(
-            {"action": "rich", "payload": payload},
+            {"action": "rich:pulse", "payload": payload},
             session_factory=None,
             artifact_store=None,
             owner_email="owner@example.com",
             conversation_id="conv_1",
             agent_id="agent_1",
         )
-    assert exc_info.value.code == "author_selected_presentation"
+    assert exc_info.value.code == "conflicting_presentation"
 
     payload = deepcopy(_PAYLOAD)
     payload["metadata"] = []

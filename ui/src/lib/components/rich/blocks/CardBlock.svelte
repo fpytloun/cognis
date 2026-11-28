@@ -13,6 +13,8 @@
   import RichBlockList from '../RichBlockList.svelte';
   import RichIcon from '../RichIcon.svelte';
   import RichMedia from '../RichMedia.svelte';
+  import { getActionsContext } from '../actions';
+  const actionState = getActionsContext()?.state;
 
   export let block: RichBlock;
   export let sources: Record<string, unknown>[] = [];
@@ -28,19 +30,17 @@
   $: span = blockSpan(block);
   $: variant = ['editorial', 'feature', 'status', 'action', 'metric', 'compact', 'visual'].includes(String(block.variant))
     ? String(block.variant) : 'editorial';
-  $: href = safeUrl(block.href);
+  $: href = typeof block.run === 'string' ? '' : safeUrl(block.href);
   $: summary = blockText(block, 'summary') || blockText(block, 'dek');
   $: media = blockMedia(block);
   // Read-only signal from RichMedia: true only once an image source exists
   // and has not failed to load. Starts false and updates asynchronously
   // once the browser resolves (or fails to resolve) the image.
   let mediaVisible = false;
-  // `visual` is an image-forward treatment: the media becomes a full-bleed
-  // background behind the header/summary/body, like HeroBlock's
-  // `.has-media` overlay. Without a resolvable image (no media authored, an
-  // unresolvable source, or a failed load) it gracefully degrades to the
-  // same flat card layout as every other variant instead of rendering an
-  // empty overlay shell with light-on-dark text and no image behind it.
+  // `visual` is an image-forward treatment: a full-width cover image above
+  // the header/summary/body that opens the shared lightbox. Without a
+  // resolvable image (no media authored, an unresolvable source, or a failed
+  // load) it degrades to the same flat card layout as every other variant.
   $: isVisualMedia = variant === 'visual' && mediaVisible;
 </script>
 
@@ -56,7 +56,10 @@
     {media}
     fallbackAlt={blockTitle(block)}
     {mediaUrlFor}
-    placementOverride={isVisualMedia ? 'background' : ''}
+    placementOverride={variant === 'visual' ? 'cover' : ''}
+    zoomable={variant === 'visual'}
+    caption={blockTitle(block)}
+    displayWidth={960}
     bind:hasVisibleMedia={mediaVisible}
   />
   <div class="rich-card-body">
@@ -73,5 +76,8 @@
     {#if summary}<p class="rich-card-summary">{@html renderInlineMarkdown(summary)}</p>{/if}
     {#if blockText(block)}<div class="rich-markdown">{@html renderMarkdown(blockText(block))}</div>{/if}
     {#if children.length > 0}<RichBlockList blocks={children} {sources} {mediaUrlFor} />{/if}
+    {#if typeof block.run === 'string' && $actionState?.interactive}
+      {#await import('../ActionControl.svelte') then module}<svelte:component this={module.default} name={block.run} />{/await}
+    {/if}
   </div>
 </article>

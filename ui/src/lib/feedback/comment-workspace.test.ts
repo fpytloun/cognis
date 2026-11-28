@@ -15,7 +15,7 @@ function owner() {
     source: { kind: 'document', content_ref: `art_${crypto.randomUUID().replaceAll('-', '')}` }, context: { kind: 'chat', conversation_id: crypto.randomUUID() },
     content_digest: 'a'.repeat(64), lineage_id: null, revision: 1, latest_content_ref: null, format: 'markdown', title: 'Review source',
     availability: 'available', canonical_text: null, permitted_locator_kinds: ['whole'],
-    capabilities: { read: true, comment: true, dispatch: true, moderate: false, disclose: false } };
+    capabilities: { read: true, comment: true, act: false, dispatch: true, moderate: false, disclose: false } };
   const result = new FeedbackController(source.source, source.context);
   result.patch({ source, loading: false });
   owners.push(result);

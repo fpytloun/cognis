@@ -55,7 +55,7 @@ export function setViewerTheme(value: ViewerTheme): void {
 export function observeViewerTheme(node: Element, changed: () => void): () => void {
   const observer = new MutationObserver(changed);
   for (let ancestor: Element | null = node; ancestor; ancestor = ancestor.parentElement) {
-    observer.observe(ancestor, { attributes: true, attributeFilter: ['data-viewer-theme', 'data-resolved-theme', 'data-theme-family'] });
+    observer.observe(ancestor, { attributes: true, attributeFilter: ['data-viewer-theme', 'data-resolved-theme', 'data-theme-family', 'data-doc-accent'] });
   }
   return () => observer.disconnect();
 }

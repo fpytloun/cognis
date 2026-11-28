@@ -34,6 +34,24 @@ def agent_profile_options(agent: AgentDefinition) -> list[dict[str, str | bool]]
     ]
 
 
+def profile_provider_id(
+    profile_provider_id: str | None,
+    profile_model: str | None,
+    agent_provider_id: str | None,
+) -> str | None:
+    """Return the provider paired with a profile's model selection.
+
+    A named ``cognis/<route>`` model already chooses its providers, so it never
+    inherits the agent's concrete default provider.
+    """
+
+    if profile_provider_id is not None:
+        return profile_provider_id
+    if profile_model is not None and profile_model.startswith("cognis/"):
+        return None
+    return agent_provider_id
+
+
 def format_available_agent_profiles(agent: AgentDefinition) -> str:
     """Format discoverable profile IDs and descriptions for validation errors."""
 
@@ -59,6 +77,8 @@ class ResolvedAgentProfile:
     memory_backend_options: dict[str, object]
     description: str
     synthetic: bool = False
+    # Profile value, else the agent default; None uses the model catalog window.
+    context_window_limit: int | None = None
 
     @property
     def system_prompt_extra_hash(self) -> str | None:
@@ -177,13 +197,13 @@ def resolve_agent_profile(
                 f"Agent profile '{requested}' does not exist for agent '{agent.agent_id}'. "
                 f"Available profiles: {format_available_agent_profiles(agent)}"
             )
-        return _resolved_from_profile(requested, profile, requested, source)
+        return _resolved_from_profile(agent, requested, profile, requested, source)
 
     default_id = normalize_agent_profile_id(agent.default_agent_profile_id)
     if default_id is not None:
         profile = profiles.get(default_id)
         if profile is not None and profile.enabled:
-            return _resolved_from_profile(None, profile, default_id, "agent_default")
+            return _resolved_from_profile(agent, None, profile, default_id, "agent_default")
 
     return _synthetic_default(agent)
 
@@ -208,10 +228,12 @@ def _synthetic_default(
         memory_backend_options={},
         description="Synthetic default profile derived from the agent LLM configuration.",
         synthetic=True,
+        context_window_limit=llm_config.context_window_limit if llm_config else None,
     )
 
 
 def _resolved_from_profile(
+    agent: AgentDefinition,
     requested_profile_id: str | None,
     profile: AgentRuntimeProfile,
     profile_id: str,
@@ -237,6 +259,11 @@ def _resolved_from_profile(
         memory_backend_options=dict(profile.memory_backend_options),
         description=profile.description,
         synthetic=False,
+        context_window_limit=(
+            profile.context_window_limit
+            if profile.context_window_limit is not None
+            else (agent.llm_config.context_window_limit if agent.llm_config else None)
+        ),
     )
 
 

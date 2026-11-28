@@ -18,7 +18,7 @@
       source: { kind: 'document', content_ref: 'table-fixture-document' }, content_digest: 'a'.repeat(64),
       availability: 'available', permitted_locator_kinds: ['rich'], context: { kind: 'standalone' },
       lineage_id: null, revision: 1, latest_content_ref: null,
-      capabilities: { read: true, comment: true, moderate: false, dispatch: false, disclose: false },
+      capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: false, disclose: false },
       title: 'Release data', format: 'rich', canonical_text: null },
     context: { kind: 'standalone' }, get mode() { return mode; }, tool: 'text',
     supported_locator_kinds: ['rich'], completeness: 'available', highlights: [], selected_thread_id: null,

@@ -196,6 +196,32 @@ async def test_metadata_http_access_ranking_and_pages(palette_app):
     assert revoked.json()["items"] == []
 
 
+async def test_deliverable_results_carry_their_identity_icon(palette_app):
+    app, client, _ = palette_app
+    async with app.state.session_factory() as session:
+        from cognis.store.models import DeliverableRow
+
+        doc = await session.scalar(sa.select(DeliverableRow))
+        doc_id = doc.deliverable_id
+        doc.render_metadata = {
+            **(doc.render_metadata or {}),
+            "viewer_identity": {"icon": {"key": "media_" + "a" * 24, "alt": "Cup"}},
+        }
+        await session.commit()
+    response = await client.get(
+        "/api/v1/search/palette", headers={"x-user": OWNER}, params={"q": "command", "limit": 40}
+    )
+    icons = {row["id"]: row["icon"] for row in response.json()["items"]}
+    assert icons.pop(doc_id) == {
+        "kind": "image",
+        "name": None,
+        "url": f"/api/v1/deliverables/{doc_id}/media/media_{'a' * 24}?w=160",
+        "accent": None,
+        "alt": "Cup",
+    }
+    assert set(icons.values()) == {None}
+
+
 async def test_index_rename_delete_cursor_binding_and_backfill(palette_app, monkeypatch):
     app, client, engine = palette_app
     async with app.state.session_factory() as session:
@@ -625,7 +651,7 @@ async def test_agent_metadata_is_authorized_and_every_result_has_update_time(pal
     for row in rows:
         if row["kind"] in ("conversation", "task"):
             assert row["agent_name"] == "Palette engineer"
-            assert row["agent_avatar_url"] == "/api/v1/images/palette-avatar"
+            assert row["agent_avatar_url"] == "/api/v1/images/palette-avatar?size=256"
     shared = await client.get(
         "/api/v1/search/palette", headers={"x-user": READER}, params={"q": "command", "limit": 40}
     )
@@ -1119,7 +1145,7 @@ async def test_destination_visibility_aliases_and_canonical_routes(palette_app):
     )
     assert owned["project", "palette-project"]["href"] == "/projects/palette-project?tab=overview"
     project = owned["project", "palette-project"]
-    assert project["project_avatar_url"] == "/api/v1/images/palette%2Fproject%20avatar"
+    assert project["project_avatar_url"] == "/api/v1/images/palette%2Fproject%20avatar?size=256"
     assert project["project_icon"] == "cognis"
     assert project["project_color"] == "#fbbf24"
     assert all(

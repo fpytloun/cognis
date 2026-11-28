@@ -64,6 +64,7 @@ const payload = {
   metadata: { toc: { enabled: true } },
   blocks: [
     { type: 'hero', title: 'Export parity', subtitle: 'Diagrams, tables and Markdown remain identical offline.' },
+    { type: 'metric', title: 'Stock', value: 42 },
     { type: 'mermaid', title: 'Investigation', source: 'flowchart LR\nAlertmanager --> Intake --> Investigation --> RCA' },
     { type: 'table', title: 'Projects', columns: ['Project', 'Intake', 'Harness', 'Remediation', 'Surfaces', 'License'], rows: [
       ['HolmesGPT', 'Alertmanager CLI', 'LiteLLM tool-calling loop', 'GitHub toolset', 'CLI / Slack', 'Apache-2.0'],
@@ -106,6 +107,9 @@ for (const width of [390, 1440]) {
       });
       await hosted.goto(process.env.COGNIS_PARITY_URL ?? 'https://publication.test/view');
       await expect(hosted.locator('.rich-mermaid svg')).toHaveCount(fixture.diagrams);
+      if (!process.env.COGNIS_PARITY_SOURCE_HTML) {
+        await expect(hosted.locator('.rich-metric').filter({ hasText: 'Stock' })).toContainText('42');
+      }
       await hosted.evaluate(() => document.fonts.ready);
       await hosted.locator('[data-testid="rich-deliverable-body"] img').evaluateAll(images =>
         Promise.all(images.map(image => {
@@ -124,6 +128,9 @@ for (const width of [390, 1440]) {
       await context.setOffline(true);
       await offline.goto(pathToFileURL(filename).href);
       await expect(offline.locator('.rich-mermaid svg')).toHaveCount(fixture.diagrams);
+      if (!process.env.COGNIS_PARITY_SOURCE_HTML) {
+        await expect(offline.locator('.rich-metric').filter({ hasText: 'Stock' })).toContainText('42');
+      }
       await offline.evaluate(() => document.fonts.ready);
       await offline.locator('[data-testid="rich-deliverable-body"] img').evaluateAll(images =>
         Promise.all(images.map(image => {

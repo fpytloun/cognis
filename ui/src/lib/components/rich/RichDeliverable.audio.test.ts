@@ -32,7 +32,7 @@ it('renders the styled body while fallback audio is pending and preserves the po
   });
   const body = screen.getByTestId('rich-deliverable-body');
   expect(body).toHaveTextContent('Immediate document body.');
-  expect(screen.getByText('Loading audio controls…')).toBeInTheDocument();
+  expect(await screen.findByText('Loading audio controls…')).toBeInTheDocument();
   expect(client.context).not.toHaveBeenCalled();
   gate.resolve({ default: actualAudio.default });
   await waitFor(() => expect(screen.queryByText('Loading audio controls…')).toBeNull());

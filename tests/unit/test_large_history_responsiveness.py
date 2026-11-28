@@ -34,7 +34,6 @@ from test_context_assembler import (  # noqa: E402
 from cognis.core import cpu_offload  # noqa: E402
 from cognis.core.agent_loop import AgentLoop  # noqa: E402
 from cognis.core.context import ContextAssembler  # noqa: E402
-from cognis.core.context_projection import ProjectionPolicy, ProjectionTurnState  # noqa: E402
 from cognis.models.config import ModelInfo  # noqa: E402
 from cognis.providers.llm.litellm import LiteLLMProvider  # noqa: E402
 
@@ -147,7 +146,6 @@ def _assembler(cache: _SessionCache) -> ContextAssembler:
         session_cache=cache,
         session_manager=_SessionManager(),
         max_context_tokens=1_000_000,
-        compaction_threshold=0.85,
     )
 
 
@@ -193,6 +191,7 @@ async def test_large_history_assembly_and_projection_keep_the_loop_responsive(
         loop.providers = SimpleNamespace(llm=_RealCountingLLM())
         ctx = SimpleNamespace(
             current_model=MODEL,
+            context_window_limit=None,
             current_model_info=SimpleNamespace(max_input_tokens=1_000_000, max_output_tokens=0),
             agent=SimpleNamespace(llm_config=None),
             turn_id="turn-1",
@@ -200,15 +199,6 @@ async def test_large_history_assembly_and_projection_keep_the_loop_responsive(
             cancel_event=None,
             execution_fence=None,
             last_projection_snapshot=None,
-            projection_state=ProjectionTurnState(
-                turn_id="turn-1",
-                policy=ProjectionPolicy.from_budget(
-                    max_context_tokens=1_000_000,
-                    available_prompt_tokens=800_000,
-                    phase="within_turn",
-                    pressure_mode="normal",
-                ),
-            ),
         )
         projected = await loop._project_model_messages_for_budget_offloaded(
             ctx,

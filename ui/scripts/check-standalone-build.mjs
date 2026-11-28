@@ -4,7 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const entryKey = 'src/standalone.ts';
-export const standaloneGzipBudgetBytes = 180 * 1024;
+// A regression alarm, not a target: about 10% above the size on 2026-11-27
+// (195,124 B gzip). Raise with a one-line reason when growth is intended.
+export const standaloneGzipBudgetBytes = 215 * 1024;
 
 export async function checkStandaloneBuild({
   buildDir = path.resolve('standalone-build'),

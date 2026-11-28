@@ -53,10 +53,18 @@
     canMutateSchedule?: boolean;
   }>();
 
+  // A conversation window left minimized unmounts its body, so it costs no
+  // rendering; the view reloads from resident stores and its persisted draft.
+  // The mounted view vetoes parking while it still holds unsaved state.
+  function parkable(windowState: WorkspaceWindowState): boolean {
+    return windowState.kind === 'conversation';
+  }
+
   let measuredDevice = $state<'desktop' | 'tablet' | 'phone'>('desktop');
   const device = $derived(deviceClass ?? measuredDevice);
   type WorkspaceEntityRef = WorkspaceEscapeTarget & {
     toggleInspector?: (open?: boolean) => Promise<void> | undefined;
+    canPark?: () => boolean;
   };
   type WorkspaceWindowRef = {
     focusInspectorToggle(): void;
@@ -98,11 +106,23 @@
     return true;
   }
 
+  // A document window's panel is its sidebar. The window state holds it, so it follows the window through
+  // revisions; the document reports its own default on mount.
+  function isDocumentWindow(windowState: WorkspaceWindowState): boolean {
+    return windowState.kind === 'artifact' || windowState.kind === 'deliverable';
+  }
+
   function inspectorOpen(key: string): boolean {
-    return inspectorStates[key] ?? true;
+    const document = $manager.find((entry: WorkspaceWindowState) => entry.key === key && isDocumentWindow(entry));
+    return document ? document.sidebarOpen ?? false : inspectorStates[key] ?? true;
   }
 
   function setInspectorOpen(key: string, open: boolean, restoreFocus = false): void {
+    const document = $manager.find((entry: WorkspaceWindowState) => entry.key === key && isDocumentWindow(entry));
+    if (document) {
+      if (document.sidebarOpen !== open) manager.updateMetadata(key, { sidebarOpen: open });
+      return;
+    }
     inspectorStates[key] = open;
     if (restoreFocus && !open) queueMicrotask(() => windowRefs[key]?.focusInspectorToggle());
   }
@@ -124,7 +144,7 @@
   }
 
   function inspectorToggleHandler(windowState: WorkspaceWindowState): (() => void) | undefined {
-    return inspectorConversationId(windowState)
+    return isDocumentWindow(windowState) || inspectorConversationId(windowState)
       ? () => toggleInspector(windowState.key)
       : undefined;
   }
@@ -276,7 +296,10 @@
         onSnapPreview={(target) => snapPreview = target}
         inspectorExpanded={inspectorOpen(workspaceWindow.key)}
         inspectorControlsId={inspectorControlId(workspaceWindow)}
+        inspectorName={isDocumentWindow(workspaceWindow) ? 'document sidebar' : undefined}
         onToggleInspector={inspectorToggleHandler(workspaceWindow)}
+        parkWhenMinimized={parkable(workspaceWindow)}
+        canPark={() => entityRefs[workspaceWindow.key]?.canPark?.() ?? false}
       >
         {#snippet children()}
           <div class="contents" data-find-window inert={workspaceWindow.minimized} use:findWindow={workspaceWindow.key}>
@@ -321,10 +344,13 @@
             {/if}
           {:else if workspaceWindow.kind === 'artifact' || workspaceWindow.kind === 'deliverable'}
             <DashboardDocument
+              bind:this={entityRefs[workspaceWindow.key]}
               kind={workspaceWindow.kind}
               id={workspaceWindow.entityId}
               {manager}
               windowKey={workspaceWindow.key}
+              sidebarOpen={workspaceWindow.sidebarOpen}
+              onSidebarChange={(open) => setInspectorOpen(workspaceWindow.key, open)}
             />
           {:else}
             <DashboardEntityModal

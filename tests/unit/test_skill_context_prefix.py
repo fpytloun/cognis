@@ -325,7 +325,7 @@ async def test_skill_load_preserves_complete_tools_prefix_and_cold_eligibility(
     assert final_results[0]["instructions_loaded"] is reload_changed
     assert next(
         message["content"] for message in llm.requests[3] if message.get("tool_call_id") == "call_3"
-    ).startswith('<tool_result trust="untrusted">\n')
+    ).startswith("<tool_result id=")
     if reload_changed:
         assert "replace the previously loaded instructions" in loaded[-1].data["content"]
         assert "Read the refreshed calendar." in loaded[-1].data["content"]

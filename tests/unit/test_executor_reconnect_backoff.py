@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
+import threading
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import certifi
 import pytest
 import websockets
 
@@ -40,8 +45,11 @@ def _mock_registration(
     connection.__aenter__.return_value = ws
     monkeypatch.setattr(websockets, "connect", lambda *_args, **_kwargs: connection)
     monkeypatch.setattr(runner, "_refresh_resource_snapshot", AsyncMock(return_value=None))
+    monkeypatch.setattr(runner, "_current_capability_report", AsyncMock(return_value=None))
     monkeypatch.setattr(
-        runner, "_build_ready_params", lambda _snapshot: {"executor_id": runner.config.executor_id}
+        runner,
+        "_build_ready_params",
+        lambda _snapshot, _capabilities: {"executor_id": runner.config.executor_id},
     )
     return ws
 
@@ -134,7 +142,7 @@ async def test_failed_registration_preserves_backoff(
     "response",
     [
         {"result": {"status": "initializing", "executor_id": "executor-reconnect"}},
-        {"result": {"status": "registered", "executor_id": "different-executor"}},
+        {"result": {"status": "registered"}},
         {
             "id": "different-registration",
             "result": {"status": "registered", "executor_id": "executor-reconnect"},
@@ -177,3 +185,55 @@ async def test_cancellation_does_not_start_another_attempt(
 
     connect.assert_awaited_once()
     sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_loads_current_ca_bundle_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    end = "-----END CERTIFICATE-----"
+    bundle_certs = [
+        f"{pem.strip()}\n{end}\n" for pem in Path(certifi.where()).read_text().split(end)
+    ]
+    ca_file = tmp_path / "ca.pem"
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    tls_threads: list[int] = []
+    real_create_default_context = ssl.create_default_context
+
+    def _recording_create_default_context(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+        tls_threads.append(threading.get_ident())
+        return real_create_default_context(*args, **kwargs)
+
+    connect_contexts: list[ssl.SSLContext] = []
+
+    def _connect(*_args: Any, **kwargs: Any) -> Any:
+        connect_contexts.append(kwargs["ssl"])
+        raise ConnectionError("controller unavailable")
+
+    monkeypatch.setattr(ssl, "create_default_context", _recording_create_default_context)
+    monkeypatch.setattr(websockets, "connect", _connect)
+    runner = runner_module.ExecutorRunner(
+        ExecutorConfig(
+            executor_id="executor-reconnect",
+            controller_url="wss://controller.example.test/ws",
+            controller_token="token",
+        )
+    )
+
+    expected_trust = []
+    for index in range(2):
+        # The CA bundle is replaced between connection attempts.
+        ca_file.write_text(bundle_certs[index])
+        reference = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        reference.load_verify_locations(cafile=str(ca_file))
+        expected_trust.append({cert["subject"] for cert in reference.get_ca_certs()})
+        with pytest.raises(ConnectionError):
+            await runner._connect_and_serve()
+
+    assert expected_trust[0] != expected_trust[1]
+    assert [
+        {cert["subject"] for cert in context.get_ca_certs()} for context in connect_contexts
+    ] == expected_trust
+    assert len(tls_threads) == 2
+    assert threading.get_ident() not in tls_threads

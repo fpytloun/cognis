@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +66,37 @@ CODEX_FIELDS = (
     "tool_mode",
     "supports_parallel_tool_calls",
     "shell_type",
+)
+CODEX_NEW_FIELDS = (
+    "slug",
+    "prefer_websockets",
+    "support_verbosity",
+    "default_verbosity",
+    "apply_patch_tool_type",
+    "web_search_tool_type",
+    "input_modalities",
+    "supports_parallel_tool_calls",
+    "tool_mode",
+    "context_window",
+    "max_context_window",
+    "default_reasoning_summary",
+    "display_name",
+    "default_reasoning_level",
+    "supported_reasoning_levels",
+    "shell_type",
+    "visibility",
+    "minimal_client_version",
+    "supported_in_api",
+    "priority",
+    "available_in_plans",
+    "supports_search_tool",
+    "service_tiers",
+    "use_responses_lite",
+    "multi_agent_version",
+    "max_output_tokens",
+    "supports_pdf_input",
+    "supports_file_input",
+    "reasoning_summary_format",
 )
 
 
@@ -313,19 +347,20 @@ def read_from_ref(root: Path, ref: str, path: str) -> str:
     return result.stdout
 
 
-async def fetch_sources() -> dict[str, str]:
-    """Fetch only public, allowlisted endpoints; never send provider credentials."""
+async def fetch_sources(names: tuple[str, ...] | None = None) -> dict[str, bytes]:
+    """Fetch public, allowlisted endpoints; never send provider credentials."""
+    selected = names if names is not None else tuple(SOURCES)
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
 
-        async def fetch(url: str) -> str:
+        async def fetch(url: str) -> bytes:
             response = await client.get(url)
             response.raise_for_status()
             if len(response.content) > 8_000_000:
                 raise ValueError(f"model source too large: {url}")
-            return response.text
+            return response.content
 
-        pages = await asyncio.gather(*(fetch(url) for url in SOURCES.values()))
-    return dict(zip(SOURCES, pages, strict=True))
+        pages = await asyncio.gather(*(fetch(SOURCES[name]) for name in selected))
+    return dict(zip(selected, pages, strict=True))
 
 
 async def fetch_openai_details(model_ids: list[str]) -> dict[str, dict[str, Any]]:
@@ -364,7 +399,11 @@ async def check(
     if not isinstance(old_docs.get("claude"), dict) or not isinstance(old_docs.get("openai"), list):
         raise ValueError("model preflight baseline is malformed")
     old_catalog = codex_models(json.loads(repo_text(CATALOG)))
-    pages = await fetch_sources()
+    raw_pages = await fetch_sources()
+    pages = {
+        name: value.decode("utf-8") if isinstance(value, bytes) else value
+        for name, value in raw_pages.items()
+    }
     index_ids = set(openai_models(pages["openai"]))
     catalog = openai_catalog(pages["openai_catalog"])
     missing = (set(old_docs["openai"]) | index_ids) - catalog.keys()
@@ -413,6 +452,55 @@ async def check(
     }, live_docs
 
 
+async def sync_codex_catalog(root: Path) -> dict[str, Any]:
+    """Update tracked fields while retaining other existing model metadata."""
+    path = root / CATALOG
+    old_payload = json.loads(path.read_bytes())
+    old_models = codex_models(old_payload)
+    raw = (await fetch_sources(("codex",)))["codex"]
+    upstream = json.loads(raw)
+    new_models = codex_models(upstream)
+    changes = difference(old_models, new_models)
+    upstream_by_id = {model["slug"]: model for model in upstream["models"]}
+    existing = {model["slug"]: model for model in old_payload["models"]}
+    additions = [
+        {key: model[key] for key in CODEX_NEW_FIELDS if key in model}
+        for model in upstream["models"]
+        if model["slug"] not in existing
+    ]
+    retained = []
+    for model in old_payload["models"]:
+        slug = model["slug"]
+        if slug not in upstream_by_id:
+            continue
+        source = upstream_by_id[slug]
+        for key in CODEX_FIELDS:
+            if key != "slug" and old_models[slug][key] != new_models[slug][key]:
+                if key in source:
+                    model[key] = source[key]
+                else:
+                    model.pop(key, None)
+        retained.append(model)
+    old_payload["models"] = additions + retained
+    data = (json.dumps(old_payload, indent=2) + "\n").encode()
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
+            stream.write(data)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return {
+        "source": SOURCES["codex"],
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "scope": "tracked fields; existing descriptions unchanged",
+        **changes,
+    }
+
+
 def main() -> int:
     """Run from any directory in a Cognis checkout with machine-readable output."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -427,9 +515,21 @@ def main() -> int:
         action="store_true",
         help="Explicitly write the public-doc baseline in the local checkout after a full check",
     )
+    parser.add_argument(
+        "--sync-codex-catalog",
+        action="store_true",
+        help="Sync tracked Codex fields only; existing descriptions are unchanged",
+    )
     args = parser.parse_args()
     root = args.root.resolve()
+    if args.fetch_origin and (args.refresh_baseline or args.sync_codex_catalog):
+        parser.error("write options cannot modify a checkout compared to origin/main")
+    if args.refresh_baseline and args.sync_codex_catalog:
+        parser.error("--sync-codex-catalog cannot be combined with --refresh-baseline")
     try:
+        if args.sync_codex_catalog:
+            print(json.dumps(asyncio.run(sync_codex_catalog(root)), sort_keys=True))
+            return 0
         if args.fetch_origin:
             subprocess.run(
                 ["git", "-C", str(root), "fetch", "origin", "main"],
@@ -447,8 +547,6 @@ def main() -> int:
             ).stdout.strip()
         else:
             revision = None
-        if args.refresh_baseline and args.fetch_origin:
-            parser.error("--refresh-baseline cannot modify a checkout compared to origin/main")
         result, live_docs = asyncio.run(check(root, revision, bootstrap=args.refresh_baseline))
         if revision is not None:
             result["baseline_revision"] = revision

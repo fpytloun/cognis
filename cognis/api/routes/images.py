@@ -12,15 +12,32 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
+from cognis.core.avatar_access import get_current_avatar_reference
+from cognis.core.image_variants import AVATAR_DISPLAY_SIZE, downscaled_image
 from cognis.core.project_access import can_read_conversation, resolve_project_role
 from cognis.logging import get_logger
-from cognis.store.models import Agent, ProjectRow
+from cognis.store.models import (
+    Agent,
+    AppChannelDeliveryRow,
+    ChannelAccountRow,
+    ChannelDeliveryOutboxRow,
+    ProjectRow,
+    User,
+)
 from cognis.store.project_queries import user_has_any_project_agent_access
 from cognis.store.queries import get_active_agent_grant, get_agent, get_conversation
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/images", tags=["images"])
+users_router = APIRouter(prefix="/api/v1/users", tags=["images"])
+
+# Image IDs never change content, and avatars are not secret, so a client keeps
+# its copy even after it loses access.
+_IMAGE_CACHE = "private, max-age=31536000, immutable"
+# The email address names whichever avatar the user has now; a change shows
+# within five minutes, and an unchanged avatar revalidates without a body.
+_USER_AVATAR_CACHE = "private, max-age=300"
 
 _ALLOWED_CONTENT_TYPES = {"image/png", "image/jpeg", "image/webp"}
 _MAX_UPLOAD_SIZE = 2 * 1024 * 1024  # 2 MB
@@ -44,13 +61,20 @@ class AvatarPromptRequest(BaseModel):
 
 @router.get("/{image_id}")
 async def serve_image(
-    request: Request, image_id: str, conversation_id: str | None = None
+    request: Request,
+    image_id: str,
+    conversation_id: str | None = None,
+    contact_id: str | None = None,
+    size: str | None = None,
 ) -> Response:
     """Serve an image from the artifact store.
 
     Validates ownership or an explicit shared avatar entitlement.
     Returns 404 for non-existent or non-owned images (anti-enumeration).
+    ``size`` asks for the avatar display copy instead of the original.
     """
+    if size is not None and size != str(AVATAR_DISPLAY_SIZE):
+        raise api_exception(400, "validation_error", f"size must be {AVATAR_DISPLAY_SIZE}")
     user = require_current_user(request)
     artifact_store = _get_artifact_store(request)
 
@@ -76,10 +100,41 @@ async def serve_image(
                     and agent.avatar_image_id == image_id
                     and agent.owner_email == meta.owner_email
                 )
+    contact_avatar = False
+    if contact_id and namespace == "avatars":
+        async with request.app.state.session_factory() as session:
+            contact_avatar = (
+                await session.scalar(
+                    select(AppChannelDeliveryRow.delivery_id)
+                    .join(ChannelDeliveryOutboxRow)
+                    .join(
+                        ChannelAccountRow,
+                        ChannelAccountRow.account_id == ChannelDeliveryOutboxRow.account_id,
+                    )
+                    .join(Agent, Agent.agent_id == ChannelAccountRow.agent_id)
+                    .where(
+                        AppChannelDeliveryRow.delivery_id == contact_id,
+                        AppChannelDeliveryRow.recipient_email == user.email,
+                        AppChannelDeliveryRow.published_at.is_not(None),
+                        Agent.avatar_image_id == image_id,
+                        Agent.owner_email == meta.owner_email,
+                    )
+                )
+            ) is not None
+    user_avatar = (
+        namespace == "avatars"
+        and bool(meta.owner_email)
+        and not conversation_avatar
+        and not contact_avatar
+        and await _is_current_user_avatar(request, image_id, meta.owner_email)
+    )
+    other_users_avatar = user_avatar and meta.owner_email != user.email
     if (
         meta.owner_email
         and meta.owner_email != user.email
         and not conversation_avatar
+        and not contact_avatar
+        and not other_users_avatar
         and not await _can_view_shared_agent_avatar(
             request,
             image_id=image_id,
@@ -94,16 +149,66 @@ async def serve_image(
         content, content_type = await artifact_store.async_load(namespace, image_id, "image")
     except FileNotFoundError:
         raise api_exception(404, "not_found", "Image not found") from None
+    if size is not None:
+        content, content_type = await _avatar_display_copy(content, content_type)
 
     return Response(
         content=content,
         media_type=content_type,
-        headers={
-            "Cache-Control": "private, no-store"
-            if conversation_id
-            else "private, max-age=31536000, immutable",
-            "Content-Length": str(len(content)),
-        },
+        headers={"Cache-Control": _IMAGE_CACHE, "Content-Length": str(len(content))},
+    )
+
+
+async def _avatar_display_copy(content: bytes, content_type: str) -> tuple[bytes, str]:
+    resized = await downscaled_image(
+        content, content_type, AVATAR_DISPLAY_SIZE, AVATAR_DISPLAY_SIZE
+    )
+    return (resized, "image/webp") if resized is not None else (content, content_type)
+
+
+async def _is_current_user_avatar(request: Request, image_id: str, owner_email: str) -> bool:
+    """Active users' current avatars are visible to every signed-in user."""
+    async with request.app.state.session_factory() as session:
+        owner = await session.get(User, owner_email)
+    return owner is not None and owner.is_active and owner.avatar_image_id == image_id
+
+
+# ``path`` keeps addresses whose local part contains "/" routable.
+@users_router.get("/{email:path}/avatar")
+async def serve_user_avatar(request: Request, email: str) -> Response:
+    """Serve an active user's current avatar to any signed-in user.
+
+    Lets views that only know a user's email show the avatar. Users without one,
+    disabled users, and unknown emails all answer 404.
+    """
+    require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        owner = await session.get(User, email)
+        avatar = (
+            await get_current_avatar_reference(
+                session, _get_artifact_store(request), owner.avatar_image_id
+            )
+            if owner is not None and owner.is_active and owner.avatar_image_id
+            else None
+        )
+    # Only this user's own copy counts; never another owner's image linked by ID.
+    if avatar is None or avatar.owner_email != email:
+        raise api_exception(404, "not_found", "Avatar not found")
+    etag = f'"{avatar.artifact_id}-{AVATAR_DISPLAY_SIZE}"'
+    headers = {"Cache-Control": _USER_AVATAR_CACHE, "ETag": etag}
+    if etag in request.headers.get("if-none-match", ""):
+        return Response(status_code=304, headers=headers)
+    try:
+        content, content_type = await _get_artifact_store(request).async_load(
+            "avatars", avatar.artifact_id, "image"
+        )
+    except FileNotFoundError:
+        raise api_exception(404, "not_found", "Avatar not found") from None
+    content, content_type = await _avatar_display_copy(content, content_type)
+    return Response(
+        content=content,
+        media_type=content_type,
+        headers={**headers, "Content-Length": str(len(content))},
     )
 
 

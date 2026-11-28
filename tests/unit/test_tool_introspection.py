@@ -35,6 +35,7 @@ from cognis.models.tool import (
     tool_input_schema,
     tool_with_input_schema,
 )
+from cognis.models.tool import ToolDefinition as WireToolDefinition
 from cognis.tools.builtin.agent_management import MANAGE_AGENTS_TOOL
 from cognis.tools.builtin.image import IMAGE_EDIT_TOOL, IMAGE_GENERATE_TOOL
 from cognis.tools.builtin.orchestration import (
@@ -533,6 +534,35 @@ def test_mcp_descriptor_preserves_live_schema_annotations_and_output_schema() ->
     assert tool.descriptor.output_schema == {"type": "object"}
     assert tool.descriptor.input_schema == tool.parameters
     assert tool.read_only is False
+
+
+def test_mcp_contract_hash_survives_sorted_key_bridge_transport() -> None:
+    # Live todoist find-tasks shape: enum properties not in alphabetical order.
+    executor_tool = mcp_tools_to_definitions(
+        "todoist",
+        [
+            {
+                "name": "find-tasks",
+                "description": "Find tasks.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "responsibleUserFiltering": {"type": "string", "enum": ["all", "assigned"]},
+                        "labelsOperator": {"type": "string", "enum": ["and", "or"]},
+                    },
+                },
+            }
+        ],
+        30,
+        server_id="srv_todoist",
+    )[0]
+    assert executor_tool.descriptor is not None
+
+    bridged = json.loads(json.dumps(executor_tool.model_dump(mode="json"), sort_keys=True))
+    controller_tool = WireToolDefinition.model_validate(bridged)
+
+    assert controller_tool.descriptor is not None
+    assert controller_tool.descriptor.schema_hash == executor_tool.descriptor.schema_hash
 
 
 def test_describe_external_single_operation_preserves_external_metadata() -> None:

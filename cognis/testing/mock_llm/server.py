@@ -22,7 +22,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from cognis.testing.mock_llm.policy import PTC_POLICY_MODEL, build_ptc_policy_assessment
+from cognis.testing.mock_llm.policy import (
+    COFFEE_POLICY_MODEL,
+    PTC_POLICY_MODEL,
+    build_fixture_policy_assessment,
+)
 from cognis.testing.mock_llm.scenarios import (
     ScenarioCatalog,
     build_default_response,
@@ -124,10 +128,37 @@ async def chat_completions(request: Request) -> Response:
     first_msg = _first_user_message(messages)
     last_msg = _last_user_message(messages)
 
-    if model == PTC_POLICY_MODEL:
+    if model == "coffee-label-model":
+        label = {
+            "roaster": {"value": "Atlas Roastery", "confidence": 0.99},
+            "origin": {"value": "Ethiopia", "confidence": 0.99},
+            "region": {"value": "Yirgacheffe", "confidence": 0.4},
+            "process": {"value": "Washed", "confidence": 0.99},
+            "weight_g": {"value": 750, "confidence": 0.99},
+            "roast_date": {"value": "2026-11-09", "confidence": 0.99},
+            "tasting_notes": {"value": "bergamot · jasmine", "confidence": 0.99},
+        }
+        return JSONResponse(
+            {
+                "id": request_id,
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": json.dumps(label)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+            }
+        )
+
+    if model in {PTC_POLICY_MODEL, COFFEE_POLICY_MODEL}:
         try:
-            content, _assessment_trace = build_ptc_policy_assessment(
-                messages, body.get("response_format")
+            content, _assessment_trace = build_fixture_policy_assessment(
+                model, messages, body.get("response_format")
             )
         except ValueError as exc:
             return JSONResponse(
@@ -381,6 +412,7 @@ async def list_models(request: Request) -> Response:
                 {"id": "mock-model", "object": "model", "created": 0, "owned_by": "mock"},
                 {"id": "mock-embedding", "object": "model", "created": 0, "owned_by": "mock"},
                 {"id": PTC_POLICY_MODEL, "object": "model", "created": 0, "owned_by": "mock"},
+                {"id": COFFEE_POLICY_MODEL, "object": "model", "created": 0, "owned_by": "mock"},
             ],
         }
     )

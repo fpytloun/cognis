@@ -21,8 +21,8 @@
  * component-local stacking context, so its own `z-index` is compared
  * directly against the true root stacking order.
  */
-export function portal(node: HTMLElement): { destroy(): void } {
-  document.body.appendChild(node);
+export function portal(node: HTMLElement, target?: HTMLElement): { destroy(): void } {
+  (target ?? document.body).appendChild(node);
   return {
     destroy(): void {
       // Every current caller applies `use:portal` to the root of an

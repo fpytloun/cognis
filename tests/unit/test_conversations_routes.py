@@ -795,6 +795,9 @@ def test_sidebar_projects_open_managed_work_and_active_delegations(
         assert managed["parent_session_id"] is None
         assert delegated["parent_session_id"] == "sess_parent"
         assert delegated["controller_session_id"] is None
+        # Delegated children are not stoppable from the drawer in this release.
+        assert delegated["actions"] == []
+        assert managed["actions"] == ["stop"]
         assert task["task_id"] == "task_sidebar"
         assert task["controller_session_id"] == "sess_parent"
         assert task["title"] == "Investigate task activity"

@@ -546,6 +546,11 @@ class TimelineWindow(StrictModel):
     history_window_reduced: bool = False
     has_more_before: bool = False
     before_cursor: str | None = None
+    # Snapshots set this once has_more_before also counts root-session events
+    # dropped by the window budget. Older controllers omit it, so clients do not
+    # trust their "no older history" for device records written before the fix.
+    # Remove together with the client's historyStartVerified device marker.
+    history_start_exact: bool = False
 
     @model_validator(mode="after")
     def _validate_canonical_items(self) -> TimelineWindow:
@@ -964,6 +969,7 @@ class ActivityRecentWork(StrictModel):
 
 
 class ActivityOverviewResponse(StrictModel):
+    action_trigger: dict[str, str] | None = None
     schema_version: SchemaVersion = 2
     detail: ActivityOverviewDetail = "lightweight"
     projection_version: str
@@ -1087,10 +1093,15 @@ class ChatRealtimeFrame(StrictModel):
     server_time: str
 
 
+MAX_MESSAGE_ATTACHMENTS = 20
+
+
 class SendMessageV2Request(StrictModel):
     client_message_id: str = Field(min_length=1, max_length=128)
     content: str = Field(default="", max_length=100_000)
-    attachments: list[AttachmentRef] = Field(default_factory=list, max_length=20)
+    attachments: list[AttachmentRef] = Field(
+        default_factory=list, max_length=MAX_MESSAGE_ATTACHMENTS
+    )
     chat_mode: ChatMode | None = None
     feedback: IncludedFeedback | None = None
 
@@ -1138,6 +1149,74 @@ class ForkAssistantMessageV2Response(StrictModel):
     source_seq: int = Field(ge=0)
     copied: bool
     server_time: str
+
+
+class SideThreadAnchor(StrictModel):
+    """UTF-16 locator of an Explain selection on canonical transcript text."""
+
+    source_item_id: str = Field(min_length=1, max_length=512)
+    source_event_id: str | None = Field(default=None, max_length=512)
+    field_path: list[Annotated[str, Field(max_length=128)]] = Field(max_length=16)
+    start: int = Field(ge=0)
+    end: int = Field(ge=1)
+    text_digest: str = Field(min_length=1, max_length=128)
+
+
+class SideThread(StrictModel):
+    """A private side thread; visible only to its requester."""
+
+    thread_id: str
+    conversation_id: str
+    kind: Literal["explain", "btw"]
+    status: Literal["running", "completed", "failed"]
+    anchor: SideThreadAnchor | None
+    after_item_id: str | None
+    question: str
+    answer_preview: str | None
+    turn_count: int = Field(ge=0)
+    follow_up_allowed: bool
+    created_at: str
+    updated_at: str
+
+
+class SideThreadCreateRequest(StrictModel):
+    kind: Literal["explain"]
+    anchor: SideThreadAnchor
+    quote: str = Field(min_length=1, max_length=4000)
+    context_before: str | None = Field(default=None, max_length=2000)
+    context_after: str | None = Field(default=None, max_length=2000)
+    question: str | None = Field(default=None, max_length=4000)
+
+
+class SideThreadMessageRequest(StrictModel):
+    content: str = Field(min_length=1, max_length=8000)
+
+
+class SideThreadListResponse(StrictModel):
+    threads: list[SideThread]
+
+
+class SideThreadUpdatedMessage(StrictModel):
+    """WebSocket message delivered only to the thread's requester."""
+
+    type: Literal["side_thread_updated"]
+    thread: SideThread
+
+
+class SideThreadDeltaMessage(StrictModel):
+    """Live answer text of a running side-thread turn, sent only to the requester.
+
+    ``text`` is the full text of model response ``cycle`` so far (replace, not
+    append); ``seq`` increases per thread so stale messages can be dropped.
+    """
+
+    type: Literal["side_thread_delta"]
+    thread_id: str
+    conversation_id: str
+    turn_id: str
+    cycle: int = Field(ge=0)
+    text: str
+    seq: int = Field(ge=0)
 
 
 class CommandV2Response(StrictModel):
@@ -1250,6 +1329,8 @@ class TimelineBackfillResponse(StrictModel):
     history_window_reduced: bool = False
     has_more_before: bool = False
     before_cursor: str | None = None
+    # Same contract as TimelineWindow.history_start_exact.
+    history_start_exact: bool = False
     server_time: str
 
     @model_validator(mode="after")

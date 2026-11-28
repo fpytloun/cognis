@@ -7,6 +7,7 @@ from typing import Any
 from cognis.models.usage import (
     UsageAttribution,
     UsageIdentity,
+    UsageInputMedia,
     UsageModelParameters,
     UsageResourceBinding,
 )
@@ -24,6 +25,8 @@ def controller_request(
     purpose: str,
     model: str | None,
     kwargs: dict[str, Any],
+    parent_operation_id: str | None = None,
+    input_media: UsageInputMedia | None = None,
 ) -> UsageRequest | None:
     """Create one request before routing can replace actor with provider owner."""
     supplied = kwargs.pop(ATTRIBUTION_KEY, None)
@@ -76,6 +79,12 @@ def controller_request(
         ):
             # Explicit physical identities win, including after session rotation.
             values = execution.request_values() | values
+            if execution.initiating_actor is not None:
+                identity = identity.model_copy(
+                    update={"initiating_actor": execution.initiating_actor}
+                )
+            if execution.purpose is not None:
+                purpose = execution.purpose
         attribution = UsageAttribution(
             identity=identity,
             purpose=optional_id(purpose) or "inference",
@@ -92,4 +101,6 @@ def controller_request(
         cycle_id=optional_id(kwargs.get("cognis_cycle_id")),
         requested_model=model,
         requested_parameters=parameters,
+        parent_operation_id=parent_operation_id,
+        input_media=input_media,
     )

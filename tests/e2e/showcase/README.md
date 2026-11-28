@@ -396,6 +396,48 @@ Editing, narration and music are outside this repository.
 - `tsconfig.json`: the capture's Node/Playwright type-check boundary.
 - `film/`: film scene capture and the demo workflow it creates.
 
+## Coffee Lab
+
+Coffee Lab extends the same local seed and capture owners. Prepare the normal
+Lumen runtime above, then seed Coffee Lab inside its existing seed container:
+
+```sh
+make validate COMMAND="docker compose --project-name $PROJECT --env-file $RUNTIME/compose.env -f compose.local.yml -f compose.e2e.yml -f tests/e2e/showcase/compose.yml run --rm showcase-seed python /showcase/seed.py --coffee"
+```
+
+The seed uses the same canonical storage functions as `content.py`, reuses the
+existing Lumen project and conversation, and creates four ordinary action
+workflows. Re-running resets the deterministic data in the existing source and
+deliverable lineages and updates those workflows. `coffee.json` is output for
+the browser tests, not a checkpoint; deleting it does not change reseeding.
+There are no target URL, login, credential, draft-task or recovery options.
+On failure, use a fresh runtime rather than repairing partial fixture state.
+This seed cannot install anything on production.
+
+The local fixture binds the existing mock LLM's narrow Coffee Lab assessment
+model through the existing local model-routing records. It emits schema-shaped
+hybrid classifications only for the fixture's artifact tools; unknown actions
+remain unknown. Intaris still owns the decision and all admission checks remain
+active.
+
+```sh
+SHOWCASE_MANIFEST="$RUNTIME/manifest.json" make validate COMMAND="ui/node_modules/.bin/playwright test --config tests/e2e/showcase/playwright.config.ts --project coffee --project coffee-phone"
+SHOWCASE_MANIFEST="$RUNTIME/manifest.json" SHOWCASE_PRIVATE_ENV="$RUNTIME/private.env" SHOWCASE_OUTPUT="$RUNTIME/coffee-captures" make validate COMMAND="ui/node_modules/.bin/playwright test --config tests/e2e/showcase/playwright.config.ts --project coffee-docs"
+```
+
+The permission demonstration uses the owner, a project member and a native share
+with **Allow actions** enabled. Actions deliberately have document-level
+permissions, just like comments; there is no per-action ACL.
+
+Browser regression and capture projects reject non-loopback origins. The
+regression creates its own native share with **Allow actions** enabled.
+Production authoring is separate and uses normal Cognis tools, never this seed.
+
+The purchase model has nullable `photo_artifact` and `bought_it_myself` fields.
+Four synthetic label images reference matching purchases. **Add a bag** remains
+planned until action file inputs and thumbnail presentation are available; its
+prerequisite structured `artifact_read(output_schema)` is owned separately.
+
 ## Teardown and fresh restore
 
 Remove this run's containers, volumes, networks and session-only images without

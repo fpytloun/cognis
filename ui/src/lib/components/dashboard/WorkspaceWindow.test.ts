@@ -4,6 +4,7 @@ import { get } from 'svelte/store';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { WorkspaceManager } from '$lib/dashboard/workspace';
 import WorkspaceWindowFixture from './WorkspaceWindow.test-fixture.svelte';
+import WorkspaceWindowHostedFixture from './WorkspaceWindowHosted.test-fixture.svelte';
 
 const safe = { x: 100, y: 50, width: 1000, height: 700 };
 
@@ -215,6 +216,99 @@ describe('WorkspaceWindow pointer controls', () => {
     expect(screen.getByTestId('workspace-child-state')).toBe(child);
   });
 
+  it('keeps a briefly minimized body and unmounts one left minimized', async () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Conversation', canonicalHref: '/chat/conversation-1' });
+      const windowState = get(manager)[0];
+      render(WorkspaceWindowFixture, { window: windowState, manager, parkWhenMinimized: true });
+      const child = screen.getByTestId('workspace-child-state');
+
+      manager.minimize(windowState.key);
+      await tick();
+      await vi.advanceTimersByTimeAsync(10_000);
+      manager.restore(windowState.key);
+      await tick();
+      expect(screen.getByTestId('workspace-child-state')).toBe(child);
+
+      manager.minimize(windowState.key);
+      await tick();
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(screen.getByTestId('workspace-child-state')).toBe(child);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(screen.queryByTestId('workspace-child-state')).toBeNull();
+
+      manager.restore(windowState.key);
+      await tick();
+      expect(screen.getByTestId('workspace-child-state')).not.toBe(child);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a minimized body while its content vetoes parking', async () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Conversation', canonicalHref: '/chat/conversation-1' });
+      const windowState = get(manager)[0];
+      let busy = true;
+      render(WorkspaceWindowFixture, { window: windowState, manager, parkWhenMinimized: true, canPark: () => !busy });
+
+      manager.minimize(windowState.key);
+      await tick();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(screen.getByTestId('workspace-child-state')).toBeInTheDocument();
+      busy = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(screen.queryByTestId('workspace-child-state')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('mounts a window restored minimized, then parks it after the delay', async () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Conversation', canonicalHref: '/chat/conversation-1' });
+      const key = get(manager)[0].key;
+      manager.minimize(key);
+      render(WorkspaceWindowFixture, { window: get(manager)[0], manager, parkWhenMinimized: true });
+
+      expect(screen.getByTestId('workspace-child-state')).toBeInTheDocument();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(screen.queryByTestId('workspace-child-state')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a minimized body that holds text typed into a form field', async () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Conversation', canonicalHref: '/chat/conversation-1' });
+      const windowState = get(manager)[0];
+      render(WorkspaceWindowFixture, { window: windowState, manager, parkWhenMinimized: true });
+      const field = screen.getByTestId('workspace-child-state') as HTMLInputElement;
+      await fireEvent.input(field, { target: { value: 'unsent answer' } });
+
+      manager.minimize(windowState.key);
+      await tick();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(screen.getByTestId('workspace-child-state')).toBe(field);
+
+      // A cleared field (for example after its form was submitted) holds nothing.
+      await fireEvent.input(field, { target: { value: '' } });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(screen.queryByTestId('workspace-child-state')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps a rapid restore then minimize hidden', async () => {
     const { manager, windowState } = setup();
     const windowElement = screen.getByTestId(`workspace-window-${windowState.key}`);
@@ -338,6 +432,47 @@ describe('WorkspaceWindow pointer controls', () => {
     await fireEvent.pointerUp(handle, { pointerId: 14, pointerType: 'mouse' });
     expect(get(manager)[0].restoreRect).toBeNull();
     expect(get(manager)[0].rect.width).toBe(windowState.rect.width);
+  });
+
+  it.each([['stale', 'Data is out of date. Open live status'], ['error', 'Data could not be loaded. Open live status']] as const)(
+    'a document window badges its one sidebar toggle when the data is %s and opens live status from it', async (badge, label) => {
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.open({ kind: 'deliverable', entityId: 'dlv_1', title: 'Doc', canonicalHref: '/library/deliverable/dlv_1' });
+      const windowState = get(manager)[0];
+      const onLive = vi.fn();
+      const onToggleInspector = vi.fn();
+      render(WorkspaceWindowHostedFixture, { window: windowState, manager, badge, onLive, onToggleInspector });
+      const toggle = await screen.findByRole('button', { name: label });
+      expect(toggle.getAttribute('data-badge')).toBe(badge);
+      await fireEvent.click(toggle);
+      expect(onLive).toHaveBeenCalledTimes(1);
+      expect(onToggleInspector).not.toHaveBeenCalled();
+    });
+
+  it('with a data warning the open sidebar still closes from its toggle, the badge staying on it', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    manager.open({ kind: 'deliverable', entityId: 'dlv_3', title: 'Doc', canonicalHref: '/library/deliverable/dlv_3' });
+    const onLive = vi.fn();
+    const onToggleInspector = vi.fn();
+    render(WorkspaceWindowHostedFixture, {
+      window: get(manager)[0], manager, badge: 'stale', onLive, onToggleInspector, inspectorExpanded: true,
+    });
+    const toggle = await screen.findByRole('button', { name: 'Close document sidebar' });
+    expect(toggle.getAttribute('data-badge')).toBe('stale');
+    await fireEvent.click(toggle);
+    expect(onToggleInspector).toHaveBeenCalledTimes(1);
+    expect(onLive).not.toHaveBeenCalled();
+  });
+
+  it('a document window without a data warning keeps a plain sidebar toggle', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    manager.open({ kind: 'deliverable', entityId: 'dlv_2', title: 'Doc', canonicalHref: '/library/deliverable/dlv_2' });
+    const onToggleInspector = vi.fn();
+    render(WorkspaceWindowHostedFixture, { window: get(manager)[0], manager, badge: null, onLive: vi.fn(), onToggleInspector });
+    const toggle = await screen.findByRole('button', { name: 'Open document sidebar' });
+    expect(toggle.getAttribute('data-badge')).toBeNull();
+    await fireEvent.click(toggle);
+    expect(onToggleInspector).toHaveBeenCalledTimes(1);
   });
 
   it('does not snap when the pointer interaction is cancelled', async () => {

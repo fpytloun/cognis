@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,11 +17,14 @@ from cognis.api.routes.library import router
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
+    Agent,
     ArtifactRecordRow,
     Base,
     DeliverableRow,
     DocumentFavorite,
+    DocumentUserGrant,
     ProjectGrantRow,
+    ProjectRow,
 )
 from cognis.store.queries import (
     create_agent,
@@ -39,6 +43,15 @@ from cognis.store.queries import (
 OWNER = "author@library.test"
 READER = "reader@library.test"
 OUTSIDER = "admin@library.test"
+
+
+def _key(prefix: str, value: str) -> str:
+    """A folded folder's id: the prefix and the first 32 hex characters of SHA-256(value)."""
+    return f"{prefix}:{hashlib.sha256(value.encode()).hexdigest()[:32]}"
+
+
+def _folders(page: dict) -> list[tuple[str, str, int]]:
+    return [(g["id"], g["label"], g["count"]) for g in page["groups"]]
 
 
 @pytest.fixture
@@ -369,9 +382,9 @@ async def test_groups_follow_selected_recency_with_stable_pagination(library_app
             params={**params, "project_id": "sort-project-a"},
             headers=headers,
         )
-        assert nested.json()["groups"] == [
-            {"id": keys["a"], "label": formats["a"] if group_by == "format" else "a", "count": 2}
-        ]
+        assert [
+            (group["id"], group["label"], group["count"]) for group in nested.json()["groups"]
+        ] == [(keys["a"], formats["a"] if group_by == "format" else "a", 2)]
 
 
 async def test_library_access_groups_and_revocation(library_app):
@@ -385,7 +398,7 @@ async def test_library_access_groups_and_revocation(library_app):
     assert [row["id"] for row in response.json()["items"]] == [app.state.ids["shared"]]
     assert response.json()["items"][0]["is_readonly"]
     groups = (await client.get("/api/v1/library/groups?group_by=project", headers=reader)).json()
-    assert groups["groups"] == [{"id": "library-project", "label": "Library project", "count": 1}]
+    assert _folders(groups) == [("library-project", "Library project", 1)]
     assert not (
         await client.get("/api/v1/library/items", headers={"x-library-user": OUTSIDER})
     ).json()["items"]
@@ -404,6 +417,57 @@ async def test_library_access_groups_and_revocation(library_app):
             f"/api/v1/library/deliverables/{app.state.ids['shared']}/content", headers=reader
         )
     ).status_code == 404
+
+
+async def test_listing_reports_sharing_and_identity_marks(library_app):
+    app, client = library_app
+    async with app.state.session_factory() as session:
+        await session.execute(
+            sa.update(Agent).values(avatar_image_id="img_lumi", avatar_url="/legacy.png")
+        )
+        await session.execute(
+            sa.update(ProjectRow).values(metadata_json={"icon": "rocket", "color": "#112233"})
+        )
+        await session.commit()
+    owner = {
+        row["id"]: row
+        for row in (
+            await client.get("/api/v1/library/items", headers={"x-library-user": OWNER})
+        ).json()["items"]
+    }
+    shared = owner[app.state.ids["shared"]]
+    assert shared["sharing"] == ["project"]
+    assert (
+        shared["agent_avatar_url"]
+        == "/api/v1/images/img_lumi?size=256&conversation_id=library-shared"
+    )
+    assert shared["project_icon"] == "rocket"
+    assert shared["project_color"] == "#112233"
+    # A private chat inside a shared project does not make its deliverable shared.
+    assert owner[app.state.ids["private"]]["sharing"] == []
+
+    async with app.state.session_factory() as session:
+        session.add(
+            DocumentUserGrant(
+                kind="deliverable",
+                lineage_id=shared["lineage_id"] or shared["id"],
+                principal_email=OUTSIDER,
+                owner_email=OWNER,
+            )
+        )
+        await session.commit()
+    shared = (
+        await client.get(
+            f"/api/v1/library/items/deliverable/{app.state.ids['shared']}",
+            headers={"x-library-user": OWNER},
+        )
+    ).json()
+    assert shared["sharing"] == ["project", "people"]
+    received = (
+        await client.get("/api/v1/library/items", headers={"x-library-user": READER})
+    ).json()["items"][0]
+    assert received["is_readonly"] and received["sharing"] == []
+    assert received["owner_email"] == OWNER
 
 
 async def test_pagination_filters_and_literal_search(library_app):
@@ -573,14 +637,14 @@ async def test_expired_or_deleted_successor_does_not_hide_live_file(library_app)
     groups = (
         await client.get("/api/v1/library/groups?kind=artifact&group_by=project", headers=headers)
     ).json()
-    assert groups["groups"] == [{"id": "", "label": "No project", "count": 1}]
+    assert _folders(groups) == [("", "No project", 1)]
     nested = (
         await client.get(
             "/api/v1/library/groups?kind=artifact&project_id=&group_by=conversation",
             headers=headers,
         )
     ).json()
-    assert nested["groups"] == [{"id": "", "label": "No conversation", "count": 1}]
+    assert _folders(nested) == [("", "No conversation", 1)]
 
 
 async def test_task_outputs_and_group_pagination(library_app):
@@ -651,7 +715,11 @@ async def test_task_outputs_and_group_pagination(library_app):
         cursor = response["next_cursor"]
         if cursor is None:
             break
-    assert seen == {f"task:{task.task_id}", "library-private", "library-shared"}
+    assert seen == {
+        _key("title", "library-project\x1fLibrary task"),
+        "library-private",
+        "library-shared",
+    }
     detail = (
         await client.get(f"/api/v1/library/items/deliverable/{output_id}", headers=owner)
     ).json()
@@ -718,8 +786,8 @@ async def test_task_files_group_direct_and_specialist_sessions_without_duplicate
     owner = {"x-library-user": OWNER}
     params = {"kind": "artifact", "group_by": "conversation"}
     groups = (await client.get("/api/v1/library/groups", params=params, headers=owner)).json()
-    assert groups["groups"] == [
-        {"id": f"task:{task.task_id}", "label": "Task: File analysis", "count": 2}
+    assert [(g["id"], g["label"], g["count"], g["kind"], g["runs"]) for g in groups["groups"]] == [
+        (_key("title", "\x1fFile analysis"), "File analysis", 2, "title", 1)
     ]
     files = (
         await client.get(
@@ -745,6 +813,326 @@ async def test_task_files_group_direct_and_specialist_sessions_without_duplicate
         )
     ).json()
     assert hidden["items"] == []
+
+
+async def test_task_runs_fold_by_schedule_or_title(library_app):
+    app, client = library_app
+    day = datetime(2026, 11, 20, 8, tzinfo=UTC)
+    # (title, schedule, files per run, run offset in days)
+    runs = [
+        ("Homelab watch", "sched-1", 1, 0),
+        ("Homelab watch", "sched-1", 2, 1),
+        ("Homelab watch", "sched-1", 1, 2),
+        ("Nightly cleanup", None, 1, 3),
+        ("Nightly cleanup", None, 1, 4),
+        ("One-off", None, 1, 5),
+    ]
+    task_ids: list[str] = []
+    async with app.state.session_factory() as session:
+        for index, (title, schedule, files, offset) in enumerate(runs):
+            task = await create_task(
+                session,
+                created_by=OWNER,
+                agent_id="library-author",
+                title=title,
+                project_id="library-project",
+                source_type="scheduler" if schedule else "api",
+                source_ref=schedule,
+            )
+            task.visibility = "private"
+            task.created_at = day + timedelta(days=offset)
+            task_ids.append(task.task_id)
+            await create_session(
+                session,
+                session_id=f"run-session-{index}",
+                conversation_id="library-private",
+                agent_id="library-author",
+                user_email=OWNER,
+            )
+            step = await create_step_run(
+                session,
+                task_id=task.task_id,
+                step_name="run",
+                step_type="run",
+                agent_id="library-author",
+            )
+            step.session_id = f"run-session-{index}"
+            for number in range(files):
+                await create_artifact_record(
+                    session,
+                    artifact_id=f"art_run_{index}_{number}",
+                    namespace="artifacts",
+                    object_id=f"art_run_{index}_{number}",
+                    filename=f"run-{index}-{number}.txt",
+                    owner_email=OWNER,
+                    session_id=f"run-session-{index}",
+                    purpose="artifact_write",
+                    kind="file",
+                    mime_type="text/plain",
+                    size_bytes=12,
+                    status="attached",
+                    project_id="library-project",
+                )
+        await session.execute(
+            sa.update(ArtifactRecordRow)
+            .where(ArtifactRecordRow.artifact_id == "art_run_2_0")
+            .values(updated_at=datetime(2020, 1, 1, tzinfo=UTC))
+        )
+        await session.commit()
+    owner = {"x-library-user": OWNER}
+    sched = _key("schedule", "sched-1")
+
+    async def groups(**params):
+        response = await client.get(
+            "/api/v1/library/groups",
+            params={"kind": "artifact", "project_id": "library-project", **params},
+            headers=owner,
+        )
+        return response.json()["groups"]
+
+    folders = await groups(group_by="conversation")
+    summary = [(g["id"], g["label"], g["kind"], g["runs"], g["count"]) for g in folders]
+    # Most recently active folder first; every folder is one schedule or title, never one row per run.
+    assert summary == [
+        (_key("title", "library-project\x1fOne-off"), "One-off", "title", 1, 1),
+        (_key("title", "library-project\x1fNightly cleanup"), "Nightly cleanup", "title", 2, 2),
+        (sched, "Homelab watch", "schedule", 3, 4),
+    ]
+    schedule_runs = await groups(group_by="run", group_id=sched)
+    # Runs list newest first, stamped with the task's start, and keep their own file counts.
+    assert [(g["id"], g["count"]) for g in schedule_runs] == [
+        (f"task:{task_ids[2]}", 1),
+        (f"task:{task_ids[1]}", 2),
+        (f"task:{task_ids[0]}", 1),
+    ]
+    assert datetime.fromisoformat(schedule_runs[0]["at"]).date() == (day + timedelta(days=2)).date()
+    files = (
+        await client.get(
+            "/api/v1/library/items",
+            params={"kind": "artifact", "group_id": sched},
+            headers=owner,
+        )
+    ).json()["items"]
+    assert len(files) == 4
+    assert {row["run_at"][:10] for row in files} == {
+        (day + timedelta(days=offset)).date().isoformat() for offset in range(3)
+    }
+    # Files list by their run's start even when a newer run's file was last touched long ago.
+    assert [row["id"] for row in files] == [
+        "art_run_2_0",
+        "art_run_1_1",
+        "art_run_1_0",
+        "art_run_0_0",
+    ]
+    pages = []
+    cursor = None
+    while True:
+        page = (
+            await client.get(
+                "/api/v1/library/items",
+                params={
+                    "kind": "artifact",
+                    "group_id": sched,
+                    "limit": 2,
+                    **({"cursor": cursor} if cursor else {}),
+                },
+                headers=owner,
+            )
+        ).json()
+        pages += [row["id"] for row in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert pages == [row["id"] for row in files]
+    paged: list[str] = []
+    cursor = None
+    while True:
+        response = await client.get(
+            "/api/v1/library/groups",
+            params={
+                "kind": "artifact",
+                "group_by": "run",
+                "group_id": sched,
+                "limit": 1,
+                **({"cursor": cursor} if cursor else {}),
+            },
+            headers=owner,
+        )
+        paged += [g["id"] for g in response.json()["groups"]]
+        cursor = response.json()["next_cursor"]
+        if cursor is None:
+            break
+    assert paged == [g["id"] for g in schedule_runs]
+
+
+async def _add_run(session, index: int, title: str, schedule: str | None, files: list[str]):
+    """One task run owning the named files; returns the task."""
+    task = await create_task(
+        session,
+        created_by=OWNER,
+        agent_id="library-author",
+        title=title,
+        project_id="library-project",
+        source_type="scheduler" if schedule else "api",
+        source_ref=schedule,
+    )
+    task.visibility = "private"
+    task.created_at = datetime(2026, 11, 20, 8, tzinfo=UTC) + timedelta(days=index)
+    await create_session(
+        session,
+        session_id=f"keys-session-{index}",
+        conversation_id="library-private",
+        agent_id="library-author",
+        user_email=OWNER,
+    )
+    step = await create_step_run(
+        session, task_id=task.task_id, step_name="run", step_type="run", agent_id="library-author"
+    )
+    step.session_id = f"keys-session-{index}"
+    for name in files:
+        await create_artifact_record(
+            session,
+            artifact_id=name,
+            namespace="artifacts",
+            object_id=name,
+            filename=f"{name}.txt",
+            owner_email=OWNER,
+            session_id=f"keys-session-{index}",
+            purpose="artifact_write",
+            kind="file",
+            mime_type="text/plain",
+            size_bytes=12,
+            status="attached",
+            project_id="library-project",
+        )
+    return task
+
+
+async def test_long_titles_stay_separate_and_their_cursors_stay_bounded(library_app):
+    app, client = library_app
+    shared = "Nightly " * 400  # 3200 characters, identical for the first 128 and far beyond
+    titles = [shared + "alpha", shared + "beta", "Short title"]
+    async with app.state.session_factory() as session:
+        for index, title in enumerate(titles):
+            await _add_run(session, index, title, None, [f"art_key_{index}"])
+        # Equal activity times everywhere exercises the key tie-breaker across pages.
+        await session.execute(
+            sa.update(ArtifactRecordRow).values(updated_at=datetime(2026, 11, 1, tzinfo=UTC))
+        )
+        await session.commit()
+    owner = {"x-library-user": OWNER}
+    seen: list[tuple[str, str]] = []
+    cursor = None
+    while True:
+        response = await client.get(
+            "/api/v1/library/groups",
+            params={
+                "kind": "artifact",
+                "group_by": "conversation",
+                "project_id": "library-project",
+                "limit": 1,
+                **({"cursor": cursor} if cursor else {}),
+            },
+            headers=owner,
+        )
+        assert response.status_code == 200, response.text
+        page = response.json()
+        seen += [(g["id"], g["label"]) for g in page["groups"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        assert len(cursor) < 512
+    assert sorted(label for _, label in seen) == sorted(titles)
+    assert len({folder_id for folder_id, _ in seen}) == 3
+    assert all(len(folder_id) < 64 for folder_id, _ in seen)
+    by_title = dict((label, folder_id) for folder_id, label in seen)
+    folder = await client.get(
+        "/api/v1/library/items",
+        params={"kind": "artifact", "group_id": by_title[titles[0]]},
+        headers=owner,
+    )
+    assert [row["id"] for row in folder.json()["items"]] == ["art_key_0"]
+
+
+async def test_long_schedule_refs_stay_separate(library_app):
+    app, client = library_app
+    shared = "s" * 200
+    async with app.state.session_factory() as session:
+        for index, suffix in enumerate(("a", "b")):
+            await _add_run(session, index, "Watch", shared + suffix, [f"art_ref_{suffix}"])
+        await session.commit()
+    response = await client.get(
+        "/api/v1/library/groups",
+        params={"kind": "artifact", "group_by": "conversation", "project_id": "library-project"},
+        headers={"x-library-user": OWNER},
+    )
+    assert sorted(g["id"] for g in response.json()["groups"]) == sorted(
+        _key("schedule", shared + suffix) for suffix in ("a", "b")
+    )
+
+
+async def test_run_folders_page_through_tied_run_starts(library_app):
+    app, client = library_app
+    async with app.state.session_factory() as session:
+        for index in range(3):
+            task = await _add_run(session, index, "Tied", "sched-tie", [f"art_tie_{index}"])
+            task.created_at = datetime(2026, 11, 20, 8, tzinfo=UTC)
+        await session.commit()
+    owner = {"x-library-user": OWNER}
+    ids: list[str] = []
+    cursor = None
+    while True:
+        response = await client.get(
+            "/api/v1/library/groups",
+            params={
+                "kind": "artifact",
+                "group_by": "run",
+                "group_id": _key("schedule", "sched-tie"),
+                "limit": 1,
+                **({"cursor": cursor} if cursor else {}),
+            },
+            headers=owner,
+        )
+        assert response.status_code == 200, response.text
+        ids += [g["id"] for g in response.json()["groups"]]
+        cursor = response.json()["next_cursor"]
+        if cursor is None:
+            break
+    assert len(ids) == 3 and len(set(ids)) == 3
+    assert ids == sorted(ids, reverse=True)
+
+
+async def test_files_inside_one_run_follow_the_selected_sort(library_app):
+    app, client = library_app
+    async with app.state.session_factory() as session:
+        task = await _add_run(session, 0, "Digest", "sched-sort", ["art_sort_a", "art_sort_b"])
+        for name, created, updated in (
+            ("art_sort_a", datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 11, 9, tzinfo=UTC)),
+            ("art_sort_b", datetime(2026, 11, 2, tzinfo=UTC), datetime(2026, 11, 3, tzinfo=UTC)),
+        ):
+            await session.execute(
+                sa.update(ArtifactRecordRow)
+                .where(ArtifactRecordRow.artifact_id == name)
+                .values(created_at=created, updated_at=updated)
+            )
+        await session.commit()
+    owner = {"x-library-user": OWNER}
+
+    async def order(sort: str) -> list[str]:
+        response = await client.get(
+            "/api/v1/library/items",
+            params={
+                "kind": "artifact",
+                "group_id": _key("schedule", "sched-sort"),
+                "source_id": f"task:{task.task_id}",
+                "sort": sort,
+            },
+            headers=owner,
+        )
+        return [row["id"] for row in response.json()["items"]]
+
+    assert await order("updated") == ["art_sort_a", "art_sort_b"]
+    assert await order("created") == ["art_sort_b", "art_sort_a"]
 
 
 @pytest.mark.parametrize("kind", ["artifact", "deliverable"])

@@ -633,12 +633,9 @@
     }
   }
 
-  /** Strip <tool_result> XML wrapper tags injected by the tool router. */
+  /** Tool result text for people; the server already removed router framing. */
   function cleanResult(raw: string | null | undefined): string {
-    if (raw == null) return '';
-    return raw
-      .replace(/^<tool_result[^>]*>\n?/, '')
-      .replace(/\n?<\/tool_result>\s*$/, '');
+    return raw ?? '';
   }
 
   const rawOutputText = $derived(cleanResult(item.result));

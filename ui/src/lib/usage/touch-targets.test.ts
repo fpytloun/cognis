@@ -33,8 +33,10 @@ describe('mobile and coarse-pointer usage hit areas', () => {
 
   it('includes the inspector radio labels and refresh action without enlarging desktop rules', () => {
     const rules = touchRules('src/lib/components/inspector/ConversationUsagePanel.svelte');
-    expect(rules.find((rule) => rule.selector === '.segmented label, button')?.declarations['min-height']).toBe('44px');
+    expect(rules.find((rule) => rule.selector === 'button')?.declarations['min-height']).toBe('44px');
     expect(rules.find((rule) => rule.selector === 'button')?.declarations['min-width']).toBe('44px');
+    const scope = touchRules('src/lib/components/inspector/UsageScopeControl.svelte');
+    expect(scope.find((rule) => rule.selector === '.segmented label')?.declarations['min-height']).toBe('44px');
   });
 
   it('keeps the real mobile navigation trigger at least 44 CSS pixels independent of rem scaling', () => {

@@ -109,6 +109,7 @@
   let conversationWorkspace = $state<{
     handleEscape(): boolean;
     toggleInspector(open?: boolean): Promise<void>;
+    canPark(): boolean;
   } | null>(null);
   let modalInspectorOpen = $state(true);
   let modalInspectorControlInHeader = $derived(
@@ -391,6 +392,17 @@
   function handleInspectorStateChange(open: boolean): void {
     modalInspectorOpen = open;
     onInspectorStateChange?.(open);
+  }
+
+  /**
+   * True when a minimized workspace window may unmount this view without losing
+   * user input or an in-flight send. Only the standard conversation view
+   * persists its composer draft; other entity views keep local form state.
+   */
+  export function canPark(): boolean {
+    if (kind !== 'conversation' || !resolvedConversationId || contactBindingId) return false;
+    if (conversationDetail?.is_readonly_for_caller) return true;
+    return conversationWorkspace?.canPark() ?? false;
   }
 
   export function toggleInspector(open = !modalInspectorOpen): Promise<void> | undefined {

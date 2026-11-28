@@ -1,33 +1,33 @@
 from __future__ import annotations
 
-import json
-from dataclasses import replace
+import pytest
 
-from cognis.core.context import _compact_droppable_tool_groups
+from cognis.core.agent_loop import _build_delegation_message_result
+from cognis.core.context import events_to_messages
 from cognis.core.context_projection import (
-    CRITICAL_ESCALATE_FRACTION,
-    PRESSURE_ESCALATE_FRACTION,
-    PressureMode,
-    PressureSnapshot,
-    ProjectionPolicy,
-    ProjectionResult,
-    ProjectionTurnState,
-    ReprojectDecision,
+    PROTECTED_RECENT_TOOL_RESULTS,
+    ContextProjectionPolicy,
+    ContextProjectionTracker,
     apply_projection_decisions,
-    compacted_tool_group_anchors,
-    decide_pressure_mode,
-    project_messages,
+    compact_delegation_replay,
+    project_tool_history,
     projection_decisions_from_diff,
-    should_reproject,
+    tool_call_signature,
 )
-from cognis.core.invariants import check_projection_monotonicity
-from cognis.core.message_markers import (
-    PROJECTED_COMPACTED,
-    PROJECTION_EVENT_SEQS,
-    PROTECTED_TOOL_OUTPUT,
-    TURN_BOUNDARY,
+from cognis.core.message_markers import PROJECTION_EVENT_SEQS, TOKEN_ESTIMATE, TURN_BOUNDARY
+
+PLACEHOLDER = "Tool output omitted from prompt."
+SALVAGE_SUMMARY = "Partial delegated result recovered from saved tool outputs."
+SALVAGE_REPORT = (
+    f"{SALVAGE_SUMMARY} The child session failed before it produced a final assistant response, "
+    "so this report preserves the completed tool work instead of discarding it.\n\n"
+    + "Saved child evidence "
+    * 500
 )
-from cognis.core.pruning import prune_tool_outputs
+
+
+def _length(text: str) -> int:
+    return len(text)
 
 
 def _assistant_tool_call(call_id: str, name: str, arguments: object) -> dict[str, object]:
@@ -44,22 +44,14 @@ def _assistant_tool_call(call_id: str, name: str, arguments: object) -> dict[str
     }
 
 
-def _evidence(label: str) -> str:
-    """Return textual evidence large enough that a placeholder materially shrinks it."""
-
-    return f"{label}\n" + "." * 2_000
-
-
 def _tool_result(
     call_id: str,
     content: str,
     *,
-    tool_name: str,
+    tool_name: str = "read",
     recovery_call_id: str | None = None,
-    source_call_id: str | None = None,
-    token_estimate: int | None = None,
 ) -> dict[str, object]:
-    result: dict[str, object] = {
+    return {
         "role": "tool",
         "tool_call_id": call_id,
         "content": content,
@@ -67,63 +59,195 @@ def _tool_result(
         "_recovery_call_id": recovery_call_id,
         "_output_size": len(content),
     }
-    if source_call_id is not None:
-        result["_source_call_id"] = source_call_id
-    if token_estimate is not None:
-        result["_token_estimate"] = token_estimate
-    return result
 
 
-def test_project_messages_compacts_older_completed_tool_groups() -> None:
-    big_args = {"file_path": "a.py", "content": "x" * 7_000}
-    messages = [
-        _assistant_tool_call("call-1", "bash", big_args),
-        _tool_result("call-1", "A" * 8_000, tool_name="bash", recovery_call_id="call-1"),
-        _assistant_tool_call("call-2", "read", {"path": "a.py"}),
-        _tool_result("call-2", "recent 1", tool_name="read", recovery_call_id="call-2"),
-        _assistant_tool_call("call-3", "grep", {"pattern": "needle"}),
-        _tool_result("call-3", "recent 2", tool_name="grep", recovery_call_id="call-3"),
+def _tool_turns(count: int, *, size: int = 4_000) -> list[dict[str, object]]:
+    """One user turn per tool call; results are recoverable and large."""
+
+    messages: list[dict[str, object]] = []
+    for index in range(count):
+        call_id = f"call-{index}"
+        messages.extend(
+            [
+                {"role": "user", "content": f"step {index}"},
+                _assistant_tool_call(call_id, "read", {"path": f"f{index}.py"}),
+                _tool_result(call_id, f"r{index}:" + "x" * size, recovery_call_id=call_id),
+                {"role": "assistant", "content": f"done {index}"},
+            ]
+        )
+    return messages
+
+
+def _cleared(messages: list[dict[str, object]]) -> list[str]:
+    return [
+        str(message["tool_call_id"])
+        for message in messages
+        if message.get("role") == "tool" and PLACEHOLDER in str(message.get("content"))
     ]
 
-    result = project_messages(messages, preserve_recent_completed_tool_groups=2)
 
-    assert result.mutable_start_index == 2
-    assert "Tool output omitted from prompt." in str(result.messages[1]["content"])
-    assert "call_id='call-1'" in str(result.messages[1]["content"])
-    assert "Recover only if needed" in str(result.messages[1]["content"])
-    assert "read_tool_output(call_id='call-1')" in str(result.messages[1]["content"])
-    assert str(result.messages[1]["content"]).count("call-1") == 1
-    assistant_args = result.messages[0]["tool_calls"][0]["function"]["arguments"]
-    assert isinstance(assistant_args, str)
-    assert "Arguments cleared -" in assistant_args
-    assert '"file_path": "a.py"' in assistant_args
-    assert '"content_preview":' in assistant_args
-    assert result.messages[3]["content"] == "recent 1"
-    assert result.messages[5]["content"] == "recent 2"
+def test_policy_derives_trigger_and_phase_targets_from_the_prompt_budget() -> None:
+    policy = ContextProjectionPolicy.from_budget(200_000)
+
+    assert (
+        policy.trigger_tokens,
+        policy.target_tokens("cross_turn"),
+        policy.target_tokens("cold_turn_start"),
+        policy.target_tokens("within_turn"),
+    ) == (170_000, 50_000, 50_000, 70_000)
 
 
-def test_projection_decisions_replay_compacted_tool_group_without_content_copy() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "bash", {"path": "a.py", "content": "x" * 7_000}),
-        _tool_result("call-1", "A" * 8_000, tool_name="bash", recovery_call_id="recover-1"),
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result("call-2", "recent", tool_name="read", recovery_call_id="recover-2"),
-    ]
-    messages[0][PROJECTION_EVENT_SEQS] = [11]
-    messages[1][PROJECTION_EVENT_SEQS] = [12]
-    messages[2][PROJECTION_EVENT_SEQS] = [13]
-    messages[3][PROJECTION_EVENT_SEQS] = [14]
+def test_projection_clears_oldest_results_first_and_only_as_much_as_needed() -> None:
+    messages = _tool_turns(14)
 
-    projected = project_messages(messages, preserve_recent_completed_tool_groups=1)
-    decisions = projection_decisions_from_diff(messages, projected.messages)
+    projection = project_tool_history(
+        messages, required_savings_tokens=6_000, token_counter=_length
+    )
 
-    assert set(decisions) == {"call-1"}
-    assert {decision["operation"] for decision in decisions["call-1"]} == {
-        "clear_arguments",
-        "compact_result",
-    }
-    assert apply_projection_decisions(messages, decisions) == projected.messages
-    assert sum(len(decision) for ops in decisions.values() for decision in ops) < 10
+    # Each cleared 4k result saves a little under 4k characters.
+    assert _cleared(projection.messages) == ["call-0", "call-1"]
+    assert projection.cleared_results == 2
+    assert projection.oldest_cleared_turns_ago == 13
+    assert projection.newest_cleared_turns_ago == 12
+
+
+def test_projection_never_touches_the_newest_protected_results() -> None:
+    messages = _tool_turns(14)
+
+    projection = project_tool_history(
+        messages, required_savings_tokens=10**9, token_counter=_length
+    )
+
+    assert _cleared(projection.messages) == [f"call-{index}" for index in range(4)]
+    assert PROTECTED_RECENT_TOOL_RESULTS == 10
+
+
+@pytest.mark.parametrize(
+    ("token_budget", "protected"),
+    [
+        # 4k-character results: a 64k-window share protects only the floor of three.
+        (10_000, 3),
+        # Room for six results.
+        (24_100, 6),
+        # Large windows: the count cap of ten applies.
+        (10**6, 10),
+    ],
+)
+def test_recent_results_are_protected_by_tokens_between_floor_and_cap(
+    token_budget: int, protected: int
+) -> None:
+    messages = _tool_turns(14)
+
+    projection = project_tool_history(
+        messages,
+        required_savings_tokens=10**9,
+        token_counter=_length,
+        protected_recent_tokens=token_budget,
+    )
+
+    assert len(_cleared(projection.messages)) == 14 - protected
+
+
+def test_exhaustion_point_lies_three_quarters_from_phase_target_to_trigger() -> None:
+    policy = ContextProjectionPolicy.from_budget(200_000)
+
+    # 72.5% and 70% of the budget.
+    assert policy.exhaustion_tokens("within_turn") == 145_000
+    assert policy.exhaustion_tokens("cross_turn") == 140_000
+    assert policy.projection_exhausted("within_turn", before_tokens=170_000, after_tokens=145_001)
+    assert not policy.projection_exhausted(
+        "within_turn", before_tokens=170_000, after_tokens=145_000
+    )
+    # Below the trigger there was no projection to exhaust.
+    assert not policy.projection_exhausted(
+        "cross_turn", before_tokens=169_999, after_tokens=169_999
+    )
+
+
+@pytest.mark.parametrize(
+    ("budget", "cap"),
+    [(40_000, 8_000), (100_000, 20_000), (229_663, 45_932), (352_543, 50_000), (839_232, 50_000)],
+)
+def test_tool_result_ingestion_cap_scales_with_the_budget(budget: int, cap: int) -> None:
+    assert ContextProjectionPolicy.from_budget(budget).tool_result_cap_chars == cap
+
+
+def test_placeholders_name_the_recovery_path() -> None:
+    projection = project_tool_history(
+        _tool_turns(11), required_savings_tokens=1, token_counter=_length
+    )
+
+    placeholder = str(projection.messages[2]["content"])
+    assert PLACEHOLDER in placeholder
+    assert "read_tool_output(call_id='call-0')" in placeholder
+
+
+def test_unrecoverable_results_are_never_projection() -> None:
+    messages = _tool_turns(12)
+    messages[2]["_recovery_call_id"] = None  # call-0 has no recovery handle
+
+    projection = project_tool_history(
+        messages, required_savings_tokens=10**9, token_counter=_length
+    )
+
+    assert _cleared(projection.messages) == ["call-1"]
+
+
+def test_projection_clears_large_arguments_of_cleared_calls_only() -> None:
+    messages = _tool_turns(12)
+    messages[1] = _assistant_tool_call("call-0", "write", {"path": "a.py", "content": "y" * 7_000})
+    messages[5] = _assistant_tool_call("call-1", "write", {"path": "b.py", "content": "y" * 7_000})
+
+    projection = project_tool_history(messages, required_savings_tokens=1, token_counter=_length)
+
+    first_arguments = projection.messages[1]["tool_calls"][0]["function"]["arguments"]
+    assert isinstance(first_arguments, str) and "Arguments cleared -" in first_arguments
+    assert projection.messages[5] == messages[5]
+
+
+def test_protected_and_incomplete_groups_stay_verbatim() -> None:
+    messages = _tool_turns(12)
+    messages[2]["_protected_tool_output"] = True
+    messages.insert(4, _assistant_tool_call("pending", "bash", {"command": "make"}))
+
+    projection = project_tool_history(messages, required_savings_tokens=1, token_counter=_length)
+
+    assert messages[2]["content"] == projection.messages[2]["content"]
+    assert _cleared(projection.messages) == ["call-1"]
+
+
+def test_projection_reports_the_share_cleared_from_the_current_turn() -> None:
+    messages: list[dict[str, object]] = [{"role": "system", "content": "go", TURN_BOUNDARY: True}]
+    for index in range(12):
+        call_id = f"call-{index}"
+        messages.extend(
+            [
+                _assistant_tool_call(call_id, "read", {"path": f"{index}"}),
+                _tool_result(call_id, "x" * 4_000, recovery_call_id=call_id),
+            ]
+        )
+
+    projection = project_tool_history(messages, required_savings_tokens=1, token_counter=_length)
+
+    assert projection.current_turn_cleared_tokens == projection.cleared_tokens > 0
+    assert projection.oldest_cleared_turns_ago == 0
+
+
+def test_projection_decisions_replay_to_the_same_rendering() -> None:
+    messages = _tool_turns(12)
+    for seq, message in enumerate(messages, start=1):
+        message[PROJECTION_EVENT_SEQS] = [seq]
+
+    projection = project_tool_history(messages, required_savings_tokens=1, token_counter=_length)
+    decisions = projection_decisions_from_diff(messages, projection.messages)
+
+    def without_estimates(rendered: list[dict[str, object]]) -> list[dict[str, object]]:
+        return [{k: v for k, v in m.items() if k != TOKEN_ESTIMATE} for m in rendered]
+
+    assert set(decisions) == {"call-0"}
+    assert without_estimates(apply_projection_decisions(messages, decisions)) == (
+        without_estimates(projection.messages)
+    )
 
 
 def test_projection_event_omission_replays_using_only_event_sequences() -> None:
@@ -141,11 +265,7 @@ def test_projection_event_omission_replays_using_only_event_sequences() -> None:
 
 
 def test_event_omission_does_not_drop_a_message_with_retained_source_events() -> None:
-    message = {
-        "role": "assistant",
-        "content": "keep this text",
-        PROJECTION_EVENT_SEQS: [31, 32],
-    }
+    message = {"role": "assistant", "content": "keep this text", PROJECTION_EVENT_SEQS: [31, 32]}
 
     replayed = apply_projection_decisions(
         [message],
@@ -163,8 +283,8 @@ def test_event_omission_does_not_drop_a_message_with_retained_source_events() ->
     assert replayed == [message]
 
 
-def test_delegation_projection_replay_is_deterministic_across_token_estimators() -> None:
-    from cognis.core.context_projection import _compact_prunable_delegation_replays
+def test_persisted_delegation_decision_replays_byte_identically() -> None:
+    """Decisions recorded before this policy must still render the same placeholder."""
 
     message = {
         "role": "system",
@@ -173,1578 +293,176 @@ def test_delegation_projection_replay_is_deterministic_across_token_estimators()
         "_recovery_call_id": "delegate-call",
         "_source_session_id": "child-session",
     }
-    projected, changed = _compact_prunable_delegation_replays(
-        [message],
-        max_historical_tool_result_tokens=100,
-        token_counter=lambda _text: 1_000,
-    )
-    decisions = projection_decisions_from_diff([message], projected)
-
-    assert changed is True
-    assert decisions["delegate-call"] == [
-        {
-            "operation": "compact_delegation_result",
-            "rendering_policy_version": 1,
-            "parameters": {},
-        }
-    ]
-    assert apply_projection_decisions([message], decisions) == projected
-
-
-def test_project_messages_compacts_only_required_savings() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result("call-1", "A" * 4_000, tool_name="read", recovery_call_id="call-1"),
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result("call-2", "B" * 4_000, tool_name="read", recovery_call_id="call-2"),
-        _assistant_tool_call("call-3", "read", {"path": "c.py"}),
-        _tool_result("call-3", "C" * 4_000, tool_name="read", recovery_call_id="call-3"),
-    ]
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=1,
-        required_savings_tokens=500,
-        token_counter=lambda text: len(text),
-    )
-
-    assert "Tool output omitted from prompt." in str(result.messages[1]["content"])
-    assert result.messages[3]["content"] == "B" * 4_000
-    assert result.messages[5]["content"] == "C" * 4_000
-
-
-def test_savings_target_prefers_recoverable_groups() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result("call-1", "A" * 4_000, tool_name="read"),
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result("call-2", "B" * 4_000, tool_name="read", recovery_call_id="call-2"),
-    ]
-
-    result = project_messages(
-        messages,
-        required_savings_tokens=500,
-        token_counter=lambda text: len(text),
-    )
-
-    assert result.messages[1]["content"] == "A" * 4_000
-    assert "Tool output omitted from prompt." in str(result.messages[3]["content"])
-
-
-def test_project_messages_keeps_all_groups_when_no_savings_are_required() -> None:
-    messages: list[dict[str, object]] = []
-    for index in range(4):
-        call_id = f"call-{index}"
-        messages.extend(
-            [
-                _assistant_tool_call(call_id, "read", {"path": f"{index}.py"}),
-                _tool_result(
-                    call_id,
-                    f"result-{index}",
-                    tool_name="read",
-                    recovery_call_id=call_id,
-                ),
-            ]
-        )
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=1,
-        required_savings_tokens=0,
-    )
-
-    assert all(
-        "Tool output omitted from prompt." not in str(message.get("content"))
-        for message in result.messages
-    )
-
-
-def test_cross_turn_seed_uses_explicit_compacted_anchors_after_marker_stripping() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result("call-1", _evidence("old"), tool_name="read", recovery_call_id="call-1"),
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result("call-2", "recent", tool_name="read", recovery_call_id="call-2"),
-    ]
-    projected = project_messages(messages, preserve_recent_completed_tool_groups=1)
-    compacted_anchors = compacted_tool_group_anchors(projected.messages)
-    stripped_messages = [
-        {key: value for key, value in message.items() if key != PROJECTED_COMPACTED}
-        for message in projected.messages
-    ]
-    stripped_result = ProjectionResult(
-        messages=stripped_messages,
-        mutable_start_index=projected.mutable_start_index,
-    )
-    state = ProjectionTurnState(
-        turn_id="turn-1",
-        policy=ProjectionPolicy.from_budget(
-            max_context_tokens=128_000,
-            available_prompt_tokens=100_000,
-        ),
-    )
-
-    state.seed_from_cross_turn_result(
-        stripped_result,
-        stripped_messages,
-        compacted_anchors=compacted_anchors,
-    )
-
-    assert len(state.demoted_anchors) == 1
-    assert len(state.committed_preservations) == 1
-    assert state.demoted_anchors.isdisjoint(state.committed_preservations)
-
-
-def test_projection_policy_scales_context_windows_sublinearly() -> None:
-    small = ProjectionPolicy.from_budget(
-        max_context_tokens=128_000,
-        available_prompt_tokens=112_000,
-        phase="within_turn",
-    )
-    medium = ProjectionPolicy.from_budget(
-        max_context_tokens=272_000,
-        available_prompt_tokens=240_000,
-        phase="within_turn",
-    )
-    huge = ProjectionPolicy.from_budget(
-        max_context_tokens=1_000_000,
-        available_prompt_tokens=940_000,
-        phase="within_turn",
-    )
-
-    assert small.steady_target_tokens == 95_000
-    assert small.burst_target_tokens == 106_400
-    assert small.within_turn_tool_budget_tokens == 40_432
-    assert medium.steady_target_tokens == 180_000
-    assert medium.burst_target_tokens == 228_000
-    assert medium.within_turn_tool_budget_tokens == 86_640
-    assert huge.steady_target_tokens == 320_000
-    assert huge.burst_target_tokens == 600_000
-    assert huge.within_turn_tool_budget_tokens == 228_000
-
-
-def test_projection_policy_cross_turn_is_more_conservative_than_within_turn() -> None:
-    cross_turn = ProjectionPolicy.from_budget(
-        max_context_tokens=272_000,
-        available_prompt_tokens=240_000,
-        phase="cross_turn",
-    )
-    within_turn = ProjectionPolicy.from_budget(
-        max_context_tokens=272_000,
-        available_prompt_tokens=240_000,
-        phase="within_turn",
-    )
-
-    assert within_turn.within_turn_tool_budget_tokens > cross_turn.cross_turn_tool_budget_tokens
-    assert (
-        within_turn.preserve_recent_completed_tool_bytes
-        > cross_turn.preserve_recent_completed_tool_bytes
-    )
-    assert (
-        within_turn.preserve_recent_completed_tool_groups
-        > cross_turn.preserve_recent_completed_tool_groups
-    )
-
-
-def test_projection_policy_pressure_modes_reduce_tool_retention() -> None:
-    normal = ProjectionPolicy.from_budget(
-        max_context_tokens=272_000,
-        available_prompt_tokens=240_000,
-        phase="within_turn",
-        pressure_mode="normal",
-    )
-    pressure = ProjectionPolicy.from_budget(
-        max_context_tokens=272_000,
-        available_prompt_tokens=240_000,
-        phase="within_turn",
-        pressure_mode="pressure",
-    )
-    critical = ProjectionPolicy.from_budget(
-        max_context_tokens=272_000,
-        available_prompt_tokens=240_000,
-        phase="within_turn",
-        pressure_mode="critical",
-    )
-
-    assert (
-        normal.preserve_recent_completed_tool_bytes > pressure.preserve_recent_completed_tool_bytes
-    )
-    assert (
-        pressure.preserve_recent_completed_tool_bytes
-        > critical.preserve_recent_completed_tool_bytes
-    )
-    assert normal.prune_protect_tokens > pressure.prune_protect_tokens
-    assert pressure.prune_protect_tokens > critical.prune_protect_tokens
-
-
-def test_project_messages_uses_helper_recovery_call_id_for_helper_results() -> None:
-    messages = [
-        _assistant_tool_call("helper-call", "read_tool_output", {"call_id": "source-call"}),
-        {
-            **_tool_result(
-                "helper-call",
-                _evidence("helper output"),
-                tool_name="read_tool_output",
-                recovery_call_id="helper-call",
-            ),
-            "_source_call_id": "source-call",
-        },
-    ]
-
-    result = project_messages(messages, preserve_recent_completed_tool_groups=0)
-
-    placeholder = str(result.messages[1]["content"])
-    assert "call_id='helper-call'" in placeholder
-    assert "source call_id 'source-call'" in placeholder
-    assert "anchor='result:1'" not in placeholder
-    assert "read_tool_output(call_id='helper-call')" in placeholder
-
-
-def test_project_messages_preserves_recent_groups_until_byte_budget_is_hit() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "bash", {"command": "one"}),
-        _tool_result("call-1", "A" * 8_000, tool_name="bash", recovery_call_id="call-1"),
-        _assistant_tool_call("call-2", "read", {"path": "a.py"}),
-        _tool_result("call-2", "B" * 8_000, tool_name="read", recovery_call_id="call-2"),
-        _assistant_tool_call("call-3", "grep", {"pattern": "needle"}),
-        _tool_result("call-3", "C" * 200, tool_name="grep", recovery_call_id="call-3"),
-    ]
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=3,
-        preserve_recent_completed_tool_bytes=4_000,
-    )
-
-    # The oldest preserved groups are dropped until the preserved tail fits the
-    # byte budget, but the newest group is always retained in full.
-    assert "Tool output omitted from prompt." in str(result.messages[1]["content"])
-    assert "Tool output omitted from prompt." in str(result.messages[3]["content"])
-    assert result.messages[5]["content"] == "C" * 200
-
-
-def test_project_messages_defaults_keep_safer_verbatim_tool_tail() -> None:
-    messages: list[dict[str, object]] = []
-    for index in range(12):
-        call_id = f"call-{index}"
-        messages.extend(
-            [
-                _assistant_tool_call(call_id, "read", {"path": f"file-{index}.py"}),
-                _tool_result(
-                    call_id,
-                    _evidence(f"evidence {index}"),
-                    tool_name="read",
-                    recovery_call_id=call_id,
-                ),
-            ]
-        )
-
-    result = project_messages(messages)
-
-    compacted_contents = [
-        str(message.get("content", ""))
-        for message in result.messages
-        if "Tool output omitted from prompt." in str(message.get("content", ""))
-    ]
-    assert len(compacted_contents) == 2
-    assert "call_id='call-0'" in compacted_contents[0]
-    assert "call_id='call-1'" in compacted_contents[1]
-    assert result.messages[-1]["content"] == _evidence("evidence 11")
-
-
-def test_project_messages_compacts_oversized_historical_recoverable_tail() -> None:
-    messages: list[dict[str, object]] = []
-    for index in range(3):
-        call_id = f"call-{index}"
-        messages.extend(
-            [
-                _assistant_tool_call(call_id, "bash", {"command": f"large-{index}"}),
-                _tool_result(
-                    call_id,
-                    "X" * 25_000,
-                    tool_name="bash",
-                    recovery_call_id=call_id,
-                ),
-            ]
-        )
-    messages.extend(
-        [
-            {"role": "assistant", "content": "done"},
-            {"role": "user", "content": "continue"},
-        ]
-    )
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=3,
-        preserve_recent_completed_tool_bytes=200_000,
-        max_historical_tool_result_bytes=20_000,
-    )
-
-    assert "Tool output omitted from prompt." in str(result.messages[1]["content"])
-    assert "Tool output omitted from prompt." in str(result.messages[3]["content"])
-    assert "Tool output omitted from prompt." in str(result.messages[5]["content"])
-    assert "X" * 1_000 not in str(result.messages)
-
-
-def test_project_messages_preserves_bounded_historical_recoverable_tail() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "read", {"path": "small.txt"}),
-        _tool_result(
-            "call-1",
-            "small recovered evidence",
-            tool_name="read",
-            recovery_call_id="call-1",
-        ),
-        {"role": "assistant", "content": "done"},
-        {"role": "user", "content": "continue"},
-    ]
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=1,
-        max_historical_tool_result_bytes=20_000,
-    )
-
-    assert result.messages[1]["content"] == "small recovered evidence"
-
-
-def test_project_messages_preserves_oversized_latest_turn_tool_output() -> None:
-    messages = [
-        {"role": "user", "content": "summarize current logs"},
-        _assistant_tool_call("call-1", "bash", {"command": "kubectl logs"}),
-        _tool_result(
-            "call-1",
-            "L" * 25_000,
-            tool_name="bash",
-            recovery_call_id="call-1",
-        ),
-    ]
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=0,
-        max_historical_tool_result_bytes=20_000,
-    )
-
-    assert result.messages[2]["content"] == "L" * 25_000
-
-
-def test_project_messages_pressure_mode_compacts_older_latest_turn_tool_outputs() -> None:
-    messages = [{"role": "user", "content": "summarize current logs"}]
-    for index in range(3):
-        call_id = f"call-{index}"
-        messages.extend(
-            [
-                _assistant_tool_call(call_id, "bash", {"command": f"kubectl logs {index}"}),
-                _tool_result(
-                    call_id,
-                    f"log output {index}" * 1000,
-                    tool_name="bash",
-                    recovery_call_id=call_id,
-                ),
-            ]
-        )
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=0,
-        pressure_mode="pressure",
-    )
-
-    assert "Tool output omitted from prompt." in str(result.messages[2]["content"])
-    assert "call_id='call-0'" in str(result.messages[2]["content"])
-    assert "Tool output omitted from prompt." in str(result.messages[4]["content"])
-    assert "call_id='call-1'" in str(result.messages[4]["content"])
-    assert result.messages[6]["content"] == "log output 2" * 1000
-
-
-def test_project_messages_preserves_oversized_protected_historical_output() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "step_todo_write", {"todos": []}),
-        {
-            **_tool_result(
-                "call-1",
-                "P" * 25_000,
-                tool_name="step_todo_write",
-                recovery_call_id="call-1",
-            ),
-            "_protected_tool_output": True,
-        },
-        {"role": "assistant", "content": "done"},
-        {"role": "user", "content": "continue"},
-    ]
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=1,
-        max_historical_tool_result_bytes=20_000,
-    )
-
-    assert result.messages[1]["content"] == "P" * 25_000
-
-
-def test_prune_tool_outputs_only_modifies_mutable_tail() -> None:
-    messages = [
-        _assistant_tool_call("stable-call", "bash", {"command": "ls"}),
-        _tool_result(
-            "stable-call",
-            "S" * 8_000,
-            tool_name="bash",
-            recovery_call_id="stable-call",
-        ),
-        _assistant_tool_call("tail-call", "read_tool_output", {"call_id": "source-call"}),
-        _tool_result(
-            "tail-call",
-            "T" * 8_000,
-            tool_name="read_tool_output",
-            recovery_call_id="source-call",
-        ),
-    ]
-
-    result = prune_tool_outputs(
-        messages,
-        protect_tokens=0,
-        minimum_savings=1,
-        min_index_to_modify=2,
-        token_counter=lambda text: len(text),
-    )
-
-    assert result[1]["content"] == messages[1]["content"]
-    assert "Tool output omitted from prompt." in str(result[3]["content"])
-    assert "call_id='source-call'" in str(result[3]["content"])
-
-
-def test_controller_critical_tool_results_are_preserved() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "step_todo_write", {"todos": []}),
-        {
-            **_tool_result(
-                "call-1",
-                "terminal todos",
-                tool_name="step_todo_write",
-                recovery_call_id="call-1",
-            ),
-            "_protected_tool_output": True,
-        },
-        _assistant_tool_call("call-2", "read", {"path": "a.py"}),
-        _tool_result("call-2", "large" * 2000, tool_name="read", recovery_call_id="call-2"),
-    ]
-
-    result = project_messages(messages, preserve_recent_completed_tool_groups=0)
-
-    assert result.messages[1]["content"] == "terminal todos"
-    assert "Tool output omitted from prompt." in str(result.messages[3]["content"])
-
-
-def test_project_messages_preserves_all_tool_outputs_in_latest_turn() -> None:
-    messages: list[dict[str, object]] = [{"role": "user", "content": "daily brief"}]
-    for index in range(15):
-        call_id = f"call-{index}"
-        messages.extend(
-            [
-                _assistant_tool_call(call_id, "read_tool_output", {"call_id": f"source-{index}"}),
-                _tool_result(
-                    call_id,
-                    f"evidence {index}" * 100,
-                    tool_name="read_tool_output",
-                    recovery_call_id=call_id,
-                ),
-            ]
-        )
-
-    result = project_messages(messages, preserve_recent_completed_tool_groups=2)
-
-    assert all(
-        "Tool output omitted from prompt." not in str(message.get("content", ""))
-        for message in result.messages
-    )
-    assert "evidence 0" in str(result.messages[2]["content"])
-    assert "evidence 14" in str(result.messages[-1]["content"])
-
-
-def test_project_messages_critical_mode_preserves_protected_and_newest_latest_turn_outputs() -> (
-    None
-):
-    messages: list[dict[str, object]] = [{"role": "user", "content": "daily brief"}]
-    messages.extend(
-        [
-            _assistant_tool_call("call-protected", "step_todo_write", {"todos": []}),
+    persisted = {
+        "delegate-call": [
             {
-                **_tool_result(
-                    "call-protected",
-                    "terminal todos",
-                    tool_name="step_todo_write",
-                    recovery_call_id="call-protected",
-                ),
-                PROTECTED_TOOL_OUTPUT: True,
-            },
+                "operation": "compact_delegation_result",
+                "rendering_policy_version": 1,
+                "parameters": {},
+            }
         ]
+    }
+
+    replayed = apply_projection_decisions([message], persisted)
+
+    assert replayed == [compact_delegation_replay(message)]
+    assert replayed[0]["content"] == (
+        "<delegation_result_compacted>\n"
+        "Prior delegation result replay was compacted under context pressure. "
+        "Recover the full result with read_tool_output(call_id='delegate-call') or "
+        "get_subsession(session_id='child-session').\n"
+        "</delegation_result_compacted>"
     )
-    for index in range(3):
-        call_id = f"call-{index}"
-        messages.extend(
-            [
-                _assistant_tool_call(call_id, "read", {"path": f"file-{index}.py"}),
-                _tool_result(
-                    call_id,
-                    f"evidence {index}" * 1000,
-                    tool_name="read",
-                    recovery_call_id=call_id,
-                ),
-            ]
-        )
-
-    result = project_messages(messages, pressure_mode="critical")
-
-    assert result.messages[2]["content"] == "terminal todos"
-    assert "Tool output omitted from prompt." in str(result.messages[4]["content"])
-    assert "call_id='call-0'" in str(result.messages[4]["content"])
-    assert result.messages[6]["content"] == "evidence 1" * 1000
-    assert result.messages[8]["content"] == "evidence 2" * 1000
 
 
-def test_project_messages_compacts_prior_turn_but_preserves_latest_turn() -> None:
-    messages = [
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("old-call", "bash", {"command": "expensive"}),
-        _tool_result(
-            "old-call", "old evidence" * 1000, tool_name="bash", recovery_call_id="old-call"
-        ),
-        {"role": "assistant", "content": "old answer"},
-        {"role": "user", "content": "daily brief"},
-        _assistant_tool_call(
-            "agenda-call", "mcp_todoist__find-tasks-by-date", {"startDate": "today"}
-        ),
-        _tool_result(
-            "agenda-call",
-            "Todoist actual agenda: pay tax, review PR",
-            tool_name="mcp_todoist__find-tasks-by-date",
-            recovery_call_id="agenda-call",
-        ),
-    ]
-
-    result = project_messages(messages, preserve_recent_completed_tool_groups=0)
-
-    assert "Tool output omitted from prompt." in str(result.messages[2]["content"])
-    assert result.messages[6]["content"] == "Todoist actual agenda: pay tax, review PR"
-
-
-def test_project_messages_preserves_latest_system_workflow_turn() -> None:
-    # Use the TURN_BOUNDARY marker (replaces the old "## Workflow Task" string sniff).
-    messages = [
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("old-call", "bash", {"command": "expensive"}),
-        _tool_result(
-            "old-call", "old evidence" * 1000, tool_name="bash", recovery_call_id="old-call"
-        ),
-        {"role": "assistant", "content": "old answer"},
-        {"role": "system", "content": "## Workflow Task\n\nDaily brief", "_turn_boundary": True},
-        _assistant_tool_call(
-            "agenda-call", "mcp_todoist__find-tasks-by-date", {"startDate": "today"}
-        ),
-        _tool_result(
-            "agenda-call",
-            "Todoist actual agenda from system workflow turn",
-            tool_name="mcp_todoist__find-tasks-by-date",
-            recovery_call_id="agenda-call",
-        ),
-    ]
-
-    result = project_messages(messages, preserve_recent_completed_tool_groups=0)
-
-    assert "Tool output omitted from prompt." in str(result.messages[2]["content"])
-    assert result.messages[6]["content"] == "Todoist actual agenda from system workflow turn"
-
-
-def test_project_messages_preserves_workflow_outputs_before_retry_system_directive() -> None:
-    messages: list[dict[str, object]] = [{"role": "user", "content": "## Workflow Task\n\nReview"}]
-    for index in range(12):
-        call_id = f"call-{index}"
-        messages.extend(
-            [
-                _assistant_tool_call(call_id, "read", {"path": f"file_{index}.py"}),
-                _tool_result(
-                    call_id,
-                    f"prior attempt evidence {index}" * 200,
-                    tool_name="read",
-                    recovery_call_id=call_id,
-                ),
-            ]
-        )
-    messages.append(
+@pytest.mark.parametrize(
+    "result_metadata",
+    [
         {
-            "role": "system",
-            "content": "The previous attempt ended before producing a final response.",
-        }
-    )
-
-    result = project_messages(messages, preserve_recent_completed_tool_groups=0)
-
-    assert all(
-        "Tool output omitted from prompt." not in str(message.get("content", ""))
-        for message in result.messages
-    )
-    assert "prior attempt evidence 0" in str(result.messages[2]["content"])
-    assert "prior attempt evidence 11" in str(result.messages[-2]["content"])
-
-
-def test_context_pressure_compacts_tool_group_before_drop() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "read", {"path": "large.py"}),
-        _tool_result("call-1", "large output" * 1000, tool_name="read", recovery_call_id="call-1"),
-        {"role": "system", "content": "The previous attempt ended before producing output."},
-    ]
-
-    compacted = list(messages)
-    for replacements in _compact_droppable_tool_groups(compacted):
-        for index, message in replacements.items():
-            compacted[index] = message
-
-    assert compacted[0]["role"] == "assistant"
-    assert compacted[1]["tool_call_id"] == "call-1"
-    assert "Tool output omitted from prompt." in str(compacted[1]["content"])
-    assert "read_tool_output(call_id='call-1')" in str(compacted[1]["content"])
-
-
-def test_prune_tool_outputs_preserves_latest_turn_recovered_evidence() -> None:
-    messages = [
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("old-call", "bash", {"command": "expensive"}),
-        _tool_result("old-call", "O" * 50_000, tool_name="bash", recovery_call_id="old-call"),
-        {"role": "assistant", "content": "old answer"},
-        {"role": "user", "content": "daily brief"},
-        _assistant_tool_call("recover-call", "read_tool_output", {"call_id": "agenda-call"}),
-        _tool_result(
-            "recover-call",
-            "Recovered Todoist actual agenda" * 2000,
-            tool_name="read_tool_output",
-            recovery_call_id="recover-call",
-        ),
-    ]
-
-    result = prune_tool_outputs(
-        messages,
-        protect_tokens=0,
-        minimum_savings=1,
-        token_counter=lambda text: len(text),
-    )
-
-    assert "Tool output omitted from prompt." in str(result[2]["content"])
-    assert result[6]["content"] == "Recovered Todoist actual agenda" * 2000
-
-
-def test_prune_tool_outputs_pressure_mode_can_prune_latest_turn_recovered_evidence() -> None:
-    messages = [
-        {"role": "user", "content": "daily brief"},
-        _assistant_tool_call("recover-call-1", "read_tool_output", {"call_id": "agenda-call"}),
-        _tool_result(
-            "recover-call-1",
-            "Recovered old agenda" * 2000,
-            tool_name="read_tool_output",
-            recovery_call_id="recover-call-1",
-        ),
-        _assistant_tool_call("recover-call-2", "read_tool_output", {"call_id": "weather-call"}),
-        _tool_result(
-            "recover-call-2",
-            "Recovered current weather",
-            tool_name="read_tool_output",
-            recovery_call_id="recover-call-2",
-        ),
-    ]
-
-    result = prune_tool_outputs(
-        messages,
-        protect_tokens=0,
-        minimum_savings=1,
-        pressure_mode="pressure",
-        token_counter=lambda text: len(text),
-    )
-
-    assert "Tool output omitted from prompt." in str(result[2]["content"])
-    assert "call_id='recover-call-1'" in str(result[2]["content"])
-    assert result[4]["content"] == "Recovered current weather"
-
-
-def test_prune_tool_outputs_pressure_mode_preserves_unresolved_latest_tool_call() -> None:
-    messages = [
-        {"role": "user", "content": "daily brief"},
-        _assistant_tool_call("recover-call-1", "read_tool_output", {"call_id": "agenda-call"}),
-        _tool_result(
-            "recover-call-1",
-            "Recovered old agenda" * 2000,
-            tool_name="read_tool_output",
-            recovery_call_id="recover-call-1",
-        ),
-        _assistant_tool_call("pending-call", "web_search", {"query": "weather"}),
-    ]
-
-    result = prune_tool_outputs(
-        messages,
-        protect_tokens=0,
-        minimum_savings=1,
-        pressure_mode="pressure",
-        token_counter=lambda text: len(text),
-    )
-
-    assert result[2]["content"] == "Recovered old agenda" * 2000
-    assert result[3] == messages[3]
-
-
-def test_prune_tool_outputs_does_not_treat_attachment_user_as_turn_boundary() -> None:
-    messages = [
-        {"role": "user", "content": "daily brief"},
-        _assistant_tool_call(
-            "agenda-call", "mcp_todoist__find-tasks-by-date", {"startDate": "today"}
-        ),
-        _tool_result(
-            "agenda-call",
-            "Todoist actual agenda" * 2000,
-            tool_name="mcp_todoist__find-tasks-by-date",
-            recovery_call_id="agenda-call",
-        ),
-        {
-            "role": "user",
-            "content": "Tool attachment context",
-            "_tool_attachment_context": True,
-            "_tool_call_id": "agenda-call",
+            "result_source": "saved_tool_results",
+            "result_content": "Saved child evidence " * 500,
         },
-    ]
-
-    result = prune_tool_outputs(
-        messages,
-        protect_tokens=0,
-        minimum_savings=1,
-        token_counter=lambda text: len(text),
-    )
-
-    assert result[2]["content"] == "Todoist actual agenda" * 2000
-
-
-# ── New tests for Slice 1 ─────────────────────────────────────────────────────
-
-
-def _make_snapshot(
-    prompt_tokens: int,
-    available: int = 100_000,
-    oversized: bool = False,
-) -> PressureSnapshot:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000,
-        available_prompt_tokens=available,
-    )
-    return PressureSnapshot(
-        prompt_tokens=prompt_tokens,
-        available_prompt_tokens=available,
-        steady_target_tokens=policy.steady_target_tokens,
-        hard_prompt_tokens=policy.hard_prompt_tokens,
-        oversized_result_appended=oversized,
-    )
-
-
-# ── decide_pressure_mode ──────────────────────────────────────────────────────
-
-
-def test_decide_pressure_mode_normal_stays_normal_below_threshold() -> None:
-    snap = _make_snapshot(int(100_000 * 0.80))  # 80% — below 92%
-    mode, under = decide_pressure_mode(snap, PressureMode.normal, under_threshold_cycles=0)
-    assert mode == PressureMode.normal
-    assert under == 1
-
-
-def test_decide_pressure_mode_escalates_to_pressure_at_threshold() -> None:
-    snap = _make_snapshot(int(100_000 * PRESSURE_ESCALATE_FRACTION))
-    mode, under = decide_pressure_mode(snap, PressureMode.normal, under_threshold_cycles=0)
-    assert mode == PressureMode.pressure
-    assert under == 0
-
-
-def test_decide_pressure_mode_escalates_to_critical_at_high_threshold() -> None:
-    snap = _make_snapshot(int(100_000 * CRITICAL_ESCALATE_FRACTION))
-    mode, under = decide_pressure_mode(snap, PressureMode.pressure, under_threshold_cycles=0)
-    assert mode == PressureMode.critical
-
-
-def test_decide_pressure_mode_oversized_stays_normal_below_pressure_threshold() -> None:
-    snap = _make_snapshot(int(100_000 * 0.50), oversized=True)
-    mode, under = decide_pressure_mode(snap, PressureMode.normal, under_threshold_cycles=0)
-    assert mode == PressureMode.normal
-    assert under == 1
-
-
-def test_decide_pressure_mode_demotion_requires_two_cycles() -> None:
-    snap = _make_snapshot(int(100_000 * 0.50))  # well below threshold
-    # First under-threshold cycle: still pressure
-    mode, under = decide_pressure_mode(snap, PressureMode.pressure, under_threshold_cycles=0)
-    assert mode == PressureMode.pressure
-    assert under == 1
-    # Second under-threshold cycle: demote to normal
-    mode, under = decide_pressure_mode(snap, PressureMode.pressure, under_threshold_cycles=1)
-    assert mode == PressureMode.normal
-    assert under == 0
-
-
-def test_decide_pressure_mode_critical_demotes_to_pressure_first() -> None:
-    snap = _make_snapshot(int(100_000 * 0.50))
-    # First cycle under threshold from critical
-    mode, under = decide_pressure_mode(snap, PressureMode.critical, under_threshold_cycles=0)
-    assert mode == PressureMode.critical
-    assert under == 1
-    # Second cycle: demote to pressure (not straight to normal)
-    mode, under = decide_pressure_mode(snap, PressureMode.critical, under_threshold_cycles=1)
-    assert mode == PressureMode.pressure
-    assert under == 0
-
-
-# ── should_reproject ──────────────────────────────────────────────────────────
-
-
-def test_should_reproject_skips_when_below_steady_target() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    decision = should_reproject(
-        new_message_count=10,
-        last_message_count=8,
-        new_token_estimate=int(policy.steady_target_tokens * 0.5),
-        steady_target_tokens=policy.steady_target_tokens,
-        pressure_mode=PressureMode.normal,
-        prior_pressure_mode=PressureMode.normal,
-        oversized_appended=False,
-    )
-    assert decision == ReprojectDecision.skip
-
-
-def test_should_reproject_reprojects_when_crossing_steady_target() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    decision = should_reproject(
-        new_message_count=10,
-        last_message_count=8,
-        new_token_estimate=policy.steady_target_tokens + 1,
-        steady_target_tokens=policy.steady_target_tokens,
-        pressure_mode=PressureMode.normal,
-        prior_pressure_mode=PressureMode.normal,
-        oversized_appended=False,
-    )
-    assert decision == ReprojectDecision.reproject
-
-
-def test_should_reproject_critical_skips_when_prefix_unchanged_and_under_target() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    decision = should_reproject(
-        new_message_count=5,
-        last_message_count=5,
-        new_token_estimate=1_000,
-        steady_target_tokens=policy.steady_target_tokens,
-        pressure_mode=PressureMode.critical,
-        prior_pressure_mode=PressureMode.critical,
-        oversized_appended=False,
-        prefix_fingerprint_unchanged=True,
-    )
-    assert decision == ReprojectDecision.skip
-
-
-def test_should_reproject_critical_reprojects_when_prefix_mutates() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    decision = should_reproject(
-        new_message_count=5,
-        last_message_count=5,
-        new_token_estimate=policy.steady_target_tokens - 1,
-        steady_target_tokens=policy.steady_target_tokens,
-        pressure_mode=PressureMode.critical,
-        prior_pressure_mode=PressureMode.critical,
-        oversized_appended=False,
-        prefix_fingerprint_unchanged=False,
-    )
-    assert decision == ReprojectDecision.critical_reproject
-
-
-def test_should_reproject_oversized_forces_reproject() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    decision = should_reproject(
-        new_message_count=5,
-        last_message_count=4,
-        new_token_estimate=1_000,
-        steady_target_tokens=policy.steady_target_tokens,
-        pressure_mode=PressureMode.normal,
-        prior_pressure_mode=PressureMode.normal,
-        oversized_appended=True,
-    )
-    assert decision == ReprojectDecision.reproject
-
-
-def test_should_reproject_mode_escalation_forces_reproject() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    decision = should_reproject(
-        new_message_count=5,
-        last_message_count=4,
-        new_token_estimate=1_000,
-        steady_target_tokens=policy.steady_target_tokens,
-        pressure_mode=PressureMode.pressure,  # escalated this cycle
-        prior_pressure_mode=PressureMode.normal,
-        oversized_appended=False,
-    )
-    assert decision == ReprojectDecision.reproject
-
-
-# ── ProjectionResult.append_tail ─────────────────────────────────────────────
-
-
-def test_projection_result_append_tail_preserves_mutable_start_index() -> None:
-    base = ProjectionResult(
-        messages=[{"role": "user", "content": "hello"}],
-        mutable_start_index=0,
-    )
-    tail = [{"role": "assistant", "content": "world"}]
-    extended = base.append_tail(tail)
-    assert len(extended.messages) == 2
-    assert extended.mutable_start_index == 0  # unchanged
-    assert extended.messages[1]["content"] == "world"
-
-
-def test_projection_result_append_tail_does_not_mutate_original() -> None:
-    base = ProjectionResult(
-        messages=[{"role": "user", "content": "hello"}],
-        mutable_start_index=0,
-    )
-    base.append_tail([{"role": "assistant", "content": "world"}])
-    assert len(base.messages) == 1
-
-
-# ── Monotonic preservation ────────────────────────────────────────────────────
-
-
-def test_project_messages_respects_committed_preservations() -> None:
-    """A group committed in cycle 1 must not be demoted in cycle 2 under normal pressure."""
-    messages = [
-        {"role": "user", "content": "task"},
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result(
-            "call-1", _evidence("content of a.py"), tool_name="read", recovery_call_id="call-1"
-        ),
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result(
-            "call-2", _evidence("content of b.py"), tool_name="read", recovery_call_id="call-2"
-        ),
-    ]
-
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode=PressureMode.normal,
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-
-    # Cycle 1: project with preserve_recent=1 — call-1 gets compacted, call-2 preserved.
-    result1 = project_messages(
-        messages,
-        policy=ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-            phase="within_turn",
-            pressure_mode=PressureMode.normal,
-        ),
-        prior_state=state,
-    )
-    # call-2 should be preserved (most recent).
-    assert any(m.get("content") == _evidence("content of b.py") for m in result1.messages)
-
-    # Cycle 2: add more messages; call-2 must remain preserved (committed).
-    messages_cycle2 = list(messages) + [
-        _assistant_tool_call("call-3", "read", {"path": "c.py"}),
-        _tool_result(
-            "call-3", _evidence("content of c.py"), tool_name="read", recovery_call_id="call-3"
-        ),
-    ]
-    result2 = project_messages(
-        messages_cycle2,
-        policy=ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-            phase="within_turn",
-            pressure_mode=PressureMode.normal,
-        ),
-        prior_state=state,
-    )
-    # call-2 must still be preserved (committed in cycle 1).
-    assert any(m.get("content") == _evidence("content of b.py") for m in result2.messages)
-
-
-def test_project_messages_critical_can_demote_committed_preservations() -> None:
-    """Critical pressure is allowed to demote previously committed groups.
-
-    Setup: two turns. Turn 1 has call-1 (old). Turn 2 has call-2 (new).
-    Under normal pressure, call-1 is a compaction candidate (before latest turn
-    start) but is preserved by preserve_recent. It gets committed.
-    Under critical pressure, call-1 should be demoted even though it was committed.
-    """
-    messages = [
-        # Turn 1
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result(
-            "call-1", _evidence("content of a.py"), tool_name="read", recovery_call_id="call-1"
-        ),
-        {"role": "assistant", "content": "done with turn 1"},
-        # Turn 2 (latest turn boundary)
-        {"role": "user", "content": "new task"},
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result(
-            "call-2", _evidence("content of b.py"), tool_name="read", recovery_call_id="call-2"
-        ),
-    ]
-
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode=PressureMode.normal,
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-
-    # Cycle 1 under normal pressure — call-1 is before the latest turn start,
-    # so it's a compaction candidate but preserved by preserve_recent.
-    project_messages(
-        messages,
-        policy=ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-            phase="within_turn",
-            pressure_mode=PressureMode.normal,
-        ),
-        prior_state=state,
-    )
-    # call-1 should be committed as preserved.
-    assert len(state.committed_preservations) > 0
-
-    # Cycle 2 under critical pressure — committed groups may be demoted.
-    result_critical = project_messages(
-        messages,
-        policy=ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-            phase="within_turn",
-            pressure_mode=PressureMode.critical,
-        ),
-        prior_state=state,
-    )
-    # Under critical with preserve_recent=1, only the newest same-turn group is kept.
-    # call-1 should be compacted even though it was committed.
-    assert "Tool output omitted" in str(result_critical.messages[2]["content"])
-
-
-def test_project_messages_critical_prunes_demoted_committed_preservations() -> None:
-    messages = [
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result(
-            "call-1", _evidence("content of a.py"), tool_name="read", recovery_call_id="call-1"
-        ),
-        {"role": "assistant", "content": "done with turn 1"},
-        {"role": "user", "content": "new task"},
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result(
-            "call-2", _evidence("content of b.py"), tool_name="read", recovery_call_id="call-2"
-        ),
-    ]
-    state = ProjectionTurnState(
-        turn_id="t1",
-        policy=ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-            phase="within_turn",
-            pressure_mode=PressureMode.normal,
-        ),
-    )
-
-    project_messages(messages, policy=state.policy, prior_state=state)
-    assert state.committed_preservations
-
-    critical_policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode=PressureMode.critical,
-    )
-    result_critical = project_messages(messages, policy=critical_policy, prior_state=state)
-    assert "Tool output omitted" in str(result_critical.messages[2]["content"])
-
-    noncritical_policy = replace(
-        state.policy,
-        preserve_recent_completed_tool_groups=0,
-        pressure_mode=PressureMode.pressure,
-    )
-    result_noncritical = project_messages(messages, policy=noncritical_policy, prior_state=state)
-    assert "Tool output omitted" in str(result_noncritical.messages[2]["content"])
-
-
-def test_project_messages_critical_pins_recovery_outputs_across_cycles() -> None:
-    messages = [
-        {"role": "user", "content": "recover evidence"},
-        _assistant_tool_call("recovery-1", "read_tool_output", {"call_id": "source-1"}),
-        _tool_result(
-            "recovery-1",
-            "recovered source evidence",
-            tool_name="read_tool_output",
-            recovery_call_id="recovery-1",
-            source_call_id="source-1",
-            token_estimate=10,
-        ),
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result(
-            "call-2", _evidence("content of b.py"), tool_name="read", recovery_call_id="call-2"
-        ),
-        _assistant_tool_call("call-3", "read", {"path": "c.py"}),
-        _tool_result(
-            "call-3", _evidence("content of c.py"), tool_name="read", recovery_call_id="call-3"
-        ),
-        _assistant_tool_call("call-4", "read", {"path": "d.py"}),
-        _tool_result(
-            "call-4", _evidence("content of d.py"), tool_name="read", recovery_call_id="call-4"
-        ),
-    ]
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000,
-        available_prompt_tokens=100_000,
-        phase="within_turn",
-        pressure_mode=PressureMode.critical,
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-    state.record_recovery_result(result_call_id="recovery-1", source_call_id="source-1")
-
-    result1 = project_messages(messages, policy=policy, prior_state=state)
-    result2 = project_messages(messages, policy=policy, prior_state=state)
-
-    assert result1.messages[2]["content"] == "recovered source evidence"
-    assert result2.messages[2]["content"] == "recovered source evidence"
-
-
-def _stable_prefix_payload(result: ProjectionResult) -> str:
-    return json.dumps(
-        result.messages[: result.mutable_start_index],
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-
-
-def test_critical_projection_repeats_byte_identical_prefix_without_new_demotions() -> None:
-    messages = [
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result(
-            "call-1", _evidence("content of a.py"), tool_name="read", recovery_call_id="call-1"
-        ),
-        {"role": "assistant", "content": "done with old task"},
-        {"role": "user", "content": "latest task"},
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result(
-            "call-2", _evidence("content of b.py"), tool_name="read", recovery_call_id="call-2"
-        ),
-        _assistant_tool_call("call-3", "read", {"path": "c.py"}),
-        _tool_result(
-            "call-3", _evidence("content of c.py"), tool_name="read", recovery_call_id="call-3"
-        ),
-    ]
-    policy = replace(
-        ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-            phase="within_turn",
-            pressure_mode=PressureMode.critical,
-        ),
-        preserve_recent_completed_tool_groups=1,
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-
-    first = project_messages(messages, policy=policy, prior_state=state)
-    second = project_messages(messages, policy=policy, prior_state=state)
-
-    assert first.mutable_start_index == second.mutable_start_index
-    assert _stable_prefix_payload(first) == _stable_prefix_payload(second)
-    assert "Tool output omitted" in str(first.messages[2]["content"])
-    assert "Tool output omitted" in str(first.messages[6]["content"])
-
-
-def test_demoted_group_stays_placeholder_when_budget_later_allows_preservation() -> None:
-    messages = [
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result(
-            "call-1", _evidence("content of a.py"), tool_name="read", recovery_call_id="call-1"
-        ),
-        {"role": "assistant", "content": "done with old task"},
-        {"role": "user", "content": "latest task"},
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result(
-            "call-2", _evidence("content of b.py"), tool_name="read", recovery_call_id="call-2"
-        ),
-        _assistant_tool_call("call-3", "read", {"path": "c.py"}),
-        _tool_result(
-            "call-3", _evidence("content of c.py"), tool_name="read", recovery_call_id="call-3"
-        ),
-    ]
-    state = ProjectionTurnState(
-        turn_id="t1",
-        policy=ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-            phase="within_turn",
-            pressure_mode=PressureMode.critical,
-        ),
-    )
-    critical_policy = replace(
-        state.policy,
-        pressure_mode=PressureMode.critical,
-        preserve_recent_completed_tool_groups=1,
-    )
-
-    first = project_messages(messages, policy=critical_policy, prior_state=state)
-    call2_placeholder = first.messages[6]["content"]
-    assert "Tool output omitted" in str(call2_placeholder)
-
-    generous_policy = replace(
-        state.policy,
-        pressure_mode=PressureMode.normal,
-        preserve_recent_completed_tool_groups=10,
-        preserve_recent_completed_tool_tokens=1_000_000,
-    )
-    second = project_messages(messages, policy=generous_policy, prior_state=state)
-
-    assert second.messages[6]["content"] == call2_placeholder
-    assert second.messages[8]["content"] == _evidence("content of c.py")
-
-
-def test_project_messages_demotes_oldest_candidate_first() -> None:
-    messages = [
-        {"role": "user", "content": "task"},
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result(
-            "call-1", _evidence("content of a.py"), tool_name="read", recovery_call_id="call-1"
-        ),
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result(
-            "call-2", _evidence("content of b.py"), tool_name="read", recovery_call_id="call-2"
-        ),
-        _assistant_tool_call("call-3", "read", {"path": "c.py"}),
-        _tool_result(
-            "call-3", _evidence("content of c.py"), tool_name="read", recovery_call_id="call-3"
-        ),
-    ]
-
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=2,
-        pressure_mode=PressureMode.pressure,
-    )
-
-    assert "Tool output omitted" in str(result.messages[2]["content"])
-    assert result.messages[4]["content"] == _evidence("content of b.py")
-    assert result.messages[6]["content"] == _evidence("content of c.py")
-
-
-def test_prune_projected_messages_demotes_oldest_outside_protect_budget_first() -> None:
-    messages = [
-        _assistant_tool_call("call-1", "read", {"path": "a.py"}),
-        _tool_result("call-1", _evidence("old"), tool_name="read", recovery_call_id="call-1"),
-        _assistant_tool_call("call-2", "read", {"path": "b.py"}),
-        _tool_result("call-2", _evidence("middle"), tool_name="read", recovery_call_id="call-2"),
-        _assistant_tool_call("call-3", "read", {"path": "c.py"}),
-        _tool_result("call-3", _evidence("new"), tool_name="read", recovery_call_id="call-3"),
-    ]
-
-    result = prune_tool_outputs(
-        messages,
-        protect_tokens=4,
-        minimum_savings=1,
-        pressure_mode=PressureMode.critical,
-        token_counter=lambda value: len(value) // 1_000,
-    )
-
-    assert "Tool output omitted" in str(result[1]["content"])
-    assert result[3]["content"] == _evidence("middle")
-    assert result[5]["content"] == _evidence("new")
-
-
-def test_project_messages_recovery_pin_cap_yields_oldest_first() -> None:
-    messages = [
-        {"role": "user", "content": "old recoveries"},
-        _assistant_tool_call("pin-old", "read_tool_output", {"call_id": "source-old"}),
-        _tool_result(
-            "pin-old",
-            _evidence("old recovered evidence"),
-            tool_name="read_tool_output",
-            recovery_call_id="pin-old",
-            source_call_id="source-old",
-            token_estimate=30,
-        ),
-        _assistant_tool_call("pin-new", "read_tool_output", {"call_id": "source-new"}),
-        _tool_result(
-            "pin-new",
-            "new recovered evidence",
-            tool_name="read_tool_output",
-            recovery_call_id="pin-new",
-            source_call_id="source-new",
-            token_estimate=30,
-        ),
-        {"role": "assistant", "content": "done"},
-        {"role": "user", "content": "latest work"},
-        _assistant_tool_call("latest-1", "read", {"path": "a.py"}),
-        _tool_result(
-            "latest-1", "latest evidence 1", tool_name="read", recovery_call_id="latest-1"
-        ),
-        _assistant_tool_call("latest-2", "read", {"path": "b.py"}),
-        _tool_result(
-            "latest-2", "latest evidence 2", tool_name="read", recovery_call_id="latest-2"
-        ),
-    ]
-    policy = replace(
-        ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-            phase="within_turn",
-            pressure_mode=PressureMode.critical,
-        ),
-        preserve_recent_completed_tool_tokens=100,
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-    state.record_recovery_result(result_call_id="pin-old", source_call_id="source-old")
-    state.record_recovery_result(result_call_id="pin-new", source_call_id="source-new")
-
-    result = project_messages(messages, policy=policy, prior_state=state)
-
-    assert "Tool output omitted" in str(result.messages[2]["content"])
-    assert result.messages[4]["content"] == "new recovered evidence"
-
-
-def test_prune_projected_messages_preserves_recovery_pins_within_cap() -> None:
-    messages = [
-        _assistant_tool_call("pin", "read_tool_output", {"call_id": "source"}),
-        _tool_result(
-            "pin",
-            "pinned recovery",
-            tool_name="read_tool_output",
-            recovery_call_id="pin",
-            source_call_id="source",
-            token_estimate=10,
-        ),
-        _assistant_tool_call("drop", "read", {"path": "x.py"}),
-        _tool_result(
-            "drop",
-            _evidence("drop me"),
-            tool_name="read",
-            recovery_call_id="drop",
-            token_estimate=10,
-        ),
-    ]
-
-    result = prune_tool_outputs(
-        messages,
-        protect_tokens=0,
-        minimum_savings=1,
-        pressure_mode=PressureMode.critical,
-        recovery_result_call_ids={"pin"},
-        recovery_pin_budget_tokens=20,
-        token_counter=lambda value: len(value) // 100,
-    )
-
-    assert result[1]["content"] == "pinned recovery"
-    assert result[3][PROJECTED_COMPACTED] is True
-
-
-def test_projection_turn_state_recovery_loop_counter() -> None:
-    state = ProjectionTurnState(
-        turn_id="t1",
-        policy=ProjectionPolicy.from_budget(
-            max_context_tokens=200_000,
-            available_prompt_tokens=100_000,
-        ),
-    )
-
-    assert state.record_recovery_result(result_call_id="helper-1", source_call_id="source") == 1
-    assert state.record_recovery_result(result_call_id="helper-2", source_call_id="source") == 2
-
-    assert state.recovery_result_call_ids == {"helper-1", "helper-2"}
-    assert state.recovery_per_source_counts["source"] == 2
-    assert state.recovery_loop_detected_count == 1
-
-
-# ── TURN_BOUNDARY marker ──────────────────────────────────────────────────────
-
-
-def test_turn_boundary_marker_replaces_workflow_task_string_sniff() -> None:
-    """A system message with TURN_BOUNDARY=True is treated as a turn boundary."""
-    messages = [
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("old-call", "bash", {"command": "expensive"}),
-        _tool_result(
-            "old-call", "old evidence" * 1000, tool_name="bash", recovery_call_id="old-call"
-        ),
-        {"role": "assistant", "content": "old answer"},
-        # System message with TURN_BOUNDARY marker — NOT the old string sniff.
-        {"role": "system", "content": "New workflow step", TURN_BOUNDARY: True},
-        _assistant_tool_call("new-call", "read", {"path": "f.py"}),
-        _tool_result("new-call", "new content", tool_name="read", recovery_call_id="new-call"),
-    ]
-
-    result = project_messages(messages, preserve_recent_completed_tool_groups=0)
-
-    # old-call should be compacted (before the turn boundary).
-    assert "Tool output omitted from prompt." in str(result.messages[2]["content"])
-    # new-call should be preserved (after the turn boundary).
-    assert result.messages[6]["content"] == "new content"
-
-
-def test_plain_system_message_without_marker_is_not_a_turn_boundary() -> None:
-    """A system message without TURN_BOUNDARY is NOT a turn boundary.
-
-    Contrast with test_turn_boundary_marker_replaces_workflow_task_string_sniff:
-    here the system message has no marker, so it does NOT protect the preceding
-    tool group from compaction.  The latest real turn boundary is the user message
-    at index 0, so old-call (index 1) is in the latest turn and protected under
-    normal pressure.  We use pressure mode to allow same-turn compaction.
-    """
-    messages = [
-        {"role": "user", "content": "old task"},
-        _assistant_tool_call("old-call", "bash", {"command": "expensive"}),
-        _tool_result(
-            "old-call", "old evidence" * 1000, tool_name="bash", recovery_call_id="old-call"
-        ),
-        {"role": "assistant", "content": "old answer"},
-        # Plain system message — no TURN_BOUNDARY marker.
-        {"role": "system", "content": "Some system note"},
-        _assistant_tool_call("new-call", "read", {"path": "f.py"}),
-        _tool_result("new-call", "new content", tool_name="read", recovery_call_id="new-call"),
-    ]
-
-    # Under pressure with preserve_recent=0, no groups are preserved by the
-    # recent-slice budget — only latest_turn_preserved_indices keeps the newest.
-    # The plain system message is NOT a turn boundary, so the latest turn start
-    # is the user message at index 0.  Both groups are in the latest turn; under
-    # pressure, same-turn compaction is allowed.  old-call is not the newest
-    # same-turn group, so it should be compacted.
-    result = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=0,
-        pressure_mode=PressureMode.pressure,
-    )
-
-    # old-call should be compacted (pressure allows same-turn compaction, no
-    # turn boundary protection from the plain system message).
-    assert "Tool output omitted from prompt." in str(result.messages[2]["content"])
-
-
-# ── Invariant checker ─────────────────────────────────────────────────────────
-
-
-def test_projection_monotonicity_invariant_passes_when_no_demotion() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-    state.committed_preservations = {"abc123", "def456"}
-
-    result = check_projection_monotonicity(
-        state,
-        new_preserved_anchors={"abc123", "def456", "ghi789"},
-        pressure_mode=PressureMode.normal,
-    )
-    assert result.passed
-
-
-def test_projection_monotonicity_invariant_fails_on_demotion() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-    state.committed_preservations = {"abc123", "def456"}
-
-    result = check_projection_monotonicity(
-        state,
-        new_preserved_anchors={"abc123"},  # def456 demoted
-        pressure_mode=PressureMode.normal,
-    )
-    assert not result.passed
-    assert "def456" in result.detail
-
-
-def test_projection_monotonicity_invariant_allows_critical_demotion() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-    state.committed_preservations = {"abc123", "def456"}
-
-    result = check_projection_monotonicity(
-        state,
-        new_preserved_anchors={"abc123"},  # def456 demoted — but critical mode allows it
-        pressure_mode=PressureMode.critical,
-    )
-    assert result.passed
-
-
-# ── ProjectionTurnState ───────────────────────────────────────────────────────
-
-
-def test_projection_turn_state_skip_count_increments() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-    assert state.skip_count == 0
-    assert state.reproject_count == 0
-
-    # Simulate a skip.
-    state.skip_count += 1
-    assert state.skip_count == 1
-
-
-def test_projection_turn_state_update_pressure_tracks_history() -> None:
-    policy = ProjectionPolicy.from_budget(
-        max_context_tokens=200_000, available_prompt_tokens=100_000
-    )
-    state = ProjectionTurnState(turn_id="t1", policy=policy)
-    assert state.pressure_mode == PressureMode.normal
-
-    # Escalate to pressure.
-    snap = _make_snapshot(int(100_000 * PRESSURE_ESCALATE_FRACTION))
-    state.update_pressure(snap)
-    assert state.pressure_mode == PressureMode.pressure
-
-    # Escalate to critical.
-    snap_crit = _make_snapshot(int(100_000 * CRITICAL_ESCALATE_FRACTION))
-    state.update_pressure(snap_crit)
-    assert state.pressure_mode == PressureMode.critical
-
-
-def test_project_messages_compacts_prunable_delegation_replay() -> None:
-    messages = [
         {
-            "role": "system",
-            "content": "delegation head\n" + ("x" * 20_000),
-            "_delegation_result_replay": True,
-            "_prunable": True,
+            "result_source": "assistant_messages",
+            "result_summary": SALVAGE_SUMMARY,
+            "result_content": _build_delegation_message_result(
+                ["Child progress before interruption.", SALVAGE_REPORT]
+            ).content,
+        },
+    ],
+    ids=["saved-tool-results", "legacy-assistant-messages"],
+)
+def test_partial_delegation_after_running_tool_result_does_not_offer_a_recovery_link(
+    result_metadata: dict[str, str],
+) -> None:
+    events = [
+        {"type": "user_message", "data": {"content": "Investigate"}},
+        {"type": "tool_call", "data": {"call_id": "delegate-call", "name": "delegate"}},
+        {
+            "type": "tool_result",
+            "data": {
+                "call_id": "delegate-call",
+                "name": "delegate",
+                "result": '{"status":"running","session_id":"child-session"}',
+                "has_full_output": False,
+            },
+        },
+        {
+            "type": "delegation",
+            "data": {
+                "status": "completed",
+                "child_session_id": "child-session",
+                "call_id": "delegate-call",
+                **result_metadata,
+            },
+        },
+        {"type": "user_message", "data": {"content": "What can we use?"}},
+    ]
+    original = events_to_messages(events)
+    replay = original[-2]["content"]
+    assert "Saved child evidence" in replay
+    assert "No verified recovery link is available for this partial result." in replay
+    assert "read_tool_output" not in replay
+    assert "get_subsession" not in replay
+
+    projection = project_tool_history(
+        original, required_savings_tokens=1, token_counter=_length, protected_recent_results=0
+    )
+    projected = projection.messages[-2]["content"]
+    assert projected == (
+        "<delegation_result_compacted>\n"
+        "Prior delegation result replay was compacted under context pressure. "
+        "No verified recovery link is available for this partial result.\n"
+        "</delegation_result_compacted>"
+    )
+    decisions = projection_decisions_from_diff(original, projection.messages)
+    assert events_to_messages(events, projection_decisions=decisions)[-2]["content"] == projected
+
+
+@pytest.mark.parametrize(
+    ("result_source", "result_content"),
+    [
+        ("deliverable", _build_delegation_message_result([SALVAGE_REPORT]).content),
+        (
+            "assistant_messages",
+            _build_delegation_message_result(
+                [f"Successful review quoting a prior summary:\n{SALVAGE_SUMMARY}\n" + "x" * 6_000]
+            ).content,
+        ),
+        (
+            "assistant_messages",
+            _build_delegation_message_result(["x" * 6_000, SALVAGE_SUMMARY]).content,
+        ),
+    ],
+)
+def test_successful_delegation_with_salvage_summary_keeps_ordinary_replay(
+    result_source: str, result_content: str
+) -> None:
+    events = [
+        {
+            "type": "delegation",
+            "data": {
+                "status": "completed",
+                "child_session_id": "child-session",
+                "call_id": "delegate-call",
+                "result_source": result_source,
+                "result_summary": SALVAGE_SUMMARY,
+                "result_content": result_content,
+            },
         }
     ]
-
-    result = project_messages(
-        messages,
-        max_historical_tool_result_bytes=400,
-        token_counter=lambda value: len(str(value)) // 4,
+    guidance = (
+        "Recover the full result with read_tool_output(call_id='delegate-call') or "
+        "get_subsession(session_id='child-session')."
+    )
+    assert events_to_messages(events)[0]["content"] == (
+        '<delegation_result session="child-session" mode="delegate" status="completed">\n'
+        + result_content[:6_000].rstrip()
+        + f"\n\n[Delegation replay truncated for cross-turn context. {guidance}]\n"
+        + "</delegation_result>"
     )
 
-    content = result.messages[0]["content"]
-    assert content.startswith("<delegation_result_compacted>")
-    assert "Recover the full result" in content
-    assert result.messages[0]["_delegation_result_replay"] is True
+    persisted = {
+        "delegate-call": [
+            {
+                "operation": "compact_delegation_result",
+                "rendering_policy_version": 1,
+                "parameters": {},
+            }
+        ]
+    }
+    assert events_to_messages(events, projection_decisions=persisted)[0]["content"] == (
+        "<delegation_result_compacted>\n"
+        "Prior delegation result replay was compacted under context pressure. "
+        f"{guidance}\n"
+        "</delegation_result_compacted>"
+    )
+
+
+def test_tracker_reports_recovery_and_re_read_within_the_window() -> None:
+    messages = _tool_turns(12)
+    projection = project_tool_history(messages, required_savings_tokens=1, token_counter=_length)
+    tracker = ContextProjectionTracker()
+    tracker.record_projection(projection, projection_id="proj_1", phase="within_turn")
+    tracker.note_request()
+
+    recovered = tracker.observe_tool_call(
+        signature=tool_call_signature("read_tool_output", {"call_id": "call-0"}),
+        recovered_call_id="call-0",
+    )
+    re_read = tracker.observe_tool_call(
+        signature=tool_call_signature("read", '{"path": "f0.py"}'), recovered_call_id=None
+    )
+    unrelated = tracker.observe_tool_call(
+        signature=tool_call_signature("read", {"path": "f11.py"}), recovered_call_id=None
+    )
+
+    assert recovered is not None and (recovered.kind, recovered.projection_id) == (
+        "recovered",
+        "proj_1",
+    )
+    assert re_read is not None and (re_read.kind, re_read.requests_since_projection) == (
+        "re_read",
+        1,
+    )
+    assert unrelated is None

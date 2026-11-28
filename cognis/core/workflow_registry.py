@@ -119,7 +119,10 @@ GENERAL_TASK_WORKFLOW = Workflow(
                         description=(
                             "completed means requested work and verification are complete, "
                             "including verified no-op or a completed review rejecting work. "
-                            "blocked requires outcome.status=failed with blocker and next action."
+                            "blocked means an obstacle this step cannot resolve, such as a fresh "
+                            "error, missing access, a required decision or an exhausted budget; "
+                            "work that remains doable is not blocked. blocked requires "
+                            "outcome.status=failed with blocker and next action."
                         ),
                     ),
                     StepCompletionMetadataField(
@@ -1131,9 +1134,9 @@ def _validate_workflow(workflow: Workflow) -> None:
 
         reuse_source = step.input.reuse_session_from if step.input is not None else None
         if reuse_source is not None:
-            if step.type != "run":
+            if step.type not in {"run", "tool_call"}:
                 raise ValueError(
-                    f"Step {step.name!r} can reuse a session only for an executable run step"
+                    f"Step {step.name!r} can reuse a session only for a run or tool_call step"
                 )
             if reuse_source == step.name:
                 raise ValueError(f"Step {step.name!r} cannot reuse its own session")
@@ -1148,9 +1151,9 @@ def _validate_workflow(workflow: Workflow) -> None:
                     f"{reuse_source!r}"
                 )
             source_step = workflow.steps[source_index]
-            if source_step.type != "run":
+            if source_step.type != step.type:
                 raise ValueError(
-                    f"Step {step.name!r} cannot reuse non-run step session: {reuse_source!r}"
+                    f"Step {step.name!r} cannot reuse a session across different execution types"
                 )
             if reuse_source not in resolved_sources:
                 raise ValueError(

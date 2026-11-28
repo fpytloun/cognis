@@ -50,21 +50,16 @@ def middle_truncate(
         return text, False
 
     if token_counter is not None and max_tokens is not None and max_tokens > 0:
-        try:
-            total_tokens = token_counter(text)
-        except Exception:
-            total_tokens = 0
-        if total_tokens > 0 and total_tokens > max_tokens:
-            return _middle_truncate_by_tokens(
-                text,
-                max_chars=max_chars,
-                max_tokens=max_tokens,
-                token_counter=token_counter,
-                call_id=call_id,
-                head_ratio=head_ratio,
-                anchors=anchors,
-                anchors_available=anchors_available,
-            )
+        return _middle_truncate_by_tokens(
+            text,
+            max_chars=max_chars,
+            max_tokens=max_tokens,
+            token_counter=token_counter,
+            call_id=call_id,
+            head_ratio=head_ratio,
+            anchors=anchors,
+            anchors_available=anchors_available,
+        )
 
     return _middle_truncate_chars(
         text,
@@ -97,7 +92,9 @@ def _middle_truncate_chars(
     head_size = _snap_head_to_newline(text, int(available * head_ratio))
     tail_size = _snap_tail_to_newline(text, available - head_size)
 
-    return text[:head_size] + marker + text[-tail_size:], True
+    # Not text[-tail_size:]: an empty tail (the window's only newline ends the
+    # text) would slice the whole text back in.
+    return text[:head_size] + marker + text[len(text) - tail_size :], True
 
 
 def _snap_head_to_newline(text: str, size: int) -> int:
@@ -128,22 +125,14 @@ def _middle_truncate_by_tokens(
     anchors: Sequence[str] | None = None,
     anchors_available: bool | None = None,
 ) -> tuple[str, bool]:
-    """Approximate token-budget truncation using iterative char scaling."""
+    """Approximate token-budget truncation using iterative char scaling.
 
-    try:
-        total_tokens = max(1, token_counter(text))
-    except Exception:
-        return _middle_truncate_chars(
-            text,
-            max_chars,
-            call_id=call_id,
-            head_ratio=head_ratio,
-            anchors=anchors,
-            anchors_available=anchors_available,
-        )
+    Only candidates are counted, never the whole text: each is at most
+    ``max_chars`` long, while counting a multi-megabyte output held the event
+    loop for seconds.
+    """
 
-    scaled_chars = int(len(text) * (max_tokens / total_tokens))
-    candidate_chars = min(max_chars, max(_MIN_TRUNCATION_SIZE, scaled_chars))
+    candidate_chars = max_chars
     truncated, _ = _middle_truncate_chars(
         text,
         candidate_chars,
@@ -153,7 +142,7 @@ def _middle_truncate_by_tokens(
         anchors_available=anchors_available,
     )
 
-    for _ in range(4):
+    for _ in range(5):
         try:
             current_tokens = token_counter(truncated)
         except Exception:

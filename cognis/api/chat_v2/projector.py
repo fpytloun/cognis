@@ -51,6 +51,7 @@ from cognis.api.chat_v2.schemas import (
 )
 from cognis.api.chat_v2.status import normalize_timeline_status
 from cognis.core.command_notices import is_profile_switch_notice
+from cognis.core.untrusted_content import strip_tool_result_framing
 from cognis.models.artifact import ArtifactKind, AttachmentRef
 
 ThinkingStatus = Literal["running", "complete", "failed"]
@@ -589,7 +590,7 @@ def _tool_result_item(
         ),
         arguments=existing_tool.arguments if existing_tool is not None else None,
         arguments_preview=existing_tool.arguments_preview if existing_tool is not None else None,
-        result_preview=_preview(data.get("result")),
+        result_preview=_preview(_human_result(data.get("result"))),
         streamed_output=_str_or_none(data.get("streamed_output")),
         is_error=is_error,
         duration_ms=_int_or_none(data.get("duration_ms")),
@@ -979,8 +980,14 @@ def _artifact_item(event: NormalizedChatEvent) -> ArtifactTimelineItem:
 def _assistant_deliverable_item(event: NormalizedChatEvent) -> AssistantDeliverableTimelineItem:
     data = event.data
     deliverable_id = str(data.get("deliverable_id") or data.get("id") or _fallback_id(event))
+    # Each app delivery is its own message, even when it resends the same revision.
+    app_delivery_id = _str_or_none(data.get("app_delivery_id"))
     return AssistantDeliverableTimelineItem(
-        id=f"assistant-deliverable:{deliverable_id}",
+        id=(
+            f"assistant-deliverable:{app_delivery_id}:{deliverable_id}"
+            if app_delivery_id
+            else f"assistant-deliverable:{deliverable_id}"
+        ),
         turn_id=_str_or_none(data.get("turn_id")),
         sort_key=_sort_key(event),
         source_refs=[event.source_ref],
@@ -1310,6 +1317,10 @@ def _merged_source_refs(existing: TimelineItem | None, *refs: SourceRef | None) 
         seen.add(key)
         merged.append(ref)
     return merged
+
+
+def _human_result(value: Any) -> Any:
+    return strip_tool_result_framing(value) if isinstance(value, str) else value
 
 
 def _preview(value: Any, *, limit: int = 4000) -> str | None:

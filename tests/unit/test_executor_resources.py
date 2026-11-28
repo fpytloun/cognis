@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ssl
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from time import perf_counter, sleep
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -179,7 +182,24 @@ async def test_ollama_model_store_probe_times_out_off_event_loop(
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_ollama_collector_reports_version_and_model_state() -> None:
+async def test_ollama_collector_reports_version_and_model_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        resources,
+        "_collect_common_resources",
+        lambda: {"os": "linux", "arch": "x86_64", "cpu": None, "memory": None},
+    )
+    monkeypatch.setattr(resources, "_collect_accelerators", lambda *_: None)
+    monkeypatch.setattr(resources, "_collect_ollama_model_store", lambda _path: None)
+    tls_context_threads: list[int] = []
+    real_create_default_context = ssl.create_default_context
+
+    def _recording_create_default_context(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+        tls_context_threads.append(threading.get_ident())
+        return real_create_default_context(*args, **kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", _recording_create_default_context)
     endpoint = "http://127.0.0.1:22434"
     respx.get(f"{endpoint}/api/version").mock(
         return_value=httpx.Response(200, json={"version": "0.9.1"})
@@ -194,13 +214,23 @@ async def test_ollama_collector_reports_version_and_model_state() -> None:
         return_value=httpx.Response(200, json={"models": [{"name": "qwen3:8b"}]})
     )
 
-    snapshot = await resources._collect_ollama(endpoint)
+    collector = resources.ExecutorResourceCollector()
+    try:
+        first = await collector.collect(ollama_endpoint=endpoint)
+        second = await collector.collect(ollama_endpoint=endpoint)
+    finally:
+        await collector.aclose()
 
-    assert snapshot.status == "reachable"
-    assert snapshot.version == "0.9.1"
-    assert snapshot.installed_model_count == 2
-    assert snapshot.running_model_count == 1
-    assert snapshot.running_models == ["qwen3:8b"]
+    for snapshot in (first.ollama, second.ollama):
+        assert snapshot is not None
+        assert snapshot.status == "reachable"
+        assert snapshot.version == "0.9.1"
+        assert snapshot.installed_model_count == 2
+        assert snapshot.running_model_count == 1
+        assert snapshot.running_models == ["qwen3:8b"]
+    # One reused client: its TLS context is built once, and never on the loop.
+    assert len(tls_context_threads) == 1
+    assert tls_context_threads[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio
@@ -210,7 +240,8 @@ async def test_ollama_collector_marks_unreachable_without_guessing_counts() -> N
         side_effect=httpx.ConnectError("offline")
     )
 
-    snapshot = await resources._collect_ollama()
+    async with httpx.AsyncClient() as client:
+        snapshot = await resources._collect_ollama(client)
 
     assert snapshot.status == "unreachable"
     assert snapshot.version is None

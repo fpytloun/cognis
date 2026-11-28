@@ -46,6 +46,13 @@ Each workflow defines:
 
 The workflow editor is designed for operators and advanced users. Most end users can start with existing workflows and only change them when they need a more structured execution path.
 
+`input.reuse_session_from` can also connect two `tool_call` steps. The source must
+be an earlier, included input step with the same resolved agent and runtime
+profile. This keeps private draft authoring in one conversation across edits,
+preview, a review gate and publication. Each step still has its own admission,
+audit record and durable recovery receipt. Missing continuation context fails
+closed; it does not create an unrelated authoring conversation.
+
 ## Common workflow patterns
 
 For a deterministic `skill_load` whose assets are consumed by later steps, add
@@ -72,6 +79,56 @@ Explicit gate options support `continue`, `cancel`, `fail`, and
 `revise(step_name)`; a revision target must name an earlier step. The legacy
 `revise:step_name` spelling is also accepted. An unsupported saved action or
 target pauses the task for reconciliation rather than advancing it.
+
+## Structured image and document analysis
+
+Use `artifact_read` with `output_schema` in a deterministic `tool_call` step to
+extract fields without an agent turn. The tool performs inference immediately
+using the existing current-model / `attachment_analysis` routing and accounting.
+It returns `{"data": <validated object>, "summary": <short summary>}`.
+
+```yaml
+- name: extract_label
+  type: tool_call
+  tool_call:
+    tool: artifact_read
+    args:
+      artifact_id: "{{ vars.label_artifact_id }}"
+      prompt: Extract the coffee label. Do not guess unreadable values.
+      output_schema:
+        type: object
+        properties:
+          roaster:
+            type: [string, "null"]
+          weight_g:
+            type: [integer, "null"]
+            minimum: 1
+            maximum: 10000
+        required: [roaster, weight_g]
+    outputs:
+      roaster: "{{ result.value.data.roaster }}"
+      weight_g: "{{ result.value.data.weight_g }}"
+```
+
+Later steps can use `steps.extract_label.outputs.roaster`. This operates on an
+already accessible artifact; it does not add file inputs to deliverable actions.
+
+The schema must have an `object` root and be at most 16 KiB, eight schema-node
+levels deep, and 64 properties in total. Only `type`, `properties`, `required`,
+`enum`, `items`, `minimum`, `maximum`, `maxLength`, `nullable`, and `description`
+are accepted. `nullable: true` is equivalent to adding `"null"` to the type.
+Allow null for unclear fields or include a confidence field so extraction does
+not require guessing. Enum constraints still apply to nullable values: include
+null in an enum when it should be accepted.
+
+The tool validates the complete model reply, retries once with validation errors,
+and fails if the second reply is invalid. It never returns partial data. Model
+JSON is limited to 16 KiB. Images, native PDF analysis, and published Rich
+documents with `rendered: true` are supported; text excerpts, drafts, SQL queries
+and audio transcription do not support this argument. A compatible analysis
+model and, for native PDFs, a signed artifact URL are required.
+Without `output_schema`, existing reading and native attachment behavior is
+unchanged.
 
 ## Program steps (PTC)
 
@@ -260,6 +317,18 @@ For an optional output, use
 `default(false)` replaces a missing value, not an existing false, null, or string
 value. Conditions must still evaluate to a boolean; other filters, object
 methods, and Python attribute access remain unavailable.
+
+When a deterministic tool result exceeds the 32,000-byte template context limit,
+its default outputs contain a bounded `result` preview, the original size in
+`result_truncated_bytes`, and any available `tool_output_ref`. The result is not
+parsed as JSON. Reading a missing field from these outputs, or accessing a field,
+index, or slice of a truncated `result.value`, fails the evaluating step even
+with `default`. You can still render `result.value` as text or use `| length`
+to measure the preview. Have the tool return a small structured result with an
+artifact or tool-output reference, or use explicit `tool_call.outputs` to map
+fields that are still available, such as values in `result.metadata`.
+Older saved step outputs without the engine's truncation metadata keep normal
+undefined-value behavior.
 
 Model-only instruction and skill-activation payloads are excluded from
 `result.metadata`. A deterministic `skill_load` step can return prepared asset

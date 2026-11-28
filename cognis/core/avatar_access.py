@@ -37,7 +37,7 @@ async def resolve_agent_avatar_reference(
     user = await session.get(User, acting_user_email)
     if user is None or not user.is_active:
         return None
-    avatar = await get_current_agent_avatar_reference(session, artifact_store, image_id)
+    avatar = await get_current_avatar_reference(session, artifact_store, image_id)
     if avatar is None:
         return None
     agents = (
@@ -62,10 +62,29 @@ async def resolve_agent_avatar_reference(
     return None
 
 
-async def get_current_agent_avatar_reference(
+async def delete_removed_agent_avatar(
+    session_factory: Any, artifact_store: Any, image_id: str, agent_owner_email: str
+) -> None:
+    """Delete an agent's former avatar file unless it belongs to someone else or a user uses it.
+
+    Agent avatar IDs are not ownership-checked when set, and user avatar IDs are visible
+    to every signed-in user, so removal must never delete another person's image.
+    """
+    async with session_factory() as session:
+        in_use = (
+            await session.execute(select(User.email).where(User.avatar_image_id == image_id))
+        ).first() is not None
+    if in_use:
+        return
+    meta = await artifact_store.async_load_metadata("avatars", image_id, "image")
+    if meta is not None and meta.owner_email == agent_owner_email:
+        await artifact_store.async_delete_object("avatars", image_id)
+
+
+async def get_current_avatar_reference(
     session: Any, artifact_store: Any, image_id: str
 ) -> AgentAvatarReference | None:
-    """Resolve storage identity only, NOT access.
+    """Resolve a current agent or user avatar's storage identity only, NOT access.
 
     Used after caller authorization above, or after validating a bearer URL's
     signature in the content-serving endpoint. Never an authorization fallback.
@@ -76,6 +95,12 @@ async def get_current_agent_avatar_reference(
         (
             await session.execute(
                 select(Agent.owner_email).where(Agent.avatar_image_id == image_id)
+            )
+        ).scalars()
+    ) | set(
+        (
+            await session.execute(
+                select(User.email).where(User.avatar_image_id == image_id, User.is_active)
             )
         ).scalars()
     )

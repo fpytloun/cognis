@@ -40,6 +40,37 @@ def test_char_budget_fast_path_skips_token_counter() -> None:
     assert calls == 0
 
 
+def test_token_budget_is_met_by_counting_only_bounded_candidates() -> None:
+    max_chars = 2000
+
+    def count_words(value: str) -> int:
+        # A tokenizer that cannot afford the whole multi-megabyte output.
+        if len(value) > max_chars:
+            raise ValueError("input longer than the character budget")
+        return len(value.split())
+
+    text = "word " * 20_000
+    result, was_truncated = middle_truncate(
+        text, max_chars, token_counter=count_words, max_tokens=100
+    )
+
+    assert was_truncated is True
+    assert len(result.split()) <= 100
+    assert result.startswith("word word")
+    assert result.rstrip().endswith("word word")
+    assert "100,000 chars total" in result
+
+
+def test_output_ending_in_its_only_newline_stays_within_the_budget() -> None:
+    text = "word " * 20_000 + "\n"
+
+    result, was_truncated = middle_truncate(text, 4000)
+
+    assert was_truncated is True
+    assert len(result) <= 4000
+    assert result.startswith("word word")
+
+
 def test_long_text_middle_truncated() -> None:
     text = "A" * 200 + "B" * 600 + "C" * 200
     result, was_truncated = middle_truncate(text, 500)

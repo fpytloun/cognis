@@ -32,6 +32,22 @@ const config: Config = {
       boxShadow: {
         card: 'var(--shadow-card)',
         overlay: 'var(--shadow-overlay)'
+      },
+      // Tailwind's defaults mix `transform: none` with transform functions, which
+      // keeps WebKit from compositing them; these give every keyframe a transform.
+      keyframes: {
+        spin: {
+          from: { transform: 'rotate(0deg)' },
+          to: { transform: 'rotate(360deg)' }
+        },
+        ping: {
+          '0%': { transform: 'scale(1)', opacity: '1' },
+          '75%, 100%': { transform: 'scale(2)', opacity: '0' }
+        },
+        bounce: {
+          '0%, 100%': { transform: 'translateY(-25%)', animationTimingFunction: 'cubic-bezier(0.8, 0, 1, 1)' },
+          '50%': { transform: 'translateY(0)', animationTimingFunction: 'cubic-bezier(0, 0, 0.2, 1)' }
+        }
       }
     }
   },

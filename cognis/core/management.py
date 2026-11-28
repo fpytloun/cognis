@@ -235,14 +235,16 @@ async def resolve_task_pause_action(
             "message": "Gate resolved with 'cancel'.",
             "note_applied": False,
         }
+    if decision.startswith("revise"):
+        status = "retrying"
+        message = f"Retrying: resolved gate with '{decision}'."
+    else:
+        status = "failing" if decision == "fail" else "continuing"
+        message = f"Gate resolved with '{decision}'."
     return {
-        "status": "retrying" if requested_action == "retry" else "continuing",
+        "status": status,
         "task_status": str(task.status),
-        "message": (
-            f"Retrying: resolved gate with '{decision}'."
-            if requested_action == "retry"
-            else "Gate resolved with 'continue'."
-        ),
+        "message": message,
         "note_applied": bool(note),
     }
 

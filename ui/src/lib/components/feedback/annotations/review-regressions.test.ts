@@ -10,7 +10,7 @@ vi.mock('$lib/feedback/annotations/digest', () => ({ textDigest: vi.fn(async () 
 function binding(): FeedbackSurfaceBinding {
   return { source: { subject_id: 'review-document', source_token: 'same-source-token', source: { kind: 'document', content_ref: 'art_review' }, content_digest: 'source-hash',
     availability: 'available', permitted_locator_kinds: ['rich', 'diff', 'image'], context: { kind: 'chat', conversation_id: 'origin-chat' }, lineage_id: null, revision: 1, latest_content_ref: null,
-    capabilities: { read: true, comment: true, moderate: false, dispatch: false, disclose: false }, title: 'Review', format: 'text', canonical_text: null },
+    capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: false, disclose: false }, title: 'Review', format: 'text', canonical_text: null },
     context: { kind: 'chat', conversation_id: 'origin-chat' }, mode: 'comment', tool: 'element', supported_locator_kinds: ['rich', 'diff', 'image'], completeness: 'available', highlights: [], selected_thread_id: null,
     resolveTextScope: vi.fn(), onTargetChange: vi.fn(), onAnchorCandidate: vi.fn(), onSelectThread: vi.fn(), onInteractionChange: vi.fn(), registerAdapter: vi.fn(() => () => {}) };
 }

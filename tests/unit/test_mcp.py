@@ -423,6 +423,100 @@ async def test_sse_client_preserves_configured_user_agent(
 
 
 @pytest.mark.asyncio
+async def test_http_transports_load_current_ca_bundle_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import ssl
+    import threading
+
+    import certifi
+    import respx
+
+    end = "-----END CERTIFICATE-----"
+    bundle_certs = [
+        f"{pem.strip()}\n{end}\n" for pem in Path(certifi.where()).read_text().split(end)
+    ]
+    ca_file = tmp_path / "ca.pem"
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+
+    def _rotate_ca(index: int) -> set[object]:
+        ca_file.write_text(bundle_certs[index])
+        reference = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        reference.load_verify_locations(cafile=str(ca_file))
+        return {cert["subject"] for cert in reference.get_ca_certs()}
+
+    tls_threads: list[int] = []
+    real_create_default_context = ssl.create_default_context
+
+    def _recording_create_default_context(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+        tls_threads.append(threading.get_ident())
+        return real_create_default_context(*args, **kwargs)
+
+    verify_contexts: list[ssl.SSLContext] = []
+
+    class _RecordingClient(httpx.AsyncClient):
+        def __init__(self, **kwargs: Any) -> None:
+            verify_contexts.append(kwargs["verify"])
+            super().__init__(**kwargs)
+
+    class _Streams:
+        async def __aenter__(self) -> tuple[object, object]:
+            return object(), object()
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+    sse_clients: list[httpx.AsyncClient] = []
+
+    def _sse_client(url: str, **kwargs: Any) -> _Streams:
+        # The SDK builds its HTTP client through the factory on the event loop.
+        sse_clients.append(
+            kwargs["httpx_client_factory"](headers=kwargs["headers"], timeout=httpx.Timeout(5))
+        )
+        return _Streams()
+
+    expected_trust = [_rotate_ca(0)]
+    monkeypatch.setattr(ssl, "create_default_context", _recording_create_default_context)
+    monkeypatch.setattr(mcp_module.httpx, "AsyncClient", _RecordingClient)
+    monkeypatch.setattr(mcp_module, "sse_client", _sse_client)
+    monkeypatch.setattr(
+        mcp_module, "streamable_http_client", lambda url, *, http_client: _Streams()
+    )
+
+    async with AsyncExitStack() as stack:
+        await SSEMCPClient(
+            MCPServerConfig(name="sse", transport="sse", url="https://example.test/sse")
+        )._enter_transport(stack)
+    # A CA bundle replaced while the process runs applies to the next connection.
+    expected_trust.append(_rotate_ca(1))
+    async with AsyncExitStack() as stack:
+        await StreamableHTTPMCPClient(
+            MCPServerConfig(
+                name="http", transport="streamable_http", url="https://example.test/mcp"
+            )
+        )._enter_transport(stack)
+    expected_trust.append(_rotate_ca(2))
+    with respx.mock:
+        respx.get("https://example.test/mcp").mock(return_value=httpx.Response(200))
+        assert (
+            await mcp_module._probe_http_authorization(
+                server_name="http", url="https://example.test/mcp", headers={}, timeout_seconds=1
+            )
+            is None
+        )
+    for sse_http_client in sse_clients:
+        await sse_http_client.aclose()
+
+    assert [
+        {cert["subject"] for cert in context.get_ca_certs()} for context in verify_contexts
+    ] == expected_trust
+    assert len(set(map(frozenset, expected_trust))) == 3
+    assert len(tls_threads) == 3
+    assert threading.get_ident() not in tls_threads
+
+
+@pytest.mark.asyncio
 async def test_connect_failure_cleanup_does_not_mask_primary_error() -> None:
     class _BadContext:
         async def __aenter__(self) -> object:

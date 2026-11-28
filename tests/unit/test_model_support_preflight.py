@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -515,3 +517,153 @@ def test_cli_incomplete_check_exits_one(
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "incomplete"
     assert payload["update_required"] is True
+
+
+def test_sync_cli_preserves_metadata_and_reports_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_checkout(tmp_path)
+    old = {
+        "models": [
+            {"slug": "gpt-6-sol", "context_window": 10, "description": "Kept"},
+            {"slug": "removed", "visibility": "list"},
+            {"slug": "gpt-daybreak-red-latest", "visibility": "hide"},
+        ]
+    }
+    path = tmp_path / preflight.CATALOG
+    path.write_text(json.dumps(old, indent=2) + "\n")
+    upstream = {
+        "models": [
+            {"slug": "gpt-6-sol", "context_window": 20, "description": "Different"},
+            {
+                "slug": "new",
+                "visibility": "list",
+                "description": "Omitted",
+                "max_output_tokens": 42,
+                "supports_pdf_input": True,
+            },
+            {"slug": "gpt-daybreak-red-latest", "visibility": "hide"},
+            {"slug": "gpt-6-cyber", "visibility": "hide", "supported_in_api": False},
+        ]
+    }
+    raw = json.dumps(upstream).encode()
+    client = preflight.httpx.AsyncClient
+    transport = preflight.httpx.MockTransport(
+        lambda request: preflight.httpx.Response(200, content=raw)
+    )
+    monkeypatch.setattr(
+        preflight.httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw)
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["check_model_support.py", "--root", str(tmp_path), "--sync-codex-catalog"]
+    )
+    assert preflight.main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "source": preflight.SOURCES["codex"],
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "scope": "tracked fields; existing descriptions unchanged",
+        "added": ["gpt-6-cyber", "new"],
+        "changed": ["gpt-6-sol"],
+        "removed": ["removed"],
+    }
+    expected = """\
+{
+  "models": [
+    {
+      "slug": "new",
+      "visibility": "list",
+      "max_output_tokens": 42,
+      "supports_pdf_input": true
+    },
+    {
+      "slug": "gpt-6-cyber",
+      "visibility": "hide",
+      "supported_in_api": false
+    },
+    {
+      "slug": "gpt-6-sol",
+      "context_window": 20,
+      "description": "Kept"
+    },
+    {
+      "slug": "gpt-daybreak-red-latest",
+      "visibility": "hide"
+    }
+  ]
+}
+"""
+    assert path.read_text() == expected
+    assert preflight.main() == 0
+    assert json.loads(capsys.readouterr().out)["changed"] == []
+    assert path.read_text() == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"{", b'{"models": []}', b'{"models":[{"slug":"x","supported_reasoning_levels":"bad"}]}'],
+)
+def test_sync_failure_leaves_catalog_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], raw: bytes
+) -> None:
+    prepare_checkout(tmp_path)
+    path = tmp_path / preflight.CATALOG
+    original = path.read_bytes()
+    client = preflight.httpx.AsyncClient
+    transport = preflight.httpx.MockTransport(
+        lambda request: preflight.httpx.Response(200, content=raw)
+    )
+    monkeypatch.setattr(
+        preflight.httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw)
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["check_model_support.py", "--root", str(tmp_path), "--sync-codex-catalog"]
+    )
+    assert preflight.main() == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "incomplete"
+    assert path.read_bytes() == original
+
+
+def test_sync_network_failure_leaves_catalog_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_checkout(tmp_path)
+    path = tmp_path / preflight.CATALOG
+    original = path.read_bytes()
+
+    def fail(request: preflight.httpx.Request) -> preflight.httpx.Response:
+        raise preflight.httpx.ConnectError("unavailable", request=request)
+
+    client = preflight.httpx.AsyncClient
+    transport = preflight.httpx.MockTransport(fail)
+    monkeypatch.setattr(
+        preflight.httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw)
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["check_model_support.py", "--root", str(tmp_path), "--sync-codex-catalog"]
+    )
+    assert preflight.main() == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "incomplete"
+    assert path.read_bytes() == original
+
+
+def test_sync_rejects_fetch_origin_before_git(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepare_checkout(tmp_path)
+    original = (tmp_path / preflight.CATALOG).read_bytes()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_model_support.py",
+            "--root",
+            str(tmp_path),
+            "--sync-codex-catalog",
+            "--fetch-origin",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        preflight.main()
+    assert exc.value.code == 2
+    assert (tmp_path / preflight.CATALOG).read_bytes() == original

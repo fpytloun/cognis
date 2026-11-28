@@ -188,8 +188,9 @@ _BASE_SCHEMA: dict[str, Any] = {
         "allow_silent_completion": {
             "type": "boolean",
             "description": (
-                "If true, the agent may complete silently when the work succeeded and there is "
-                "nothing user-actionable to report."
+                "If true, a successful run completes silently unless the agent requests "
+                "notification mode 'direct' in step_complete; the task description should say "
+                "when to notify."
             ),
         },
         "on_finish_instructions": {

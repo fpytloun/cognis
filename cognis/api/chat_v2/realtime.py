@@ -35,6 +35,7 @@ from cognis.api.chat_v2.schemas import (
 )
 from cognis.api.chat_v2.status import normalize_timeline_status
 from cognis.api.chat_v2.sync import current_projection_version, runtime_epoch_for
+from cognis.core.untrusted_content import strip_tool_result_framing
 from cognis.models.artifact import AttachmentRef
 from cognis.models.config import GenerationPerformanceSnapshot
 
@@ -494,7 +495,7 @@ def tool_result_runtime_item(
         turn_id=turn_id,
         assistant_phase_index=assistant_phase_index,
         turn_cycle_index=_cycle(turn_cycle_index),
-        result_preview=result,
+        result_preview=strip_tool_result_framing(result),
         is_error=is_error,
         duration_ms=duration_ms if isinstance(duration_ms, int) else None,
         attachments=_attachments(attachments),

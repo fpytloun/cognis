@@ -61,7 +61,6 @@ async def test_actual_prompt_current_policy_is_not_historical_denial_authority(
         llm=_LLM(),
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     result = await assembler.assemble(
         session=session,
@@ -88,13 +87,6 @@ async def test_actual_prompt_current_policy_is_not_historical_denial_authority(
     assert "explicit human refusals" in notice
     assert "POLICY_PROSE_MUST_NOT_DUPLICATE" not in notice
     assert len(notice.encode()) < 1800
-    pruned = assembler._prune_messages(
-        messages=list(result.messages),
-        resolved_model="test-model",
-        max_prompt_tokens=20,
-        tool_schema_tokens=0,
-    )
-    assert any(is_current_policy_message(r) for r in pruned)
     assert any("prior_silence_renewal" in str(r["content"]) for r in result.messages)
     assert all("CURRENT POLICY SNAPSHOT" not in str(r) for r in result.audit_messages)
     # An acknowledged per-conversation override wins over agent defaults.
@@ -161,7 +153,6 @@ async def test_unknown_or_false_policy_never_claims_approve(policy):
         llm=_LLM(),
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     result = await assembler.assemble(
         session=session,

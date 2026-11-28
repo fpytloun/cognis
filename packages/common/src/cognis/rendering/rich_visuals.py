@@ -6,10 +6,29 @@ import hashlib
 import html
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+import sys
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
+
+from cognis.rendering.chart_colors import (
+    SeriesColor,
+    assign_document_colors,
+    color_pins,
+    series_key,
+    static_chart_colors,
+)
+from cognis.rendering.value_format import (
+    NumberFormat,
+    UnitSpec,
+    format_percent_share,
+    format_value,
+    legacy_axis_unit,
+    parse_unit,
+    resolve_number_format,
+    unit_error,
+)
 
 RenderTarget = Literal["html", "pdf", "channel"]
 ChartType = Literal[
@@ -178,6 +197,51 @@ def media_reference(
     )
 
 
+def _grouped_amount(value: Any) -> str:
+    number = _finite_number(value)
+    if number is None:
+        return ""
+    whole = f"{number:,.0f}" if number == int(number) else f"{number:,.2f}"
+    return whole.replace(",", "\u00a0")
+
+
+def product_price_text(price: Any) -> str:
+    """Render a validated product ``price`` object as plain text (``8 491–11 090 CZK``)."""
+
+    if not isinstance(price, Mapping):
+        return ""
+    amount = _grouped_amount(price.get("from"))
+    if not amount:
+        return ""
+    upper = _grouped_amount(price.get("to"))
+    if upper and upper != amount:
+        amount = f"{amount}–{upper}"
+    currency = _text(price.get("currency"))
+    return f"{amount}\u00a0{currency}" if currency else amount
+
+
+def product_criterion_text(product: Mapping[str, Any], criterion: Mapping[str, Any]) -> str:
+    """Render one product's value for one comparison criterion as compact plain text."""
+
+    if criterion.get("kind") == "price":
+        return product_price_text(product.get("price"))
+    values = product.get("values")
+    value = values.get(_text(criterion.get("key"))) if isinstance(values, Mapping) else None
+    if isinstance(value, str):
+        return value.strip()
+    if not isinstance(value, Mapping):
+        return ""
+    parts = []
+    score = _finite_number(value.get("score"))
+    if score is not None:
+        maximum = _finite_number(criterion.get("max")) or 5
+        parts.append(f"{_number(score)}/{_number(maximum)}")
+    label = _text(value.get("label"))
+    if label:
+        parts.append(label)
+    return " ".join(parts)
+
+
 @dataclass(frozen=True, slots=True)
 class ChartPoint:
     x: str | float
@@ -192,6 +256,7 @@ class ChartAxis:
     unit: str | None
     min: float | None
     max: float | None
+    decimals: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +265,10 @@ class ChartSeries:
     label: str
     points: tuple[ChartPoint, ...]
     stack: str | None
+    unit: str | None = None
+    decimals: int | None = None
+    # The author gave a label; otherwise ``label`` is the (possibly generated) id.
+    named: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +287,9 @@ class ChartModel:
     source_url: str | None
     observed_at: str | None
     description: str
+    number_format: NumberFormat = NumberFormat()
+    # Valid ``series_colors`` pins of the block, by series key.
+    color_pins: tuple[tuple[str, str], ...] = ()
 
     @property
     def kind(self) -> ChartType:
@@ -353,6 +425,13 @@ def upgrade_legacy_chart_payload(
         upgraded_payload = dict(payload)
         if "blocks" in payload:
             upgraded_payload["blocks"] = visit_blocks(payload["blocks"], 0)
+        if isinstance(payload.get("pages"), list):
+            upgraded_payload["pages"] = [
+                {**page, "blocks": visit_blocks(page.get("blocks"), 0)}
+                if isinstance(page, Mapping)
+                else page
+                for page in payload["pages"]
+            ]
     except ValueError:
         return ChartPayloadUpgradeResult(dict(payload), 0, "chart_payload_traversal_limit")
     if not isinstance(upgraded_payload, dict):
@@ -394,11 +473,18 @@ def rich_payload_has_noncanonical_chart(
             value.get("items"), depth + 1
         )
 
-    return visit_blocks(payload.get("blocks"), 0)
+    from cognis.rendering.rich_pages import rich_block_roots
+
+    return any(visit_blocks(blocks, 0) for blocks, _path in rich_block_roots(dict(payload)))
 
 
-def normalize_chart(block: Mapping[str, Any]) -> ChartModel | None:
-    """Parse the canonical ``cognis.chart.v1`` chart shape."""
+def normalize_chart(
+    block: Mapping[str, Any], number_format: Mapping[str, Any] | None = None
+) -> ChartModel | None:
+    """Parse the canonical ``cognis.chart.v1`` chart shape.
+
+    ``number_format`` is the document default; the block's own overrides it.
+    """
 
     if block.get("type") != "chart" or block.get("spec_version") != CHART_SPEC_VERSION:
         return None
@@ -439,6 +525,67 @@ def normalize_chart(block: Mapping[str, Any]) -> ChartModel | None:
         source_url=_strict_optional_text(block.get("source_url")),
         observed_at=_strict_optional_text(block.get("observed_at")),
         description=_strict_optional_text(block.get("description")) or "Chart",
+        number_format=resolve_number_format(number_format, block.get("number_format")),
+        color_pins=tuple(sorted(color_pins(block.get("series_colors")).items())),
+    )
+
+
+def chart_color_names(model: ChartModel) -> tuple[str, ...]:
+    """Names that take colours: donut categories, otherwise series labels."""
+    if model.kind == "donut":
+        return model.labels
+    return tuple(series.label for series in model.series)
+
+
+def document_series_colors(
+    payload: Mapping[str, Any], evaluated: Mapping[str, Mapping[str, Any]] | None = None
+) -> dict[str, SeriesColor]:
+    """Document-wide colour of every chart series and donut category key.
+
+    Keys pinned in ``chart_colors`` keep their pin. Literal series of every page
+    share the palette; each key that only evaluation produced (``evaluated``
+    holds block fields by evaluation address) is assigned on its own around
+    them, so no key depends on which page or params were evaluated.
+    """
+    from cognis.rendering.rich_pages import rich_block_roots
+
+    literal: list[str] = []
+    produced: list[str] = []
+
+    def names(block: Mapping[str, Any]) -> list[str]:
+        model = normalize_chart(block)
+        return [series_key(name) for name in chart_color_names(model)] if model else []
+
+    def visit(items: Any, path: str) -> None:
+        if not isinstance(items, list):
+            return
+        for index, block in enumerate(items):
+            if not isinstance(block, Mapping):
+                continue
+            address = f"{path}[{index}]"
+            if block.get("type") == "chart":
+                literal.extend(names(block))
+                fields = (evaluated or {}).get(address)
+                if fields:
+                    produced.extend(names({**block, **fields}))
+            for key in _CHART_CHILD_BLOCK_KEYS + ("items",):
+                visit(block.get(key), f"{address}.{key}")
+
+    for blocks, root in rich_block_roots(dict(payload)):
+        visit(blocks, root)
+    return assign_document_colors(color_pins(payload.get("chart_colors")), literal, produced)
+
+
+def chart_colors(
+    model: ChartModel, document: Mapping[str, SeriesColor] | None = None
+) -> tuple[str, ...]:
+    """Static colour per entry of ``chart_color_names``, from the document map."""
+    return static_chart_colors(
+        chart_color_names(model),
+        model.palette_token,
+        document or {},
+        dict(model.color_pins),
+        donut=model.kind == "donut",
     )
 
 
@@ -535,25 +682,44 @@ def _upgraded_axis(value: Any, *, default_type: ChartAxisType) -> dict[str, Any]
     return axis
 
 
-def render_chart_svg(model: ChartModel) -> str:
-    """Render canonical, deterministic SVG without browser-only dependencies."""
+def render_chart_svg(
+    model: ChartModel,
+    *,
+    font_family: str | None = None,
+    series_colors: Mapping[str, SeriesColor] | None = None,
+) -> str:
+    """Render canonical, deterministic SVG without browser-only dependencies.
 
+    ``font_family`` becomes a presentation attribute of the SVG: WeasyPrint does not
+    inherit the document font into inline SVG, and browser CSS still overrides it.
+    ``series_colors`` is the document's ``document_series_colors`` map.
+    """
+
+    colors = chart_colors(model, series_colors)
     if model.kind == "progress":
-        return _render_progress_svg(model)
+        return _render_progress_svg(model, font_family, colors)
     if model.kind == "donut":
-        return _render_donut_svg(model)
+        return _render_donut_svg(model, font_family, colors)
 
-    layout = _chart_layout(model)
-    colors = _PALETTES[model.palette_token]
-    low, high = _chart_y_domain(model)
+    low, high, step = _chart_y_domain(model)
+    ticks = _y_ticks(model, low, high, step)
+    tick_labels = _fit_tick_labels(
+        model, tuple(chart_value_text(model, None, tick, compact=True) for tick in ticks)
+    )
+    layout = _chart_layout(model, tick_labels)
     x_values = _x_coordinates(model, layout)
 
-    def y_at(value: float) -> float:
-        return layout.top + layout.plot_height * (high - value) / (high - low)
+    # Near the float limit the span itself overflows; halving every term keeps it finite.
+    # (Halving always would underflow subnormal ranges instead.)
+    scale = 1.0 if math.isfinite(high - low) else 0.5
 
-    parts = _svg_start(model, layout.width, layout.height, colors)
+    def y_at(value: float) -> float:
+        fraction = (high * scale - value * scale) / (high * scale - low * scale)
+        return layout.top + layout.plot_height * fraction
+
+    parts = _svg_start(model, layout.width, layout.height, colors, font_family)
     if model.kind != "sparkline":
-        _append_axes(parts, model, layout, low, high, x_values, y_at)
+        _append_axes(parts, model, layout, zip(ticks, tick_labels, strict=True), x_values, y_at)
 
     if model.kind in {"bar", "grouped_bar"}:
         _append_grouped_bars(parts, model, layout, x_values, y_at, low, high, colors)
@@ -567,14 +733,6 @@ def render_chart_svg(model: ChartModel) -> str:
     _append_legend(parts, model, layout, colors)
     parts.append("</svg>")
     return "".join(parts)
-
-
-_PALETTES: dict[ChartPaletteToken, tuple[str, ...]] = {
-    "default": ("#0e7490", "#7c3aed", "#db2777", "#15803d", "#d97706", "#2563eb"),
-    "cool": ("#0369a1", "#0891b2", "#4f46e5", "#7c3aed", "#0f766e", "#2563eb"),
-    "warm": ("#c2410c", "#dc2626", "#db2777", "#d97706", "#9333ea", "#ca8a04"),
-    "categorical": ("#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2"),
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -616,11 +774,61 @@ def _legend_entries(model: ChartModel) -> tuple[_LegendEntry, ...]:
     )
 
 
-def _chart_layout(model: ChartModel) -> _ChartLayout:
+# Glyph advances of 12px axis text, in SVG units. Digits, punctuation and lowercase other
+# than m/w in the document typefaces (Inter, Archivo) stay under 0.6em; m, w, capitals and
+# other wide glyphs stay under 1em, so labels never overrun the margin.
+_AXIS_CHAR_WIDTH = 7.2
+_AXIS_WIDE_CHAR_WIDTH = 12.0
+_Y_TITLE_SPACE = 28.0
+_Y_TICK_GAP = 9.0
+
+
+# The y-axis never takes more than this share of the width; longer ticks are shortened.
+_MAX_Y_AXIS_WIDTH = 252.0
+
+
+def _axis_char_width(char: str) -> float:
+    narrow = char.isascii() and not char.isupper() and char not in "@%&mw"
+    return _AXIS_CHAR_WIDTH if narrow or char in "\u00a0…" else _AXIS_WIDE_CHAR_WIDTH
+
+
+def _axis_text_width(text: str) -> float:
+    return sum(_axis_char_width(char) for char in text)
+
+
+def _y_title_space(model: ChartModel) -> float:
+    return _Y_TITLE_SPACE if _axis_title(model.y_axis, value_axis=True) else 4.0
+
+
+def _fit_tick_labels(model: ChartModel, labels: tuple[str, ...]) -> tuple[str, ...]:
+    """Shorten tick labels that would not fit the widest y-axis; the data table keeps
+    the full values."""
+
+    room = _MAX_Y_AXIS_WIDTH - _y_title_space(model) - _Y_TICK_GAP
+    return tuple(_shorten_to_width(label, room) for label in labels)
+
+
+def _shorten_to_width(label: str, room: float) -> str:
+    if _axis_text_width(label) <= room:
+        return label
+    room -= _axis_char_width("…")
+    kept = ""
+    for char in label:
+        if _axis_text_width(kept + char) > room:
+            break
+        kept += char
+    return kept + "…"
+
+
+def _chart_layout(model: ChartModel, tick_labels: Sequence[str] = ()) -> _ChartLayout:
     width = 720.0
     compact = model.kind in {"sparkline", "progress"}
     height = 180.0 if compact else 340.0
     left = 76.0 if not compact else 24.0
+    if tick_labels:
+        # Room for the longest formatted tick, plus the rotated y-axis title when there is one.
+        longest = max(_axis_text_width(label) for label in tick_labels)
+        left = max(left, _y_title_space(model) + longest + _Y_TICK_GAP)
     right = 24.0
     top = 24.0
     bottom = 62.0 if not compact else 20.0
@@ -674,9 +882,13 @@ def _legend_item_width(label: str) -> float:
     return 34.0 + min(24, len(label)) * 7.0
 
 
-def _chart_digest(model: ChartModel) -> str:
-    identity = f"{model.kind}:{model.palette_token}:{model.description}:" + "|".join(
-        series.id for series in model.series
+def _chart_digest(model: ChartModel, colors: Sequence[str]) -> str:
+    # Gradient IDs are document-global: equal charts share them only with equal colours.
+    identity = (
+        f"{model.kind}:{model.description}:"
+        + "|".join(series.id for series in model.series)
+        + ":"
+        + "|".join(colors)
     )
     return hashlib.sha256(identity.encode()).hexdigest()[:10]
 
@@ -686,11 +898,17 @@ def _svg_start(
     width: float,
     height: float,
     colors: tuple[str, ...],
+    font_family: str | None,
 ) -> list[str]:
     title = html.escape(model.description)
-    digest = _chart_digest(model)
+    digest = _chart_digest(model, colors)
+    font = (
+        f'font-family="{html.escape(font_family, quote=True)}" font-size="12" '
+        if font_family
+        else ""
+    )
     parts = [
-        f'<svg class="chart-svg chart-{model.kind} palette-{model.palette_token}" '
+        f'<svg class="chart-svg chart-{model.kind} palette-{model.palette_token}" {font}'
         # Explicit width/height (in addition to viewBox) are required for
         # WeasyPrint to compute a correct, consistent coordinate transform
         # for this SVG's PDF/print rendering -- without them, WeasyPrint
@@ -718,12 +936,13 @@ def _svg_start(
     return parts
 
 
-def _gradient_id(model: ChartModel, index: int) -> str:
-    palette_size = len(_PALETTES[model.palette_token])
-    return f"chart-{_chart_digest(model)}-gradient-{index % palette_size + 1}"
+def _gradient_id(model: ChartModel, colors: Sequence[str], index: int) -> str:
+    return f"chart-{_chart_digest(model, colors)}-gradient-{index + 1}"
 
 
-def _chart_y_domain(model: ChartModel) -> tuple[float, float]:
+def _chart_y_domain(model: ChartModel) -> tuple[float, float, float]:
+    """Return the y domain and its gridline step; open ends are rounded out to the step."""
+
     values = [
         value for series in model.series for point in series.points for value in _y_values(point.y)
     ]
@@ -764,13 +983,71 @@ def _chart_y_domain(model: ChartModel) -> tuple[float, float]:
         }
     ):
         padding = (high - low) * 0.08
-        low, high = low - padding, high + padding
+        # Padding past the float limit would make the domain infinite; clamp it there.
+        low = max(low - padding, -sys.float_info.max)
+        high = min(high + padding, sys.float_info.max)
         if min(values) >= 0:
             low = max(0.0, low)
-            if low == 0 and high > 0:
-                unit = 10 ** math.floor(math.log10(high / 4))
-                high = math.ceil(high / unit) * unit
-    return low, high
+    # One step for the domain and its ticks, so rounding the ends never changes the spacing.
+    step = _nice_step((high - low) / 4)
+    if model.kind != "sparkline":
+        rounded_low = low if model.y_axis.min is not None else _round_to_step(low, step, math.floor)
+        rounded_high = (
+            high if model.y_axis.max is not None else _round_to_step(high, step, math.ceil)
+        )
+        # A range below float resolution can round to nothing; it keeps its exact ends.
+        if rounded_low < rounded_high:
+            low, high = rounded_low, rounded_high
+    return low, high, step
+
+
+def _round_to_step(value: float, step: float, direction: Callable[[float], int]) -> float:
+    """Round ``value`` out to a multiple of ``step``; near the float limits, where the
+    multiple would overflow, the value stays as it is."""
+
+    multiples = value / step + (1e-9 if direction is math.floor else -1e-9)
+    if not math.isfinite(multiples):
+        return value
+    rounded = direction(multiples) * step
+    return rounded if math.isfinite(rounded) else value
+
+
+def _nice_step(raw: float) -> float:
+    """The smallest 1, 2, 2.5 or 5 times a power of ten that is at least ``raw``."""
+
+    if raw <= 0 or not math.isfinite(raw):
+        return 1.0
+    magnitude = 10.0 ** math.floor(math.log10(raw))
+    if magnitude == 0:
+        # The power of ten underflows below the smallest subnormal float.
+        return raw
+    for factor in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if raw <= factor * magnitude * (1 + 1e-9):
+            return factor * magnitude
+    return 10 * magnitude
+
+
+def _y_ticks(model: ChartModel, low: float, high: float, step: float) -> tuple[float, ...]:
+    """Gridline values: multiples of ``step`` inside the domain, plus both domain ends.
+
+    An authored bound that is not a multiple replaces the round ticks too close to it.
+    """
+
+    if model.kind == "sparkline":
+        return ()
+    if not (high - low) / step <= 20:
+        # The step could not be scaled to the range (it overflows); label only the ends.
+        return (low, high)
+    first = math.ceil(low / step - 1e-9)
+    last = math.floor(high / step + 1e-9)
+    # Rounding to the step's precision keeps 3 * 0.1 from printing as 0.30000000000000004.
+    digits = max(0, 2 - math.floor(math.log10(step)))
+    ticks = [round(index * step, digits) for index in range(first, last + 1)]
+    for bound in (low, high):
+        if all(abs(bound - tick) > step * 1e-6 for tick in ticks):
+            ticks = [tick for tick in ticks if abs(bound - tick) >= step * 0.4]
+            ticks.append(bound)
+    return tuple(sorted(ticks))
 
 
 def _x_coordinates(model: ChartModel, layout: _ChartLayout) -> tuple[float, ...]:
@@ -793,7 +1070,10 @@ def _x_coordinates(model: ChartModel, layout: _ChartLayout) -> tuple[float, ...]
     return tuple(start + (end - start) * (value - low) / (high - low) for value in values)
 
 
-def _axis_title(axis: ChartAxis) -> str:
+def _axis_title(axis: ChartAxis, *, value_axis: bool = False) -> str:
+    # A value axis carries its unit in every formatted tick, so its title is the label only.
+    if value_axis:
+        return axis.label or ""
     if axis.label and axis.unit:
         return f"{axis.label} ({axis.unit})"
     return axis.label or axis.unit or ""
@@ -803,19 +1083,17 @@ def _append_axes(
     parts: list[str],
     model: ChartModel,
     layout: _ChartLayout,
-    low: float,
-    high: float,
+    ticks: Iterable[tuple[float, str]],
     x_values: tuple[float, ...],
     y_at: Callable[[float], float],
 ) -> None:
-    for tick in range(5):
-        tick_value = low + (high - low) * tick / 4
+    for tick_value, tick_label in ticks:
         y = y_at(tick_value)
         parts.append(
             f'<line class="chart-gridline" x1="{layout.left:g}" y1="{y:.2f}" '
             f'x2="{layout.width - layout.right:g}" y2="{y:.2f}"/>'
-            f'<text class="chart-axis-label" x="{layout.left - 9:g}" y="{y + 4:.2f}" '
-            f'text-anchor="end">{html.escape(_number(tick_value))}</text>'
+            f'<text class="chart-axis-label" x="{layout.left - _Y_TICK_GAP:g}" y="{y + 4:.2f}" '
+            f'text-anchor="end">{html.escape(tick_label)}</text>'
         )
     label_step = max(1, math.ceil(len(model.labels) / 8))
     selected: list[tuple[int, float, float]] = []
@@ -844,7 +1122,7 @@ def _append_axes(
             f'y="{layout.top + layout.plot_height + 46:.2f}" text-anchor="middle">'
             f"{html.escape(x_title)}</text>"
         )
-    y_title = _axis_title(model.y_axis)
+    y_title = _axis_title(model.y_axis, value_axis=True)
     if y_title:
         center = layout.top + layout.plot_height / 2
         parts.append(
@@ -955,7 +1233,7 @@ def _append_lines(
                 )
                 parts.append(
                     f'<polygon class="chart-area chart-series-{series_index % 6 + 1}" '
-                    f'points="{area_points}" fill="url(#{_gradient_id(model, series_index)})"/>'
+                    f'points="{area_points}" fill="url(#{_gradient_id(model, colors, series_index)})"/>'
                 )
             if len(segment) == 1:
                 x, y = segment[0]
@@ -1056,20 +1334,92 @@ def _append_legend_item(
     )
 
 
-def chart_rows(model: ChartModel) -> tuple[list[str], list[list[str]]]:
-    headers = ["Label", *(series.label for series in model.series)]
-    rows = [
-        [
-            label,
-            *(_format_point_y(_point_for_x(series, point.x)) for series in model.series),
-        ]
-        for point, label in zip(_ordered_points(model), model.labels, strict=True)
+MISSING_VALUE = "–"
+
+
+def chart_series_heading(model: ChartModel, series: ChartSeries, title: str | None) -> str:
+    """Data table heading of a series: a lone series without an authored label is named
+    by the y-axis label, else the chart title, never by its id.
+
+    Mirrored by ``chartSeriesHeading`` in ``ui/src/lib/rich-data.ts``.
+    """
+
+    if len(model.series) == 1 and not series.named:
+        return model.y_axis.label or title or series.label
+    return series.label
+
+
+def chart_rows(model: ChartModel, title: str | None = None) -> tuple[list[str], list[list[str]]]:
+    """Return chart data table headers and rows with full, unit-formatted values.
+
+    Single-series donuts add a share column, matching the browser tooltip. A point a
+    series does not have shows ``MISSING_VALUE``.
+    """
+
+    share_series = model.series[0] if model.kind == "donut" and len(model.series) == 1 else None
+    share_total = (
+        sum(abs(_trend_value(point.y)) for point in share_series.points) if share_series else 0.0
+    )
+    headers = [
+        "Label",
+        *(chart_series_heading(model, series, title) for series in model.series),
     ]
+    if share_series is not None:
+        headers.append("Share")
+    rows = []
+    for point, label in zip(_ordered_points(model), model.labels, strict=True):
+        row = [
+            label,
+            *(
+                _format_point_y(model, series, _point_for_x(series, point.x))
+                for series in model.series
+            ),
+        ]
+        if share_series is not None:
+            share_point = _point_for_x(share_series, point.x)
+            row.append(
+                format_percent_share(
+                    abs(_trend_value(share_point.y)) / share_total, model.number_format
+                )
+                if share_point is not None and share_total > 0
+                else MISSING_VALUE
+            )
+        rows.append(row)
     return headers, rows
 
 
-def _format_point_y(point: ChartPoint | None) -> str:
-    return _format_y(point.y) if point is not None else ""
+def chart_value_text(
+    model: ChartModel,
+    series: ChartSeries | None,
+    value: float,
+    *,
+    compact: bool = False,
+) -> str:
+    """Format a chart value with the series unit, else the y-axis unit."""
+
+    unit = _chart_unit(model, series)
+    decimals = series.decimals if series is not None and series.decimals is not None else None
+    if decimals is None:
+        decimals = model.y_axis.decimals
+    return format_value(
+        value, unit, decimals=decimals, number_format=model.number_format, compact=compact
+    )
+
+
+def _chart_unit(model: ChartModel, series: ChartSeries | None) -> UnitSpec | None:
+    if series is not None and series.unit:
+        return parse_unit(series.unit)
+    axis_unit = legacy_axis_unit(model.y_axis.unit)
+    if axis_unit is not None or series is not None:
+        return axis_unit
+    # Axis ticks without a y-axis unit use the unit all series share.
+    units = {item.unit for item in model.series}
+    shared = units.pop() if len(units) == 1 else None
+    return parse_unit(shared) if shared else None
+
+
+def _format_point_y(model: ChartModel, series: ChartSeries, point: ChartPoint | None) -> str:
+    return _format_y(point.y, model, series) if point is not None else MISSING_VALUE
 
 
 def chart_trend_text(model: ChartModel) -> str:
@@ -1082,16 +1432,19 @@ def chart_trend_text(model: ChartModel) -> str:
             continue
         start, end = points[0].y, points[-1].y
         if len(points) == 1:
-            summaries.append(f"{series.label}: {_format_y(start)} (single point)")
+            summaries.append(f"{series.label}: {_format_y(start, model, series)} (single point)")
             continue
-        direction, delta = _trend_change(start, end)
+        direction, delta = _trend_change(start, end, model, series)
         summaries.append(
-            f"{series.label}: {_format_y(start)} → {_format_y(end)} ({direction} {delta})"
+            f"{series.label}: {_format_y(start, model, series)} → "
+            f"{_format_y(end, model, series)} ({direction} {delta})"
         )
     return "; ".join(summaries)
 
 
-def _trend_change(start: ChartYValue, end: ChartYValue) -> tuple[str, str]:
+def _trend_change(
+    start: ChartYValue, end: ChartYValue, model: ChartModel, series: ChartSeries
+) -> tuple[str, str]:
     """Describe a scalar or range change without discarding range bounds."""
 
     if isinstance(start, tuple) and isinstance(end, tuple):
@@ -1105,11 +1458,14 @@ def _trend_change(start: ChartYValue, end: ChartYValue) -> tuple[str, str]:
             direction = "flat"
         else:
             direction = "mixed"
-        return direction, f"{_number(abs(low_delta))}–{_number(abs(high_delta))}"
+        return direction, (
+            f"{chart_value_text(model, series, abs(low_delta))}–"
+            f"{chart_value_text(model, series, abs(high_delta))}"
+        )
 
     delta = _trend_value(end) - _trend_value(start)
     direction = "up" if delta > 0 else "down" if delta < 0 else "flat"
-    return direction, _number(abs(delta))
+    return direction, chart_value_text(model, series, abs(delta))
 
 
 def _normalize_axis(value: Any, *, default_type: ChartAxisType) -> ChartAxis | None:
@@ -1126,6 +1482,7 @@ def _normalize_axis(value: Any, *, default_type: ChartAxisType) -> ChartAxis | N
         unit=_strict_optional_text(value.get("unit")),
         min=_finite_number(value.get("min")),
         max=_finite_number(value.get("max")),
+        decimals=_decimals(value.get("decimals")),
     )
 
 
@@ -1150,12 +1507,25 @@ def _normalize_series(
         return None
     points.sort(key=lambda point: _x_sort_key(point.x, x_axis_type))
     series_id = _strict_optional_text(value.get("id")) or f"series-{index}"
+    label = _strict_optional_text(value.get("label"))
     return ChartSeries(
         id=series_id,
-        label=_strict_optional_text(value.get("label")) or series_id,
+        label=label or series_id,
+        named=label is not None,
         points=tuple(points),
         stack=_strict_optional_text(value.get("stack")),
+        unit=_known_unit(value.get("unit")),
+        decimals=_decimals(value.get("decimals")),
     )
+
+
+def _known_unit(value: Any) -> str | None:
+    text = _strict_optional_text(value)
+    return text if text is not None and unit_error(text) is None else None
+
+
+def _decimals(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value <= 10 else None
 
 
 def _normalize_point(
@@ -1250,10 +1620,13 @@ def _trend_value(value: ChartYValue) -> float:
     return sum(_y_values(value)) / len(_y_values(value))
 
 
-def _format_y(value: ChartYValue) -> str:
+def _format_y(value: ChartYValue, model: ChartModel, series: ChartSeries) -> str:
     if isinstance(value, tuple):
-        return f"{_number(value[0])}–{_number(value[1])}"
-    return _number(value)
+        return (
+            f"{chart_value_text(model, series, value[0])}–"
+            f"{chart_value_text(model, series, value[1])}"
+        )
+    return chart_value_text(model, series, value)
 
 
 def _point_x_text(value: str | float) -> str:
@@ -1273,13 +1646,18 @@ def _text_tuple(value: Any) -> tuple[str, ...]:
     return tuple(text for item in value if (text := _strict_optional_text(item)))
 
 
-def _render_progress_svg(model: ChartModel) -> str:
-    points = [(series, point) for series in model.series for point in series.points]
+def _render_progress_svg(
+    model: ChartModel, font_family: str | None, colors: tuple[str, ...]
+) -> str:
+    points = [
+        (series_index, series, point)
+        for series_index, series in enumerate(model.series)
+        for point in series.points
+    ]
     minimum = model.y_axis.min if model.y_axis.min is not None else 0.0
     maximum = model.y_axis.max if model.y_axis.max is not None else 100.0
     if minimum >= maximum:
         minimum, maximum = 0.0, 100.0
-    colors = _PALETTES[model.palette_token]
     layout = _chart_layout(model)
     minimum_plot_height = len(points) * 32.0
     if layout.plot_height < minimum_plot_height:
@@ -1293,10 +1671,10 @@ def _render_progress_svg(model: ChartModel) -> str:
             layout.legend_rows,
             layout.legend_column_width,
         )
-    parts = _svg_start(model, layout.width, layout.height, colors)
+    parts = _svg_start(model, layout.width, layout.height, colors, font_family)
     row_height = layout.plot_height / max(1, len(points))
     track_height = min(24.0, max(8.0, row_height * 0.34))
-    for index, (series, point) in enumerate(points):
+    for index, (series_index, series, point) in enumerate(points):
         value = _trend_value(point.y)
         progress = min(1.0, max(0.0, (value - minimum) / (maximum - minimum)))
         center_y = layout.top + row_height * (index + 0.5)
@@ -1315,18 +1693,18 @@ def _render_progress_svg(model: ChartModel) -> str:
                 f'<rect class="chart-progress-track" x="{layout.left:.2f}" y="{track_y:.2f}" '
                 f'width="{layout.plot_width:.2f}" height="{track_height:.2f}" '
                 f'rx="{track_height / 2:.2f}" fill="#e4e7ea"/>',
-                f'<rect class="chart-progress-fill chart-series-{index % 6 + 1}" '
+                f'<rect class="chart-progress-fill chart-series-{series_index + 1}" '
                 f'data-series="{html.escape(series.id, quote=True)}" '
                 f'data-point="{html.escape(_point_x_text(point.x), quote=True)}" '
                 f'x="{layout.left:.2f}" y="{track_y:.2f}" '
                 f'width="{layout.plot_width * progress:.2f}" height="{track_height:.2f}" '
-                f'rx="{track_height / 2:.2f}" fill="url(#{_gradient_id(model, index)})"/>',
+                f'rx="{track_height / 2:.2f}" fill="url(#{_gradient_id(model, colors, series_index)})"/>',
                 f'<text class="chart-progress-value" x="{layout.left + layout.plot_width:.2f}" '
                 f'y="{track_y - 5:.2f}" text-anchor="end">'
-                f"{html.escape(_number(value))}{html.escape(model.y_axis.unit or '')}</text>",
+                f"{html.escape(chart_value_text(model, series, value))}</text>",
             ]
         )
-    axis_title = _axis_title(model.y_axis)
+    axis_title = _axis_title(model.y_axis, value_axis=True)
     if axis_title:
         parts.append(
             f'<text class="chart-axis-title" x="{layout.left + layout.plot_width / 2:.2f}" '
@@ -1338,10 +1716,9 @@ def _render_progress_svg(model: ChartModel) -> str:
     return "".join(parts)
 
 
-def _render_donut_svg(model: ChartModel) -> str:
-    colors = _PALETTES[model.palette_token]
+def _render_donut_svg(model: ChartModel, font_family: str | None, colors: tuple[str, ...]) -> str:
     layout = _chart_layout(model)
-    parts = _svg_start(model, layout.width, layout.height, colors)
+    parts = _svg_start(model, layout.width, layout.height, colors, font_family)
     values = [[abs(_trend_value(point.y)) for point in series.points] for series in model.series]
     total = sum(sum(series_values) for series_values in values)
     cx = layout.left + layout.plot_width / 2
@@ -1378,12 +1755,12 @@ def _render_donut_svg(model: ChartModel) -> str:
                     f'<path class="chart-donut-segment chart-series-{series_index % 6 + 1}" '
                     f'data-series="{html.escape(series.id, quote=True)}" '
                     f'data-point="{html.escape(_point_x_text(point.x), quote=True)}" '
-                    f'd="{path}" fill="{colors[point_index % len(colors)]}"/>'
+                    f'd="{path}" fill="{colors[point_index]}"/>'
                 )
                 angle = end
     parts.append(
         f'<text class="chart-donut-total" x="{cx:.2f}" y="{cy + 5:.2f}" text-anchor="middle">'
-        f"{html.escape(_number(total))}{html.escape(model.y_axis.unit or '')}</text>"
+        f"{html.escape(chart_value_text(model, model.series[0] if len(model.series) == 1 else None, total))}</text>"
     )
     _append_legend(parts, model, layout, colors)
     parts.append("</svg>")

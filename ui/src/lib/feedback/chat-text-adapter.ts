@@ -18,7 +18,7 @@ function bodyNodes(root: HTMLElement) {
   }
   return nodes;
 }
-function bodyText(root: HTMLElement) { return bodyNodes(root).map(node => node.data).join(''); }
+export function bodyText(root: HTMLElement) { return bodyNodes(root).map(node => node.data).join(''); }
 function sameNodes(left: Text[], right: Text[]) {
   return left.length === right.length && left.every((node, index) => node === right[index]);
 }
@@ -32,6 +32,14 @@ function bodyRange(root: HTMLElement, start: number, end: number) {
     offset += node.length;
   }
   return null;
+}
+/** The rendered range of canonical source offsets, or null when generated content crosses them. */
+export function sourceRange(root: HTMLElement, mapped: MarkdownSourceMap, from: number, to: number) {
+  if (mapped.barriers.some(value => value.start < to && value.end > from)) return null;
+  const start = mapped.units.findIndex(unit => unit?.start === from);
+  let end = -1;
+  mapped.units.forEach((unit, index) => { if (unit?.end === to) end = index + 1; });
+  return start >= 0 && end > start ? bodyRange(root, start, end) : null;
 }
 function offsets(root: HTMLElement, range: Range) {
   if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
@@ -91,11 +99,7 @@ export function mountChatTextAdapter(root: HTMLElement, text: string, initial: F
     if (!alive || !root.isConnected || mappedIdentity !== identity(binding) || !mappedNodes || !sameNodes(mappedNodes, bodyNodes(root))
       || anchor.kind !== 'text' || !mapped || !binding?.source.capabilities.read || bodyText(root) !== mapped.text
       || anchor.range.text_digest !== digest || source.slice(anchor.range.start, anchor.range.end) !== anchor.range.exact) return null;
-    if (mapped.barriers.some(value => value.start < anchor.range.end && value.end > anchor.range.start)) return null;
-    const start = mapped.units.findIndex(unit => unit?.start === anchor.range.start);
-    let end = -1;
-    mapped.units.forEach((unit, index) => { if (unit?.end === anchor.range.end) end = index + 1; });
-    return start >= 0 && end > start ? bodyRange(root, start, end) : null;
+    return sourceRange(root, mapped, anchor.range.start, anchor.range.end);
   }
   async function map(range: Range) {
     const version = identity(binding), current = binding;

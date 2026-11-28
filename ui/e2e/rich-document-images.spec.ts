@@ -35,7 +35,7 @@ for (const width of [390, 1440]) {
     await expect(page.locator('.rich-toolbar h1')).toHaveCount(0);
     await expect(page.locator('.rich-body > .document-title')).toHaveText(fixture.title);
     expect(await page.locator('.document-title').evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeLessThanOrEqual(44);
-    const chrome = page.getByTestId('rich-viewer-chrome');
+    const chrome = page.getByTestId('document-toolbar');
     const theme = chrome.locator('.theme-control');
     await expect(theme).toHaveCount(1);
     for (const mode of ['light', 'dark', 'system']) {
@@ -49,26 +49,15 @@ for (const width of [390, 1440]) {
     if (width === 1440) {
       await page.locator('aside.rich-toc').getByRole('button', { name: 'Close table of contents' }).click();
     }
-    const openToc = page.getByRole('button', { name: 'Open table of contents' });
+    const openToc = chrome.getByRole('button', { name: 'Open table of contents' });
     const tocBox = await openToc.boundingBox();
-    const titleBox = await chrome.locator('.viewer-title').boundingBox();
     const themeBox = await theme.boundingBox();
     expect(tocBox!.width).toBe(themeBox!.width);
     expect(tocBox!.height).toBe(themeBox!.height);
-    if (width === 1440) {
-      expect(tocBox!.x).toBeLessThan(titleBox!.x);
-      await expect(openToc.locator('svg')).toHaveAttribute('data-viewer-icon', 'expand');
-      await page.setViewportSize({ width: 390, height: 900 });
-      await expect(openToc.locator('svg')).toHaveAttribute('data-viewer-icon', 'contents');
-      await openToc.click();
-      await expect(page.getByRole('dialog', { name: 'Table of contents' })).toBeVisible();
-      await page.keyboard.press('Escape');
-      await expect(openToc).toBeFocused();
-      await page.setViewportSize({ width: 1440, height: 900 });
-      await expect(openToc.locator('svg')).toHaveAttribute('data-viewer-icon', 'expand');
-    } else {
-      expect(tocBox!.x).toBeGreaterThan(titleBox!.x);
-      await expect(openToc.locator('svg')).toHaveAttribute('data-viewer-icon', 'contents');
+    // The toggle leads the floating toolbar, ahead of the actions.
+    expect(tocBox!.x).toBeLessThan(themeBox!.x);
+    await expect(openToc.locator('svg')).toHaveAttribute('data-viewer-icon', 'contents');
+    if (width === 390) {
       await openToc.click();
       await expect(page.getByRole('dialog', { name: 'Table of contents' })).toBeVisible();
       await page.keyboard.press('Escape');

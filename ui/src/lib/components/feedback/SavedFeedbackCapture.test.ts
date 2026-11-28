@@ -20,7 +20,7 @@ it('aligns saved CSS-document markup on an unequal raster without changing live 
       source: { kind: 'document', content_ref: 'art_87d6238b098f4798919dc4b299894379' },
       context: { kind: 'standalone' }, content_digest: 'a'.repeat(64), lineage_id: null, revision: 1,
       latest_content_ref: null, availability: 'available', title: 'Saved observation', format: 'html',
-      capabilities: { read: true, comment: true, moderate: false, dispatch: false, disclose: false },
+      capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: false, disclose: false },
       canonical_text: null, permitted_locator_kinds: ['html'] },
     resolveTextScope: async () => { throw new Error('Saved pixels do not resolve live text'); },
     onAnchorCandidate: vi.fn(), onSelectThread: vi.fn(), onInteractionChange: vi.fn(),

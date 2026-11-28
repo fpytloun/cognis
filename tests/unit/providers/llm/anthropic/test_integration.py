@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from types import SimpleNamespace
 from typing import Any, cast
@@ -47,23 +48,67 @@ def _provider(*, endpoint: str = "https://api.anthropic.com", protocol: str = "a
 
 
 @pytest.mark.asyncio
-async def test_native_anthropic_client_uses_resolved_request_timeout_and_reuses_pool() -> None:
-    provider_impl = LiteLLMProvider(cast(Any, None))
-    client, credential_ref = await provider_impl._native_anthropic_client(
-        _provider(),
-        {"api_key": "test-key", "timeout": 7.5},
-    )
-    second_client, _credential_ref = await provider_impl._native_anthropic_client(
-        _provider(),
-        {"api_key": "updated-key", "timeout": 7.5},
-    )
+async def test_native_anthropic_requests_share_one_pool_with_per_request_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Attempt budgets give every request a distinct timeout; each must still
+    # reuse the provider's single pooled client instead of opening a new one,
+    # without replaying upstream cookies on the shared connection pool.
+    sent_timeouts: list[float] = []
+    sent_cookies: list[str | None] = []
 
-    assert client._timeout == 7.5
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_timeouts.append(request.extensions["timeout"]["read"])
+        sent_cookies.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            headers={"set-cookie": "session=account-a; Path=/"},
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-test",
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    provider_impl = LiteLLMProvider(cast(Any, None))
+    context, payload, bundle = build_native_request(
+        provider=_provider(),
+        model="claude-test",
+        model_info=ModelInfo(model_id="claude-test"),
+        messages=[{"role": "user", "content": "hello"}],
+        request_kwargs={},
+        credential_ref="$credential:anthropic-api-key",
+    )
+    clients = []
+    for timeout in (7.5, 31.25, 119.875):
+        client, credential_ref = await provider_impl._native_anthropic_client(
+            _provider(), {"api_key": "test-key", "timeout": timeout}
+        )
+        clients.append(client)
+        await client.complete(
+            context,
+            payload,
+            bundle,
+            provider_fingerprint=context.chain_id,
+            model_fingerprint=context.model,
+        )
+
     assert credential_ref == "$credential:anthropic-api-key"
-    assert client._http_client is second_client._http_client
-    assert client._close_http_client is False
+    assert sent_timeouts == [7.5, 31.25, 119.875]
+    assert sent_cookies == [None, None, None]
+    assert provider_impl.resource_owner_counts()["anthropic_http_clients"] == 1
     await provider_impl.aclose()
-    assert client._http_client.is_closed
+    assert all(client._http_client.is_closed for client in clients)
 
 
 def test_official_api_key_provider_auto_uses_native_messages() -> None:
@@ -841,8 +886,10 @@ async def test_executor_uses_exact_controller_supplied_native_chain_and_reuses_p
     )
     backend = AnthropicMessagesExecutorBackend()
     client, restored_context, payload, restored_bundle = backend._prepared(request)
-    second_client, *_rest = backend._prepared(request)
-    assert client._timeout == 9.5
+    second_client, *_rest = backend._prepared(
+        dataclasses.replace(request, request_kwargs={**request.request_kwargs, "timeout": 30.0})
+    )
+    assert (client._timeout, second_client._timeout) == (9.5, 30.0)
     assert client._http_client is second_client._http_client
     assert client._close_http_client is False
     assert restored_context == context

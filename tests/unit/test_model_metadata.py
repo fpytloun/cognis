@@ -9,7 +9,10 @@ import pytest
 
 from cognis.models.config import ModelInfo
 from cognis.ownership import SYSTEM_USER_EMAIL
-from cognis.providers.llm.litellm import LiteLLMProvider
+from cognis.providers.llm.litellm import (
+    LiteLLMProvider,
+    _register_litellm_chatgpt_model_info,
+)
 from cognis.providers.llm.model_metadata import (
     catalog_provider_for,
     normalize_model_metadata,
@@ -202,6 +205,31 @@ def test_unknown_endpoint_and_cross_provider_catalog_cannot_inherit_prices(monke
     )
     assert "input_cost_per_mtok" not in wrong
     assert wrong["provider_metadata"]["catalog_status"] == "provider_mismatch"
+
+
+def test_capability_only_codex_registration_does_not_price_the_model(monkeypatch):
+    # Serving a Codex model absent from the price catalog registers a bare
+    # capability entry; LiteLLM reports its missing prices as 0.0.
+    monkeypatch.setattr(litellm, "model_cost", {})
+    _register_litellm_chatgpt_model_info(
+        resolved_model="gpt-new-sol",
+        prefixed_model="chatgpt/gpt-new-sol",
+        model_info=ModelInfo(model_id="gpt-new-sol"),
+    )
+    result = resolve_model_metadata("gpt-new-sol", preset="openai")
+    assert result["provider_metadata"]["catalog_status"] == "matched"
+    assert not {"input_cost_per_mtok", "output_cost_per_mtok", "pricing"} & result.keys()
+
+    litellm.model_cost["gpt-priced-sol"] = dict(
+        litellm.model_cost["gpt-new-sol"],
+        input_cost_per_token=0.000002,
+        output_cost_per_token=0.00001,
+    )
+    priced = resolve_model_metadata("gpt-priced-sol", preset="openai")
+    assert priced["input_cost_per_mtok"] == 2
+    assert priced["output_cost_per_mtok"] == 10
+    assert "cache_read_cost_per_mtok" not in priced
+    assert priced["pricing"] == {"input_cost_per_token": 2e-06, "output_cost_per_token": 1e-05}
 
 
 def test_catalog_failure_returns_partial_remote_metadata(monkeypatch):
@@ -418,7 +446,7 @@ async def test_elevenlabs_discovery_saved_models_are_eligible_for_stt_routing(
         )
         discovered = await provider.discover_models("elevenlabs")
         assert preview == discovered
-        expected = {"scribe_v1", "scribe_v2", "scribe_v2_realtime"}
+        expected = {"scribe_v1", "scribe_v2", "scribe_v2_realtime", "scribe_v3", "scribe_v3_live"}
         assert [entry["model_id"] for entry in discovered].count("scribe_v2") == 1
         stt = [entry for entry in discovered if entry.get("supports_transcription")]
         assert {entry["model_id"] for entry in stt} == expected
@@ -426,7 +454,9 @@ async def test_elevenlabs_discovery_saved_models_are_eligible_for_stt_routing(
             assert entry["model_mode"] == "audio_transcription"
             assert entry["supports_speech_synthesis"] is False
             assert entry["supports_tools"] is False
-            assert entry["supports_streaming"] is (entry["model_id"] == "scribe_v2_realtime")
+            assert entry["supports_streaming"] is (
+                entry["model_id"] in {"scribe_v2_realtime", "scribe_v3_live"}
+            )
         async with factory() as db:
             row = await db.get(LLMProvider, "elevenlabs")
             row.config = {**config, "models": discovered}

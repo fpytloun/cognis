@@ -5,11 +5,14 @@
   import { auth } from '$lib/stores/auth';
   import { lastProjectUrl } from '$lib/projects/navigation';
   import Clock from 'lucide-svelte/icons/clock';
+  import ExternalLink from 'lucide-svelte/icons/external-link';
+  import { openProjectWindow } from '$lib/projects/window';
   import ListTodo from 'lucide-svelte/icons/list-todo';
   import { api } from '$lib/api/client';
   import ProjectAvatar from '$lib/components/projects/ProjectAvatar.svelte';
   import ImageLightbox from '$lib/components/ImageLightbox.svelte';
   import Button from '$lib/components/ui/Button.svelte';
+  import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import { scheduleListProjectUrl, taskBoardProjectUrl } from '$lib/tasks';
@@ -27,6 +30,7 @@
   let name = $state('');
   let description = $state('');
   let creating = $state(false);
+  let showCreate = $state(false);
   let profileProject = $state<Project | null>(null);
   let lightboxProject = $state<Project | null>(null);
   // Hidden while the global connection banner applies; reload on restore.
@@ -62,6 +66,7 @@
       const project = await api.projects.create({ name: name.trim(), description: description.trim() || null });
       name = '';
       description = '';
+      showCreate = false;
       await goto(`/projects/${project.project_id}`);
     } catch (err) {
       createError = err instanceof Error ? err.message : 'Failed to create project';
@@ -83,21 +88,16 @@
 <svelte:head><title>Projects · Cognis</title></svelte:head>
 
 <section class="mx-auto flex w-full max-w-6xl flex-col gap-6 p-4 sm:p-6">
-  <div>
-    <p class="text-sm uppercase tracking-[0.2em] text-accent">Workspace</p>
-    <h1 class="mt-2 text-3xl font-semibold text-strong">Projects</h1>
-    <p class="mt-2 max-w-2xl text-sm text-muted">Group conversations, tasks, schedules, source repositories, and preferred workflows under a durable project context.</p>
+  <div class="flex flex-wrap items-end justify-between gap-4">
+    <div>
+      <p class="text-sm uppercase tracking-[0.2em] text-accent">Workspace</p>
+      <h1 class="mt-2 text-3xl font-semibold text-strong">Projects</h1>
+      <p class="mt-2 max-w-2xl text-sm text-muted">Group conversations, tasks, schedules, source repositories, and preferred workflows under a durable project context.</p>
+    </div>
+    <Button onclick={() => { createError = null; showCreate = true; }}>New project</Button>
   </div>
 
-  {#if error}<p class="rounded-xl border border-danger-border bg-danger-subtle p-3 text-sm text-danger">{error}</p>{/if}
-
-  <Card class="p-4">
-    <form class="grid gap-3 md:grid-cols-[1fr_2fr_auto]" onsubmit={(event) => { event.preventDefault(); void createProject(); }}>
-      <Input bind:value={name} placeholder="Project name" aria-label="Project name" />
-      <Input bind:value={description} placeholder="Description" aria-label="Project description" />
-      <Button type="submit" disabled={creating || !name.trim()}>{creating ? 'Creating…' : 'Create Project'}</Button>
-    </form>
-  </Card>
+  {#if error && !showCreate}<p class="rounded-xl border border-danger-border bg-danger-subtle p-3 text-sm text-danger">{error}</p>{/if}
 
   {#if loading || (loadError && net.hideErrors && projects.length === 0)}
     <p class="text-sm text-muted">Loading projects…</p>
@@ -131,6 +131,16 @@
                   >
                     <Clock class="h-4 w-4" aria-hidden="true" />
                   </a>
+                  <Button
+                    variant="secondary"
+                    size="icon"
+                    class="h-8 w-8 md:h-8 md:w-8 text-muted"
+                    onclick={() => openProjectWindow(project.project_id, new URL(`/projects/${project.project_id}`, page.url))}
+                    aria-label={`Open ${project.name} in separate window`}
+                    title="Open project in separate window"
+                  >
+                    <ExternalLink class="h-4 w-4" aria-hidden="true" />
+                  </Button>
                 </div>
               </div>
               <p class="mt-1 line-clamp-2 text-sm text-muted">{project.description || 'No description'}</p>
@@ -148,6 +158,24 @@
     </div>
   {/if}
 </section>
+
+{#if showCreate}
+  {#snippet createHeader()}<h2 class="text-lg font-semibold text-strong">New project</h2>{/snippet}
+  {#snippet createFooter()}
+    <div class="flex justify-end gap-2">
+      <Button variant="secondary" disabled={creating} onclick={() => { showCreate = false; }}>Cancel</Button>
+      <Button type="submit" form="project-create-form" disabled={creating || !name.trim()}>{creating ? 'Creating…' : 'Create project'}</Button>
+    </div>
+  {/snippet}
+  <BlockingDialog label="New project" onClose={() => { showCreate = false; }} dismissible={!creating}
+    backdropDismissible={!name && !description} header={createHeader} footer={createFooter}>
+    <form id="project-create-form" class="space-y-3" onsubmit={(event) => { event.preventDefault(); void createProject(); }}>
+      <label class="block space-y-1 text-sm text-foreground"><span>Name</span><Input bind:value={name} placeholder="Project name" /></label>
+      <label class="block space-y-1 text-sm text-foreground"><span>Description</span><Input bind:value={description} placeholder="Optional description" /></label>
+      {#if createError}<p class="text-sm text-danger" role="alert">{createError}</p>{/if}
+    </form>
+  </BlockingDialog>
+{/if}
 
 {#if profileProject}
   <button class="fixed inset-0 z-40 cursor-default bg-scrim/30" type="button" onclick={() => { profileProject = null; }} aria-label="Close project profile"></button>

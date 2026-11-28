@@ -1,5 +1,4 @@
 import type {
-  BackgroundWorkProjection,
   ChatMode,
   ChatModeSource,
   Conversation,
@@ -51,7 +50,7 @@ export function canShowConversationLifecycleActions(
   );
 }
 
-export type ConversationStatusFilter = 'active' | 'starred' | 'archived' | 'all' | 'task';
+export type ConversationStatusFilter = 'active' | 'starred' | 'archived' | 'all';
 export type ConversationAttentionTone = 'default' | 'amber' | 'rose';
 export type ChatModeTone = 'default' | 'plan' | 'build';
 export type PendingDirectQuestionKind = 'question' | 'auth_challenge';
@@ -1424,15 +1423,12 @@ export function cloneSidebarProjection(projection: SidebarProjection): SidebarPr
         todos: item.todos.map((todo) => ({ ...todo })),
       })),
     },
+    ...(projection.background_work_changed !== undefined ? {
+      background_work_changed: projection.background_work_changed,
+    } : {}),
   };
 }
 
-export function mergeSidebarBackgroundWork(
-  current: BackgroundWorkProjection,
-  projection: SidebarProjection,
-): BackgroundWorkProjection {
-  return projection.background_work ?? current;
-}
 
 export function rememberSidebarProjectionSnapshot(
   cache: Map<string, SidebarProjection>,
@@ -1488,21 +1484,19 @@ export function conversationMatchesSidebarProjectionFilter(
     return false;
   }
 
-  const contextType = conversation.context?.type?.toLowerCase() ?? 'unknown';
   const selectedChannels = new Set(filter.selectedChannels.map((channel) => channel.toLowerCase()));
-  const taskControl = isTaskControlConversationSummary(conversation);
-  if (filter.selectedConversationStatus === 'task') {
-    return taskControl
-      && conversation.status === 'active'
-      && (selectedChannels.size === 0 || selectedChannels.has(contextType));
-  }
-  if (taskControl) return false;
   if (isAgentDirectConversationSummary(conversation) || appContactBindingId(conversation)) {
     const channelMatches = selectedChannels.size === 0 || selectedChannels.has('web');
     return channelMatches && conversation.status === 'active';
   }
 
-  if (selectedChannels.size > 0 && !selectedChannels.has(contextType)) {
+  const channel = conversationChannel(conversation);
+  // As on the server, task chats are listed only under the Tasks channel.
+  if (
+    selectedChannels.size > 0
+      ? !selectedChannels.has(channel)
+      : isTaskControlConversationSummary(conversation)
+  ) {
     return false;
   }
 
@@ -1512,11 +1506,47 @@ export function conversationMatchesSidebarProjectionFilter(
   return conversation.status === 'active' && Boolean(conversation.starred_at);
 }
 
+/**
+ * Chat list channels beyond plain context types: Document chat holds document chats;
+ * Tasks holds task execution conversations and task chats.
+ */
+export const DOCUMENT_CHAT_CHANNEL = 'document_chat';
+export const TASKS_CHANNEL = 'task';
+/** Task chats had their own channel before it merged into Tasks; stored selections still name it. */
+const RETIRED_TASK_CHAT_CHANNEL = 'task_chat';
+
+/** The chat list channel a conversation is listed under (mirrors the backend's). */
+export function conversationChannel(conversation: Pick<Conversation, 'context'>): string {
+  const kind = conversation.context?.platform_data?.kind;
+  if (kind === 'task_control') return TASKS_CHANNEL;
+  if (kind === 'document_chat') return DOCUMENT_CHAT_CHANNEL;
+  return conversation.context?.type?.toLowerCase() ?? 'unknown';
+}
+
+export function channelDisplayLabel(channel: string): string {
+  if (channel === TASKS_CHANNEL) return 'Tasks';
+  const label = (channel === 'managed_agent_conversation' ? 'agent_work' : channel).replace(/_/g, ' ');
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+/**
+ * The stored channel selection; absent means the default, Web. A `?status=task` link
+ * from before task chats became a channel, or a stored Task chat selection, opens Tasks.
+ */
+export function initialSelectedChannels(stored: string | null, statusParam: string | null): string[] {
+  if (statusParam === 'task') return [TASKS_CHANNEL];
+  if (stored === null) return ['web'];
+  const channels = parseStoredMultiFilter(stored).map((channel) =>
+    channel === RETIRED_TASK_CHAT_CHANNEL ? TASKS_CHANNEL : channel,
+  );
+  return [...new Set(channels)];
+}
+
 export function shouldInsertDirectlyLoadedConversation(
   conversation: Conversation,
   filter: SidebarProjectionFilter,
 ): boolean {
-  if (filter.selectedConversationStatus === 'task' || isTaskControlConversationSummary(conversation)) {
+  if (isTaskControlConversationSummary(conversation)) {
     return conversationMatchesSidebarProjectionFilter(conversation, filter);
   }
   return true;
@@ -1575,7 +1605,6 @@ const CONVERSATION_STATUS_FILTERS = new Set<ConversationStatusFilter>([
   'starred',
   'archived',
   'all',
-  'task',
 ]);
 
 export const CHAT_STORAGE_KEYS = {
@@ -2084,7 +2113,6 @@ export function conversationStatusFilterForConversation(
 ): ConversationStatusFilter {
   if (conversation.context?.platform_data?.kind === 'task_control') return currentFilter;
   if (currentFilter === 'all') return 'all';
-  if (currentFilter === 'task') return 'active';
   if (currentFilter === 'starred' && conversation.starred_at) return 'starred';
   if (conversation.status === 'archived') return 'archived';
   return 'active';

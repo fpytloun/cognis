@@ -356,7 +356,7 @@ describe('ChildChatView PWA-safe theme and layout', () => {
 
   it('never overlaps header actions: title stays min-width-constrained and actions stay shrink-0', () => {
     const header = headerSource;
-    expect(header).toContain('<h2 class="truncate text-sm font-semibold text-foreground">{title}</h2>');
+    expect(header).toMatch(/<h2 class=\{`truncate font-semibold text-foreground [^`]*`\}>\{title\}<\/h2>/);
     expect(header).toContain('class="min-w-0 flex-1"');
     expect(header).toContain('class="flex shrink-0 items-center gap-1"');
   });

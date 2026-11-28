@@ -16,8 +16,9 @@ from cognis.core.tool_result_settlement import (
     read_canonical_tool_pairs,
     uncertain_executor_tool_result,
 )
+from cognis.core.untrusted_content import frame_tool_result
 from cognis.models.session import SessionEvent, SessionModel
-from cognis.models.tool import ToolCall, ToolResult
+from cognis.models.tool import ToolCall, ToolResult, executor_retry_call_id
 from cognis.providers.guardrails.errors import IntarisDependencyError
 
 if TYPE_CHECKING:
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class RecoveredTaskTools:
-    """Real results and canonical settlement evidence, never tool replay."""
+    """Real results and canonical settlement evidence for recovered calls."""
 
     results: dict[str, ToolResult | None]
     canonical_calls: set[str]
@@ -49,17 +50,18 @@ async def acknowledge_task_receipts(loop: AgentLoop, descriptors: list[dict[str,
         ):
             continue
         try:
-            await connection.rpc_call(
-                "tool.result_ack",
-                {
-                    "call_id": descriptor["call_id"],
-                    "scope": {
-                        "session_id": descriptor.get("session_id"),
-                        "turn_id": descriptor.get("turn_id"),
+            for attempt in range(descriptor.get("executor_retry_attempt", 0) + 1):
+                await connection.rpc_call(
+                    "tool.result_ack",
+                    {
+                        "call_id": executor_retry_call_id(descriptor["call_id"], attempt),
+                        "scope": {
+                            "session_id": descriptor.get("session_id"),
+                            "turn_id": descriptor.get("turn_id"),
+                        },
                     },
-                },
-                timeout=5.0,
-            )
+                    timeout=5.0,
+                )
         except Exception:
             # Lost hints never authorize receipt deletion or replay.
             continue
@@ -130,13 +132,17 @@ async def recover_task_tools(
     complete_descriptors: bool = True,
     record_results: bool = True,
     settlement_only: bool = False,
+    exact_calls: dict[str, ToolCall] | None = None,
 ) -> RecoveredTaskTools:
     """Settle this context's interrupted calls before it may ask the model.
 
     Descriptors contain identities only. Arguments and controller audit evidence
     are read from Intaris; untrusted executor output always goes through the
     same finalizer used by live reconnect. Delegation rejoins a reserved child
-    through its normal controller admission; executor mutations are never replayed.
+    through its normal controller admission. Bash replay requires its explicit
+    opt-in or an on-demand command-only classification, with a bounded attempt.
+    A deterministic caller passes ``exact_calls``: its events record a redacted
+    preview, so a replay must use the caller's verified exact arguments.
     """
     fence = ctx.execution_fence
     if fence is None:
@@ -294,7 +300,11 @@ async def recover_task_tools(
                 raise RuntimeError(
                     "Interrupted task tool is no longer available; it was not replayed"
                 )
-            arguments = data.get("recovery_arguments", data.get("arguments", {}))
+            arguments = (
+                exact_calls[call_id].arguments
+                if exact_calls is not None and call_id in exact_calls
+                else data.get("recovery_arguments", data.get("arguments", {}))
+            )
             if isinstance(arguments, str):
                 try:
                     arguments = json.loads(arguments)
@@ -334,16 +344,34 @@ async def recover_task_tools(
                 call_id=call_id,
                 name=descriptor["tool_name"],
                 arguments=arguments,
+                runtime_metadata={
+                    "executor_retry_attempt": descriptor.get("executor_retry_attempt", 0),
+                    # The interrupted dispatch may already hold the call's admission.
+                    "admission_replay": True,
+                },
             )
             executor_id = descriptor.get("executor_id")
             instance_id = descriptor.get("executor_instance_id")
             if tc.name == "delegate":
-                if not descriptor.get("child_session_id") or not descriptor.get("child_turn_id"):
+                reserved = bool(
+                    descriptor.get("child_session_id") and descriptor.get("child_turn_id")
+                )
+                if not reserved and (
+                    descriptor.get("child_session_id")
+                    or descriptor.get("child_turn_id")
+                    or "canonical_turn_id" not in descriptor
+                ):
                     raise TaskRecoveryBlocked(
                         "Legacy delegation has no unambiguous child reservation. "
                         "Reconcile the existing child before explicitly resuming."
                     )
                 await fence.assert_current()
+                if not reserved and settlement_only:
+                    # Current descriptors reserve the child before provisioning it, so an
+                    # unreserved one (e.g. queued behind the parallel delegate limit) never
+                    # started a child. The continuation turn runs it fresh.
+                    requires_delegation_continuation = True
+                    continue
                 if settlement_only:
                     child, child_requires_continuation = await _recover_reserved_child(
                         loop,
@@ -364,6 +392,14 @@ async def recover_task_tools(
                 recovery_events: list[SessionEvent] = []
                 recovered = await loop._handle_orchestration_tool(
                     tc, ctx=ctx, events_to_record=recovery_events
+                )
+                # Same framing as the live orchestration path in the agent loop.
+                recovered = recovered.model_copy(
+                    update={
+                        "output": frame_tool_result(
+                            recovered.output, tool_name=tc.name, call_id=call_id
+                        ).text
+                    }
                 )
                 state, reason = "terminal", "reserved_delegation"
             elif descriptor.get("dispatch_state") == "not_sent":
@@ -398,13 +434,24 @@ async def recover_task_tools(
                     )
             else:
                 state, recovered, reason = "unresolved", None, "missing_dispatch_identity"
-            if state == "not_sent" and collect_results:
+            if (
+                state == "not_sent"
+                and collect_results
+                and tc.runtime_metadata["executor_retry_attempt"] == 0
+            ):
                 # A deterministic caller may admit the original call only
                 # after this affirmative transport proof of non-execution.
                 recovered_results[call_id] = None
                 continue
             if state != "terminal":
-                if state != "not_sent" and loop._tool_safe_for_same_executor_retry(registered):
+                if (
+                    state == "not_sent"
+                    and collect_results
+                    or state != "not_sent"
+                    and await loop._tool_call_can_replay_unknown(ctx, tc, registered)
+                ):
+                    if state != "not_sent" and tc.name == "bash":
+                        tc.runtime_metadata["executor_retry_attempt"] += 1
                     await fence.assert_current()
                     recovered = await loop.execute_controller_tool(ctx, tc)
                 elif state == "not_sent":
@@ -420,7 +467,8 @@ async def recover_task_tools(
                     if collect_results:
                         raise TaskRecoveryBlocked(
                             f"Outcome of tool '{tc.name}' is uncertain ({reason}); "
-                            "it was not replayed. Reconcile its external effects before retrying."
+                            "it was not replayed. Retrying this task does not replay it either. "
+                            "Reconcile its external effects, then start a new run of the task."
                         )
                     from cognis.core.agent_loop import (
                         _canonical_registered_tool_name,

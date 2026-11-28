@@ -8,6 +8,7 @@ import pytest
 from cognis import json_codec
 from cognis.core import workflow_rendering
 from cognis.core.workflow_rendering import (
+    AnalyticsRenderer,
     WorkflowRenderer,
     WorkflowRenderError,
     build_render_audit_record,
@@ -60,10 +61,39 @@ def test_receipt_manifest_tojson_is_safe_but_missing_runtime_path_is_not(
     args = {"env": {"ASSET_MANIFEST": rendered}}
     assert json_codec.loads(json_codec.dumps(args)) == args
     assert build_render_audit_record(template={}, rendered=args)["rendered"] == args
-    with pytest.raises(WorkflowRenderError, match="unsafe value"):
+    with pytest.raises(WorkflowRenderError, match=r"undefined value at \$"):
         renderer.render_native(
             "{{ steps.transport_assets.outputs.python_environment.python_path }}", context
         )
+
+
+def test_undefined_references_name_the_template_location(renderer: WorkflowRenderer) -> None:
+    context = {"steps": {"load": {"outputs": {"result": "text"}}}}
+    template = {
+        "args": {
+            "files": [
+                {"content": "{{ steps.load.outputs.next_state_json }}"},
+            ]
+        }
+    }
+
+    with pytest.raises(WorkflowRenderError) as exc:
+        renderer.render_native(template, context)
+    assert str(exc.value) == (
+        "workflow template references an undefined value at $.args.files[0].content"
+    )
+    with pytest.raises(WorkflowRenderError, match=r"undefined value at \$\.summary"):
+        renderer.render_native({"summary": "Saved {{ steps.load.outputs.name }}"}, context)
+    with pytest.raises(WorkflowRenderError, match=r"undefined value at \$\.deep"):
+        renderer.render_native({"deep": "{{ steps.load.outputs.state.count }}"}, context)
+
+
+def test_oversized_context_string_reports_path_and_limit(renderer: WorkflowRenderer) -> None:
+    with pytest.raises(WorkflowRenderError) as exc:
+        renderer.render_native("{{ state }}", {"steps": {"load": {"state": "x" * 75_000}}})
+    assert str(exc.value) == (
+        "workflow render string exceeds size limit at $.steps.load.state (75000 > 32000 bytes)"
+    )
 
 
 def test_tojson_keeps_jinja_escaping_and_indent(renderer: WorkflowRenderer) -> None:
@@ -247,3 +277,27 @@ def test_deterministic_output_normalization(renderer: WorkflowRenderer) -> None:
         "step_type": "tool_call",
         "source": "test",
     }
+
+
+def test_analytics_now_is_the_evaluation_instant_in_any_timezone() -> None:
+    renderer = AnalyticsRenderer(now="2026-11-17T12:00:00+00:00")
+
+    assert renderer.render_native("{{ now() }}", {}) == "2026-11-17T12:00:00+00:00"
+    assert renderer.render_native("{{ now('Europe/Prague') }}", {}) == "2026-11-17T13:00:00+01:00"
+    assert renderer.render_native("{{ days_between('2026-11-10T12:00:00Z', now()) }}", {}) == 7.0
+    with pytest.raises(WorkflowRenderError) as error:
+        renderer.render_native("{{ now('Mars/Olympus') }}", {})
+    assert str(error.value.__cause__) == "invalid IANA timezone"
+
+
+def test_analytics_multiplies_bounded_numbers_but_never_repeats_values() -> None:
+    renderer = AnalyticsRenderer(now="2026-11-17T12:00:00+00:00")
+
+    assert renderer.render_native("{{ 7 * 20 }}", {}) == 140
+    assert renderer.render_native("{{ rate * 2.5 }}", {"rate": 20}) == 50.0
+    for template in ("{{ 'ab' * 3 }}", "{{ [1] * 3 }}", "{{ true * 3 }}", "{{ big * 2 }}"):
+        with pytest.raises(WorkflowRenderError) as error:
+            renderer.render_native(template, {"big": 2**60})
+        assert str(error.value.__cause__) == "analytics multiplication requires bounded numbers"
+    with pytest.raises(WorkflowRenderError, match="forbidden construct"):
+        WorkflowRenderer().render_native("{{ 7 * 20 }}", {})

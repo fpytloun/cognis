@@ -1,21 +1,47 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { onMount } from 'svelte';
+  import { onMount, setContext } from 'svelte';
+  import { DOCUMENT_DATA_CLIENT, type DocumentDataClient } from '$lib/components/rich/live-data';
+  import DocumentSidebar from '$lib/components/library/DocumentSidebar.svelte';
   import RichDeliverable from '$lib/components/rich/RichDeliverable.svelte';
   import { setViewerTheme } from '$lib/components/rich/viewer-theme';
   import { defaultRichScenarioId, getRichScenario, requireRichScenario, richGalleryScenarios } from '$lib/rich-scenarios/registry';
   import { projectAppearance, resolveTheme, type AppearancePreference } from '$lib/theme/appearance';
   import { DEFAULT_THEME_FAMILY, type ThemeFamily } from '$lib/theme/catalog';
+  import { pagesFixtures, type PagesFixtureName } from '../../../e2e/fixtures/rich-pages-fixtures';
 
   const widths = ['360', '390', '768', '1024', '1230', '1280', '1440'];
   const themes = ['light', 'dark', 'system'];
-  const surfaces = ['embedded', 'standalone'];
+  // `library` is the Library reader on a phone: hosted, with the fullscreen dialog as its only view.
+  const surfaces = ['embedded', 'standalone', 'library'];
   let scenario = $derived(getRichScenario(page.url.searchParams.get('scenario') ?? '') ?? requireRichScenario(defaultRichScenarioId));
   let width = $derived(widths.includes(page.url.searchParams.get('width') ?? '') ? page.url.searchParams.get('width')! : '1280');
   let theme = $derived(themes.includes(page.url.searchParams.get('theme') ?? '') ? page.url.searchParams.get('theme')! : 'system');
-  let surface = $derived((surfaces.includes(page.url.searchParams.get('surface') ?? '') ? page.url.searchParams.get('surface') : 'embedded') as 'embedded' | 'standalone');
+  let surface = $derived((surfaces.includes(page.url.searchParams.get('surface') ?? '') ? page.url.searchParams.get('surface') : 'embedded') as 'embedded' | 'standalone' | 'library');
+  // `?fixture=testar|coffee` shows a paged payload instead of a registry scenario.
+  let pagesFixture = $derived(pagesFixtures[page.url.searchParams.get('fixture') as PagesFixtureName]);
   let capture = $derived(page.url.searchParams.get('capture') === 'viewer');
+  // `?live=fresh|stale|failed` serves the fixture document through a fake data client, so the viewer shows live status.
+  const live = page.url.searchParams.get('live');
+  const liveId = `dlv_${'f'.repeat(32)}`;
+  if (live) {
+    const client: DocumentDataClient = {
+      details: async () => ({ data: [], media: [], size_bytes: 1024, can_view_source: false, source: null, errors: {} }),
+      evaluate: async () => ({
+        deliverable_id: liveId, source_vector: {}, params: {}, options: {}, invalid_params: [],
+        blocks: { '$.pages[0].blocks[0]': { status: live as 'fresh' | 'stale' | 'failed', fields: {}, error: live === 'failed' ? 'Source unavailable' : null, source_time: null } },
+        evaluated_at: '2026-11-27T08:00:00Z', evaluator_version: 'rich-data-1',
+      }),
+      definition: async () => ({ deliverable_id: liveId, rich_payload: { ...pagesFixtures.kava, data_sources: { state: { artifact: `art_${'b'.repeat(32)}` } } } as never }),
+      watch: () => () => {},
+    };
+    setContext(DOCUMENT_DATA_CLIENT, client);
+  }
+  // `?sidebar` mounts the Library's Details sidebar beside the document, as the Library reader does.
+  const withSidebar = page.url.searchParams.has('sidebar');
+  let detailsOpen = $state(false);
+  let detailsReveal = $state(0);
   let mounted = $state(false);
   onMount(() => { mounted = true; });
 
@@ -62,11 +88,24 @@
     </header>
   {/if}
   <section class="fixture-shell" data-testid="rich-deliverable-fixture" data-scenario={scenario.id} data-theme={theme} data-width={width} data-surface={surface} style={`--fixture-review-width:${width}px`}>
-    {#key scenario.id}
-      <RichDeliverable title={scenario.title} content={scenario.content} payload={scenario.payload} instanceId={`fixture-${scenario.id}`}
+    {#key `${scenario.id}-${pagesFixture?.title}`}
+      <RichDeliverable title={pagesFixture?.title ?? scenario.title} content={scenario.content} payload={live ? { ...pagesFixtures.kava, data_sources: { state: { artifact: `art_${'b'.repeat(32)}` } } } : pagesFixture ?? scenario.payload} instanceId={live ? liveId : `fixture-${scenario.id}`}
         internalUrl={page.url.searchParams.has('sharing') ? page.url.pathname + page.url.search : ''}
         shareLinkCallback={page.url.searchParams.has('sharing') ? async () => page.url.href : null}
-        standaloneUrl={`/rich-deliverable-fixture?scenario=${encodeURIComponent(scenario.id)}&theme=${theme}&width=${width}&surface=standalone&capture=viewer`} {surface} />
+        standaloneUrl={`/rich-deliverable-fixture?scenario=${encodeURIComponent(scenario.id)}&theme=${theme}&width=${width}&surface=standalone&capture=viewer`}
+        surface={surface === 'library' ? 'embedded' : surface} hosted={surface === 'library'} showHostedHeader={surface === 'library'}
+        inLibrary={surface === 'library'} fullscreenOnly={surface === 'library'}
+        sidePanel={withSidebar ? sidebar : undefined} details={withSidebar ? { open: detailsOpen, onToggle: () => { detailsOpen = !detailsOpen; }, onLive: () => { detailsOpen = true; detailsReveal += 1; } } : undefined}>
+      </RichDeliverable>
+      {#snippet sidebar(insight?: import('svelte').Snippet<[() => void]>)}
+        <DocumentSidebar bind:open={detailsOpen} reveal={detailsReveal}>
+          {#snippet details()}
+            <p>Access and revisions</p>
+            {@render insight?.(() => { detailsOpen = false; })}
+            {#each Array.from({ length: 30 }, (_, index) => index) as row}<p>Detail row {row}</p>{/each}
+          {/snippet}
+        </DocumentSidebar>
+      {/snippet}
     {/key}
   </section>
 </main>

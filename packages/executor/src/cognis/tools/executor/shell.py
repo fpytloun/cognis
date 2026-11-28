@@ -66,6 +66,7 @@ _SHELL_PARSE_ERROR_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _BACKGROUND_COMPLETION_CALLBACK_KEY = "background_shell_completion_callback"
+USER_STOPPED_BACKGROUND_SHELL_NOTICE = "[Stopped by the user from Cognis.]"
 BackgroundShellCompletionCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -76,6 +77,10 @@ class _ForegroundOutputBuffer:
     head: str = ""
     tail: str = ""
     total_chars: int = 0
+
+    @property
+    def truncated(self) -> bool:
+        return self.total_chars > len(self.head) + len(self.tail)
 
     def append(self, text: str) -> None:
         if not text:
@@ -90,7 +95,7 @@ class _ForegroundOutputBuffer:
 
     def render(self) -> str:
         retained = len(self.head) + len(self.tail)
-        if self.total_chars <= retained:
+        if not self.truncated:
             return self.head + self.tail
         omitted = self.total_chars - retained
         marker = (
@@ -128,9 +133,11 @@ class _BackgroundShellSession:
     base_offset: int = 0
     exit_code: int | None = None
     completion_reason: str | None = None
+    stopped_by: str | None = None
     completion_notified: bool = False
     completion_notify_in_progress: bool = False
     completion_notify_enabled: bool = True
+    stop_requested: bool = False
     done: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     readers: list[asyncio.Task[Any]] = field(default_factory=list)
@@ -199,6 +206,7 @@ class _BackgroundShellSession:
             "done": done,
             "exit_code": self.exit_code,
             "completion_reason": self.completion_reason,
+            "stopped_by": self.stopped_by,
             "output_tail": tail,
         }
 
@@ -256,7 +264,10 @@ class _BackgroundShellManager:
         if created_at is not None:
             session.created_at = created_at
         # Seed output captured before a foreground-to-background handoff before
-        # the background readers start appending to it.
+        # the background readers start appending to it. A seed the foreground
+        # buffer cut is longer than this ring (its tail alone is), so the omitted
+        # middle always lies before the earliest cursor and reads report it as
+        # trimmed output.
         await session.append(initial_output)
         session.readers = [
             asyncio.create_task(self._consume_stream(session, process.stdout, prefix="")),
@@ -282,6 +293,8 @@ class _BackgroundShellManager:
             "cursor": next_cursor,
             "exit_code": exit_code,
         }
+        if truncated:
+            metadata["producer_truncated"] = True
         if done and exit_code not in {None, 0}:
             metadata["ok"] = False
         return ToolResult(
@@ -303,13 +316,44 @@ class _BackgroundShellManager:
             return ToolResult(
                 output="Process admission no longer matches registered target.", is_error=True
             )
+        # The agent asked for this stop, so it needs no completion follow-up.
         session.completion_notify_enabled = False
-        await _kill_process_tree(session.process)
-        await self._finalize_session(session, reason="killed")
+        await self._stop(session)
         return ToolResult(
             output=f"Stopped background shell {shell_id}.",
             metadata={"shell_id": shell_id, "status": "killed", "exit_code": session.exit_code},
         )
+
+    async def stop_for_user(
+        self, shell_id: str, *, conversation_id: str, incarnation: str
+    ) -> dict[str, Any]:
+        """Stop a shell on its owner's request and keep the agent's completion follow-up."""
+        session = self._sessions.get(shell_id)
+        if (
+            session is None
+            or session.conversation_id != conversation_id
+            or session.incarnation != incarnation
+        ):
+            return {"stopped": False, "reason": "not_found"}
+        if session.done.is_set():
+            return {
+                "stopped": False,
+                "reason": "finished",
+                "shell": await session.status_snapshot(),
+            }
+        # ``stopped_by`` attributes the stop in the completion follow-up; the
+        # notice only marks the point in the output where the stop happened.
+        session.stopped_by = "user"
+        await session.append(f"\n{USER_STOPPED_BACKGROUND_SHELL_NOTICE}\n")
+        await self._stop(session)
+        return {"stopped": True, "shell": await session.status_snapshot()}
+
+    async def _stop(self, session: _BackgroundShellSession) -> None:
+        # Set before the kill: the exit watcher can finalize first and must
+        # record the stop rather than a plain non-zero exit.
+        session.stop_requested = True
+        await _kill_process_tree(session.process)
+        await self._finalize_session(session, reason="killed")
 
     async def cleanup(self) -> None:
         for session in list(self._sessions.values()):
@@ -371,7 +415,7 @@ class _BackgroundShellManager:
         if session.done.is_set():
             return
         session.exit_code = session.process.returncode
-        session.completion_reason = reason
+        session.completion_reason = "killed" if session.stop_requested else reason
         session.done.set()
         await self._notify_completion(session)
 
@@ -498,6 +542,27 @@ async def list_background_shell_statuses(
     if not isinstance(manager, _BackgroundShellManager):
         return []
     return await manager.list_statuses(include_completed=include_completed)
+
+
+async def stop_background_shell_for_user(
+    runtime_metadata: dict[str, Any],
+    *,
+    shell_id: str,
+    conversation_id: str,
+    incarnation: str,
+) -> dict[str, Any]:
+    """Stop one background shell on its owner's request.
+
+    The conversation and incarnation must match the registered shell so a
+    stale request never stops a different process.
+    """
+
+    manager = runtime_metadata.get(SHELL_MANAGER_KEY)
+    if not isinstance(manager, _BackgroundShellManager):
+        return {"stopped": False, "reason": "not_found"}
+    return await manager.stop_for_user(
+        shell_id, conversation_id=conversation_id, incarnation=incarnation
+    )
 
 
 def set_background_shell_completion_callback(
@@ -760,18 +825,20 @@ async def _background_started_result(
 
     shell_id = session.shell_id
     moved_by_user = session.initiator == "user"
-    output_so_far, cursor, done, exit_code, _ = await session.snapshot(0)
+    output_so_far, cursor, done, exit_code, trimmed = await session.snapshot(0)
     status = "completed" if done else "running"
     description_line = f"Description: {session.description}\n" if session.description else ""
     advisory_line = f"Advisory: {session.advisory}\n" if session.advisory else ""
     reminder = _background_shell_reminder(context)
+    preview_clipped = False
     if moved_by_user:
         headline = (
             f"The user moved this running command to the background as shell {shell_id}. "
             "It keeps running; do not rerun it.\n"
         )
         preview_text = output_so_far.strip()
-        if len(preview_text) > _MOVED_TO_BACKGROUND_PREVIEW_CHARS:
+        preview_clipped = len(preview_text) > _MOVED_TO_BACKGROUND_PREVIEW_CHARS
+        if preview_clipped:
             preview_text = (
                 f"[earlier output omitted; use bash_output with shell_id='{shell_id}' "
                 "and cursor=0 to read it]\n" + preview_text[-_MOVED_TO_BACKGROUND_PREVIEW_CHARS:]
@@ -800,6 +867,8 @@ async def _background_started_result(
     if moved_by_user:
         metadata["moved_to_background"] = True
         metadata["background_initiator"] = "user"
+    if trimmed or preview_clipped:
+        metadata["producer_truncated"] = True
     return ToolResult(
         output=(
             advisory_line + headline + f"Status: {status}\n"
@@ -949,16 +1018,16 @@ async def handle_bash(arguments: dict[str, Any], context: ToolExecutionContext) 
         parts.append(f"\nExit code: {exit_code}")
 
     output = "\n".join(parts) if parts else "(no output)"
-    return ToolResult(
-        output=output,
-        is_error=exit_code != 0,
-        metadata={
-            "commands": [
-                _command_metadata(command, resolved_cwd, ok=exit_code == 0, exit_code=exit_code)
-            ],
-            "advisory": advisory,
-        },
-    )
+    metadata: dict[str, Any] = {
+        "commands": [
+            _command_metadata(command, resolved_cwd, ok=exit_code == 0, exit_code=exit_code)
+        ],
+        "advisory": advisory,
+    }
+    # stderr is mirrored into output_chunks, so a cut stderr also cuts it.
+    if output_chunks.truncated:
+        metadata["producer_truncated"] = True
+    return ToolResult(output=output, is_error=exit_code != 0, metadata=metadata)
 
 
 def _background_shell_reminder(context: ToolExecutionContext) -> str:

@@ -14,8 +14,14 @@ from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
+from cognis.api.artifact_responses import private_artifact_response
+from cognis.api.chat_v2.schemas import MAX_MESSAGE_ATTACHMENTS
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
-from cognis.api.models import ArtifactRevisionsResponse, ArtifactRevisionSummary
+from cognis.api.models import (
+    ArtifactRevisionsResponse,
+    ArtifactRevisionSummary,
+    AttachmentUploadLimits,
+)
 from cognis.artifacts import preview as artifact_preview
 from cognis.artifacts.store import sanitize_artifact_filename
 from cognis.core.content_refs import (
@@ -31,8 +37,9 @@ from cognis.core.deliverable_links import (
 from cognis.models.artifact import ArtifactKind
 from cognis.rendering.deliverables import DeliverableRenderError, render_standalone_shell
 from cognis.store.document_people import person_may_read_document
+from cognis.store.models import RECORDING_CHILD_PURPOSES, RECORDING_FAMILY_PURPOSES
 from cognis.store.queries import (
-    create_artifact_record,
+    disabled_user_emails,
     get_artifact_lineage_head,
     get_artifact_lineage_summary,
     get_artifact_record,
@@ -225,6 +232,16 @@ def _artifact_response_headers(
     return headers
 
 
+@router.get("/upload/limits", response_model=AttachmentUploadLimits)
+async def upload_limits(request: Request) -> AttachmentUploadLimits:
+    """Advertise chat attachment limits so clients reject files before uploading."""
+    require_current_user(request)
+    return AttachmentUploadLimits(
+        max_upload_bytes=request.app.state.config.attachment_upload_max_size_bytes,
+        max_attachments_per_message=MAX_MESSAGE_ATTACHMENTS,
+    )
+
+
 @router.post("/upload")
 async def upload_artifact(
     request: Request,
@@ -234,11 +251,21 @@ async def upload_artifact(
     forbid_mutation_for_viewer(request)
     user = require_current_user(request)
     artifact_store = request.app.state.artifact_store
+    if purpose == "action_input":
+        raise api_exception(422, "invalid_purpose", "Use the action upload endpoint")
 
     from cognis.artifacts.streaming import storage_io
+    from cognis.core.staged_attachments import stage_attachment
 
     size_bytes = await storage_io(file.file.seek, 0, 2)
     await file.seek(0)
+    max_bytes = request.app.state.config.attachment_upload_max_size_bytes
+    if size_bytes > max_bytes:
+        raise api_exception(
+            413,
+            "content_too_large",
+            f"Files must be {max_bytes // (1024 * 1024)} MB or smaller.",
+        )
 
     artifact_id = artifact_store.generate_id("att")
     filename = sanitize_artifact_filename(file.filename, default="attachment")
@@ -251,33 +278,18 @@ async def upload_artifact(
         while chunk := await file.read(1024 * 1024):
             yield chunk
 
-    size_bytes, content_hash = await artifact_store.async_receive_stream(
-        "attachments",
-        artifact_id,
-        filename,
-        chunks(),
-        content_type,
+    row = await stage_attachment(
+        factory=request.app.state.session_factory,
+        store=artifact_store,
+        artifact_id=artifact_id,
+        filename=filename,
+        mime_type=content_type,
+        kind=kind.value,
+        size_bytes=size_bytes,
+        chunks=chunks(),
         owner_email=user.email,
-        expected_size=size_bytes,
+        purpose=purpose,
     )
-
-    async with request.app.state.session_factory() as session:
-        await create_artifact_record(
-            session,
-            artifact_id=artifact_id,
-            namespace="attachments",
-            object_id=artifact_id,
-            filename=filename,
-            owner_email=user.email,
-            purpose=purpose,
-            kind=kind.value,
-            mime_type=content_type,
-            size_bytes=size_bytes,
-            status="temporary",
-            expires_at=datetime.now(UTC) + timedelta(hours=24),
-            content_hash=content_hash,
-        )
-        await session.commit()
 
     signed_url = await artifact_store.async_get_public_url("attachments", artifact_id, filename)
     return {
@@ -285,7 +297,7 @@ async def upload_artifact(
         "kind": kind.value,
         "mime_type": content_type,
         "filename": filename,
-        "size_bytes": size_bytes,
+        "size_bytes": row.size_bytes,
         "url": signed_url,
     }
 
@@ -330,6 +342,9 @@ async def artifact_revisions(request: Request, artifact_id: str) -> ArtifactRevi
             for item in await list_artifact_lineage(session, summary.lineage_id)
             if await _person_may_read_artifact(session, item, user.email)
         ]
+        disabled = await disabled_user_emails(session, (item.author_email for item in revisions))
+    for revision in revisions:
+        revision.author_disabled = revision.author_email in disabled
     return ArtifactRevisionsResponse(
         lineage_id=summary.lineage_id,
         latest_artifact_id=summary.latest_artifact_id,
@@ -365,20 +380,7 @@ async def private_artifact_bytes(
         )
     except FileNotFoundError as exc:
         raise api_exception(404, "not_found", "Artifact not found") from exc
-    return Response(
-        content,
-        media_type=mime,
-        headers={
-            "Cache-Control": "private, no-store",
-            "Content-Disposition": (
-                f"{'inline' if mode == 'view' else 'attachment'}; "
-                f"filename*=UTF-8''{quote(sanitize_artifact_filename(row.filename))}"
-            ),
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "sandbox; default-src 'none'",
-        },
-    )
+    return private_artifact_response(content, mime, row.filename, inline=mode == "view")
 
 
 @router.get("/{artifact_id}/signed-url")
@@ -422,7 +424,14 @@ async def get_signed_url(
         }
     async with request.app.state.session_factory() as session:
         row = await get_artifact_record(session, artifact_id)
-    if row is None or row.status == "deleted" or _is_expired(row):
+    if (
+        row is None
+        or row.status == "deleted"
+        or _is_expired(row)
+        # A signed URL is a bearer link; recordings mint their own short-lived
+        # playback URLs after a parent read check (D2, D21).
+        or row.purpose in RECORDING_FAMILY_PURPOSES
+    ):
         raise api_exception(404, "not_found", "Artifact not found")
     if (
         row.owner_email
@@ -477,7 +486,13 @@ async def get_text_preview(request: Request, artifact_id: str) -> dict[str, obje
 
     async with request.app.state.session_factory() as session:
         row = await get_artifact_record(session, artifact_id)
-    if row is None or row.status == "deleted" or _is_expired(row):
+    if (
+        row is None
+        or row.status == "deleted"
+        or _is_expired(row)
+        # Derived recording content is resolved only through its recording (D21).
+        or row.purpose in RECORDING_CHILD_PURPOSES
+    ):
         raise api_exception(404, "not_found", "Artifact not found")
     if (
         row.owner_email
@@ -574,6 +589,10 @@ async def _serve_signed_deliverable(
         raise api_exception(403, "forbidden", "Invalid or expired artifact signature")
     async with request.app.state.session_factory() as session:
         ref = await get_deliverable_ref_unscoped(session, artifact_store, deliverable_id)
+    if ref is not None and mode == "download" and filename != ref.filename:
+        from cognis.core.content_refs import deliverable_authoring_source
+
+        ref = deliverable_authoring_source(ref)
     if ref is None or ref.filename != filename:
         raise api_exception(404, "not_found", "Artifact not found")
     if mode == "view":
@@ -706,11 +725,11 @@ async def _serve_signed_artifact(
             )
         row: object = artifact_row or skill_asset_row
         if row is None and namespace == "avatars" and filename == "image":
-            from cognis.core.avatar_access import get_current_agent_avatar_reference
+            from cognis.core.avatar_access import get_current_avatar_reference
 
-            # The signature is the access capability, issued only after agent-use
-            # authorization. Recheck the current link and storage ownership.
-            row = await get_current_agent_avatar_reference(session, artifact_store, object_id)
+            # The signature is the access capability, issued only after agent-use or
+            # comment-read authorization. Recheck the current link and storage ownership.
+            row = await get_current_avatar_reference(session, artifact_store, object_id)
     if row is None:
         raise api_exception(404, "not_found", "Artifact not found")
     if getattr(row, "status", None) == "deleted" or _is_expired(row):
@@ -784,6 +803,9 @@ async def _artifact_body_response(
         headers["Accept-Ranges"] = "bytes"
         if partial:
             headers["Content-Range"] = f"bytes {start}-{end}/{size_bytes}"
+        if namespace == "recordings":
+            # Recording audio is sensitive and revocable by delete; keep it out of caches.
+            headers["Cache-Control"] = "private, no-store"
         return StreamingResponse(
             artifact_store.async_read_range(namespace, object_id, filename, start, end),
             media_type=mime_type,

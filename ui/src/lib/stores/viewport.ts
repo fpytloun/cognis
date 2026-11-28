@@ -39,6 +39,18 @@ export const isCompactViewport = readable(readIsCompact(), (set) => {
   return () => window.removeEventListener('resize', update);
 });
 
+/** Rich document phone layout (< 768px), matching the `max-width: 767px` Rich stylesheets. */
+const RICH_PHONE_BREAKPOINT = 768;
+function readIsRichPhone(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth < RICH_PHONE_BREAKPOINT;
+}
+export const isRichPhoneViewport = readable(readIsRichPhone(), (set) => {
+  if (typeof window === 'undefined') return;
+  const update = () => set(readIsRichPhone());
+  window.addEventListener('resize', update, { passive: true });
+  return () => window.removeEventListener('resize', update);
+});
+
 export function isTouch(): boolean {
   if (typeof window === 'undefined') return false;
   return window.matchMedia?.('(any-pointer: coarse)').matches ?? false;

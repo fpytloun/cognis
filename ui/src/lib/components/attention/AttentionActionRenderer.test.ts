@@ -41,6 +41,7 @@ function credentialAction(): AttentionActionDetail {
       user_code: null,
       callback_mode: null,
       executor_name: null,
+      mcp_server_id: null,
     },
     allowed_actions: [
       { action: 'approve', label: 'Save and resume', intent: 'primary', input: 'credential' },

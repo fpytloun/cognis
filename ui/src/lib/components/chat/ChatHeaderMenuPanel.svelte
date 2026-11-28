@@ -6,7 +6,10 @@
   import MessagesSquare from 'lucide-svelte/icons/messages-square';
   import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   import Search from 'lucide-svelte/icons/search';
-  const icons = { comment: MessageCircle, comments: MessagesSquare, resume: RotateCcw, search: Search };
+  import Pencil from 'lucide-svelte/icons/pencil';
+  import Square from 'lucide-svelte/icons/square';
+  import Ban from 'lucide-svelte/icons/ban';
+  const icons = { comment: MessageCircle, comments: MessagesSquare, resume: RotateCcw, search: Search, rename: Pencil, end: Square, block: Ban };
   let { items, conversation, trigger, onClose }: { items: ChatHeaderMenuItem[];
     conversation?: ComponentProps<typeof PinConversationButton>['conversation']; trigger?: HTMLButtonElement; onClose: () => void } = $props();
   let root: HTMLDivElement;

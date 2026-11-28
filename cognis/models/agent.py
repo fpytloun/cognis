@@ -15,6 +15,10 @@ from cognis.models.tool import Permission
 
 logger = get_logger(__name__)
 
+# Smallest configurable context window limit. Smaller windows cannot hold a
+# typical system prompt, tool schemas, and output reserve.
+MIN_CONTEXT_WINDOW_LIMIT = 32_768
+
 
 def strip_retired_execution_settings(
     execution: dict[str, Any] | None,
@@ -378,6 +382,8 @@ class AgentLLMConfig(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     max_tokens: int | None = None
+    # Effective model context window for budget derivation; capped at the catalog window.
+    context_window_limit: int | None = Field(default=None, ge=MIN_CONTEXT_WINDOW_LIMIT)
     reasoning_effort: str | None = None
     fast_mode: bool | None = None
     model_routing: dict[str, str] | None = None
@@ -421,6 +427,8 @@ class AgentRuntimeProfile(BaseModel):
         validation_alias=AliasChoices("reasoning_effort", "thinking_effort"),
     )
     fast_mode: bool | None = None
+    # Overrides AgentLLMConfig.context_window_limit for this profile.
+    context_window_limit: int | None = Field(default=None, ge=MIN_CONTEXT_WINDOW_LIMIT)
     system_prompt_extra: str | None = None
     memory_enabled: bool | None = None
     memory_backend_options: dict[str, Any] = Field(default_factory=dict)

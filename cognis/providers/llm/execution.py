@@ -51,7 +51,11 @@ def validate_request_compatibility(
 
     def visit(value: Any) -> None:
         if isinstance(value, dict):
+            # Replayed tool inputs carry arbitrary JSON, e.g. JSON Schema
+            # ``"type": ["string", "null"]``; only string kinds name content parts.
             kind = value.get("type")
+            if not isinstance(kind, str):
+                kind = None
             if kind in {"image_url", "image", "input_image"}:
                 required.add("vision")
             if kind in {"input_audio", "audio"}:

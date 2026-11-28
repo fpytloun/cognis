@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.artifact_revisions import ArtifactWriteParticipant
 from cognis.core.feedback.primitives import Actor, FeedbackError, digest, encode
-from cognis.core.feedback.threads import insert_absent
+from cognis.core.feedback.threads import insert_absent, packet_subjects
 from cognis.models import feedback as dto
 from cognis.store import feedback_models as rows
 from cognis.store.models import (
@@ -118,9 +118,11 @@ async def prepare_result_write(
                 or not await agents.allowed(db, scope, current)
             ):
                 raise FeedbackError(403, "forbidden", "Feedback execution authority changed")
-            for source in manifest.sources:
+            # Every packet source (also of action-only packets) and every written-on revision.
+            subjects = {source.subject_id for source in manifest.sources}
+            for subject_id in subjects | set(await packet_subjects(db, current.submission_id)):
                 _, caps = await agents.sources.authorize(
-                    db, Actor.user(current.sender_email), source.subject_id
+                    db, Actor.user(current.sender_email), subject_id
                 )
                 if not caps.disclose:
                     raise FeedbackError(403, "forbidden", "Feedback disclosure authority changed")

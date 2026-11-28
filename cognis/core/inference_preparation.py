@@ -15,6 +15,8 @@ from cognis.providers.llm.anthropic.integration import (
     NATIVE_TOOL_BUNDLE_KWARG,
     OFFICIAL_MESSAGES_ENDPOINT,
 )
+from cognis.providers.llm.anthropic.model_policy import anthropic_model_policy
+from cognis.providers.llm.anthropic.thinking_replay import THINKING_TYPES
 from cognis.providers.llm.cache_policy import apply_cache_ttl
 from cognis.providers.llm.recovery import IncompatibleCandidate
 
@@ -35,8 +37,10 @@ def prepare_native_account_replay(
 ) -> list[dict[str, Any]]:
     """Copy native history for a compatible account switch before any output.
 
-    Only Cognis's account-bound envelope fingerprint is rebound. Signed native
-    blocks, tool IDs, bundle identity and canonical history remain untouched.
+    Only Cognis's account-bound envelope fingerprint is rebound, and the active
+    group's thinking is left out when its model binds thinking to the account.
+    Other signed native blocks, tool IDs, bundle identity and canonical history
+    remain untouched.
     Transport validation still checks the target identity and active tool group.
     """
     if source_chain is None or target_chain is None:
@@ -96,6 +100,15 @@ def prepare_native_account_replay(
                     )
                     raw["provider_fingerprint"] = target.chain_id
                     raw["bundle_fingerprint"] = target_bundle.fingerprint
+                    if anthropic_model_policy(envelope.model_fingerprint).binds_thinking_to_account:
+                        # Rebinding hides the producing account from the replay
+                        # proof; the target account cannot read these blocks.
+                        raw["native_blocks"] = [
+                            block
+                            for block in raw["native_blocks"]
+                            if block.get("type") not in THINKING_TYPES
+                        ]
+                        raw.pop("thinking_prefix_fingerprints", None)
         return result
     except IncompatibleCandidate:
         raise
@@ -115,7 +128,10 @@ class AgentInferenceDecoder:
     native_chain: Any
     native_fingerprint: str | None
     reasoning_mode: Any
-    projection_state: Any = None
+    # Local estimate of exactly this candidate's request (messages and tool
+    # schemas, counted for its model), used to calibrate against its usage.
+    raw_prompt_tokens: int = 0
+    estimator_identity: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,3 +143,5 @@ class AuxiliaryInference:
     model: str
     provider_id: str | None
     request_kwargs: dict[str, Any]
+    # Prompt budget of the target's window, when measured.
+    prompt_budget_tokens: int | None = None

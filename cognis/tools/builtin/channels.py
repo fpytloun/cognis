@@ -19,27 +19,30 @@ from cognis.channels.constants import (
     CHANNEL_TOOL_MESSAGE_SOURCE,
 )
 from cognis.channels.delivery_state import managed_delivery_outcome_uncertain
-from cognis.channels.recipients import RecipientResolutionService
+from cognis.channels.recipients import REVOKED_ACCESS_MESSAGE, RecipientResolutionService
 from cognis.channels.route_admission import (
     active_managed_binding_id,
     lock_channel_route,
 )
 from cognis.channels.target_refs import ChannelTargetRef, ChannelTargetRefCodec
 from cognis.core.artifact_inputs import (
-    authorize_outbound_artifact_refs,
-    resolve_owned_artifact_refs,
+    is_deliverable_attachment,
+    resolve_outbound_content_refs,
     safe_attachment_metadata,
 )
+from cognis.core.document_people import person_share_target, revoked_person_refs
 from cognis.models.channel import ChannelRecipient
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolResult, ToolSource
 from cognis.store.models import (
+    AppChannelDeliveryRow,
     ChannelAccountRow,
     ChannelDeliveryOutboxRow,
     ChannelDeliveryReceiptRow,
     ChannelInboundLedgerRow,
     ChannelRecipientIntentRow,
     Conversation,
+    DocumentUserGrant,
     ManagedChannelBinding,
     ManagedConversationLink,
 )
@@ -128,9 +131,20 @@ SEND_CHANNEL_MESSAGE_TOOL = _tool(
         "Queue one durable text and/or artifact message to an observed target or an explicit "
         "recipient. "
         "This creates no managed execution and does not wait for a reply. Built-in app delivery "
-        "uses the recipient's main chat when the agent is available, otherwise a no-reply native "
-        "notification. Prefer agent_conversation_create_channel when feedback is useful. "
-        "External providers use the shared channel account identity, not the initiating agent identity."
+        "uses the recipient's main chat when the agent is available, otherwise a recipient-visible "
+        "contact chat with the sender agent's avatar and no reply route. Neither grants agent access. "
+        "Delivery readback reports the actual destination mode after publication. "
+        "An active managed conversation on the same route blocks a new one-shot send. "
+        "Prefer agent_conversation_create_channel when feedback is useful. "
+        "External providers use the shared channel account identity, not the initiating agent identity. "
+        "artifact_ids accepts your own art_/att_/doc_/img_ artifacts and dlv_ deliverables and "
+        "sends each object in native form. In the Cognis app the recipient sees images and files "
+        "as attachments and deliverables in the normal deliverable viewer; sending shares the "
+        "document's whole revision history with that one person, like Library people sharing, "
+        "and the owner can revoke it there. Temporary or expiring artifacts open only from that "
+        "message. External channels receive the file; a deliverable arrives as a PDF of the sent "
+        "revision, or a signed view link when no PDF can be sent. A person whose access you "
+        "revoked is refused until you share again."
     ),
     {
         "target_ref": {"type": "string"},
@@ -169,7 +183,12 @@ SEND_CHANNEL_MESSAGE_TOOL = _tool(
             "additionalProperties": False,
         },
         "content": {"type": "string", "maxLength": _MAX_CONTENT_LENGTH},
-        "artifact_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
+        "artifact_ids": {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": 10,
+            "description": "Content refs to attach: art_, att_, doc_, img_ or dlv_ IDs.",
+        },
         "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
     },
     required=["idempotency_key"],
@@ -417,7 +436,7 @@ def build_channel_tool_handlers(
                     else None
                 )
                 result["latest_one_shot_delivery"] = (
-                    _delivery_response(latest) if latest is not None else None
+                    await _delivery_response(session, latest) if latest is not None else None
                 )
                 if decoded.channel_type == "signal" and decoded.chat_id:
                     from cognis.channels.signal_policy import SignalDestinationPolicy
@@ -470,16 +489,9 @@ def build_channel_tool_handlers(
                 recipient = ChannelRecipient.model_validate(raw_recipient)
             except ValueError as exc:
                 raise ValueError("Recipient is invalid") from exc
-            attachments = await resolve_owned_artifact_refs(
+            authorized_attachments = await resolve_outbound_content_refs(
                 session_factory,
                 requested_artifact_ids,
-                user_email=user_email,
-                conversation_id=_runtime_access_string(context, "conversation_id"),
-                agent_id=_runtime_access_string(context, "agent_id") or None,
-            )
-            authorized_attachments = await authorize_outbound_artifact_refs(
-                session_factory,
-                attachments,
                 user_email=user_email,
                 conversation_id=_runtime_access_string(context, "conversation_id"),
                 agent_id=_runtime_access_string(context, "agent_id") or None,
@@ -497,7 +509,16 @@ def build_channel_tool_handlers(
                     output=json.dumps(result.model_dump(mode="json", exclude={"target"})),
                     is_error=True,
                 )
-            return result.model_dump(mode="json", exclude={"target"})
+            response = result.model_dump(mode="json", exclude={"target"})
+            if recipient.channel_type.strip().lower() == "web":
+                async with session_factory() as session:
+                    projection = (
+                        await session.get(AppChannelDeliveryRow, result.delivery_id)
+                        if result.delivery_id
+                        else None
+                    )
+                    response.update(_app_delivery_destination(projection))
+            return response
         target = codec.decode(
             str(arguments["target_ref"]),
             user_email=user_email,
@@ -516,7 +537,7 @@ def build_channel_tool_handlers(
                     content=content,
                     artifact_ids=requested_artifact_ids,
                 )
-                response = _delivery_response(existing)
+                response = await _delivery_response(session, existing)
                 response["created"] = False
                 response["active_binding"] = None
                 response["transport_identity"] = _transport_identity(account)
@@ -579,7 +600,7 @@ def build_channel_tool_handlers(
                     content=content,
                     artifact_ids=requested_artifact_ids,
                 )
-                response = _delivery_response(existing)
+                response = await _delivery_response(session, existing)
                 response["created"] = False
                 response["active_binding"] = None
                 response["transport_identity"] = _transport_identity(account)
@@ -587,20 +608,19 @@ def build_channel_tool_handlers(
                     "Reuse this idempotency key. A new key can duplicate an uncertain send."
                 )
                 return response
-            attachments = await resolve_owned_artifact_refs(
+            authorized_attachments = await resolve_outbound_content_refs(
                 session_factory,
                 requested_artifact_ids,
                 user_email=user_email,
                 conversation_id=_runtime_access_string(context, "conversation_id"),
                 agent_id=_runtime_access_string(context, "agent_id") or None,
             )
-            authorized_attachments = await authorize_outbound_artifact_refs(
-                session_factory,
-                attachments,
-                user_email=user_email,
-                conversation_id=_runtime_access_string(context, "conversation_id"),
-                agent_id=_runtime_access_string(context, "agent_id") or None,
-            )
+            if target.channel_type == "web":
+                revoked = await revoked_person_refs(
+                    session, user_email, target.chat_id, authorized_attachments
+                )
+                if revoked:
+                    raise ValueError(REVOKED_ACCESS_MESSAGE.format(refs=", ".join(revoked)))
             row, created = await create_or_get_channel_delivery_outbox(
                 session,
                 delivery_id=delivery_id,
@@ -626,7 +646,7 @@ def build_channel_tool_handlers(
                 artifact_ids=requested_artifact_ids,
             )
             await session.commit()
-            response = _delivery_response(row)
+            response = await _delivery_response(session, row)
         response["created"] = created
         response["active_binding"] = None
         response["transport_identity"] = _transport_identity(account)
@@ -664,7 +684,7 @@ def build_channel_tool_handlers(
                 }
             ):
                 raise ValueError("Channel delivery not found")
-            response = _delivery_response(row)
+            response = await _delivery_response(session, row)
             if row.channel_type == "signal":
                 from cognis.channels.signal_policy import SignalDestinationPolicy
 
@@ -1037,7 +1057,24 @@ def _validate_idempotent_reuse(
         raise ValueError("Channel message idempotency key conflicts with an existing delivery")
 
 
-def _delivery_response(row: ChannelDeliveryOutboxRow) -> dict[str, Any]:
+def _app_delivery_destination(projection: AppChannelDeliveryRow | None) -> dict[str, Any]:
+    if projection is None or projection.published_at is None:
+        return {"destination_mode": "unpublished", "destination_conversation_id": None}
+    return {
+        "destination_mode": (
+            "main_chat"
+            if projection.destination_session_id
+            else "contact_chat"
+            if projection.destination_conversation_id
+            else "inbox"
+        ),
+        "destination_conversation_id": projection.destination_conversation_id,
+    }
+
+
+async def _delivery_response(
+    session: AsyncSession, row: ChannelDeliveryOutboxRow
+) -> dict[str, Any]:
     structured_error: dict[str, Any] | None = None
     public_last_error = row.last_error
     if isinstance(row.last_error, str):
@@ -1078,7 +1115,15 @@ def _delivery_response(row: ChannelDeliveryOutboxRow) -> dict[str, Any]:
                 if key in decoded
             }
             public_last_error = "signal_policy_blocked"
-    return {
+        elif isinstance(decoded, dict) and decoded.get("kind") == "recipient_access_revoked":
+            structured_error = {
+                "code": "recipient_access_revoked",
+                "next_step": "The recipient's access to an attachment was revoked before "
+                "delivery, so nothing was delivered. Share it again in the Library or send "
+                "without it.",
+            }
+            public_last_error = "recipient_access_revoked"
+    response = {
         "delivery_id": row.delivery_id,
         "status": row.status,
         "attempt_count": row.attempt_count,
@@ -1091,7 +1136,72 @@ def _delivery_response(row: ChannelDeliveryOutboxRow) -> dict[str, Any]:
         "last_error": public_last_error,
         "failure": structured_error,
         "attachments": safe_attachment_metadata(row.attachments_json),
+        "attachment_delivery": await _attachment_delivery(session, row),
     }
+    if row.channel_type == "web":
+        response.update(
+            _app_delivery_destination(await session.get(AppChannelDeliveryRow, row.delivery_id))
+        )
+    return response
+
+
+async def _attachment_delivery(session: Any, row: ChannelDeliveryOutboxRow) -> list[dict[str, Any]]:
+    """Describe how each attachment reaches the recipient and what access it grants.
+
+    App access reflects the current grants: a sent delivery reports ``lineage_share``
+    only while its grant exists, and access the owner revoked (including documents
+    withheld at publication) is reported as ``none`` with the reason.
+    """
+    items = [
+        item
+        for item in row.attachments_json or []
+        if isinstance(item, dict) and item.get("artifact_id")
+    ]
+    revoked = (
+        set(await revoked_person_refs(session, row.user_email, row.chat_id, items))
+        if row.channel_type == "web" and row.chat_id != row.user_email
+        else set()
+    )
+    result: list[dict[str, Any]] = []
+    for item in items:
+        deliverable = is_deliverable_attachment(item)
+        if item["artifact_id"] in revoked:
+            result.append(
+                {
+                    "artifact_id": item["artifact_id"],
+                    "delivery_form": "native",
+                    "access": "none",
+                    "reason": "recipient_access_revoked",
+                }
+            )
+            continue
+        if row.channel_type == "web":
+            form = "native"
+            target = (
+                await person_share_target(session, row.user_email, item)
+                if row.source_type
+                in {CHANNEL_TOOL_MESSAGE_SOURCE, CHANNEL_RECIPIENT_MESSAGE_SOURCE}
+                and row.chat_id != row.user_email
+                else None
+            )
+            if target is None:
+                access = "delivery_only"
+            else:
+                # Report the share only once its grant exists; publication writes it.
+                grant = await session.get(
+                    DocumentUserGrant, (target[0], target[2], row.chat_id.strip().lower())
+                )
+                if row.status in {"pending", "sending", "failed"}:
+                    access = "lineage_share_pending"
+                else:
+                    access = (
+                        "lineage_share" if grant is not None and row.status == "sent" else "none"
+                    )
+        else:
+            form = "pdf_export_or_view_link" if deliverable else "file"
+            access = "none_or_view_link" if deliverable else "none"
+        result.append({"artifact_id": item["artifact_id"], "delivery_form": form, "access": access})
+    return result
 
 
 def _transport_identity(row: ChannelAccountRow) -> dict[str, Any]:
@@ -1272,6 +1382,7 @@ async def _query_channel_message_candidates(
                     ChannelDeliveryOutboxRow.source_type.in_(
                         {
                             CHANNEL_TOOL_MESSAGE_SOURCE,
+                            CHANNEL_RECIPIENT_MESSAGE_SOURCE,
                             "managed_channel_final",
                             "direct_turn_result",
                         }
@@ -1309,6 +1420,7 @@ async def _query_channel_message_candidates(
                 ChannelDeliveryOutboxRow.source_type.in_(
                     {
                         CHANNEL_TOOL_MESSAGE_SOURCE,
+                        CHANNEL_RECIPIENT_MESSAGE_SOURCE,
                         "managed_channel_final",
                         "direct_turn_result",
                     }
@@ -1330,6 +1442,26 @@ async def _query_channel_message_candidates(
                 limit=row_limit,
             )
             messages.extend(_delivery_attempt(row) for row in outbox_rows)
+        if target.channel_type == "web":
+            projections = {
+                row.delivery_id: row
+                for row in (
+                    await session.scalars(
+                        select(AppChannelDeliveryRow).where(
+                            AppChannelDeliveryRow.delivery_id.in_(
+                                [
+                                    message["source_delivery_id"]
+                                    for message in messages
+                                    if message.get("source_delivery_id")
+                                ]
+                            )
+                        )
+                    )
+                ).all()
+            }
+            for message in messages:
+                if delivery_id := message.get("source_delivery_id"):
+                    message.update(_app_delivery_destination(projections.get(delivery_id)))
     return messages
 
 

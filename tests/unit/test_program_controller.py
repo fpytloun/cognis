@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -10,8 +11,15 @@ import pytest
 
 from cognis.core.agent_loop import AgentLoop, _ProgramInvocation
 from cognis.core.program_plan import build_effective_program_plan
-from cognis.models.program import ProgramRuntimeBinding, ProgramToolCall
-from cognis.models.tool import ToolCall, ToolDefinition, ToolResult
+from cognis.executor.program_runtime import ProgramRuntime
+from cognis.models.program import (
+    ProgramExecutionRequest,
+    ProgramLimits,
+    ProgramRuntimeBinding,
+    ProgramToolCall,
+    ProgramToolValue,
+)
+from cognis.models.tool import ToolCall, ToolDefinition, ToolResult, ToolSource
 from cognis.tools.builtin.artifact_tools import ARTIFACT_WRITE_TOOL
 from cognis.tools.executor.definitions import WEB_SEARCH_TOOL
 from cognis.tools.registry import RegisteredTool, ToolRegistry
@@ -99,7 +107,6 @@ async def test_program_escalation_publishes_live_approval_state_with_linkage() -
                 expected_generation=1,
                 description="Save an approved artifact.",
                 tool_manifest_digest=plan.plan_hash,
-                tools=plan.tools,
                 executor_id=executor_id,
                 executor_instance_id=executor_instance_id,
             ),
@@ -245,7 +252,6 @@ async def test_program_child_uses_normal_controller_path_and_live_linkage() -> N
         expected_generation=1,
         description="Find information.",
         tool_manifest_digest=plan.plan_hash,
-        tools=plan.tools,
         executor_id=executor_id,
         executor_instance_id=executor_instance_id,
     )
@@ -455,7 +461,6 @@ async def test_program_child_arguments_are_validated_before_dispatch() -> None:
             expected_generation=1,
             description="Search the web.",
             tool_manifest_digest=plan.plan_hash,
-            tools=plan.tools,
             executor_id=executor_id,
             executor_instance_id=executor_instance_id,
         ),
@@ -466,6 +471,8 @@ async def test_program_child_arguments_are_validated_before_dispatch() -> None:
     loop = AgentLoop.__new__(AgentLoop)
     loop._program_invocations = {parent_call_id: invocation}
     loop._program_invocations_lock = asyncio.Lock()
+    loop._get_tool_registry = lambda _context: registry
+    loop._get_classified_tool_registry = lambda _context, current: current
     child = ProgramToolCall(
         program_id=parent_call_id,
         execution_id=execution_id,
@@ -490,6 +497,214 @@ async def test_program_child_arguments_are_validated_before_dispatch() -> None:
     assert response["outcome_certainty"] == "known"
     assert "did not match the expected schema" in response["text"]
     assert invocation.admitted == 0
+
+
+@pytest.mark.asyncio
+async def test_program_cannot_call_a_management_tool_outside_the_agents_inventory() -> None:
+    from cognis.tools.builtin.agent_management import MANAGE_AGENTS_TOOL
+
+    planned = ToolRegistry()
+    planned.register(RegisteredTool(definition=MANAGE_AGENTS_TOOL))
+    plan = build_effective_program_plan(planned)
+    descriptor = plan.tools[0]
+    assert descriptor.name == "manage_agents"
+    parent_call_id = uuid.uuid4().hex
+    execution_id = uuid.uuid4().hex
+    scope_id = uuid.uuid4().hex
+    executor_id = uuid.uuid4().hex
+    executor_instance_id = uuid.uuid4().hex
+    connection = SimpleNamespace(executor_id=executor_id, executor_instance_id=executor_instance_id)
+    invocation = _ProgramInvocation(
+        context=SimpleNamespace(
+            turn_id=uuid.uuid4().hex,
+            current_turn_cycle_index=1,
+            on_tool_call_callback=None,
+            on_tool_result_callback=None,
+        ),
+        parent_call=ToolCall(
+            call_id=parent_call_id, name="python_execute", arguments={}, execution_scope_id=scope_id
+        ),
+        connection=connection,
+        program_context=ProgramRuntimeBinding(
+            program_id=parent_call_id,
+            execution_id=execution_id,
+            scope_id=scope_id,
+            expected_generation=1,
+            description="Read agent configs.",
+            tool_manifest_digest=plan.plan_hash,
+            executor_id=executor_id,
+            executor_instance_id=executor_instance_id,
+        ),
+        program_plan=plan,
+        max_calls=4,
+        max_concurrency=1,
+    )
+    loop = AgentLoop.__new__(AgentLoop)
+    loop._program_invocations = {parent_call_id: invocation}
+    loop._program_invocations_lock = asyncio.Lock()
+    # The agent's current inventory no longer holds manage_agents (for example
+    # deny_tools changed): the program must not reach it through its old plan.
+    loop._get_tool_registry = lambda _context: ToolRegistry()
+    loop._get_classified_tool_registry = lambda _context, current: current
+    loop._record_execution_evidence = lambda *_args, **_kwargs: None
+    loop._flush_events_incremental = AsyncMock()
+    loop.execute_controller_tool = AsyncMock()
+    child = ProgramToolCall(
+        program_id=parent_call_id,
+        execution_id=execution_id,
+        kernel_generation=1,
+        sequence=1,
+        tool_id=descriptor.tool_id,
+        schema_hash=descriptor.schema_hash,
+        arguments={"action": "list"},
+    )
+
+    response = await loop._handle_program_tool_rpc(
+        connection,
+        {
+            **child.model_dump(mode="json"),
+            "scope_id": scope_id,
+            "executor_id": executor_id,
+            "executor_instance_id": executor_instance_id,
+        },
+    )
+
+    assert response["is_error"] is True
+    assert "no longer in the effective program plan" in response["text"]
+    loop.execute_controller_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_program_with_a_thousand_tool_inventory_discovers_and_calls_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: inventories above 256 tools made every python_execute fail."""
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "ptc-state.json"))
+    registry = ToolRegistry()
+    for index in range(1000):
+        registry.register(
+            RegisteredTool(
+                definition=ToolDefinition(
+                    name=f"srv{index % 8}_tool_{index:04d}",
+                    description="Read a record from an MCP server. " * 20,
+                    parameters={
+                        "type": "object",
+                        "properties": {"record": {"type": "string"}},
+                        "required": ["record"],
+                    },
+                    source=ToolSource(type="local_mcp", server_name=f"srv{index % 8}"),
+                    read_only=True,
+                )
+            )
+        )
+    plan = build_effective_program_plan(registry)
+    assert len(plan.tools) == 1000
+
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    parent_call_id = uuid.uuid4().hex
+    execution_id = uuid.uuid4().hex
+    scope_id = uuid.uuid4().hex
+    executor_instance_id = uuid.uuid4().hex
+    binding = ProgramRuntimeBinding(
+        program_id=parent_call_id,
+        execution_id=execution_id,
+        scope_id=scope_id,
+        description="Read one record from a large inventory.",
+        tool_manifest_digest=plan.plan_hash,
+        executor_id=runtime.executor_id,
+        executor_instance_id=executor_instance_id,
+    )
+    # The executor-bound binding no longer carries tool descriptors.
+    assert len(binding.model_dump_json()) < 2048
+    connection = SimpleNamespace(
+        executor_id=runtime.executor_id, executor_instance_id=executor_instance_id
+    )
+    loop = AgentLoop.__new__(AgentLoop)
+    loop._program_invocations = {
+        parent_call_id: _ProgramInvocation(
+            context=SimpleNamespace(
+                turn_id=uuid.uuid4().hex,
+                current_turn_cycle_index=1,
+                on_tool_call_callback=None,
+                on_tool_result_callback=None,
+            ),
+            parent_call=ToolCall(
+                call_id=parent_call_id,
+                name="python_execute",
+                arguments={},
+                execution_scope_id=scope_id,
+            ),
+            connection=connection,
+            program_context=binding,
+            program_plan=plan,
+            max_calls=4,
+            max_concurrency=4,
+        )
+    }
+    loop._program_invocations_lock = asyncio.Lock()
+    loop._get_tool_registry = lambda _context: registry
+    loop._get_classified_tool_registry = lambda _context, current: current
+    loop._record_execution_evidence = lambda *_args, **_kwargs: None
+    loop._flush_events_incremental = AsyncMock()
+    dispatched: list[ToolCall] = []
+
+    async def controller_dispatch(_context: Any, child_call: ToolCall) -> ToolResult:
+        dispatched.append(child_call)
+        return ToolResult(output="record 0999", is_error=False, duration_ms=1)
+
+    loop.execute_controller_tool = AsyncMock(side_effect=controller_dispatch)
+    loop.persist_controller_tool_output = AsyncMock(
+        side_effect=lambda _context, _child_call, tool_result: tool_result
+    )
+
+    async def rpc(call: Any) -> ProgramToolValue:
+        return ProgramToolValue.model_validate(
+            await loop._handle_program_tool_rpc(
+                connection,
+                {
+                    **call.model_dump(mode="json"),
+                    "scope_id": scope_id,
+                    "executor_id": runtime.executor_id,
+                    "executor_instance_id": executor_instance_id,
+                },
+            )
+        )
+
+    request = ProgramExecutionRequest(
+        program_id=parent_call_id,
+        execution_id=execution_id,
+        scope_id=scope_id,
+        description=binding.description,
+        code=(
+            "found = await cognis.tools.search('srv7_tool_0999')\n"
+            "value = await cognis.tools.srv7_tool_0999(record='0999')\n"
+            "try:\n"
+            "    await cognis.tools.describe('manage_agents')\n"
+            "    granted = True\n"
+            "except KeyError:\n"
+            "    granted = False\n"
+            "await cognis.emit({'found': [item['name'] for item in found], "
+            "'summary_has_schema': 'input_schema' in found[0], "
+            "'value': value.text, 'granted': granted})"
+        ),
+        output_schema={"type": "object"},
+        limits=ProgramLimits(wall_seconds=10, max_calls=4),
+    )
+    try:
+        result = await runtime.execute(request, tool_call_handler=rpc)
+    finally:
+        await runtime.close()
+
+    assert result.status == "completed", result.model_dump()
+    assert result.result == {
+        "found": ["srv7_tool_0999"],
+        "summary_has_schema": False,
+        "value": "record 0999",
+        "granted": False,
+    }
+    assert [(call.name, call.arguments) for call in dispatched] == [
+        ("srv7_tool_0999", {"record": "0999"})
+    ]
 
 
 @pytest.mark.asyncio
@@ -534,7 +749,6 @@ async def test_program_output_parse_failure_preserves_unknown_child_outcome() ->
             expected_generation=1,
             description="Read a reference.",
             tool_manifest_digest=plan.plan_hash,
-            tools=plan.tools,
             executor_id=executor_id,
             executor_instance_id=executor_instance_id,
         ),
@@ -623,7 +837,6 @@ async def test_queued_program_sequence_is_settled_when_prior_outcome_becomes_unk
             expected_generation=1,
             description="Write one approved artifact.",
             tool_manifest_digest=plan.plan_hash,
-            tools=plan.tools,
             executor_id=executor_id,
             executor_instance_id=executor_instance_id,
         ),

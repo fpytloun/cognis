@@ -73,12 +73,11 @@ class IntegratedReleaseTests(unittest.TestCase):
                 ):
                     sign_bundle.sign_bundle(app, env)
                 args = command.call_args.args
-                self.assertEqual("--entitlements" in args, env["COGNIS_SIGNING_MODE"] != "release")
-                if "--entitlements" in args:
-                    self.assertEqual(
-                        args[args.index("--entitlements") + 1],
-                        str(APPLE / "adhoc.entitlements"),
-                    )
+                release = env["COGNIS_SIGNING_MODE"] == "release"
+                self.assertEqual(
+                    args[args.index("--entitlements") + 1],
+                    str(APPLE / ("release.entitlements" if release else "adhoc.entitlements")),
+                )
 
 
 if __name__ == "__main__":

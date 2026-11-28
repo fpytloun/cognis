@@ -77,6 +77,15 @@ _RESOLUTION_COMPLETION_GRACE_SECONDS = 2.0
 _INTARIS_SUBMISSION_TIMEOUT_SECONDS = 25.0
 _INTERACTION_RECORD_TIMEOUT_SECONDS = 2.0
 _CLUSTER_PUBLISH_TIMEOUT_SECONDS = 2.0
+# ``mark_orphaned`` reasons, explained to an agent that tries to answer afterwards.
+_QUESTION_CANCEL_CAUSES = {
+    "origin_execution_interrupted": (
+        "the turn that asked it was interrupted, for example by a controller restart"
+    ),
+    "origin_execution_terminal": "the execution that asked it has ended",
+    "timeout": "nobody answered before its timeout",
+    "expired": "it expired before it was answered",
+}
 _SENSITIVE_ARGUMENT_KEY_TOKENS = (
     "api_key",
     "authorization",
@@ -692,6 +701,52 @@ class NotificationService:
             if notification is not None:
                 await self._resume_answered_question(notification)
         return resolved
+
+    async def describe_unanswerable_question(
+        self,
+        question_id: str,
+        *,
+        user_email: str,
+        conversation_id: str,
+        expected_revision: int,
+    ) -> str:
+        """Say why an agent can no longer answer or forward a question assigned here.
+
+        Read-only; called after ``answer_question`` or ``forward_question``
+        changed nothing, so the reason reflects the state that refused it.
+        """
+        async with self._session_factory() as db:
+            row = await db.get(NotificationRow, question_id)
+            if (
+                row is None
+                or row.user_email != user_email
+                or row.conversation_id != conversation_id
+                or row.notification_type != AGENT_QUESTION
+            ):
+                return f"Question {question_id} is not assigned to this conversation."
+            resolution = row.resolution if isinstance(row.resolution, dict) else {}
+            if row.status == "resolved" and resolution.get("decision") == "cancel":
+                reason = str(resolution.get("reason") or "cancelled")
+                cause = _QUESTION_CANCEL_CAUSES.get(reason, "it was cancelled")
+                return (
+                    f"Question {question_id} was cancelled ({reason}): {cause}. "
+                    "Its asker no longer waits for this answer; if it still needs input, "
+                    "it asks again with a new question."
+                )
+            if row.status != "pending":
+                return f"Question {question_id} is already {row.status}."
+            if _notification_revision(row) != expected_revision:
+                return (
+                    f"Question {question_id} changed: its revision is now "
+                    f"{_notification_revision(row)}, not {expected_revision}."
+                )
+            if _is_expired_notification(row, now=datetime.now(UTC)):
+                return f"Question {question_id} expired."
+            if not (row.payload or {}).get("question_delivery_ready"):
+                return f"Question {question_id} is not ready for an answer yet."
+            if not await self._question_origin_is_live(db, row):
+                return f"Question {question_id} can no longer be answered: its asker has ended."
+        return f"Question {question_id} changed while it was being answered; read it again."
 
     async def _question_origin_is_live(self, db: AsyncSession, row: NotificationRow) -> bool:
         if row.session_id:

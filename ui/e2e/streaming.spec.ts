@@ -46,16 +46,16 @@ test('streams Markdown and fades only new text; keeps group progress through thi
   };
   await update([tool]);
   await expect(shell.locator('.running-label')).toHaveCount(1);
-  await expect(shell.locator('.running-label')).toHaveCSS('animation-duration', '1.6s');
-  const sweep = await shell.locator('.running-label').evaluate((node) => getComputedStyle(node).backgroundImage);
-  expect(sweep).toMatch(/\/ 0\.4|rgba\([^)]*, 0\.4\)/);
+  await expect(shell.locator('.running-label-glint')).toHaveCSS('animation-duration', '1.6s');
+  await expect(shell.locator('.running-label-base')).toHaveCSS('opacity', '0.4');
   await update([tool, {
     id: 'thinking', kind: 'thinking', sort_key: '2', source_refs: [], stable: false,
     status: 'running', turn_id: 'stream-turn', blocks: [],
   }]);
   await expect(shell.locator('.running-label')).toHaveCount(1);
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await expect(shell.locator('.running-label')).toHaveCSS('animation-name', 'none');
+  await expect(shell.locator('.running-label-glint')).toBeHidden();
+  await expect(shell.locator('.running-label-base')).toHaveCSS('opacity', '1');
   await update([tool], { ...runtime, has_active_turn: false, active_turn: null });
   await expect(shell.locator('.running-label')).toHaveCount(0);
 });

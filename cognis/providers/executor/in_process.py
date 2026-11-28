@@ -125,6 +125,11 @@ class InProcessExecutorConnection:
         """Return the identity of the current executor handle."""
         return self.handle.executor_id
 
+    @property
+    def program_full_results(self) -> bool:
+        """Nested program results stay complete; this runtime ships with the controller."""
+        return self.program_runtime is not None
+
     def register_program_tool_call_handler(
         self,
         binding: ProgramRuntimeBinding,
@@ -213,6 +218,15 @@ class InProcessExecutorConnection:
                     include_completed=include_completed,
                 )
             }
+        if method == "shell.background_stop":
+            from cognis.tools.executor.shell import stop_background_shell_for_user
+
+            return await stop_background_shell_for_user(
+                self.runtime_metadata,
+                shell_id=str(params["shell_id"]),
+                conversation_id=str(params["conversation_id"]),
+                incarnation=str(params["incarnation"]),
+            )
         if method == "browser.session_terminal":
             manager = self.runtime_metadata.get(BROWSER_MANAGER_KEY)
             retainer = self.runtime_metadata.get(BROWSER_CLEANUP_RETAINER_KEY)
@@ -234,6 +248,22 @@ class InProcessExecutorConnection:
                 "complete": True,
             }
         raise ValueError(f"Unsupported executor method: {method}")
+
+    async def background_shell_status(self, *, include_completed: bool = False) -> dict[str, Any]:
+        """Read background shell status on this in-process executor."""
+        return await self.rpc_call(
+            "shell.background_status", {"include_completed": include_completed}
+        )
+
+    async def background_shell_stop(
+        self, *, shell_id: str, conversation_id: str, incarnation: str
+    ) -> dict[str, Any]:
+        """Stop one background shell on its owner's request."""
+        return await self.rpc_call(
+            "shell.background_stop",
+            {"shell_id": shell_id, "conversation_id": conversation_id, "incarnation": incarnation},
+            timeout=15.0,
+        )
 
     async def file_digests(self, *, paths: list[str]) -> dict[str, Any]:
         """Read-only SHA-256 of regular files on this in-process executor."""
@@ -443,7 +473,9 @@ class InProcessExecutorProvider:
             discovered_tools = await self._discover_mcp_tools(config, mcp_clients)
             runtime_tools = [*config.tools, *discovered_tools]
             handle.capabilities = ExecutorCapabilities(
-                tools=[tool.name for tool in runtime_tools], binary_transfers=True
+                tools=[tool.name for tool in runtime_tools],
+                binary_transfers=True,
+                background_shell_stop=True,
             )
             registry = ToolRegistry()
             for tool in runtime_tools:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import sqlalchemy as sa
 from sqlalchemy.orm import Session as DBSession
 
-from cognis.core.artifact_access import _work_edges
+from cognis.core.artifact_access import _work_edges, work_ancestor_nodes
 from cognis.store.models import (
     Agent,
     ArtifactGrantRow,
@@ -74,7 +76,7 @@ def effective_kb_agent(db: DBSession, producer: Session) -> str | None:
 
 
 def content_recipients(db: DBSession, row: ArtifactRecordRow | DeliverableRow) -> list[str]:
-    """Reverse the canonical graph once, then match primary-agent seed nodes."""
+    """Reverse the canonical graph from the content's nodes, then match primary-agent seeds."""
     owner = row.owner_email
     if not owner:
         return []
@@ -92,35 +94,61 @@ def content_recipients(db: DBSession, row: ArtifactRecordRow | DeliverableRow) -
     if not seeds:
         return []
     seed_rows = sa.union(*seeds).subquery()
-    ancestors = sa.select(seed_rows.c.node).cte("content_work_ancestors", recursive=True)
-    edges = _work_edges(owner_email=owner)
-    ancestors = ancestors.union(
-        sa.select(edges.c.parent).join(ancestors, ancestors.c.node == edges.c.child)
+    # Building the owner's whole edge set for every recursion step took hundreds
+    # of milliseconds per publication; restrict the closure to discovered ancestors.
+    discovered = work_ancestor_nodes(
+        db, owner_email=owner, nodes=list(db.scalars(sa.select(seed_rows.c.node)))
     )
-    nodes = sa.select(ancestors.c.node)
-    return list(
-        db.scalars(
-            sa.select(Agent.agent_id).where(
-                Agent.owner_email == owner,
-                ~Agent.agent_id.startswith("system:"),
-                sa.or_(
-                    sa.exists().where(
-                        Conversation.user_email == owner,
-                        Conversation.agent_id == Agent.agent_id,
-                        (sa.literal("c:") + Conversation.conversation_id).in_(nodes),
-                    ),
-                    sa.exists().where(
-                        Task.created_by == owner,
-                        sa.or_(
-                            Task.agent_id == Agent.agent_id,
-                            Task.created_by_agent_id == Agent.agent_id,
-                        ),
-                        (sa.literal("t:") + Task.task_id).in_(nodes),
-                    ),
-                ),
-            )
+    rows = _closure_agents(db, owner=owner, seed_rows=seed_rows, ancestors=discovered)
+    reached = {value for kind, value in rows if kind == "node"}
+    # If every reached node was discovered, each one's parents were followed, so
+    # the walk is the full closure in its own snapshot. A node outside the set
+    # means an edge was added after discovery (READ COMMITTED snapshots each
+    # statement): walk the whole graph instead.
+    if discovered is not None and not reached.issubset(discovered):
+        rows = _closure_agents(db, owner=owner, seed_rows=seed_rows, ancestors=None)
+    return [value for kind, value in rows if kind == "agent"]
+
+
+def _closure_agents(
+    db: DBSession, *, owner: str, seed_rows: Any, ancestors: list[str] | None
+) -> list[tuple[str, str]]:
+    """Walk the seeds' ancestry in one statement and match primary agents on it.
+
+    ``ancestors`` restricts the walk to edges into those nodes. Rows are
+    ``("agent", agent_id)`` for each match and ``("node", node)`` for each
+    reached node, both from the same snapshot.
+    """
+    walked = sa.select(seed_rows.c.node).cte("content_work_ancestors", recursive=True)
+    edges = _work_edges(owner_email=owner, children=ancestors)
+    walked = walked.union(sa.select(edges.c.parent).join(walked, walked.c.node == edges.c.child))
+
+    def ancestor_ids(prefix: str) -> Any:
+        # Primary keys, not "c:" || id per row, so each ancestor is an index lookup.
+        return sa.select(sa.func.substr(walked.c.node, len(prefix) + 1)).where(
+            walked.c.node.startswith(prefix)
         )
+
+    tasks = (
+        sa.select(Task.agent_id, Task.created_by_agent_id)
+        .where(Task.created_by == owner, Task.task_id.in_(ancestor_ids("t:")))
+        .subquery()
     )
+    seed_agents = sa.union(
+        sa.select(Conversation.agent_id).where(
+            Conversation.user_email == owner,
+            Conversation.conversation_id.in_(ancestor_ids("c:")),
+        ),
+        sa.select(tasks.c.agent_id),
+        sa.select(tasks.c.created_by_agent_id),
+    )
+    agents = sa.select(sa.literal("agent").label("kind"), Agent.agent_id.label("value")).where(
+        Agent.owner_email == owner,
+        ~Agent.agent_id.startswith("system:"),
+        Agent.agent_id.in_(seed_agents),
+    )
+    reached = sa.select(sa.literal("node").label("kind"), walked.c.node.label("value"))
+    return [(kind, value) for kind, value in db.execute(sa.union_all(agents, reached))]
 
 
 def initialize_content_owner(db: DBSession, row: ArtifactRecordRow | DeliverableRow) -> None:

@@ -8,10 +8,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import respx
 
 from cognis.core.memory_aliases import MemoryAliasState
 from cognis.models.tool import ToolCapability, stable_tool_id
-from cognis.providers.memory.mnemory import MnemoryHTTPStatusError
+from cognis.providers.memory.mnemory import MnemoryHTTPStatusError, MnemoryProvider
 from cognis.tools.builtin.memory import (
     ALL_MEMORY_TOOLS,
     MEMORY_DELETE_TOOL,
@@ -378,9 +379,10 @@ class TestMemoryToolHandlers:
         getattr(provider, provider_method).assert_awaited_once()
 
     @pytest.mark.asyncio()
-    async def test_add_projects_legacy_memory_id_result_shape(self) -> None:
+    @pytest.mark.parametrize("id_field", ["id", "memory_id"])
+    async def test_add_projects_flat_result_and_preserves_mode(self, id_field: str) -> None:
         memory_id = "01234567-89ab-4def-8123-456789abcdef"
-        provider = self._mock_provider({"memory_id": memory_id, "memory": "Fact"})
+        provider = self._mock_provider({id_field: memory_id, "memory": "Fact", "infer": False})
         provider.get_memories_by_ids_tool.return_value = {
             "results": [{"id": memory_id, "memory": "Fact", "metadata": {}}]
         }
@@ -394,7 +396,54 @@ class TestMemoryToolHandlers:
 
         assert not result.is_error
         assert memory_id not in result.output
-        assert json.loads(result.output)["memory_id"] == "m1"
+        payload = json.loads(result.output)
+        assert payload[id_field] == "m1"
+        assert payload["infer"] is False
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("batch", [False, True])
+    @pytest.mark.parametrize("reported_infer", [None, False, True])
+    async def test_add_reports_only_the_inference_mode_returned_by_mnemory(
+        self, batch: bool, reported_infer: bool | None
+    ) -> None:
+        memory_id = "01234567-89ab-4def-8123-456789abcdef"
+        record = {"id": memory_id, "memory": "Send not confirmed."}
+        reply: dict[str, Any] = {"results": [{**record, "event": "ADD"}]}
+        if reported_infer is not None:
+            reply["infer"] = reported_infer
+        item = {"content": "Send not confirmed.", "infer": False, "role": "assistant"}
+        arguments = {"memories": [item]} if batch else item
+        base = "https://mnemory.test"
+        auth = MagicMock()
+        auth.sign_service_jwt.return_value = "token"
+        provider = MnemoryProvider(base, auth)
+        try:
+            with respx.mock:
+                add = respx.post(f"{base}/api/memories" + ("/batch" if batch else ""))
+                add.respond(json=[reply] if batch else reply)
+                respx.post(f"{base}/api/memories/by-ids").respond(json={"results": [record]})
+                result = await handle_memory_tool(
+                    "memory_add_batch" if batch else "memory_add",
+                    arguments,
+                    provider,
+                    "agent1",
+                    "user@test.com",
+                    MemoryAliasState(),
+                )
+                assert json.loads(add.calls.last.request.content) == arguments
+        finally:
+            await provider.client.aclose()
+
+        assert not result.is_error
+        assert memory_id not in result.output
+        payload = json.loads(result.output)
+        if batch:
+            (payload,) = payload
+        assert payload["results"][0]["id"] == "m1"
+        if reported_infer is None:
+            assert "infer" not in payload
+        else:
+            assert payload["infer"] is reported_infer
 
     @pytest.mark.asyncio()
     @pytest.mark.parametrize("batch", [False, True])
@@ -768,6 +817,8 @@ class TestWorkflowToolDefinitions:
             "step_todo_list",
             "switch_executor",
             "switch_agent_profile",
+            "loop_next",
+            "loop_stop",
         } == names
 
     def test_workflow_tool_names(self) -> None:

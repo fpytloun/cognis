@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+import pytest
+
 from cognis.core.daily_brief_contract import (
     daily_brief_contract_required,
     daily_brief_contract_version,
@@ -148,17 +150,18 @@ def test_generic_daily_brief_fails_deterministically() -> None:
 
     assert "action must be rich:pulse" in issues
     assert "format must be rich" in issues
-    assert "the exact write_deliverable payload must pass validate_tool_call first" in issues
+    assert "the exact write_deliverable payload must pass validate_tool_call first" not in issues
 
 
-def test_valid_daily_brief_pulse_passes() -> None:
+@pytest.mark.parametrize("preflight", [False, True])
+def test_valid_daily_brief_pulse_passes(preflight: bool) -> None:
     payload = _valid_daily_brief()
     assert (
         validate_daily_brief_deliverable(
             action="rich:pulse",
             format_name="rich",
             rich=payload,
-            validation_fingerprint_present=True,
+            validation_fingerprint_present=preflight,
             executed_tool_names=["artifact_read"],
             materialized_artifact_evidence=_materialization_evidence(payload),
         )

@@ -66,7 +66,6 @@ async def test_startup_estimate_in_system_context(
         llm=_LLM(),
         session_manager=_SessionManager(),
         session_cache=_SessionCache(),
-        compaction_threshold=0.85,
     )
     result = await assembler.assemble(
         session=_session(),

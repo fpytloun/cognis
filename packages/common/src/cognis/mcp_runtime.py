@@ -8,6 +8,7 @@ import io
 import mimetypes
 import os
 import re
+import ssl
 import threading
 from builtins import BaseExceptionGroup
 from collections.abc import Iterable, Sequence
@@ -549,12 +550,29 @@ class SSEMCPClient(_SessionMCPClient):
                 error_class="missing_url",
             )
         logger.info("MCP sse: connecting %s (%s)", self.config.name, self.config.url)
+        tls_context = await _http_tls_context()
+
+        def client_factory(
+            headers: dict[str, str] | None = None,
+            timeout: httpx.Timeout | None = None,
+            auth: httpx.Auth | None = None,
+        ) -> httpx.AsyncClient:
+            # Mirrors the SDK's create_mcp_http_client with the shared TLS context.
+            return httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout,
+                auth=auth,
+                follow_redirects=True,
+                verify=tls_context,
+            )
+
         return await exit_stack.enter_async_context(
             sse_client(
                 self.config.url,
                 headers=self.headers,
                 timeout=self.config.connect_timeout_seconds,
                 sse_read_timeout=max(self.config.timeout_seconds, _HTTP_READ_TIMEOUT_SECONDS),
+                httpx_client_factory=client_factory,
             )
         )
 
@@ -595,6 +613,7 @@ class StreamableHTTPMCPClient(_SessionMCPClient):
                     connect=self.config.connect_timeout_seconds,
                     read=max(self.config.timeout_seconds, _HTTP_READ_TIMEOUT_SECONDS),
                 ),
+                verify=await _http_tls_context(),
             )
         )
         read_stream, write_stream, *_ = await exit_stack.enter_async_context(
@@ -628,6 +647,7 @@ async def _probe_http_authorization(
                 headers=headers,
                 follow_redirects=True,
                 timeout=httpx.Timeout(max(timeout_seconds, 1), read=2),
+                verify=await _http_tls_context(),
             ) as client,
             client.stream("GET", url) as response,
         ):
@@ -640,6 +660,17 @@ async def _probe_http_authorization(
     except httpx.HTTPError:
         return None
     return None
+
+
+async def _http_tls_context() -> ssl.SSLContext:
+    """Build httpx's default TLS context off the event loop.
+
+    httpx otherwise builds it in the client constructor by reading the CA
+    bundle from disk, which blocks the loop and stalls it badly under memory
+    pressure. Build a fresh one per connection so a rotated CA bundle applies.
+    """
+
+    return await asyncio.to_thread(httpx.create_ssl_context)
 
 
 def normalize_streamable_http_url(url: str) -> str:

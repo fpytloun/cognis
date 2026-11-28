@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import copy
+import hashlib
+import json
 import re
 import time
 from datetime import UTC, datetime
 from typing import Any, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
-from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse, RedirectResponse, Response
-from pydantic import BaseModel, Field, model_validator
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 
+from cognis.api.chat_v2.schemas import ChatSnapshot, ChatSyncResponse, TimelineBackfillResponse
+from cognis.api.chat_v2.sync import (
+    BACKFILL_DEFAULT_LIMIT,
+    BACKFILL_MAX_LIMIT,
+    BACKFILL_MIN_LIMIT,
+    SYNC_DEFAULT_LIMIT,
+    SYNC_MAX_LIMIT,
+    SYNC_MIN_LIMIT,
+)
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
 from cognis.api.models import (
     DeliverableResponse,
@@ -27,6 +38,7 @@ from cognis.core.content_refs import (
     get_deliverable_ref_unscoped,
     task_for_step_run,
 )
+from cognis.core.deliverable_icon import deliverable_icon
 from cognis.core.deliverable_links import (
     DEFAULT_DELIVERABLE_SHARE_TTL_SECONDS,
     DeliverableShareUnavailable,
@@ -34,14 +46,35 @@ from cognis.core.deliverable_links import (
     verify_deliverable_share_token,
 )
 from cognis.core.deliverable_media import resolve_deliverable_media
+from cognis.core.deliverable_pdf import (
+    cached_deliverable_pdf,
+    deliverable_storage_ref,
+    update_deliverable_cache_key,
+)
 from cognis.core.deliverable_reads import readable_deliverables
+from cognis.core.evaluation_runtime import EvaluationError
+from cognis.core.feedback.primitives import Actor
+from cognis.core.image_variants import downscaled_image
+from cognis.core.rich_data import (
+    DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
+    data_service,
+    evaluated_payload,
+)
+from cognis.models.document_chat import DocumentChatMessageRequest, DocumentChatState
+from cognis.models.rich_actions import (
+    ActionFileRef,
+    ActionRunRequest,
+    ActionRunResponse,
+    ActionRunsResponse,
+)
+from cognis.models.rich_custom import CustomSourceResponse
+from cognis.models.rich_data import DeliverableDataResponse, RichDefinitionResponse, WatchDocument
+from cognis.models.rich_details import RichDetailsResponse
 from cognis.rendering.deliverables import (
     HTML_CACHE_FILENAME,
-    PDF_CACHE_FILENAME,
     DeliverableRenderError,
     _markdown_headings,
     deliverable_cache_key,
-    render_pdf_bytes,
     render_standalone_html,
     render_standalone_shell,
 )
@@ -53,6 +86,7 @@ from cognis.store.document_visibility import unmanaged_deliverable_clause
 from cognis.store.models import DELIVERABLE_LIVE_STATUSES, DeliverableRow
 from cognis.store.queries import (
     deliverable_lineage_key,
+    disabled_user_emails,
     get_conversation,
     get_deliverable,
     get_deliverable_lineage_head,
@@ -62,13 +96,177 @@ from cognis.store.queries import (
 from cognis.ui_assets import resolve_standalone_asset, resolve_standalone_manifest
 
 router = APIRouter(prefix="/api/v1/deliverables", tags=["deliverables"])
+
+# Widths offered to `srcset`; a fixed set keeps cached variants few.
+MEDIA_VARIANT_WIDTHS = (160, 320, 640, 960, 1280, 1920)
+
+
+@router.post("/{deliverable_id}/actions/{name}/uploads/{input_name}", response_model=ActionFileRef)
+async def upload_action(
+    deliverable_id: str,
+    name: str,
+    input_name: str,
+    request: Request,
+    idempotency_key: str = Query(min_length=1, max_length=128),
+    filename: str = Query(min_length=1, max_length=240),
+    slot: int = Query(default=0, ge=0, le=9),
+) -> ActionFileRef:
+    from cognis.api.action_uploads import upload_action_file
+
+    actor = Actor.user(require_current_user(request).email)
+    actions = request.app.state.rich_actions
+    return await upload_action_file(
+        request,
+        actions,
+        actor,
+        await actions.subject(actor, deliverable_id),
+        deliverable_id,
+        name,
+        input_name,
+        idempotency_key,
+        filename,
+        slot,
+    )
+
+
+@router.get("/{deliverable_id}/action-runs/{run_id}/files/{artifact_id}")
+async def action_file(
+    deliverable_id: str,
+    run_id: str,
+    artifact_id: str,
+    request: Request,
+) -> dict[str, str]:
+    from cognis.core.rich_actions import RichActions
+
+    actor = Actor.user(require_current_user(request).email)
+    actions: RichActions = request.app.state.rich_actions
+    return await actions.file_url(
+        actor, await actions.subject(actor, deliverable_id), run_id, artifact_id
+    )
+
+
+@router.post("/{deliverable_id}/actions/{name}/runs", response_model=ActionRunResponse)
+async def run_action(
+    deliverable_id: str, name: str, payload: ActionRunRequest, request: Request
+) -> ActionRunResponse:
+    """Run a published action as its owner, including for account-level viewers."""
+    actor = Actor.user(require_current_user(request).email)
+    from cognis.core.rich_actions import RichActions
+
+    actions: RichActions = request.app.state.rich_actions
+    subject_id = await actions.subject(actor, deliverable_id)
+    return await actions.run(actor, subject_id, deliverable_id, name, payload)
+
+
+@router.get("/{deliverable_id}/action-runs", response_model=ActionRunsResponse)
+async def action_runs(deliverable_id: str, request: Request) -> ActionRunsResponse:
+    """Read the retained action audit under current document access."""
+    actor = Actor.user(require_current_user(request).email)
+    from cognis.core.rich_actions import RichActions
+
+    actions: RichActions = request.app.state.rich_actions
+    return await actions.list(actor, await actions.subject(actor, deliverable_id))
+
+
+@router.get("/{deliverable_id}/action-runs/{run_id}", response_model=ActionRunResponse)
+async def action_run(deliverable_id: str, run_id: str, request: Request) -> ActionRunResponse:
+    actor = Actor.user(require_current_user(request).email)
+    from cognis.core.rich_actions import RichActions
+
+    actions: RichActions = request.app.state.rich_actions
+    return await actions.get(actor, await actions.subject(actor, deliverable_id), run_id)
+
+
+@router.get("/{deliverable_id}/chat", response_model=DocumentChatState)
+async def document_chat_state(deliverable_id: str, request: Request) -> DocumentChatState:
+    """The reader's embedded chat for this document, without creating it."""
+    from cognis.core.document_chat import DocumentChat
+
+    actor = Actor.user(require_current_user(request).email)
+    actions = request.app.state.rich_actions
+    chat: DocumentChat = request.app.state.document_chat
+    return await chat.state(actor, await actions.subject(actor, deliverable_id))
+
+
+@router.post("/{deliverable_id}/chat/messages", response_model=DocumentChatState)
+async def send_document_chat_message(
+    deliverable_id: str, payload: DocumentChatMessageRequest, request: Request
+) -> DocumentChatState:
+    """Send one reader message; permission is the same as running the document's actions."""
+    from cognis.core.document_chat import DocumentChat
+
+    actor = Actor.user(require_current_user(request).email)
+    actions = request.app.state.rich_actions
+    chat: DocumentChat = request.app.state.document_chat
+    return await chat.send(
+        actor, await actions.subject(actor, deliverable_id), deliverable_id, payload
+    )
+
+
+async def _reader_conversation(request: Request, deliverable_id: str) -> Any:
+    from cognis.core.document_chat import DocumentChat
+
+    actor = Actor.user(require_current_user(request).email)
+    actions = request.app.state.rich_actions
+    chat: DocumentChat = request.app.state.document_chat
+    conversation = await chat.reader_conversation(
+        actor, await actions.subject(actor, deliverable_id)
+    )
+    if conversation is None:
+        raise api_exception(404, "not_found", "No chat yet")
+    return conversation
+
+
+@router.get("/{deliverable_id}/chat/snapshot", response_model=ChatSnapshot)
+async def document_chat_snapshot(deliverable_id: str, request: Request) -> ChatSnapshot:
+    """The reader's chat as a Chat v2 snapshot, for the panel's timeline."""
+    from cognis.api.document_chat_timeline import reader_errors, reader_snapshot
+
+    conversation = await _reader_conversation(request, deliverable_id)
+    with reader_errors():
+        return await reader_snapshot(request.app, conversation)
+
+
+@router.get("/{deliverable_id}/chat/sync", response_model=ChatSyncResponse)
+async def document_chat_sync(
+    deliverable_id: str,
+    request: Request,
+    cursor: str,
+    limit: int = Query(default=SYNC_DEFAULT_LIMIT, ge=SYNC_MIN_LIMIT, le=SYNC_MAX_LIMIT),
+) -> ChatSyncResponse:
+    """Chat v2 updates of the reader's chat after ``cursor``."""
+    from cognis.api.document_chat_timeline import reader_errors, reader_sync
+
+    conversation = await _reader_conversation(request, deliverable_id)
+    with reader_errors():
+        return await reader_sync(request.app, conversation, cursor=cursor, limit=limit)
+
+
+@router.get("/{deliverable_id}/chat/timeline", response_model=TimelineBackfillResponse)
+async def document_chat_timeline(
+    deliverable_id: str,
+    request: Request,
+    before: str | None = None,
+    limit: int = Query(
+        default=BACKFILL_DEFAULT_LIMIT, ge=BACKFILL_MIN_LIMIT, le=BACKFILL_MAX_LIMIT
+    ),
+) -> TimelineBackfillResponse:
+    """An older page of the reader's chat, for scrollback."""
+    from cognis.api.document_chat_timeline import reader_backfill, reader_errors
+
+    conversation = await _reader_conversation(request, deliverable_id)
+    with reader_errors():
+        return await reader_backfill(request.app, conversation, before=before, limit=limit)
+
+
 DEFAULT_SHARE_TTL_SECONDS = DEFAULT_DELIVERABLE_SHARE_TTL_SECONDS
 MAX_SINGLE_HTML_BYTES = 32 * 1024 * 1024
-_pdf_render_flights: dict[tuple[str, str, str], asyncio.Task[bytes]] = {}
 STANDALONE_CSP = (
     "sandbox allow-scripts allow-same-origin allow-downloads; default-src 'none'; "
     "script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
-    "img-src 'self' data:; font-src 'self' data:; media-src 'self' data:"
+    "img-src 'self' data:; font-src 'self' data:; media-src 'self' data:; "
+    # Only the custom block sandbox, which applies its own opaque-origin CSP.
+    "frame-src 'self'"
 )
 STATIC_CSP = (
     "sandbox allow-scripts allow-same-origin allow-downloads; default-src 'none'; "
@@ -104,6 +302,42 @@ async def standalone_deliverable_asset(asset_path: str) -> FileResponse:
     )
 
 
+@router.get("/custom-frame")
+async def custom_block_frame(request: Request) -> Response:
+    """Serve the static custom block sandbox; it holds no document data or credential."""
+    from cognis.rendering.custom_frame import (
+        CUSTOM_FRAME_CSP,
+        CUSTOM_FRAME_ETAG,
+        CUSTOM_FRAME_HTML,
+    )
+
+    headers = {
+        "Cache-Control": "public, max-age=300",
+        "Content-Security-Policy": CUSTOM_FRAME_CSP,
+        "ETag": CUSTOM_FRAME_ETAG,
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "X-DNS-Prefetch-Control": "off",
+    }
+    if request.headers.get("if-none-match") == CUSTOM_FRAME_ETAG:
+        return Response(status_code=304, headers=headers)
+    return Response(CUSTOM_FRAME_HTML, media_type="text/html; charset=utf-8", headers=headers)
+
+
+async def _custom_source_response(
+    request: Request, row: DeliverableRow, artifact_id: str
+) -> CustomSourceResponse:
+    from cognis.core.rich_custom import CustomSourceUnavailable, document_custom_source
+
+    try:
+        source = await document_custom_source(
+            request.app.state.session_factory, request.app.state.artifact_store, row, artifact_id
+        )
+    except CustomSourceUnavailable as exc:
+        raise api_exception(404, "not_found", "Custom block source unavailable") from exc
+    return CustomSourceResponse(artifact_id=artifact_id, source=source)
+
+
 @router.get("/{deliverable_id}", response_model=DeliverableResponse)
 async def deliverable_detail(
     request: Request,
@@ -121,6 +355,290 @@ async def deliverable_detail(
     async with request.app.state.session_factory() as session:
         lineage = await get_deliverable_lineage_summary(session, row)
     return deliverable_to_response(row, lineage=lineage)
+
+
+def _data_params(request: Request) -> dict[str, Any]:
+    try:
+        text = request.query_params.get("params", "{}")
+        if len(text) > 8192:
+            raise ValueError
+        value = json.loads(text)
+        if not isinstance(value, dict):
+            raise ValueError
+        return value
+    except (ValueError, TypeError) as exc:
+        raise api_exception(422, "invalid_parameters", "Invalid dashboard parameters") from exc
+
+
+def _data_page(request: Request) -> str | None:
+    """The one `pages` page a viewer shows; omitted evaluates the whole document."""
+    page = request.query_params.get("page")
+    if page is not None and len(page) > 64:
+        raise api_exception(422, "invalid_page", "Invalid dashboard page")
+    return page
+
+
+async def _data_response(
+    request: Request, row: DeliverableRow, *, can_edit: bool = False
+) -> Response:
+    try:
+        result = await data_service(request.app.state.session_factory).evaluate(
+            row, _data_params(request), page=_data_page(request)
+        )
+    except EvaluationError as exc:
+        status = 422 if str(exc) in {"invalid_parameters", "invalid_page"} else 503
+        raise api_exception(status, str(exc), "Dashboard evaluation failed") from exc
+    body = result.model_dump_json().encode()
+    etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+    headers["X-Rich-Can-Edit"] = "true" if can_edit else "false"
+    fresh = all(block.status in {"fresh", "empty"} for block in result.blocks.values())
+    if fresh and request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
+
+
+@router.get("/{deliverable_id}/details", response_model=RichDetailsResponse)
+async def deliverable_details(
+    request: Request, deliverable_id: str, include_source: bool = False
+) -> RichDetailsResponse:
+    """Return dependency metadata filtered for this document reader."""
+    from cognis.core.rich_details import rich_details
+
+    row = await _authorized_deliverable(request, deliverable_id)
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        details = await rich_details(
+            session,
+            row,
+            viewer_email=user.email,
+            include_source=include_source,
+            allow_edit=user.role != "viewer",
+        )
+    if all(entry.artifact_id for entry in details.data):
+        try:
+            result = await data_service(request.app.state.session_factory).evaluate(
+                row, _data_params(request), page=_data_page(request)
+            )
+        except EvaluationError as exc:
+            if str(exc) != "invalid_page":
+                raise
+            raise api_exception(422, "invalid_page", "Invalid dashboard page") from exc
+        details.errors = {
+            address: re.sub(r"art_[0-9a-f]{32}", "[artifact reference]", block.diagnostic)
+            for address, block in result.blocks.items()
+            if block.diagnostic
+        }
+    return details
+
+
+@router.get("/share/{token}/details", response_model=RichDetailsResponse)
+async def public_deliverable_details(request: Request, token: str) -> RichDetailsResponse:
+    """Share links never confer artifact or source authority."""
+    from cognis.core.rich_details import rich_details
+
+    row = await _shared_deliverable(request, token)
+    async with request.app.state.session_factory() as session:
+        return await rich_details(session, row, viewer_email=None)
+
+
+@router.get("/{deliverable_id}/data", response_model=DeliverableDataResponse)
+async def deliverable_data(
+    request: Request,
+    deliverable_id: str,
+    accessor_conversation_id: str | None = None,
+) -> Response:
+    """Evaluate only stored definitions after current deliverable authorization."""
+    row = await _authorized_deliverable(
+        request,
+        deliverable_id,
+        accessor_conversation_id=accessor_conversation_id,
+    )
+    user = require_current_user(request)
+    return await _data_response(request, row, can_edit=row.owner_email == user.email)
+
+
+class RichDefaultsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    params: dict[str, Any] = Field(max_length=24)
+
+
+@router.post("/{deliverable_id}/defaults", response_model=DeliverableResponse)
+async def save_rich_defaults(
+    request: Request,
+    deliverable_id: str,
+    body: RichDefaultsRequest,
+) -> DeliverableResponse:
+    """An owner can publish declared parameter values, never arbitrary definitions."""
+    from cognis.core.artifact_revisions import ContentActor
+    from cognis.core.deliverable_authoring import resolve_deliverable_authoring
+    from cognis.core.deliverable_writes import write_deliverable_document
+
+    row = await _authorized_deliverable(request, deliverable_id)
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    if row.owner_email != user.email:
+        raise api_exception(403, "forbidden", "Only the document owner can save defaults")
+    if row.rich_payload is None or row.conversation_id is None:
+        raise api_exception(
+            422,
+            "invalid_document",
+            "Defaults require a Rich document with an authoring conversation",
+        )
+    result = await data_service(request.app.state.session_factory).evaluate(
+        row, body.params, strict=True, timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS
+    )
+    if result.invalid_params:
+        raise api_exception(422, "invalid_parameters", "Selected options are unavailable")
+    payload = copy.deepcopy(row.rich_payload)
+    for name in body.params:
+        payload["params"][name]["default"] = result.params[name]
+    authoring = await resolve_deliverable_authoring(
+        {"action": "rich", "payload": payload, "supersedes": row.deliverable_id},
+        session_factory=request.app.state.session_factory,
+        artifact_store=request.app.state.artifact_store,
+        owner_email=user.email,
+        agent_id=row.author_agent_id or row.owner_agent_id,
+        conversation_id=row.conversation_id,
+    )
+    revised = await write_deliverable_document(
+        session_factory=request.app.state.session_factory,
+        artifact_store=request.app.state.artifact_store,
+        actor=ContentActor(
+            user.email,
+            row.author_agent_id or row.owner_agent_id,
+            row.conversation_id,
+            row.session_id,
+        ),
+        turn_id=None,
+        step_run_id=row.step_run_id,
+        authoring=authoring,
+    )
+    return deliverable_to_response(revised)
+
+
+@router.get("/share/{token}/data", response_model=DeliverableDataResponse)
+async def public_deliverable_data(request: Request, token: str) -> Response:
+    row = await _shared_deliverable(request, token)
+    return await _data_response(request, row)
+
+
+@router.get("/{deliverable_id}/custom-sources/{artifact_id}", response_model=CustomSourceResponse)
+async def deliverable_custom_source(
+    request: Request, deliverable_id: str, artifact_id: str
+) -> CustomSourceResponse:
+    """Return a declared custom block source, authorized for the reader and the author."""
+    row = await _authorized_deliverable(request, deliverable_id)
+    return await _custom_source_response(request, row, artifact_id)
+
+
+@router.get("/share/{token}/custom-sources/{artifact_id}", response_model=CustomSourceResponse)
+async def public_deliverable_custom_source(
+    request: Request, token: str, artifact_id: str
+) -> CustomSourceResponse:
+    row = await _shared_deliverable(request, token)
+    return await _custom_source_response(request, row, artifact_id)
+
+
+@router.get("/share/{token}/definition", response_model=RichDefinitionResponse)
+async def public_deliverable_definition(request: Request, token: str) -> RichDefinitionResponse:
+    row = await _shared_deliverable(request, token)
+    if row.rich_payload is None:
+        raise api_exception(404, "not_found", "Rich definition unavailable")
+    return RichDefinitionResponse(
+        deliverable_id=row.deliverable_id,
+        title=row.title or "",
+        rich_payload=row.rich_payload,
+    )
+
+
+@router.get("/{deliverable_id}/definition", response_model=DeliverableResponse)
+async def private_deliverable_definition(
+    request: Request, deliverable_id: str
+) -> DeliverableResponse:
+    row = await _authorized_deliverable(request, deliverable_id)
+    async with request.app.state.session_factory() as session:
+        head = await get_deliverable_lineage_head(session, deliverable_lineage_key(row))
+    if head:
+        row = await _authorized_deliverable(request, head.deliverable_id)
+    return deliverable_to_response(row)
+
+
+async def _document_stream(
+    request: Request, row: DeliverableRow, resolve: Any, expires_at: float
+) -> Response:
+    import uuid
+
+    watches = request.app.state.document_watches
+    connection_id = "sse_" + uuid.uuid4().hex
+    definition = WatchDocument(
+        view_id=connection_id, deliverable_id=row.deliverable_id, mode="follow"
+    )
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
+
+    async def send(value: dict[str, Any]) -> None:
+        if queue.full():
+            pending = queue.get_nowait()
+            if pending.get("action_runs_changed"):
+                value = {**value, "action_runs_changed": True}
+        queue.put_nowait(value)
+
+    async def stream() -> Any:
+        try:
+            await watches.watch(connection_id, definition, resolve, send)
+            async with asyncio.timeout(max(0, expires_at - time.time())):
+                while True:
+                    value = await queue.get()
+                    yield "event: document_changed\ndata: " + json.dumps(value) + "\n\n"
+                    if value.get("unavailable"):
+                        return
+        except TimeoutError:
+            yield "event: expired\ndata: {}\n\n"
+        finally:
+            watches.unwatch(connection_id)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/share/{token}/events")
+async def public_deliverable_events(request: Request, token: str) -> Response:
+    row = await _shared_deliverable(request, token)
+    _, expires_at = verify_deliverable_share_token(request.app.state.artifact_store, token)
+
+    async def resolve() -> Any:
+        from fastapi import HTTPException
+
+        try:
+            return await _shared_deliverable(request, token)
+        except HTTPException:
+            return None
+
+    return await _document_stream(request, row, resolve, expires_at)
+
+
+@router.get("/{deliverable_id}/events")
+async def private_deliverable_events(request: Request, deliverable_id: str) -> Response:
+    row = await _authorized_deliverable(request, deliverable_id)
+
+    async def resolve() -> Any:
+        from fastapi import HTTPException
+
+        try:
+            current = await _authorized_deliverable(request, deliverable_id)
+            async with request.app.state.session_factory() as session:
+                head = await get_deliverable_lineage_head(session, deliverable_lineage_key(current))
+            return await _authorized_deliverable(request, head.deliverable_id) if head else None
+        except HTTPException:
+            return None
+
+    return await _document_stream(request, row, resolve, time.time() + 3600)
 
 
 @router.get("/{deliverable_id}/revisions", response_model=DeliverableRevisionsResponse)
@@ -175,8 +693,14 @@ async def deliverable_revisions(
                     task_id=task_id,
                     conversation_id=conversation_id,
                     created_at=item.created_at,
+                    icon=deliverable_icon(
+                        item.deliverable_id, (item.render_metadata or {}).get("viewer_identity")
+                    ),
                 )
             )
+        disabled = await disabled_user_emails(session, (item.author_email for item in revisions))
+    for summary in revisions:
+        summary.author_disabled = summary.author_email in disabled
     latest_id = next(
         (item.deliverable_id for item in revisions if item.status in DELIVERABLE_LIVE_STATUSES),
         row.deliverable_id,
@@ -232,6 +756,12 @@ async def deliverable_view(
     )
     if expired_link:
         await _require_deliverable_owner(request, deliverable_id)
+    # A reader admitted through a chat keeps that scope for every media request on the page.
+    media_query = (
+        urlencode({"accessor_conversation_id": accessor_conversation_id})
+        if accessor_conversation_id
+        else ""
+    )
     html_bytes = (
         _try_render_standalone_response(
             row,
@@ -246,13 +776,14 @@ async def deliverable_view(
                 if row.format in {"rich", "markdown"}
                 else ""
             ),
+            media_query=media_query,
         )
         if _standalone_assets_available(request)
         else None
     )
     standalone = html_bytes is not None
     if html_bytes is None:
-        html_bytes = await _cached_html(request, row)
+        html_bytes = await _cached_html(request, row, media_query=media_query)
     return Response(
         html_bytes,
         media_type="text/html; charset=utf-8",
@@ -288,8 +819,12 @@ async def deliverable_media(
     deliverable_id: str,
     media_key: str,
     accessor_conversation_id: str | None = None,
+    w: str | None = None,
 ) -> Response:
-    """Serve one manifest-referenced image to an authenticated deliverable reader."""
+    """Serve one manifest-referenced image to an authenticated deliverable reader.
+
+    ``w`` asks for a copy at most that many pixels wide.
+    """
 
     row = await _authorized_deliverable(
         request,
@@ -301,6 +836,7 @@ async def deliverable_media(
         row,
         media_key,
         cache_control="private, max-age=60",
+        width=w,
     )
 
 
@@ -433,6 +969,13 @@ async def public_deliverable_view(request: Request, token: str) -> Response:
     )
     standalone = html_bytes is not None
     if html_bytes is None:
+        if row.rich_payload and row.rich_payload.get("data_sources"):
+            evaluation = await data_service(request.app.state.session_factory).evaluate(
+                row, _data_params(request), timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS
+            )
+            definition = row.rich_payload
+            row = copy.copy(row)
+            row.rich_payload = evaluated_payload(definition, evaluation)
         html_document = _render_html_with_media(
             row,
             download_pdf_url=f"/api/v1/deliverables/share/{quote(token)}/download.pdf",
@@ -474,7 +1017,9 @@ async def public_deliverable_pdf(request: Request, token: str) -> Response:
 
 
 @router.get("/share/{token}/media/{media_key}")
-async def public_deliverable_media(request: Request, token: str, media_key: str) -> Response:
+async def public_deliverable_media(
+    request: Request, token: str, media_key: str, w: str | None = None
+) -> Response:
     """Serve one manifest-referenced image under the deliverable share token."""
 
     try:
@@ -490,6 +1035,7 @@ async def public_deliverable_media(request: Request, token: str, media_key: str)
         row,
         media_key,
         cache_control=f"public, max-age={max_age}",
+        width=w,
     )
 
 
@@ -522,6 +1068,13 @@ async def _shared_deliverable(request: Request, token: str) -> DeliverableRow:
 async def _single_html_response(
     request: Request, row: DeliverableRow, *, cache_control: str
 ) -> Response:
+    definition = row.rich_payload
+    if definition and definition.get("data_sources"):
+        evaluation = await data_service(request.app.state.session_factory).evaluate(
+            row, _data_params(request), timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS
+        )
+        row = copy.copy(row)
+        row.rich_payload = evaluated_payload(definition, evaluation)
     media_resolver = await _embedded_media_resolver(request, row, require_all=True)
     theme_family = await _publication_theme_family(request, row, use_viewer=True)
     format_ = str(row.format).lower()
@@ -656,9 +1209,14 @@ async def _media_response(
     media_key: str,
     *,
     cache_control: str,
+    width: str | None = None,
 ) -> Response:
-    if re.fullmatch(r"media_[0-9a-f]{24}", media_key) is None:
+    if re.fullmatch(r"media_(?:[0-9a-f]{24}|[0-9a-f]{32})", media_key) is None:
         raise api_exception(404, "not_found", "Deliverable media not found")
+    if width is not None and width not in {str(value) for value in MEDIA_VARIANT_WIDTHS}:
+        raise api_exception(
+            400, "validation_error", f"w must be one of {list(MEDIA_VARIANT_WIDTHS)}"
+        )
     async with request.app.state.session_factory() as session:
         resolved = await resolve_deliverable_media(
             session,
@@ -670,15 +1228,21 @@ async def _media_response(
         raise api_exception(404, "not_found", "Deliverable media not found")
     content, item, _artifact = resolved
     filename = str(item.get("filename") or media_key)
+    media_type = str(item["mime_type"])
+    resized = await downscaled_image(content, media_type, int(width)) if width else None
+    if resized is not None:
+        content, media_type = resized, "image/webp"
     return Response(
         content,
-        media_type=str(item["mime_type"]),
+        media_type=media_type,
         headers={
             "Cache-Control": cache_control,
             "Content-Length": str(len(content)),
             "Content-Disposition": (f"inline; filename*=UTF-8''{quote(filename, safe='')}"),
             "X-Content-Type-Options": "nosniff",
             "Cross-Origin-Resource-Policy": "same-origin",
+            # Opened directly, an (SVG) image becomes a document: keep it inert.
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         },
     )
 
@@ -699,8 +1263,10 @@ def _proxy_media_resolver(
     row: DeliverableRow,
     *,
     route_prefix: str,
+    media_query: str = "",
 ) -> Any:
     manifest = _media_manifest(row)
+    suffix = f"?{media_query}" if media_query else ""
 
     def resolve(reference: MediaReference, target: str) -> ResolvedMedia | None:
         item = manifest.get(reference.ref_id)
@@ -708,7 +1274,7 @@ def _proxy_media_resolver(
         if target != "html" or item is None or not mime_type.startswith("image/"):
             return None
         return ResolvedMedia(
-            src=f"{route_prefix}/{quote(reference.ref_id, safe='')}",
+            src=f"{route_prefix}/{quote(reference.ref_id, safe='')}{suffix}",
             mime_type=mime_type,
             filename=str(item.get("filename") or "") or None,
         )
@@ -780,6 +1346,7 @@ def _try_render_standalone_response(
     markdown_url: str = "",
     share_expired: bool = False,
     theme_family: str | None = None,
+    media_query: str = "",
 ) -> bytes | None:
     format_ = str(getattr(row, "format", "") or "").lower()
     rich_payload_override = (
@@ -796,6 +1363,7 @@ def _try_render_standalone_response(
             rich_payload_override=rich_payload_override,
             share_expired=share_expired,
             theme_family=theme_family,
+            media_query=media_query,
         )
     except DeliverableRenderError:
         return None
@@ -805,7 +1373,8 @@ def _try_render_standalone_response(
 async def _embedded_media_resolver(
     request: Request, row: DeliverableRow, *, require_all: bool = False
 ) -> Any:
-    resolved: dict[str, ResolvedMedia] = {}
+    from cognis.core.deliverable_preview import embedded_media_resolver
+
     manifest = _media_manifest(row)
     if (
         require_all
@@ -813,46 +1382,52 @@ async def _embedded_media_resolver(
         > MAX_SINGLE_HTML_BYTES
     ):
         raise api_exception(413, "export_too_large", "Single HTML export exceeds 32 MiB")
-    async with request.app.state.session_factory() as session:
-        for media_key in manifest:
-            media = await resolve_deliverable_media(
-                session,
-                request.app.state.artifact_store,
-                row,
-                media_key,
-            )
-            if media is None:
-                if require_all:
-                    raise api_exception(
-                        409, "deliverable_media_unavailable", "Deliverable media is unavailable"
-                    )
-                continue
-            content, item, _artifact = media
-            mime_type = str(item["mime_type"])
-            encoded = base64.b64encode(content).decode("ascii")
-            resolved[media_key] = ResolvedMedia(
-                src=f"data:{mime_type};base64,{encoded}",
-                mime_type=mime_type,
-                filename=str(item.get("filename") or "") or None,
-            )
-
-    def resolve(reference: MediaReference, target: str) -> ResolvedMedia | None:
-        return (
-            resolved.get(reference.ref_id)
-            if target == "pdf" or (require_all and target == "html")
-            else None
+    try:
+        return await embedded_media_resolver(
+            row,
+            artifact_store=request.app.state.artifact_store,
+            session_factory=request.app.state.session_factory,
+            require_all=require_all,
         )
-
-    return resolve
+    except ValueError as exc:
+        raise api_exception(
+            409, "deliverable_media_unavailable", "Deliverable media is unavailable"
+        ) from exc
 
 
 async def _is_managed_deliverable(session: Any, row: DeliverableRow) -> bool:
     return bool(await session.scalar(select(~unmanaged_deliverable_clause(row))))
 
 
-async def _cached_html(request: Request, row: DeliverableRow) -> bytes:
+async def _cached_html(request: Request, row: DeliverableRow, *, media_query: str = "") -> bytes:
+    download_pdf_url = f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.pdf"
+    media_prefix = f"/api/v1/deliverables/{quote(row.deliverable_id)}/media"
+    if (row.rich_payload or {}).get("data_sources"):
+        from cognis.core.deliverable_preview import prepare_deliverable_html
+
+        return (
+            await prepare_deliverable_html(
+                row,
+                artifact_store=request.app.state.artifact_store,
+                session_factory=request.app.state.session_factory,
+                require_all=False,
+                params=_data_params(request),
+                page_media_resolver=_proxy_media_resolver(
+                    row, route_prefix=media_prefix, media_query=media_query
+                ),
+            )
+        ).encode()
+    if media_query:
+        # Chat-scoped media URLs belong to one reader, so they never enter the shared cache.
+        return _render_html_with_media(
+            row,
+            download_pdf_url=download_pdf_url,
+            media_resolver=_proxy_media_resolver(
+                row, route_prefix=media_prefix, media_query=media_query
+            ),
+        ).encode()
     artifact_store = request.app.state.artifact_store
-    namespace, object_id = _storage_ref(row)
+    namespace, object_id = deliverable_storage_ref(row)
     cache_key = deliverable_cache_key(row)
     if row.html_cache_key == cache_key and await artifact_store.async_exists(
         namespace, object_id, HTML_CACHE_FILENAME
@@ -861,11 +1436,8 @@ async def _cached_html(request: Request, row: DeliverableRow) -> bytes:
         return cast(bytes, content)
     html_bytes = _render_html_with_media(
         row,
-        download_pdf_url=f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.pdf",
-        media_resolver=_proxy_media_resolver(
-            row,
-            route_prefix=f"/api/v1/deliverables/{quote(row.deliverable_id)}/media",
-        ),
+        download_pdf_url=download_pdf_url,
+        media_resolver=_proxy_media_resolver(row, route_prefix=media_prefix),
     ).encode()
     await artifact_store.async_save(
         namespace, object_id, HTML_CACHE_FILENAME, html_bytes, "text/html; charset=utf-8"
@@ -876,82 +1448,25 @@ async def _cached_html(request: Request, row: DeliverableRow) -> bytes:
 
 
 async def _cached_pdf(request: Request, row: DeliverableRow, *, access_scope: str) -> bytes:
-    artifact_store = request.app.state.artifact_store
-    namespace, object_id = _storage_ref(row)
-    cache_key = deliverable_cache_key(row)
-    if row.pdf_cache_key == cache_key and await artifact_store.async_exists(
-        namespace, object_id, PDF_CACHE_FILENAME
-    ):
-        content, _mime = await artifact_store.async_load(namespace, object_id, PDF_CACHE_FILENAME)
-        return cast(bytes, content)
     del access_scope
-    flight_key = (namespace, object_id, cache_key)
-    task = _pdf_render_flights.get(flight_key)
-    if task is None:
-        task = asyncio.create_task(_render_and_cache_pdf(request, row, cache_key=cache_key))
-        _pdf_render_flights[flight_key] = task
-
-        def clear_pdf_flight(
-            completed: asyncio.Task[bytes], key: tuple[str, str, str] = flight_key
-        ) -> None:
-            if _pdf_render_flights.get(key) is completed:
-                _pdf_render_flights.pop(key, None)
-
-        task.add_done_callback(clear_pdf_flight)
+    state = request.app.state
+    if (row.rich_payload or {}).get("data_sources"):
+        return await cached_deliverable_pdf(
+            row,
+            artifact_store=state.artifact_store,
+            session_factory=state.session_factory,
+            params=_data_params(request),
+        )
     try:
-        return await asyncio.shield(task)
+        return await cached_deliverable_pdf(
+            row, artifact_store=state.artifact_store, session_factory=state.session_factory
+        )
     except DeliverableRenderError as exc:
         raise api_exception(503, "render_unavailable", exc.reason) from exc
 
 
-async def _render_and_cache_pdf(
-    request: Request,
-    row: DeliverableRow,
-    *,
-    cache_key: str,
-) -> bytes:
-    artifact_store = request.app.state.artifact_store
-    namespace, object_id = _storage_ref(row)
-    if row.pdf_cache_key == cache_key and await artifact_store.async_exists(
-        namespace, object_id, PDF_CACHE_FILENAME
-    ):
-        content, _mime = await artifact_store.async_load(namespace, object_id, PDF_CACHE_FILENAME)
-        return cast(bytes, content)
-    if _media_manifest(row):
-        media_resolver = await _embedded_media_resolver(request, row)
-        html_document = render_standalone_html(
-            row,
-            media_resolver=media_resolver,
-            render_target="pdf",
-        )
-    else:
-        html_document = render_standalone_html(row, render_target="pdf")
-    rendered = await render_pdf_bytes(html_document)
-    await artifact_store.async_save(
-        namespace, object_id, PDF_CACHE_FILENAME, rendered.content, "application/pdf"
-    )
-    await _update_cache_key(request, row.deliverable_id, pdf_cache_key=cache_key)
-    row.pdf_cache_key = cache_key
-    return rendered.content
-
-
 async def _update_cache_key(request: Request, deliverable_id: str, **values: Any) -> None:
-    from sqlalchemy import update
-
-    async with request.app.state.session_factory() as session:
-        await session.execute(
-            update(DeliverableRow)
-            .where(DeliverableRow.deliverable_id == deliverable_id)
-            .values(**values)
-        )
-        await session.commit()
-
-
-def _storage_ref(row: DeliverableRow) -> tuple[str, str]:
-    return (
-        row.storage_namespace or "deliverables",
-        row.storage_object_id or row.deliverable_id,
-    )
+    await update_deliverable_cache_key(request.app.state.session_factory, deliverable_id, **values)
 
 
 def _filename(row: DeliverableRow, extension: str) -> str:

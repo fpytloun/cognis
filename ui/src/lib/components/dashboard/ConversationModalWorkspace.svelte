@@ -13,6 +13,9 @@
   export function handleEscape(): boolean {
     return workspace?.handleEscape() ?? false;
   }
+  export function canPark(): boolean {
+    return workspace?.canPark() ?? true;
+  }
 </script>
 
 <ChatWorkspace bind:this={workspace} {...props} />

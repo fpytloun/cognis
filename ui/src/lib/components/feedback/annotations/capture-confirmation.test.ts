@@ -11,7 +11,7 @@ function binding(): FeedbackSurfaceBinding {
   return { source: { subject_id: 'html-subject', source_token: 'html-capture-source', source: { kind: 'document', content_ref: 'art_html_capture' },
     content_digest: 'html-bytes', availability: 'available', permitted_locator_kinds: ['whole', 'html'], context: { kind: 'chat', conversation_id: 'capture-origin' },
     lineage_id: null, revision: 1, latest_content_ref: null, title: 'HTML', format: 'html',
-    canonical_text: null, capabilities: { read: true, comment: true, moderate: false, dispatch: false, disclose: false } },
+    canonical_text: null, capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: false, disclose: false } },
     context: { kind: 'chat', conversation_id: 'capture-origin' }, mode: 'area', selected_thread_id: null, completeness: 'available', highlights: [],
     supported_locator_kinds: ['whole', 'html'], onAnchorCandidate: vi.fn(), onTargetChange: vi.fn(), onSelectThread: vi.fn(), onInteractionChange: vi.fn(),
     registerAdapter: vi.fn(() => () => {}), resolveTextScope: vi.fn() };

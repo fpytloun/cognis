@@ -12,12 +12,13 @@ import pytest
 
 import cognis.core.workflow_engine as workflow_engine_module
 from cognis.core.agent_loop import PauseResolution, PauseWaiter, PendingPause, StepContext
+from cognis.core.events import Event, EventType
 from cognis.core.runtime import TransientExecutorUnavailable
 from cognis.core.session_cache import CachedEvent
 from cognis.core.workflow_engine import WorkflowEngine, _resolve_task_execution_paths
 from cognis.core.workflow_registry import GENERAL_TASK_WORKFLOW, SOFTWARE_DEVELOPMENT_WORKFLOW
 from cognis.models.agent import AgentDefinition
-from cognis.models.session import ConversationContext
+from cognis.models.session import ConversationContext, EventReadResult
 from cognis.models.task import TaskModel, TaskStatus
 from cognis.models.workflow import (
     CompletionConfig,
@@ -762,6 +763,89 @@ async def test_post_review_gate_revise_sets_revision_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_type", "source_ref", "expected_conversations"),
+    [
+        ("chat", "conv-origin", ["conv-origin"]),
+        ("agent", "conv-origin", ["conv-origin"]),
+        ("scheduler", "sched-1", []),
+    ],
+)
+async def test_gate_pause_requests_follow_up_in_originating_conversation(
+    monkeypatch: pytest.MonkeyPatch,
+    source_type: str,
+    source_ref: str,
+    expected_conversations: list[str],
+) -> None:
+    engine = _build_engine()
+    engine._notification_service = _NotificationService()
+    published: list[Event] = []
+
+    class _CapturingEventBus:
+        async def publish(self, event: Event) -> None:
+            published.append(event)
+
+    engine._event_bus = _CapturingEventBus()
+
+    async def _no_channel_route(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+    async def _persist(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+    monkeypatch.setattr("cognis.store.queries.get_conversation_channel_route", _no_channel_route)
+    monkeypatch.setattr(engine, "_persist_workflow_state", _persist)
+
+    task = TaskModel(
+        task_id="task-1",
+        title="Weekly refresh",
+        created_by="user@example.com",
+        agent_id="agent-1",
+        status="running",
+        source_type=source_type,
+        source_ref=source_ref,
+        source_session_id="sess-origin",
+    )
+    gate_step = StepDefinition(
+        name="execute_gate",
+        type="gate",
+        gate=GateConfig(
+            message="Execute stopped early.",
+            options=[
+                GateOption(label="Retry step", action="revise(execute)"),
+                GateOption(label="Continue", action="continue"),
+            ],
+        ),
+    )
+    workflow = Workflow(
+        workflow_id="wf:test",
+        name="Test",
+        steps=[StepDefinition(name="execute", type="run", prompt="Do work"), gate_step],
+    )
+    state = WorkflowState(status="running", current_step_index=1)
+
+    async def _resolve_soon() -> None:
+        while not state.pending_pause_payload:
+            await asyncio.sleep(0.01)
+        pause_id = str(state.pending_pause_payload["pause_id"])
+        while engine._pause_waiter.get(pause_id) is None:
+            await asyncio.sleep(0.01)
+        engine._pause_waiter.resolve(pause_id, PauseResolution(decision="continue"))
+
+    resolver = asyncio.create_task(_resolve_soon())
+    result = await engine._handle_gate_step(task, gate_step, state, workflow)
+    await resolver
+
+    assert result == "continue"
+    follow_ups = [event for event in published if event.type == EventType.FOLLOW_UP_TURN_REQUESTED]
+    assert [event.data["conversation_id"] for event in follow_ups] == expected_conversations
+    for event in follow_ups:
+        assert event.data["origin_session_id"] == "sess-origin"
+        assert event.data["follow_up"]["origin_kind"] == "gate"
+        assert event.data["follow_up"]["task_id"] == "task-1"
+
+
+@pytest.mark.asyncio
 async def test_handle_gate_step_reuses_existing_pause_id(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = _build_engine()
     notifications = _NotificationService()
@@ -1064,81 +1148,6 @@ async def test_has_prior_step_session_accepts_idle_sessions(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior_status", [None, "pending", "evaluating", "cancelled", "failed"])
-async def test_unstarted_recovery_requires_unfiltered_current_attempt_absence(
-    monkeypatch: pytest.MonkeyPatch, prior_status: str | None
-) -> None:
-    engine = _build_engine()
-    prior = (
-        None
-        if prior_status is None
-        else SimpleNamespace(
-            status=prior_status, session_id=None, superseded_by_step_run_id="next-run"
-        )
-    )
-    query = AsyncMock(side_effect=[None, prior])
-    fence = AsyncMock()
-    created = (SimpleNamespace(), SimpleNamespace())
-    create = AsyncMock(return_value=created)
-    monkeypatch.setattr(workflow_engine_module, "get_latest_step_run_for_task_step", query)
-    monkeypatch.setattr(workflow_engine_module, "assert_task_execution_fence", fence)
-    monkeypatch.setattr(engine, "_create_step_session", create)
-    task = TaskModel(
-        task_id="task-1",
-        title="Task",
-        created_by="user@example.com",
-        agent_id="agent-1",
-        attempt_number=2,
-    )
-    step = StepDefinition(name="plan", type="run")
-    agent = AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent")
-    if prior is None:
-        assert await engine._reuse_or_create_step_session(
-            task, step, agent, require_same_conversation=True, allow_unstarted_recovery=True
-        ) == (*created, False)
-        create.assert_awaited_once()
-    else:
-        with pytest.raises(RuntimeError, match="no recoverable prior conversation"):
-            await engine._reuse_or_create_step_session(
-                task, step, agent, require_same_conversation=True, allow_unstarted_recovery=True
-            )
-        create.assert_not_awaited()
-    fence.assert_awaited_once()
-    assert query.await_args_list[1].kwargs == {
-        "attempt_number": 2,
-        "current_revision_only": False,
-        "eligible_statuses": None,
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure_at", ["lookup", "fence"])
-async def test_unstarted_recovery_never_treats_failed_evidence_as_absence(
-    monkeypatch: pytest.MonkeyPatch, failure_at: str
-) -> None:
-    engine = _build_engine()
-    query = AsyncMock(side_effect=[None, RuntimeError("evidence unavailable")])
-    fence = AsyncMock(
-        side_effect=RuntimeError("evidence unavailable") if failure_at == "fence" else None
-    )
-    create = AsyncMock()
-    monkeypatch.setattr(workflow_engine_module, "get_latest_step_run_for_task_step", query)
-    monkeypatch.setattr(workflow_engine_module, "assert_task_execution_fence", fence)
-    monkeypatch.setattr(engine, "_create_step_session", create)
-    with pytest.raises(RuntimeError, match="evidence unavailable"):
-        await engine._reuse_or_create_step_session(
-            TaskModel(
-                task_id="task-1", title="Task", created_by="user@example.com", agent_id="agent-1"
-            ),
-            StepDefinition(name="plan", type="run"),
-            AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
-            require_same_conversation=True,
-            allow_unstarted_recovery=True,
-        )
-    create.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_reuse_or_create_step_session_resumes_completed_step_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1352,10 +1361,8 @@ async def test_reuse_fallback_preserves_profile_and_session_policy(
         "sess-new",
         False,
     )
-    assert captured == {
-        "agent_profile_id": "developer-senior",
-        "session_policy": policy,
-    }
+    assert captured["agent_profile_id"] == "developer-senior"
+    assert captured["session_policy"] == policy
 
 
 @pytest.mark.asyncio
@@ -2165,6 +2172,21 @@ async def test_execute_run_step_refreshes_intaris_policy_with_executor_cwd(
     if recovering:
         task.workflow_state.loop_iterations["recovery:execute"] = 1
         task.workflow_state.last_retry_reason = "execution_failed"
+        engine._providers.guardrails = SimpleNamespace(
+            read_events=AsyncMock(
+                return_value=EventReadResult(
+                    events=[
+                        {
+                            "seq": 1,
+                            "type": "user_message",
+                            "data": {"role": "user", "content": "Task", "turn_id": "sr-resumed"},
+                        }
+                    ],
+                    last_seq=1,
+                    has_more=False,
+                )
+            )
+        )
     step_def = StepDefinition(
         name="execute",
         type="run",
@@ -2223,7 +2245,7 @@ async def test_execute_run_step_refreshes_intaris_policy_with_executor_cwd(
                 session_id="sess-1",
                 intaris_session_id="sess-1",
                 status="failed",
-                runtime_info={},
+                runtime_info={"step_event_start_seq": 1},
                 todos=[],
             )
         return None
@@ -2422,6 +2444,199 @@ async def test_execute_run_step_scopes_runtime_context_to_executor_agent(
         "orchestration_mode": "none",
         "has_boundary_consumer": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("agent_override", "step_profile_id", "expected_agent_id", "expected_profile_id"),
+    [
+        # The task profile belongs to the owner agent, not to the override agent.
+        ("system:architect", None, "system:architect", "standard"),
+        (None, None, "laforge", "developer-senior"),
+        ("system:architect", "critical", "system:architect", "critical"),
+    ],
+)
+async def test_execute_run_step_applies_task_profile_only_to_owner_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_override: str | None,
+    step_profile_id: str | None,
+    expected_agent_id: str,
+    expected_profile_id: str,
+) -> None:
+    engine = _build_engine()
+    task = TaskModel(
+        task_id="task-1",
+        title="Task",
+        created_by="user@example.com",
+        agent_id="laforge",
+        agent_profile_id="developer-senior",
+        workflow_state=WorkflowState(),
+    )
+    step_def = StepDefinition(
+        name="architect_review",
+        type="run",
+        prompt="Review the plan",
+        agent_override=agent_override,
+        agent_profile_id=step_profile_id,
+        require_deliverable=False,
+    )
+    workflow = Workflow(workflow_id="wf:test", name="Test", steps=[step_def])
+    conversation = SimpleNamespace(conversation_id="conv-1")
+    session = SimpleNamespace(
+        session_id="sess-1",
+        intaris_session_id="sess-1",
+        user_email="user@example.com",
+        parent_session_id=None,
+        delegation_mode="primary",
+        status="active",
+    )
+    owner_agent = AgentDefinition.model_validate(
+        {
+            "agent_id": "laforge",
+            "owner_email": "user@example.com",
+            "name": "LaForge",
+            "agent_type": "primary",
+            "agent_profiles": {"developer": {}, "developer-senior": {}},
+            "default_agent_profile_id": "developer",
+        }
+    )
+    override_agent = AgentDefinition.model_validate(
+        {
+            "agent_id": "system:architect",
+            "owner_email": "system@example.com",
+            "name": "Architect",
+            "agent_type": "secondary",
+            "is_system": True,
+            "agent_profiles": {"standard": {}, "critical": {}},
+            "default_agent_profile_id": "standard",
+        }
+    )
+    observed: dict[str, object] = {}
+
+    async def _resolve_step_agents(
+        *args: object, **kwargs: object
+    ) -> tuple[AgentDefinition, AgentDefinition]:
+        del args, kwargs
+        return owner_agent, override_agent if agent_override else owner_agent
+
+    async def _create_step_session(*args: object, **kwargs: object):
+        observed["session_profile_id"] = kwargs.get("agent_profile_id")
+        return conversation, session
+
+    async def _resolve_runtime(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args, kwargs
+        return SimpleNamespace(
+            tool_registry=None,
+            rebuild_tool_registry=None,
+            executor_connection=None,
+            executor_environment=SimpleNamespace(home="/home/user", cwd="/home/user"),
+            refresh_executor_pool=None,
+            runtime_info=None,
+            cleanup=lambda: asyncio.sleep(0),
+        )
+
+    async def _latest_step_run(*args: object, **kwargs: object):
+        del args, kwargs
+        return None
+
+    async def _create_step_run(*args: object, **kwargs: object):
+        observed["step_run_agent_id"] = kwargs.get("agent_id")
+        observed["step_run_profile_id"] = kwargs.get("agent_profile_id")
+        return SimpleNamespace()
+
+    async def _update_step_run(*args: object, **kwargs: object) -> bool:
+        del args, kwargs
+        return True
+
+    async def _refresh(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        return None
+
+    async def _run_step(ctx: StepContext, **kwargs: object) -> StepOutput:
+        del ctx, kwargs
+        return StepOutput(summary="done", content="done")
+
+    monkeypatch.setattr(engine, "_resolve_step_agents", _resolve_step_agents)
+    monkeypatch.setattr(engine, "_create_step_session", _create_step_session)
+    monkeypatch.setattr(engine, "_resolve_step_runtime", _resolve_runtime)
+    monkeypatch.setattr(engine._agent_loop, "run_step", _run_step, raising=False)
+    monkeypatch.setattr(engine._session_manager, "refresh_intaris_session_policy", _refresh)
+    monkeypatch.setattr(
+        "cognis.core.workflow_engine.get_latest_step_run_for_task_step",
+        _latest_step_run,
+    )
+    monkeypatch.setattr("cognis.core.workflow_engine.create_step_run", _create_step_run)
+    monkeypatch.setattr("cognis.core.workflow_engine.update_step_run", _update_step_run)
+
+    output, _step_run_id = await engine._execute_run_step(
+        task, step_def, task.workflow_state or WorkflowState(), workflow
+    )
+
+    assert output is not None
+    assert observed == {
+        "session_profile_id": expected_profile_id,
+        "step_run_agent_id": expected_agent_id,
+        "step_run_profile_id": expected_profile_id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_execute_run_step_rejects_invalid_explicit_step_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _build_engine()
+    task = TaskModel(
+        task_id="task-1",
+        title="Task",
+        created_by="user@example.com",
+        agent_id="laforge",
+        agent_profile_id="developer-senior",
+        workflow_state=WorkflowState(),
+    )
+    step_def = StepDefinition(
+        name="architect_review",
+        type="run",
+        prompt="Review the plan",
+        agent_override="system:architect",
+        agent_profile_id="developer-senior",
+        require_deliverable=False,
+    )
+    workflow = Workflow(workflow_id="wf:test", name="Test", steps=[step_def])
+    owner_agent = AgentDefinition(
+        agent_id="laforge",
+        owner_email="user@example.com",
+        name="LaForge",
+        agent_type="primary",
+    )
+    override_agent = AgentDefinition.model_validate(
+        {
+            "agent_id": "system:architect",
+            "owner_email": "system@example.com",
+            "name": "Architect",
+            "agent_type": "secondary",
+            "is_system": True,
+            "agent_profiles": {"standard": {}},
+            "default_agent_profile_id": "standard",
+        }
+    )
+
+    async def _resolve_step_agents(
+        *args: object, **kwargs: object
+    ) -> tuple[AgentDefinition, AgentDefinition]:
+        del args, kwargs
+        return owner_agent, override_agent
+
+    async def _create_step_session(*args: object, **kwargs: object):
+        del args, kwargs
+        raise AssertionError("an invalid step profile must fail before a session exists")
+
+    monkeypatch.setattr(engine, "_resolve_step_agents", _resolve_step_agents)
+    monkeypatch.setattr(engine, "_create_step_session", _create_step_session)
+
+    with pytest.raises(ValueError, match="'developer-senior' does not exist"):
+        await engine._execute_run_step(
+            task, step_def, task.workflow_state or WorkflowState(), workflow
+        )
 
 
 @pytest.mark.asyncio

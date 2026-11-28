@@ -1,8 +1,5 @@
-import type { ChartConfiguration } from 'chart.js';
-
-import { neutralChartConfig as buildNeutralChartConfig } from './rich-data';
-
 export type RichBlock = Record<string, unknown> & { type?: string; kind?: string; blocks?: unknown[] };
+export const RICH_FILTER_BLOCK_TYPES = new Set(['select', 'date_range', 'toggle', 'search', 'segmented']);
 
 export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
   'hero',
@@ -21,6 +18,7 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
   'status',
   'status_grid',
   'action',
+  'actions',
   'metric',
   'kv',
   'key_value',
@@ -35,8 +33,15 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
   'figure',
   'gallery',
   'table',
+  'data_table',
+  'select',
+  'date_range',
+  'toggle',
+  'search',
+  'segmented',
   'comparison_matrix',
   'decision_matrix',
+  'product_comparison',
   'research_answer',
   'evidence_report',
   'claim_cards',
@@ -47,15 +52,34 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
   'source_list',
   'code',
   'section_header',
+  'custom',
 ]);
 
+export interface RichPage {
+  id: string;
+  title: string;
+  icon?: string;
+  blocks: RichBlock[];
+}
+
 export interface RichDeliverablePayload {
+  actions?: Record<string, import('./components/rich/actions').ActionDefinition>;
+  chat?: import('./components/rich/document-chat').DocumentChatDeclaration;
+  data_sources?: Record<string, { artifact: string; pinned?: string }>;
+  params?: Record<string, RichParameter>;
+  timezone?: string;
+  /** Document default for unit-formatted numbers; blocks may override it. */
+  number_format?: { locale?: string; grouping?: string };
+  /** Document chart colours by series name: a hue token or #rrggbb. */
+  chart_colors?: Record<string, string>;
+  type?: 'report' | 'dashboard' | 'pulse';
   /** Optional payload-level document title. The host-supplied `title` prop
    * on `RichDeliverable` (the deliverable's own stored title/label) always
    * takes precedence when set -- this is only a fallback for payloads
    * authored with the title inline instead of as separate host metadata. */
   title?: string;
   blocks: RichBlock[];
+  pages?: RichPage[];
   assets: Record<string, unknown>[];
   sources: Record<string, unknown>[];
   datasets: Record<string, unknown>[];
@@ -64,7 +88,11 @@ export interface RichDeliverablePayload {
   media_manifest?: Record<string, Record<string, unknown>>;
 }
 
-export type RichMediaUrlFor = (mediaKey: string) => string;
+/**
+ * Media URL for a manifest key. `revisionId` names the revision whose manifest holds the key
+ * when a viewer follows a newer revision than the one it was opened with.
+ */
+export type RichMediaUrlFor = (mediaKey: string, revisionId?: string) => string;
 
 export function privateDeliverableMediaUrl(
   deliverableId: string,
@@ -75,6 +103,31 @@ export function privateDeliverableMediaUrl(
     ? `?accessor_conversation_id=${encodeURIComponent(accessorConversationId)}`
     : '';
   return `/api/v1/deliverables/${encodeURIComponent(deliverableId)}/media/${encodeURIComponent(mediaKey)}${query}`;
+}
+
+/** Widths the deliverable media routes serve as downscaled copies (`?w=`). */
+export type RichMediaWidth = 160 | 320 | 640 | 960 | 1280 | 1920;
+const DELIVERABLE_MEDIA_PATH = /^\/api\/v1\/deliverables\/(?:share\/[^/]+|[^/]+)\/media\/media_[0-9a-f]+$/;
+
+/**
+ * URL of a deliverable image sized for a slot `width` pixels wide (device
+ * pixels included). The server returns the original when that is not wider,
+ * so the browser always lays out the bytes it actually received. Other URLs
+ * are returned unchanged; viewers that enlarge an image use the original URL.
+ */
+export function richMediaDisplayUrl(src: string, width: RichMediaWidth): string {
+  if (!src) return src;
+  const origin = globalThis.location?.origin ?? 'http://relative.invalid';
+  let url: URL;
+  try {
+    url = new URL(src, origin);
+  } catch {
+    return src;
+  }
+  // Only this instance's media routes make sized copies; never touch other hosts' URLs.
+  if (url.origin !== origin || !DELIVERABLE_MEDIA_PATH.test(url.pathname)) return src;
+  url.searchParams.set('w', String(width));
+  return src.startsWith('/') ? `${url.pathname}${url.search}` : url.href;
 }
 
 export type RichPresentation = 'default' | 'pulse' | 'dashboard';
@@ -180,14 +233,32 @@ export function normalizeRichDeliverable(value: unknown): RichDeliverablePayload
   const blocks = Array.isArray(raw.blocks)
     ? raw.blocks.map((block) => block && typeof block === 'object' && !Array.isArray(block) ? block as RichBlock : { type: 'unknown', raw: block })
     : [];
+  const type = raw.type === 'report' || raw.type === 'dashboard' || raw.type === 'pulse'
+    ? raw.type : undefined;
+  const metadata = raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
+    ? { ...raw.metadata as Record<string, unknown> } : {};
+  if (type === 'report') delete metadata.presentation;
+  else if (type) metadata.presentation = type;
   return {
+    type,
+    data_sources: raw.data_sources as RichDeliverablePayload['data_sources'],
+    params: raw.params as RichDeliverablePayload['params'],
+    timezone: typeof raw.timezone === 'string' ? raw.timezone : 'UTC',
+    number_format: raw.number_format && typeof raw.number_format === 'object' && !Array.isArray(raw.number_format)
+      ? raw.number_format as RichDeliverablePayload['number_format'] : undefined,
+    chart_colors: raw.chart_colors && typeof raw.chart_colors === 'object' && !Array.isArray(raw.chart_colors)
+      ? raw.chart_colors as Record<string, string> : undefined,
     title: typeof raw.title === 'string' ? raw.title : undefined,
     blocks,
+    pages: Array.isArray(raw.pages) ? raw.pages as RichPage[] : undefined,
     assets: list('assets'),
     sources: list('sources'),
     datasets: list('datasets'),
     exports: list('exports'),
-    metadata: raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata) ? raw.metadata as Record<string, unknown> : {},
+    actions: raw.actions as RichDeliverablePayload['actions'],
+    chat: raw.chat && typeof raw.chat === 'object' && !Array.isArray(raw.chat)
+      ? raw.chat as RichDeliverablePayload['chat'] : undefined,
+    metadata,
     media_manifest: raw.media_manifest && typeof raw.media_manifest === 'object' && !Array.isArray(raw.media_manifest)
       ? Object.fromEntries(Object.entries(raw.media_manifest as Record<string, unknown>)
         .filter((entry): entry is [string, Record<string, unknown>] =>
@@ -196,14 +267,62 @@ export function normalizeRichDeliverable(value: unknown): RichDeliverablePayload
   };
 }
 
+export type RichBinding<T> = T | { bind: string } | { query: string };
+export type RichParameter =
+  | { type: 'enum'; multiple?: boolean; options: (string | number)[] | { bind: string }; default?: string | number | (string | number)[] | null }
+  | { type: 'date_range'; default: string | [string, string]; max_span_days: number; presets?: string[] | null }
+  | { type: 'number'; min: number; max: number; default: number }
+  | { type: 'boolean'; default?: boolean }
+  | { type: 'text'; max_length: number; default?: string };
+
+export interface RichDataResponse {
+  media_manifest?: Record<string, Record<string, unknown>>;
+  default_params?: Record<string, unknown>;
+  action_options?: Record<string, Record<string, unknown[]>>;
+  /** Bound action input defaults that evaluated to a valid value. */
+  action_defaults?: Record<string, Record<string, unknown>>;
+  deliverable_id: string;
+  source_vector: Record<string, { lineage_id: string; artifact_id: string; revision: number; source_time: string }>;
+  params: Record<string, unknown>;
+  options: Record<string, unknown[]>;
+  invalid_params: string[];
+  blocks: Record<string, {
+    status: 'fresh' | 'empty' | 'stale' | 'failed' | 'unavailable';
+    fields: Record<string, unknown>;
+    error: string | null;
+    source_time: string | null;
+  }>;
+  /** Document-wide chart colours by series key: a palette slot, or a hue token or #rrggbb pin. */
+  series_colors?: Record<string, number | string>;
+  evaluated_at: string;
+  evaluator_version: string;
+}
+
+export interface RichDefinitionResponse {
+  deliverable_id: string;
+  title: string;
+  rich_payload: Record<string, unknown>;
+}
+
+export interface RichDocumentWatch {
+  view_id: string;
+  deliverable_id: string;
+  mode: 'follow' | 'pinned';
+}
+
 export function resolveRichMedia(
   payload: RichDeliverablePayload,
   mediaUrlFor: RichMediaUrlFor,
 ): RichDeliverablePayload {
   const manifest = payload.media_manifest ?? {};
-  if (Object.keys(manifest).length === 0) return payload;
+  let firstFilter = true;
   const resolveBlock = (block: RichBlock): RichBlock => {
     const resolved = { ...block };
+    delete resolved.__filter_defaults;
+    if (RICH_FILTER_BLOCK_TYPES.has(String(block.type)) && firstFilter) {
+      resolved.__filter_defaults = true;
+      firstFilter = false;
+    }
     const media = block.media && typeof block.media === 'object' && !Array.isArray(block.media)
       ? block.media as Record<string, unknown>
       : null;
@@ -216,6 +335,21 @@ export function resolveRichMedia(
           src,
         };
       }
+    }
+    if (block.type === 'data_table' && Array.isArray(block.columns)) {
+      resolved.columns = block.columns.map(column => {
+        if (!column || typeof column !== 'object') return column;
+        const value = column as Record<string, unknown>;
+        if (value.format !== 'image') return value;
+        const images = (Array.isArray(value.images) ? value.images : []).flatMap(image => {
+          const declaration = image as Record<string, unknown>;
+          const key = typeof declaration?.key === 'string' ? declaration.key : '';
+          const entry = manifest[key];
+          return /^media_(?:[0-9a-f]{24}|[0-9a-f]{32})$/.test(key) && typeof entry?.mime_type === 'string' && entry.mime_type.startsWith('image/')
+            ? [{ ...declaration, ref: entry.artifact_ref, url: mediaUrlFor(key) }] : [];
+        });
+        return { ...value, images };
+      });
     }
     for (const childKey of ['blocks', 'children', 'items'] as const) {
       const children = block[childKey];
@@ -231,7 +365,30 @@ export function resolveRichMedia(
   return {
     ...payload,
     blocks: payload.blocks.map(resolveBlock),
+    pages: payload.pages?.map(page => {
+      firstFilter = true;
+      return { ...page, blocks: page.blocks.map(resolveBlock) };
+    }),
   };
+}
+
+/** Only controls authored on this page contribute to its filter affordances. */
+export function richFilterParams(blocks: RichBlock[]): string[] {
+  const names = new Set<string>();
+  const visit = (block: RichBlock) => {
+    if (RICH_FILTER_BLOCK_TYPES.has(String(block.type)) && typeof block.param === 'string') names.add(block.param);
+    blockChildren(block).forEach(visit);
+  };
+  blocks.forEach(visit);
+  return [...names];
+}
+
+/** Whether a custom block loads its source from an artifact, which needs the live data endpoint. */
+export function richUsesCustomSourceArtifact(payload: unknown): boolean {
+  const normalized = normalizeRichDeliverable(payload);
+  const visit = (block: RichBlock): boolean =>
+    (block.type === 'custom' && typeof block.source_artifact === 'string') || blockChildren(block).some(visit);
+  return [...normalized.blocks, ...(normalized.pages ?? []).flatMap(page => page.blocks)].some(visit);
 }
 
 export function blockText(block: Record<string, unknown>, key = 'content'): string {
@@ -316,9 +473,5 @@ export function richBlockRenderPlan(payload: unknown): { type: string; title: st
   };
   for (const block of normalized.blocks) visit(block);
   return plan;
-}
-
-export function neutralChartConfig(block: Record<string, unknown>): ChartConfiguration | null {
-  return buildNeutralChartConfig(block);
 }
 

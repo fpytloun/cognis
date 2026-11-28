@@ -21,6 +21,11 @@
   box-sizing: border-box;
 }
 
+/* The app gets this from Tailwind preflight, which standalone exports do not load. */
+button, input, select, textarea {
+  font-family: inherit;
+}
+
 html {
   min-width: 20rem;
   min-height: 100%;

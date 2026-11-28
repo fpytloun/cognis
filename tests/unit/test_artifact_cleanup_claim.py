@@ -80,6 +80,65 @@ async def test_attachment_and_cleanup_have_only_one_winner(tmp_path, attach_firs
 
 
 @pytest.mark.asyncio
+async def test_attached_artifacts_outlive_their_owner_row_and_conversation(tmp_path):
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/keep.db")
+    async with engine.begin() as db:
+        await db.run_sync(Base.metadata.create_all)
+    factory = create_session_factory(engine)
+    now = datetime.now(UTC)
+    try:
+        async with factory() as db:
+            # A project document whose owner row is gone, and a chat upload whose
+            # conversation was purged: both are still Library content.
+            for artifact_id, owner, conversation in (
+                ("art-owner-gone", "gone@example.com", None),
+                ("art-chat-purged", "owner@example.com", "conv-purged"),
+            ):
+                await create_artifact_record(
+                    db,
+                    artifact_id=artifact_id,
+                    namespace="uploads",
+                    object_id=artifact_id,
+                    filename="file.txt",
+                    owner_email=owner,
+                    purpose="chat_input",
+                    kind="file",
+                    mime_type="text/plain",
+                    size_bytes=10,
+                    status="attached",
+                    conversation_id=conversation,
+                    project_id="proj-shared" if conversation is None else None,
+                )
+            await create_artifact_record(
+                db,
+                artifact_id="art-expired",
+                namespace="uploads",
+                object_id="art-expired",
+                filename="file.txt",
+                owner_email="owner@example.com",
+                purpose="attachment",
+                kind="file",
+                mime_type="text/plain",
+                size_bytes=10,
+                expires_at=now - timedelta(seconds=1),
+            )
+            await db.commit()
+        store = AsyncMock()
+        service = ArtifactMaintenanceService(session_factory=factory, artifact_store=store)
+        await service.run_once()
+        await service.run_once()
+        async with factory() as db:
+            for kept in ("art-owner-gone", "art-chat-purged"):
+                row = await get_artifact_record(db, kept)
+                assert row is not None and row.status == "attached"
+            assert await get_artifact_record(db, "art-expired") is None
+        deleted = [call.args[1] for call in store.async_delete_object.await_args_list]
+        assert deleted == ["art-expired"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_storage_failure_preserves_tombstone_for_retry_without_transaction(tmp_path):
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/retry.db")
     async with engine.begin() as db:

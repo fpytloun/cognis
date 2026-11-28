@@ -638,6 +638,7 @@ class Scheduler:
                 completion_delivery=completion_delivery,
                 interaction_mode_override=getattr(sched, "interaction_mode_override", None)
                 or "none",
+                step_profile_id=getattr(sched, "step_profile_id", None),
                 session_policy=session_policy if isinstance(session_policy, dict) else None,
                 workflow_id=workflow_id,
                 project_id=getattr(sched, "project_id", None),
@@ -780,6 +781,7 @@ class Scheduler:
                 completion_delivery=completion_delivery,
                 interaction_mode_override=getattr(sched, "interaction_mode_override", None)
                 or "none",
+                step_profile_id=getattr(sched, "step_profile_id", None),
                 session_policy=session_policy if isinstance(session_policy, dict) else None,
                 workflow_id=workflow_id,
                 project_id=getattr(sched, "project_id", None),

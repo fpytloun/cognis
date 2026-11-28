@@ -99,31 +99,6 @@ BUNDLED_HOOKS: dict[str, HookDefinition] = {
 }
 
 
-_BUNDLED_STARTUP_TOOLS = {
-    "system:memory-consolidation": frozenset({"memory_search", "memory_recent", "memory_add"}),
-    "system:self-improvement": frozenset(
-        {"skill_list", "skill_get", "skill_load", "skill_patch", "skill_write"}
-    ),
-}
-
-
-def hook_startup_tool_names(session: Any) -> frozenset[str]:
-    """Select a bounded exposure hint, never a permission grant or prompt inference."""
-    metadata = getattr(session, "delegation_metadata", None)
-    if (
-        getattr(session, "delegation_mode", None) != "hook"
-        or not isinstance(metadata, dict)
-        or metadata.get("internal") is not True
-    ):
-        return frozenset()
-    hook_id = metadata.get("hook_id")
-    return (
-        _BUNDLED_STARTUP_TOOLS.get(hook_id, frozenset())
-        if isinstance(hook_id, str)
-        else frozenset()
-    )
-
-
 def hook_response(hook_id: str, definition: HookDefinition, revision: int = 1) -> dict[str, Any]:
     """Return the same public definition for every transport."""
     return HookResponse(
@@ -193,7 +168,7 @@ def validate_learning_tools(agent: Any) -> None:
     """Use the canonical builtin selector; enabling learning never grants tools."""
     from cognis.api.runtime_support import select_static_tools
 
-    required = _BUNDLED_STARTUP_TOOLS["system:self-improvement"]
+    required = {"skill_list", "skill_get", "skill_load", "skill_patch", "skill_write"}
     available = {tool.name for tool in select_static_tools(agent)}
     missing = required - available
     if missing:

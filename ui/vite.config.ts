@@ -6,11 +6,12 @@ import { svelteTesting } from '@testing-library/svelte/vite';
 import { defineConfig } from 'vitest/config';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 import { nativePdfWorker } from './scripts/native-pdf-worker.mjs';
+import { bundleAnalysis } from './scripts/bundle-analysis-plugin.mjs';
 
 export default defineConfig({
   define: { __COGNIS_APPLE_BUNDLE__: JSON.stringify(process.env.COGNIS_APPLE_BUNDLE === '1') },
   worker: { plugins: () => process.env.COGNIS_APPLE_BUNDLE === '1' ? [nativePdfWorker()] : [] },
-  plugins: [sveltekit(), svelteTesting(), viteStaticCopy({
+  plugins: [sveltekit(), svelteTesting(), ...bundleAnalysis(), viteStaticCopy({
     targets: [
       { src: 'node_modules/pdfjs-dist/cmaps/*', dest: 'pdfjs/cmaps', rename: { stripBase: true } },
       { src: 'node_modules/pdfjs-dist/standard_fonts/*', dest: 'pdfjs/standard_fonts', rename: { stripBase: true } },

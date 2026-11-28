@@ -275,6 +275,10 @@ it('keeps a playing part stable when polling refreshes its signed URL', async ()
   const view = render(AudioPlaylist, { parts: [part], playbackKey: 'recording' });
   const audio = await screen.findByLabelText('Audio part 1 of 1');
   await waitFor(() => expect(audio).toHaveAttribute('src', '/audio?token=old'));
+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function(this: HTMLMediaElement) {
+    this.dispatchEvent(new Event('play')); return Promise.resolve();
+  });
+  await fireEvent.click(screen.getByRole('button', { name: 'Play audio' }));
   await view.rerender({ parts: [{ ...part, audio_url: '/audio?token=new' }], playbackKey: 'recording' });
   expect(audio).toHaveAttribute('src', '/audio?token=old');
 });

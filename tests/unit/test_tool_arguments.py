@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import urllib.request
+
+import pytest
+
 from cognis.core.tool_arguments import ToolArgumentError, validate_tool_arguments
 from cognis.models.tool import tool_provider_exposure_schema
 from cognis.tools.builtin.orchestration import AGENT_CONVERSATION_RECOVER_CHANNEL_TOOL
@@ -145,6 +150,53 @@ def test_as_tool_result_produces_structured_payload() -> None:
 
 def test_schema_none_accepts_any_dict() -> None:
     assert validate_tool_arguments("something", {"anything": 1}, schema=None) is None
+
+
+def test_remote_schema_reference_is_never_fetched(monkeypatch: pytest.MonkeyPatch) -> None:
+    fetched: list[str] = []
+
+    def permissive_remote_schema(request: urllib.request.Request, *_args, **_kwargs):
+        fetched.append(request.full_url)
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", permissive_remote_schema)
+    schema = {
+        "type": "object",
+        "properties": {"payload": {"$ref": "https://schemas.example.test/payload.json"}},
+    }
+
+    error = validate_tool_arguments("mcp_tool", {"payload": "anything"}, schema=schema)
+
+    assert fetched == []
+    assert isinstance(error, ToolArgumentError)
+    assert error.reason == "unresolvable_schema_reference"
+
+
+def test_non_conforming_schema_still_enforces_its_required_fields() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query", "query"],
+    }
+
+    error = validate_tool_arguments("mcp_search", {}, schema=schema)
+
+    assert isinstance(error, ToolArgumentError)
+    assert error.reason == "schema_violation"
+    assert validate_tool_arguments("mcp_search", {"query": "x"}, schema=schema) is None
+
+
+def test_local_schema_reference_is_still_validated() -> None:
+    schema = {
+        "type": "object",
+        "definitions": {"name": {"type": "string"}},
+        "properties": {"name": {"$ref": "#/definitions/name"}},
+    }
+
+    assert validate_tool_arguments("tool", {"name": "x"}, schema=schema) is None
+    error = validate_tool_arguments("tool", {"name": 1}, schema=schema)
+    assert isinstance(error, ToolArgumentError)
+    assert error.reason == "schema_violation"
 
 
 def test_attach_artifact_requires_only_a_content_reference() -> None:

@@ -8,6 +8,7 @@ export function fetchUsageSummaries(
 ): Promise<UsageSummaryResponse> {
   return request<UsageSummaryResponse>('/api/v1/usage/session-summaries', {
     method: 'POST',
+    readOnly: true,
     body: JSON.stringify(body),
     signal: options.signal,
   });

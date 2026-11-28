@@ -16,7 +16,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql import operators
 
 from cognis.core.artifact_access import _work_edges
-from cognis.core.usage.access import AuthorizedUsageScope, UsageInvocation
+from cognis.core.usage.access import AuthorizedUsageScope
 from cognis.core.usage.dimensions import UsageDimensions, encode_usage_dimensions
 from cognis.core.usage.query_models import UsageQuery, UsageSummaryRequest
 from cognis.core.usage.query_populations import MEASURES
@@ -424,7 +424,7 @@ async def test_closed_managed_descendants_and_rotations_are_counted_once(account
     # No grant to use the provider-owned worker was created, nor is one required
     # for the consumer's historical HTTP accounting.
     assert (await summary(accounting, inclusion="inclusive")).items[0].available
-    scope = AuthorizedUsageScope(ACTOR, "personal", None, ACTOR, None)
+    scope = AuthorizedUsageScope(ACTOR, "personal", None, ACTOR)
     for inclusion in ("direct", "inclusive"):
         request = UsageSummaryRequest(
             items=[
@@ -520,43 +520,17 @@ async def test_unknown_unauthorized_and_duplicate_selectors(accounting):
 
 
 @pytest.mark.asyncio
-async def test_invoking_agent_summary_excludes_valid_managed_worker_usage(accounting):
+async def test_deleted_managed_worker_makes_inclusive_summary_unavailable(accounting):
     await add_session(accounting, "root")
     await add_managed(accounting)
-    invocation = UsageInvocation(
-        agent_id="agent_root", agent_owner_email=ACTOR, conversation_id="conv_root"
-    )
-    human = (await summary(accounting, inclusion="inclusive")).items[0]
-    assert human.available and human.metrics.finalized_attempts == 2
-    scoped = (await summary(accounting, inclusion="inclusive", invocation=invocation)).items[0]
-    assert scoped.available and scoped.metrics.finalized_attempts == 1
-    assert scoped.physical_sessions == 1
-    outside = (
-        await summary(
-            accounting,
-            kind="execution",
-            identifier="conv_managed_root",
-            inclusion="inclusive",
-            invocation=invocation,
-        )
-    ).items[0]
-    assert not outside.available and outside.metrics is None
+    before = (await summary(accounting, inclusion="inclusive")).items[0]
+    assert before.available and before.metrics.finalized_attempts == 2
     async with accounting.factory() as db:
         worker = await db.get(Conversation, "conv_managed")
         worker.status = "deleted"
         await db.commit()
-    malformed = (await summary(accounting, inclusion="inclusive", invocation=invocation)).items[0]
+    malformed = (await summary(accounting, inclusion="inclusive")).items[0]
     assert not malformed.available and malformed.metrics is None
-
-
-@pytest.mark.asyncio
-async def test_revoked_invoking_agent_still_denies(accounting):
-    await add_session(accounting, "root")
-    invocation = UsageInvocation(
-        agent_id="agent_worker", agent_owner_email=OTHER, conversation_id="conv_root"
-    )
-    with pytest.raises(ValueError, match="Agent access"):
-        await summary(accounting, inclusion="inclusive", invocation=invocation)
 
 
 @pytest.mark.asyncio
@@ -656,7 +630,7 @@ def test_lane_owner_is_indexable_and_other_fields_are_null_safe(activity: bool) 
 
 @pytest.mark.parametrize("dialect", [sqlite.dialect(), postgresql.dialect()])
 def test_recursive_sql_and_shared_content_lineage_compile(dialect):
-    scope = AuthorizedUsageScope(ACTOR, "personal", None, ACTOR, None)
+    scope = AuthorizedUsageScope(ACTOR, "personal", None, ACTOR)
     request = UsageSummaryRequest(
         items=[{"kind": "conversation", "id": "conv_root"}], inclusion="inclusive"
     )
@@ -693,11 +667,11 @@ async def test_budget_is_not_silently_truncated(accounting, monkeypatch):
         await summary(accounting)
     fake_session = AsyncMock()
     fake_session.execute.return_value = Mock()
-    fake_session.execute.return_value.mappings.return_value = [{}] * 1001
-    with pytest.raises(UsageQueryError, match="1000 strata"):
+    fake_session.execute.return_value.mappings.return_value = [{}] * 10001
+    with pytest.raises(UsageQueryError, match="10000 strata"):
         await cost_breakdowns(
             fake_session,
-            scope=AuthorizedUsageScope(ACTOR, "personal", None, ACTOR, None),
+            scope=AuthorizedUsageScope(ACTOR, "personal", None, ACTOR),
             query=UsageQuery(view="cost_breakdowns", start=START, end=START + timedelta(days=1)),
             population=UsagePopulationContract(),
             meta=None,
@@ -969,7 +943,7 @@ async def test_membership_preflight_authorizes_before_limit(accounting, monkeypa
         owner=OTHER,
     )
     monkeypatch.setattr(usage_membership, "MAX_MEMBERS", 1)
-    scope = AuthorizedUsageScope(ACTOR, "personal", None, ACTOR, None)
+    scope = AuthorizedUsageScope(ACTOR, "personal", None, ACTOR)
     hidden = [
         ("conversation", "private_other", "private_root"),
         ("conversation", "private_other", "private_other_root"),
@@ -1000,7 +974,7 @@ async def test_membership_preflight_counts_per_selector_and_rechecks_authority(
 
     await add_session(accounting, "root")
     monkeypatch.setattr(usage_membership, "MAX_MEMBERS", 1)
-    scope = AuthorizedUsageScope(ACTOR, "personal", None, ACTOR, None)
+    scope = AuthorizedUsageScope(ACTOR, "personal", None, ACTOR)
     async with accounting.factory() as db:
         members = _preflight_members(
             ("conversation", "conv_root", "root"), ("execution", "root", "root")

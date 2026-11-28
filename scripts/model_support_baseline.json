@@ -84,6 +84,8 @@
     "gpt-6-sol",
     "gpt-6.1-sol",
     "gpt-6.1-terra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
     "gpt-image-1",
     "gpt-image-1-mini",
     "gpt-image-1.5",
@@ -147,6 +149,8 @@
     "gpt-6-sol": "listed",
     "gpt-6.1-sol": "listed",
     "gpt-6.1-terra": "listed",
+    "gpt-6.2-astra": "listed",
+    "gpt-6.2-sol": "listed",
     "gpt-image-1": "shutdown",
     "gpt-image-1-mini": "deprecated",
     "gpt-image-1.5": "deprecated",
@@ -508,6 +512,74 @@
         "xhigh",
         "max"
       ],
+      "features": [
+        "file_search",
+        "function_calling",
+        "image_input",
+        "prompt_caching",
+        "streaming",
+        "structured_outputs",
+        "web_search"
+      ],
+      "tools": [
+        "apply_patch",
+        "code_interpreter",
+        "computer_use",
+        "file_search",
+        "hosted_shell",
+        "image_generation",
+        "mcp",
+        "skills",
+        "tool_search",
+        "web_search"
+      ]
+    },
+    "gpt-6.2-astra": {
+      "context_window": 1050000,
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "input_modalities": "text, image",
+      "responses_api": true,
+      "pricing": {
+        "input": "$8",
+        "cached_input": "$0.4",
+        "output": "$40"
+      },
+      "reasoning_efforts": [],
+      "features": [
+        "file_search",
+        "function_calling",
+        "image_input",
+        "prompt_caching",
+        "streaming",
+        "structured_outputs",
+        "web_search"
+      ],
+      "tools": [
+        "apply_patch",
+        "code_interpreter",
+        "computer_use",
+        "file_search",
+        "hosted_shell",
+        "image_generation",
+        "mcp",
+        "skills",
+        "tool_search",
+        "web_search"
+      ]
+    },
+    "gpt-6.2-sol": {
+      "context_window": 1050000,
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "input_modalities": "text, image",
+      "responses_api": true,
+      "pricing": {
+        "input": "$2",
+        "cached_input": "$0.1",
+        "output": "$10"
+      },
+      "reasoning_efforts": [],
       "features": [
         "file_search",
         "function_calling",

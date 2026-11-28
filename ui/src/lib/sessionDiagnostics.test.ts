@@ -23,7 +23,7 @@ function detail(sessionId: string, promptTokens: number): SessionInfoData {
       prompt_tokens: promptTokens,
       max_context_tokens: 100,
       percentage: promptTokens,
-      loop_pressure_threshold: 80,
+      context_projection_policy: { trigger_tokens: 76, cross_turn_target_tokens: 22, within_turn_target_tokens: 31 },
       effective_prompt_budget: 90,
     },
     last_generation: {

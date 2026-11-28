@@ -61,7 +61,7 @@ async function fixture() {
   const digest = await textDigest(sourceText);
   const resolved: ResolvedFeedbackSource = { source, source_token: crypto.randomUUID(), content_digest: digest, subject_id: crypto.randomUUID(),
     context: { kind: 'chat', conversation_id: scope.conversation_id! }, availability: 'available',
-    capabilities: { read: true, comment: true, moderate: false, dispatch: false, disclose: false }, permitted_locator_kinds: ['text'],
+    capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: false, disclose: false }, permitted_locator_kinds: ['text'],
     canonical_text: { representation: 'feedback-text-v1', text_digest: digest, length: sourceText.length, available_ranges: [[0, sourceText.length]] },
     lineage_id: null, revision: null, latest_content_ref: null, title: null, format: 'markdown' };
   controller = new FeedbackController(source, resolved.context, true);
@@ -160,7 +160,7 @@ describe('chat adapter reactive owner lifetime', () => {
     invalidateCoordination();
     expect(invalidatePresentation).toHaveBeenCalledOnce();
     expect(get(owner.presenter.state).target).toBeNull();
-    view.unmount();
+    await view.unmount();
     expect(removals).toBe(1);
     owner.dispose();
     expect(deferred.invalidationListeners.size).toBe(0);

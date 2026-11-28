@@ -38,6 +38,27 @@ class ExecutorResourceCollector:
 
     def __init__(self) -> None:
         self._ollama_store_probe: asyncio.Task[DiskResourceSnapshot | None] | None = None
+        self._ollama_client: httpx.AsyncClient | None = None
+        self._ollama_client_lock = asyncio.Lock()
+
+    async def aclose(self) -> None:
+        """Close the reused Ollama HTTP client."""
+
+        client, self._ollama_client = self._ollama_client, None
+        if client is not None:
+            await client.aclose()
+
+    async def _get_ollama_client(self) -> httpx.AsyncClient:
+        async with self._ollama_client_lock:
+            if self._ollama_client is None:
+                # Client construction loads the TLS CA bundle from disk; under
+                # memory pressure that alone can stall the event loop.
+                self._ollama_client = await asyncio.to_thread(
+                    httpx.AsyncClient,
+                    timeout=httpx.Timeout(_OLLAMA_TIMEOUT_SECONDS),
+                    trust_env=False,
+                )
+            return self._ollama_client
 
     async def collect(
         self,
@@ -47,7 +68,9 @@ class ExecutorResourceCollector:
         ollama_model_store_path: str | None = None,
     ) -> ExecutorResourceSnapshot:
         common_task = asyncio.create_task(asyncio.to_thread(_collect_common_resources))
-        ollama_task = asyncio.create_task(_collect_ollama(ollama_endpoint))
+        ollama_task = asyncio.create_task(
+            _collect_ollama(await self._get_ollama_client(), ollama_endpoint)
+        )
         ollama_store_task = asyncio.create_task(
             self._collect_ollama_model_store_bounded(ollama_model_store_path)
         )
@@ -266,15 +289,15 @@ def _parse_memory_size(value: Any) -> int | None:
     return int(amount * multiplier)
 
 
-async def _collect_ollama(base_url: str = OLLAMA_MANAGED_ENDPOINT) -> OllamaResourceSnapshot:
-    timeout = httpx.Timeout(_OLLAMA_TIMEOUT_SECONDS)
+async def _collect_ollama(
+    client: httpx.AsyncClient, base_url: str = OLLAMA_MANAGED_ENDPOINT
+) -> OllamaResourceSnapshot:
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            version_result, tags_result, running_result = await asyncio.gather(
-                _get_ollama_json(client, f"{base_url}/api/version"),
-                _get_ollama_json(client, f"{base_url}/api/tags"),
-                _get_ollama_json(client, f"{base_url}/api/ps"),
-            )
+        version_result, tags_result, running_result = await asyncio.gather(
+            _get_ollama_json(client, f"{base_url}/api/version"),
+            _get_ollama_json(client, f"{base_url}/api/tags"),
+            _get_ollama_json(client, f"{base_url}/api/ps"),
+        )
     except Exception:
         return OllamaResourceSnapshot(status="unreachable")
 

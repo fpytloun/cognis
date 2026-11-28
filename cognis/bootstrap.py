@@ -163,6 +163,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
 
     from cognis.store.app_channels import ensure_app_channels
     from cognis.store.app_contact_schema import ensure_app_contact_schema, repair_app_contact_titles
+    from cognis.store.executor_tool_names_schema import ensure_executor_observed_tool_names
     from cognis.store.task_outcome_schema import ensure_task_outcome_schema
     from cognis.store.usage.schema import ensure_usage_schema
 
@@ -200,6 +201,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_avatar_image_id_column)
         await conn.run_sync(_ensure_executor_runtime_state_columns)
         await conn.run_sync(_ensure_executor_token_version_column)
+        await conn.run_sync(ensure_executor_observed_tool_names)
         await conn.run_sync(_ensure_skill_versioning_columns)
         await conn.run_sync(_ensure_skill_linked_tools_column)
         await conn.run_sync(_ensure_skill_decomposition_columns)
@@ -216,6 +218,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_task_completion_delivery_columns)
         await conn.run_sync(ensure_task_outcome_schema)
         await conn.run_sync(_ensure_task_interaction_override_columns)
+        await conn.run_sync(_ensure_step_profile_reference_columns)
         await conn.run_sync(_ensure_task_escalation_timeout_column)
         await conn.run_sync(_ensure_task_creator_agent_column)
         await conn.run_sync(_ensure_workflow_creation_origin)
@@ -297,6 +300,16 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         from cognis.store.document_sharing_schema import ensure_document_sharing
 
         await conn.run_sync(ensure_document_sharing)
+        from cognis.store.document_drafts_schema import ensure_document_drafts
+
+        await conn.run_sync(ensure_document_drafts)
+        from cognis.store.deliverable_actions_schema import ensure_deliverable_actions
+
+        await conn.run_sync(ensure_deliverable_actions)
+        from cognis.store.conversation_drivers_schema import ensure_conversation_drivers
+
+        await conn.run_sync(ensure_conversation_drivers)
+        await conn.run_sync(_remove_retired_settings)
         if not is_postgresql:
             await conn.run_sync(_ensure_work_load_indexes)
 
@@ -379,6 +392,17 @@ def _ensure_direct_turn_requests_table(sync_conn: object) -> None:
     from cognis.store.models import DirectTurnRequestRow
 
     cast(Any, DirectTurnRequestRow.__table__).create(bind=sync_conn, checkfirst=True)
+
+
+# Settings without a reader any more; migration 194 deletes the same rows.
+_RETIRED_SETTING_KEYS = ("session.compaction_threshold",)
+
+
+def _remove_retired_settings(sync_conn: object) -> None:
+    from cognis.store.models import Setting
+
+    table = cast(Any, Setting.__table__)
+    cast(Any, sync_conn).execute(table.delete().where(table.c.key.in_(_RETIRED_SETTING_KEYS)))
 
 
 def _ensure_schedule_fires_table(sync_conn: object) -> None:
@@ -2176,6 +2200,8 @@ def _ensure_user_management_columns(sync_conn: object) -> None:
         execute(text("ALTER TABLE users ADD COLUMN disabled_at TIMESTAMP WITH TIME ZONE"))
     if "disabled_by" not in user_columns:
         execute(text("ALTER TABLE users ADD COLUMN disabled_by VARCHAR"))
+    if "avatar_image_id" not in user_columns:
+        execute(text("ALTER TABLE users ADD COLUMN avatar_image_id VARCHAR"))
 
 
 def _ensure_conversation_last_read_at(sync_conn: object) -> None:
@@ -3062,6 +3088,20 @@ def _ensure_task_interaction_override_columns(sync_conn: object) -> None:
         execute(text("ALTER TABLE tasks ADD COLUMN interaction_mode_override VARCHAR"))
 
 
+def _ensure_step_profile_reference_columns(sync_conn: object) -> None:
+    """Add the task, schedule and conversation step-profile references (migration 200)."""
+
+    inspector = cast(Any, inspect(sync_conn))
+    execute = sync_conn.execute  # type: ignore[attr-defined]
+    for table in ("tasks", "schedules", "conversations"):
+        try:
+            columns = {column["name"] for column in inspector.get_columns(table)}
+        except Exception:
+            continue
+        if "step_profile_id" not in columns:
+            execute(text(f"ALTER TABLE {table} ADD COLUMN step_profile_id VARCHAR"))
+
+
 def _ensure_task_escalation_timeout_column(sync_conn: object) -> None:
     """Support optional task-level escalation deadlines on existing databases."""
     inspector = cast(Any, inspect(sync_conn))
@@ -3391,12 +3431,21 @@ async def seed_default_settings(session: AsyncSession) -> None:
 async def seed_builtin_management_skills(session: AsyncSession) -> None:
     """Seed first-party Cognis management skills if they do not exist."""
 
+    import asyncio
+
+    from cognis.core.rich_examples import load_rich_skill_assets
     from cognis.store.models import SkillRow
+    from cognis.store.queries import create_skill_asset
+
+    rich_assets = await asyncio.to_thread(load_rich_skill_assets)
 
     for skill in _BUILTIN_MANAGEMENT_SKILLS:
         defaults = get_system_skill_default(str(skill["skill_id"]))
         assert defaults is not None
         skill_id = str(skill["skill_id"])
+        asset_manifest = (
+            [asset for asset, _ in rich_assets] if skill_id == "cognis-rich-deliverable" else []
+        )
         now = datetime.now(UTC)
         linked_tool_ids = cast(list[object], defaults.get("linked_tool_ids") or [])
         tags = cast(list[object], defaults["tags"])
@@ -3451,6 +3500,7 @@ async def seed_builtin_management_skills(session: AsyncSession) -> None:
             existing.linked_tool_ids,
             existing.prompt_templates,
             steps=steps,
+            asset_manifest=asset_manifest,
         )
         current_version = (
             await get_skill_version(session, existing.current_version_id)
@@ -3471,7 +3521,10 @@ async def seed_builtin_management_skills(session: AsyncSession) -> None:
             secret_placeholders=None,
             steps=steps,
             decomposition_source_hash=None,
+            asset_manifest=asset_manifest,
         )
+        for asset in asset_manifest:
+            await create_skill_asset(session, skill_version_id=version_row.version_id, **asset)
         await set_current_version(session, existing.skill_id, version_row.version_id)
         existing.current_version_id = version_row.version_id
 
@@ -3538,9 +3591,12 @@ async def bootstrap_runtime(
             await engine.dispose()
             raise RuntimeError(schema_status.error or "Database schema is incompatible")
 
+    from cognis.store.step_profiles import seed_step_profiles
+
     async with session_factory() as session:
         await _lock_initial_admin_seed(session, config)
         await seed_default_settings(session)
+        await seed_step_profiles(session)
         await seed_system_agents(session)
         await seed_builtin_management_skills(session)
         config = await maybe_seed_initial_admin(session, config, password_hasher)

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cognis.executor.runner import ExecutorRunner
+from cognis.executor.runtime_capability_probe import collect_runtime_capabilities
 from cognis.executor.unary_dedup import is_replay_safe_unary_method
 from cognis.models.tool import ExecutorConfig
 
@@ -492,14 +493,14 @@ def test_accepted_call_ledger_is_bounded_and_flags_overflow() -> None:
 def test_ready_params_report_fast_resume_state() -> None:
     runner = _runner()
 
-    cold = runner._build_ready_params(None)
+    cold = runner._build_ready_params(None, collect_runtime_capabilities())
     assert cold["configured"] is False
     assert cold["config_version"] == 0
 
     runner._configured = True
     runner._config_version = 7
     runner._runtime_state = "active"
-    warm = runner._build_ready_params(None)
+    warm = runner._build_ready_params(None, collect_runtime_capabilities())
     assert warm["configured"] is True
     assert warm["config_version"] == 7
     assert warm["runtime_state"] == "active"

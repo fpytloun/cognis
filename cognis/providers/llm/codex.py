@@ -17,7 +17,7 @@ CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
 CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_USAGE_DASHBOARD_URL = "https://chatgpt.com/codex/settings/usage"
-CODEX_CLIENT_VERSION = "0.155.0"
+CODEX_CLIENT_VERSION = "0.170.0"
 CODEX_MODEL_CACHE_TTL_SECONDS = 300.0
 
 _CODEX_CATALOG: dict[str, dict[str, Any]] | None = None

@@ -484,6 +484,15 @@ async def _settings(
                     raise api_exception(404, "not_found", "Step profile not found")
                 return {"profile": profile, "revision": snapshot["revision"]}
             return snapshot
+        if operation == "duplicate":
+            result = await deps.step_profiles.duplicate(
+                actor,
+                args["profile_id"],
+                args["new_profile_id"],
+                args.get("new_name"),
+                preview=args.get("preview", False),
+            )
+            return {"result": result, "revision": (await deps.step_profiles.read())["revision"]}
         payload = None
         if operation in {"create", "update"}:
             cls = StepProfileCreateRequest if operation == "create" else StepProfileUpdateRequest
@@ -500,6 +509,7 @@ async def _settings(
             payload,
             expected_revision=args["expected_revision"],
             preview=args.get("preview", False),
+            replacement_profile_id=args.get("replacement_profile_id"),
         )
         return {"result": result, "revision": (await deps.step_profiles.read())["revision"]}
     if action == "web_update":

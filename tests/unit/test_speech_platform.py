@@ -1184,6 +1184,17 @@ async def test_elevenlabs_native_wire_contract_and_limits(monkeypatch):
         request_kwargs=config,
     )
     assert transcript.text == "Transcript"
+    assert b'name="no_verbatim"' not in calls[-1].content
+    await elevenlabs.transcribe(
+        audio_bytes=b"data",
+        mime_type="audio/wav",
+        filename="sample.wav",
+        model="elevenlabs/scribe_v2",
+        language="en",
+        prompt=None,
+        request_kwargs=config,
+    )
+    assert b'name="no_verbatim"\r\n\r\ntrue\r\n' in calls[-1].content
     with pytest.raises(ValueError):
         await elevenlabs.synthesize(
             text="Hello",

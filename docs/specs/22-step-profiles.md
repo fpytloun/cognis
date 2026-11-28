@@ -30,7 +30,7 @@ Two constraints shape the design:
 
 ### 1. Permissive by default
 
-The default profile is `unrestricted`. It applies no filter. All tools exposed by the agent's executor are visible. `unrestricted` is the baseline for direct chat, `system:direct`, `system:general-task`, `system:creative`, every user-authored workflow, and every ad-hoc delegation.
+The default profile is `system:default`. It selects every authorized tool (`all_tools`), exposes built-in and executor tools directly, and keeps MCP integrations and low-frequency tools search-only through its `deferred` list. It applies to every step that names no profile: user-authored workflow steps without a profile and ad-hoc delegations. Interactive chats use `system:direct-default`.
 
 ### 2. Restrictions are expressed as a matrix over classification
 
@@ -42,15 +42,15 @@ Builtins and executor-native tools declare classification in code. Skills can de
 
 ### 4. Soft and hard modes are separate
 
-`soft` mode narrows the default-visible tool surface to the profile matrix plus explicit includes/excludes, while keeping the searchable inventory broad for that step. `hard` mode narrows both the visible surface and the searchable inventory to the hard-approved subset.
+`soft` mode narrows the default-visible tool surface to the profile matrix plus explicit includes/excludes, while keeping the searchable inventory broad for that step. `hard` mode narrows the visible surface, the searchable inventory and what the step may call to the hard-approved subset: a call outside it is rejected at dispatch (see Enforcement).
 
 ### 5. Per-step overrides, exclude wins
 
 Each step can add explicit include and exclude lists. Exclude always wins. Overrides apply only when the profile is restrictive.
 
-### 6. Profiles are code, not data
+### 6. Profiles are stored data with seeded defaults
 
-The three profile rule sets are defined in code, reviewed, and stable. Users do not author profiles; they author workflows and pick a profile.
+Profiles live in the `step_profiles` table. The `system:*` profiles are seeded by bootstrap from code; a system profile edited by an admin is marked `customized` and is never re-synced, a pristine one follows the seed of the running release, and a reset restores the seed. Admins can create custom profiles. The deferral lists and the direct default's agent-group rule, which used to be code constants, are fields of the stored profiles.
 
 ## Profile Semantics
 
@@ -67,8 +67,9 @@ The capability columns are:
 - `privileged`
 - `destructive`
 
-### Seeded presets in v1
+### Seeded presets
 
+- `system:default`
 - `system:direct-default`
 - `system:general-task`
 - `system:research`
@@ -205,6 +206,49 @@ Semantics:
 - `include` can re-admit tools that the profile would have hidden. It cannot re-admit anything below the controller's non-bypassable category set (none currently; reserved for future).
 - Unclassified tools hidden by a restrictive profile are the most common use of `include`; the editor surfaces them with a one-click affordance.
 
+## Precedence
+
+One profile is resolved per turn from these levels, most specific first:
+
+1. **step**: the workflow step's `step_profile_id` and inline `step_profile` (inline rules merge over the referenced profile). An unset or `soft` `step_profile_mode` keeps the referenced profile's mode; `hard` makes it hard. A step cannot soften a hard stored profile.
+2. **conversation**: `conversations.step_profile_id` (set with `PATCH /api/v1/conversations/{id}`; applies from the next turn).
+3. **task**: `tasks.step_profile_id` (set through the task API; schedules carry `schedules.step_profile_id` and copy it to every task they create).
+4. **agent**: `agent.tools.step_profile_id` (agent editor, Tools tab).
+5. **default**: `system:default`.
+
+**Interactive chats** (direct and task-control chats) run a contract step that only names `system:direct-default`, so there the contract is the least specific level: conversation > agent > `system:direct-default`. A chat forked from a task step that ran under a stored profile keeps that profile as its step level; a step without a recorded profile is treated like any other chat, so its chat or agent profile applies. A chat with neither a conversation nor an agent profile resolves exactly as before.
+
+**Managed channel conversations** add their immutable creation snapshot as a hard boundary of every turn: only snapshot IDs that are also in the explicit allowlist pass (the two child control tools are always in it), and a snapshot without IDs admits nothing. The channel's own conversation profile can shape exposure inside that boundary but never widen it. `external_managed_policy` still applies the memory floor and controller-schema filtering. Creating a channel from a stored profile is not offered yet: adding the parameter to `agent_conversation_create_channel` would change a directly exposed schema and invalidate every chat's prompt-cache prefix once.
+
+The most specific level that names a profile shapes exposure. Every hard profile at a less specific level is a boundary: the step sees only tools all of them select, so an agent- or task-level hard profile holds inside every step. Soft profiles never limit other levels.
+
+### Unavailable profiles
+
+A step profile reference that can no longer be used fails clearly; nothing falls back to the default profile or to "no tools". This covers every level: a workflow step's `step_profile_id`, a conversation, task or agent profile, the profile a task-step chat keeps, and a document chat's declared profile (which must also still be hard). The single owner is `StepProfileRegistry.require_definition`, which raises `StepProfileUnavailableError(profile_id, referenced_by)` with code `step_profile_unavailable` and the message "Step profile '‹id›' is no longer available (selected by the ‹referrer›)." System profiles are code-defined, cannot be deleted and resolve from their seed.
+
+| Where | What the user sees |
+|---|---|
+| Workflow or task step | The step fails with the message. An interactive task opens a needs-attention gate; an unattended task (a schedule's) fails with the message as its summary. The step is not retried, since a retry cannot bring the profile back. |
+| Deterministic `tool_call` step | The step fails before its call counts as dispatched, so a retry after the reference is fixed runs it. Its `on_error` cannot continue or skip past it: like a model step, an interactive task asks for attention and an unattended one fails with the message. |
+| Interrupted call awaiting recovery | Settling or recovering a call needs its profile, so the task pauses with the message and keeps the pending call and its step run, for model and deterministic steps alike; resuming after the fix settles the original call without sending it again. |
+| Interactive, managed or channel chat | The turn is refused with the message before the model is asked or any tool runs. The turn error has code `step_profile_unavailable`, and durable history keeps the message. |
+| Document chat | The panel shows the message (`reason: step_profile_unavailable`) when the declared, agent or conversation profile is unavailable; sending returns 409 `step_profile_unavailable` with the message. A message admitted before the profile became unavailable shows a `refused` transcript event with the message; no other system notice reaches readers. |
+| Task rerun | 409 `step_profile_unavailable`. |
+| API writes (task, schedule, agent, conversation) | 400 `step_profile_unavailable` with `details.profile_id` and `details.referenced_by`. |
+
+Deletion protection prevents most of these: see `find_step_profile_references`. The runtime error remains the backstop for races and direct data changes.
+
+## Enforcement
+
+Hard mode is enforced, not only hidden. The resolved profile becomes a turn-owned `ToolScope` (`cognis.core.tool_router.tool_scope_for`) that:
+
+- filters the searchable inventory, deferred task tools and capability controller tools (orchestration, credential tools, managed-channel child controls) from exposure, so `search_tools`, `describe_tool` and `validate_tool_call` never show an out-of-scope tool;
+- makes `call_tool` answer `{"status": "rejected", "reason": "tool_not_in_profile"}` for a target that exists outside the profile;
+- rejects a direct call by name in the tool loop, in orchestration dispatch (including parallel precompute and Python program children) and in `ToolRouter.execute`, before evidence collection, Intaris evaluation or any route;
+- limits a Python program's plan to in-scope tools.
+
+Execution-contract tools (`step_complete`, `write_deliverable`, `attach_artifact`, questions, todo, the discovery kernel, `switch_agent_profile`, `switch_executor`) belong to the step contract and are never profile-limited. The scope only removes authority: every admitted call is still evaluated by Intaris. Soft mode adds no dispatch limit. A hard profile that includes `delegate` (as `system:general-task` does) lets the step start a delegate, which runs with its own agent's tools.
+
 ## Exposure Resolution
 
 Order of operations in `cognis.core.tool_exposure.prepare_tool_exposure`:
@@ -250,6 +294,29 @@ Shipped mapping for v1 (see [`21-workflow-deliverables.md`](21-workflow-delivera
 Rationale: direct and general-purpose system workflows now use named soft presets instead of `unrestricted`. This still keeps the default experience broad, but lets the controller hide noisy meta-tools and keep workflow behavior consistent across direct chat, general tasks, creative work, and memory-heavy follow-up steps.
 
 ## Storage
+
+### `step_profiles`
+
+```
+step_profiles (
+  profile_id   VARCHAR PRIMARY KEY,       -- system:* reserved for seeds
+  name         VARCHAR NOT NULL,
+  description  TEXT NOT NULL,
+  mode         VARCHAR NOT NULL,          -- soft | hard
+  config       JSON NOT NULL,             -- StepProfileConfig
+  is_system    BOOLEAN NOT NULL,
+  customized   BOOLEAN NOT NULL,          -- system row edited away from its seed
+  revision     INTEGER NOT NULL,
+  updated_by   VARCHAR NULL,
+  created_at, updated_at TIMESTAMP NOT NULL
+)
+```
+
+`StepProfileConfig` holds `matrix`, `tool_overrides.include/exclude`, `allow_tool_search`, and the optional `all_tools`, `deferred` (selectors kept search-only; unset inherits `system:default`) and `agent_group_exposure` (profile groups exposed directly when the agent's `tools.tool_groups` lists them; soft mode only). Selectors are a tool name, a stable tool ID, or `source:<type>`. Unset optional fields are omitted when serialized, so inline profiles in stored workflow definitions keep their bytes, and the three fields are left out of the JSON schemas that model-facing workflow tools embed.
+
+Migration 198 creates the table; `seed_step_profiles` (runtime bootstrap) seeds system rows, re-syncs pristine ones, and imports the pre-table settings documents `workflow.step_profile_overrides` and `workflow.step_profiles_custom` once, deleting them in the same transaction under the guard that pre-table writers hold (`lock_local_model_dispatch_guard`). Bootstrap re-sync and the legacy import update a system row only by compare-and-set on its revision, so a concurrent admin edit is never overwritten. Every mutation writes a fresh token to `internal.step_profile_store_revision` (pre-table controllers keep incrementing their own integer key during a rolling upgrade); each controller replica compares it at the start of a turn and reloads its profile snapshot when it differs. A turn resolves its profile once and every consumer (exposure, discovery, skill activation) reads that result.
+
+Rolling upgrade limit: an admin edit made through a pre-table controller while both versions run is written to the legacy settings documents. New replicas see it only after the next controller start imports it; it is never lost. When the stored profile was also edited through a new controller, the stored version stays authoritative and the differing legacy edit is imported as a separate custom profile `legacy-<profile>-<digest>` named "<name> (pre-upgrade edit)" for the admin to merge. Downgrade merges table rows into the legacy documents and keeps entries a controller never imported.
 
 ### `mcp_tool_classifications`
 
@@ -301,6 +368,11 @@ These logs must continue to avoid raw user message content, skill instructions, 
 
 ## UI Surface
 
+- **Settings → Tools → Step profiles** (`ui/src/lib/components/settings/StepProfilesSettings.svelte`, admin only) lists every profile with its mode and usage counts and offers create, edit, duplicate, reset (built-in) and delete (custom). The editor covers name, description, mode, the capability matrix and include/exclude lists filled from `GET /api/v1/tools/catalog` (builtin, executor-native, observed local MCP and visible skill tools, unique by stable tool ID) or a typed selector.
+- **Settings API**: `GET/POST /api/v1/settings/step-profiles`, `PUT/DELETE /api/v1/settings/step-profiles/{id}` (`DELETE` accepts `replacement_profile_id`), `POST .../{id}/duplicate`, `GET .../{id}/references`. `manage_settings` offers the same operations (`step_profiles_duplicate`, `step_profiles_reset` with `replacement_profile_id`).
+- **Deletion protection** (`find_step_profile_references`): workflows, system workflow overrides, runnable tasks (draft, queued, ready, running, paused, failed) for their own profile (`tasks`) and for the workflow definition they pinned (`task_workflows`), schedules, agents, per-user system agent overrides (`system_agent_overrides`), conversations with a profile that are not deleted, archived ones included because they can be restored (`conversations`), chats continued from a task step (`task_step_chats`, which keep the step's profile in their fork metadata), documents whose live head (the highest live revision, which the chat reads) declares the profile (`deliverables`, recorded by the deliverable write as `render_metadata.chat_step_profile`) and document chats bound to it (`document_chats`) count as uses. Deleting a custom profile in use needs a replacement, which moves task, schedule, agent, system agent override and conversation references in the same transaction; each move re-checks that the row still names the profile (and that a task is still runnable), and agent and override rows are locked first. Workflow, pinned task workflow, task-step chat, document and document chat uses always block: their owners revise the workflow or document, or finish the task or chat. Every admin sees the counts; resource IDs are listed only for the caller's own resources. Finished tasks keep their historical reference, and a rerun of a task whose profile no longer exists fails with a clear error. No backfill is needed: before custom profiles existed, documents could declare only system profiles, which cannot be deleted, so every document that can name a deletable profile was written by code that records it.
+- **Accepted limit**: a task, schedule, agent or conversation write validates its profile outside the profile store's lock, so a write racing a deletion can still commit a reference to the deleted profile; that reference then fails the next turn visibly (unknown profile) instead of running without the limit. Continuing a task step in a chat validates the step's profile when the chat is opened, and every turn of such a chat refuses to run if that profile no longer exists, like every other reference (see Unavailable profiles).
+
 - **Workflow step editor** exposes `step_profile` as a dropdown (three options). A help panel lists the allowed categories for the selected profile and shows the agent's visible tool set under those rules.
 - When the profile is restrictive, a `tool_overrides` panel appears with two lists (include, exclude) and a "Include all unclassified" shortcut.
 - **MCP server detail page** lists the server's tools with columns: tool name, inferred category, inferred side_effect, source (annotation | heuristic | override), and an "Override" action. No review gate, no trust flag.
@@ -318,7 +390,7 @@ These logs must continue to avoid raw user message content, skill instructions, 
 
 ## Security
 
-Profiles do not enforce security. They reduce surface, which indirectly reduces opportunities for tool misuse, but the authoritative gates remain:
+Soft profiles do not enforce security; they reduce surface. Hard profiles are an authorization boundary at dispatch (see Enforcement), in addition to, never instead of, the authoritative gates:
 
 - Intaris evaluate on every non-bypassable call.
 - User-scoped executor membership (a user's MCPs never leak to other users, regardless of profile).

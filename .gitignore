@@ -19,6 +19,8 @@ ui/.selection-copy-artifacts/
 ui/.chat-workspace-results/
 ui/.component-runtime-build/
 ui/.window-drag-build/
+ui/.doc-window-build/
+ui/.doc-window-results/
 ui/e2e/window-drag/node_modules/
 ui/review-artifacts/
 cognis/ui_dist/

@@ -124,6 +124,37 @@ async def test_direct_chat_revision_keeps_history_and_hides_old_from_discovery(
         assert (summary.latest_revision, summary.revision_count) == (2, 2)
 
 
+async def test_artifact_write_cannot_replace_step_owned_output(task_continuation_db) -> None:
+    from cognis.tools.builtin.artifact_tools import handle_artifact_tool
+
+    factory = task_continuation_db
+    await _chat_conversation(factory)
+    async with factory() as db:
+        row = await create_deliverable(
+            db,
+            step_run_id="sr-owner",
+            content="Canonical step output",
+            artifact_store=factory.artifact_store,
+        )
+        await db.commit()
+        base = row.deliverable_id
+    result = await handle_artifact_tool(
+        "artifact_write",
+        {"supersedes": base, "filename": "replacement.md", "content": "Unauthorized replacement"},
+        llm=None,
+        artifact_store=factory.artifact_store,
+        session_factory=factory,
+        user_email=OWNER,
+        runtime_metadata={"conversation_id": "conv-chat", "agent_id": "agent-owner"},
+    )
+    assert result.is_error
+    assert result.metadata["reason"] == "step_owned_deliverable"
+    async with factory() as db:
+        summary = await get_deliverable_lineage_summary(db, row)
+        assert summary.latest_deliverable_id == base
+        assert summary.revision_count == 1
+
+
 async def test_superseding_old_revision_reports_latest(task_continuation_db) -> None:
     factory = task_continuation_db
     await _chat_conversation(factory)

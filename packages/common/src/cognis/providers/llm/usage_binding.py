@@ -31,6 +31,9 @@ class UsageBinding:
     model_info: ModelInfo | None = field(default=None, kw_only=True, repr=False)
     provider_config: Mapping[str, Any] | None = field(default=None, kw_only=True, repr=False)
     media_operation: UsageMediaOperation | None = field(default=None, kw_only=True)
+    # Measured duration of the exact audio sent; pre-reported so failed and
+    # timed-out attempts carry it. A provider-reported duration replaces it.
+    input_audio_ms: int | None = field(default=None, kw_only=True)
 
     def attribution(self) -> UsageAttribution:
         """Bind the payer per target without rewriting the logical usage subject."""
@@ -70,6 +73,10 @@ class UsageBinding:
                 semantic_profile=semantic_profile,
             )
             attempt.on_generated = self.request.mark_generated
+            if self.input_audio_ms is not None:
+                attempt.accumulator.report_extra(
+                    "input_audio_duration_ms", self.input_audio_ms, source="adapter", derived=True
+                )
             return attempt
         except Exception:
             self.request.capture.failed_events += 1

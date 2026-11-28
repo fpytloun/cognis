@@ -16,6 +16,7 @@ describe('Apple safe-area contract', () => {
   it('keeps bottom safe-area handling centralized in the shared app variable', () => {
     const offenders = productionSources('src').filter((path) => (
       path !== 'src/app.css'
+      && path !== 'src/lib/theme/primitives.css'
       &&
       readFileSync(path, 'utf8').includes('safe-area-inset-bottom')
     ));
@@ -35,7 +36,8 @@ describe('Apple safe-area contract', () => {
   it('anchors closed app frames to fixed viewport edges instead of viewport-unit height', () => {
     const layout = readFileSync('src/routes/(app)/+layout.svelte', 'utf8');
     const dialog = readFileSync('src/lib/components/ui/BlockingDialog.svelte', 'utf8');
-    const styles = readFileSync('src/app.css', 'utf8');
+    const styles = readFileSync('src/app.css', 'utf8')
+      + readFileSync('src/lib/theme/primitives.css', 'utf8');
 
     expect(layout).toContain('app-shell-viewport app-viewport-frame fixed inset-x-0');
     expect(layout).not.toContain('h-[var(--app-viewport-height,100dvh)]');
@@ -70,7 +72,8 @@ describe('Apple safe-area contract', () => {
   });
 
   it('uses one ordinary bottom comfort inset for application chrome', () => {
-    const styles = readFileSync('src/app.css', 'utf8');
+    const styles = readFileSync('src/app.css', 'utf8')
+      + readFileSync('src/lib/theme/primitives.css', 'utf8');
     const tabBar = readFileSync('src/lib/components/BottomTabBar.svelte', 'utf8');
     const chat = readFileSync('src/routes/(app)/chat/[conversationId]/+page.svelte', 'utf8');
     const compactChat = readFileSync('src/lib/components/chat-v2/CompactConversationChat.svelte', 'utf8');

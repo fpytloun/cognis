@@ -52,7 +52,9 @@ def test_context_messages_keep_supplied_order_and_primary_is_last() -> None:
     ]
 
 
-def test_history_uses_explicit_metadata_and_legacy_event_timestamp() -> None:
+def test_history_renders_only_persisted_metadata_never_the_recorded_event_time() -> None:
+    """The Intaris time is absent on locally appended events; using it would make
+    the prompt depend on which replica built it."""
     explicit = CachedEvent(
         seq=1,
         type="user_message",
@@ -87,10 +89,13 @@ def test_history_uses_explicit_metadata_and_legacy_event_timestamp() -> None:
         'untrusted="true">context</message>\n'
         '<message ts="2026-08-01T10:15:00Z" channel="signal">primary</message>'
     )
-    assert messages[1]["content"] == ('<message ts="2026-08-01T11:00:00Z">legacy</message>')
+    assert messages[1]["content"] == "legacy"
+    assert events_to_messages([legacy]) == events_to_messages(
+        [CachedEvent(seq=2, type="user_message", data={"content": "legacy"})]
+    )
 
 
-def test_invalid_explicit_timestamp_uses_event_fallback_with_provenance() -> None:
+def test_invalid_explicit_timestamp_keeps_provenance_without_a_timestamp() -> None:
     event = CachedEvent(
         seq=1,
         type="user_message",
@@ -107,8 +112,7 @@ def test_invalid_explicit_timestamp_uses_event_fallback_with_provenance() -> Non
     )
 
     assert events_to_messages([event])[0]["content"] == (
-        '<message ts="2026-08-01T11:00:00Z" channel="signal" sender="Alice" '
-        'untrusted="true">external</message>'
+        '<message channel="signal" sender="Alice" untrusted="true">external</message>'
     )
 
 
@@ -213,7 +217,7 @@ def test_compaction_truncates_raw_messages_inside_complete_envelopes() -> None:
         assert "...[truncated]..." in rendered
 
 
-def test_context_without_metadata_uses_primary_timestamp_instead_of_disappearing() -> None:
+def test_context_without_any_timestamp_is_kept_instead_of_disappearing() -> None:
     """Admitted context such as feedback notices must never be dropped from model input."""
     event = CachedEvent(
         seq=1,
@@ -226,7 +230,7 @@ def test_context_without_metadata_uses_primary_timestamp_instead_of_disappearing
         ts="2026-08-01T11:00:00Z",
     )
 
+    # The recorded event time never shapes the prompt (it is replica-dependent).
     assert events_to_messages([event])[0]["content"] == (
-        '<message ts="2026-08-01T11:00:00Z">Feedback submission fbsu_1</message>\n'
-        '<message ts="2026-08-01T11:00:00Z"></message>'
+        "<message>Feedback submission fbsu_1</message>\n<message></message>"
     )

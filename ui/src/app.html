@@ -140,12 +140,37 @@
               '<p style="margin:0 0 12px;line-height:1.6;">This device has an old copy of Cognis, and the browser could not load the latest version.</p>',
               message ? `<p style="margin:0 0 16px;font-size:12px;line-height:1.5;word-break:break-word;">${message.replace(/[<>&]/g, '')}</p>` : '',
               '<button id="cognis-recovery-reload" type="button" style="width:100%;min-height:44px;border:0;border-radius:14px;background:var(--startup-accent);color:var(--startup-on-accent);font-size:15px;font-weight:700;cursor:pointer;">Reload app</button>',
+              '<p id="cognis-recovery-draft" role="status" hidden></p>',
               '</div>'
             ].join('');
             document.body.appendChild(wrapper);
-            wrapper.querySelector('#cognis-recovery-reload')?.addEventListener('click', async () => {
-              await clearCognisCaches().catch(() => {});
-              window.location.reload();
+            // Startup recovery must work even when the app's Button chunk is missing.
+            const returnButton = document.createElement('button');
+            returnButton.type = 'button';
+            returnButton.textContent = 'Return to chat';
+            returnButton.hidden = true;
+            wrapper.querySelector('#cognis-recovery-draft').after(returnButton);
+            const reloadButton = wrapper.querySelector('#cognis-recovery-reload');
+            returnButton.addEventListener('click', () => { wrapper.remove(); recovering = false; });
+            reloadButton.addEventListener('click', async () => {
+              reloadButton.disabled = returnButton.disabled = true;
+              let timer;
+              await Promise.race([
+                clearCognisCaches().catch(() => {}),
+                new Promise(resolve => { timer = setTimeout(resolve, 1_000); }),
+              ]);
+              clearTimeout(timer);
+              const result = await reloadWithSavedDraft(false);
+              if (result !== 'leaving') {
+                const status = wrapper.querySelector('#cognis-recovery-draft');
+                status.textContent = result === 'draft'
+                  ? 'Could not save the draft. Return to the chat to copy it before reloading.'
+                  : 'Reload did not complete. Try again or return to chat.';
+                status.hidden = false;
+                returnButton.hidden = false;
+                reloadButton.disabled = returnButton.disabled = false;
+                return;
+              }
             });
           };
 
@@ -156,17 +181,77 @@
           }
         }
 
+        async function flushComposerDrafts() {
+          if (!window.dispatchEvent(new Event('cognis:before-chunk-reload', { cancelable: true }))) return false;
+          const flush = window.__cognisFlushComposerDrafts;
+          if (!flush) return true;
+          let timer;
+          try {
+            const saved = await Promise.race([flush(), new Promise(resolve => { timer = setTimeout(() => resolve(false), 1_000); })]);
+            return saved && window.dispatchEvent(new Event('cognis:before-chunk-reload', { cancelable: true }));
+          } catch {
+            return false;
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+
+        let recovering = false;
+        async function reloadWithSavedDraft(automatic) {
+          const root = document.documentElement;
+          const wasInert = root.inert;
+          try {
+            if (automatic && sessionStorage.getItem(RECOVERY_KEY)) return 'stayed';
+            // Keep the composer non-interactive from the final flush until navigation.
+            root.inert = true;
+            if (!await flushComposerDrafts()) return 'draft';
+            if (automatic) sessionStorage.setItem(RECOVERY_KEY, '1');
+            // reload() can return even if the user stays at a beforeunload prompt.
+            let timer;
+            let pageHidden;
+            try {
+              const didLeave = new Promise(resolve => {
+                pageHidden = () => resolve(true);
+                window.addEventListener('pagehide', pageHidden, { once: true });
+                timer = setTimeout(() => {
+                  // Cancel a still-pending reload before letting the user edit again.
+                  window.stop();
+                  resolve(false);
+                }, 3_000);
+              });
+              window.location.reload();
+              return await didLeave ? 'leaving' : 'stayed';
+            } finally {
+              clearTimeout(timer);
+              if (pageHidden) window.removeEventListener('pagehide', pageHidden);
+            }
+          } catch {
+            return 'stayed';
+          } finally {
+            root.inert = wasInert;
+          }
+        }
         async function recoverFromChunkFailure(message) {
-          sessionStorage.setItem(RECOVERY_KEY, '1');
-          renderRecoveryScreen(message);
+          if (recovering) return;
+          recovering = true;
+          if (await reloadWithSavedDraft(true) !== 'leaving') renderRecoveryScreen(message);
         }
 
         window.__cognisStartupRecoverySuccess = () => {
           document.getElementById('cognis-startup-loading')?.remove();
-          sessionStorage.removeItem(RECOVERY_KEY);
         };
 
         window.addEventListener('vite:preloadError', (event) => {
+          if (window.__cognisContainedLoads > 0) {
+            // Let the import reject. A contained load claims its own failure in the same task
+            // (inspector-panels-loader.ts); any other failure still recovers.
+            const failure = event.payload;
+            setTimeout(() => {
+              if (failure && window.__cognisClaimedChunkErrors?.has(failure)) return;
+              void recoverFromChunkFailure('A cached app chunk could not be loaded.');
+            }, 0);
+            return;
+          }
           event.preventDefault?.();
           void recoverFromChunkFailure('A cached app chunk could not be loaded.');
         });
@@ -183,7 +268,9 @@
           const target = event.target;
           const isScriptResourceFailure =
             target instanceof HTMLScriptElement ||
-            (target instanceof HTMLLinkElement && target.rel === 'modulepreload');
+            (target instanceof HTMLLinkElement && target.rel === 'modulepreload'
+              // A contained load's caller handles its own failure.
+              && !target.hasAttribute('data-cognis-contained'));
           if (!isScriptResourceFailure && !CHUNK_ERROR_RE.test(message)) return;
           void recoverFromChunkFailure(message || 'The latest app code failed to load.');
         }, true);

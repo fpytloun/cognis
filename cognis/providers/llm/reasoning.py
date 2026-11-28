@@ -12,6 +12,7 @@ from cognis.providers.llm.anthropic.model_policy import (
     matches_anthropic_model_key,
     validate_model_request,
 )
+from cognis.providers.llm.ollama import ollama_requires_think_level
 
 _OPENAI_PRESETS = {"openai", "openai_compatible", "litellm_proxy", "azure", "chatgpt"}
 _GOOGLE_PRESETS = {"gemini", "google", "vertex_ai"}
@@ -23,6 +24,8 @@ _ANTHROPIC_ADAPTIVE_MODEL_KEYS = frozenset(
         "fable-5-1",
         "fable-5-2",
         "mythos-5",
+        "mythos-5-1",
+        "mythos-5-2",
         "mythos-preview",
         "opus-4-6",
         "opus-4-7",
@@ -48,15 +51,14 @@ _ANTHROPIC_LEGACY_MODEL_KEYS = frozenset(
         "sonnet-4-5",
     }
 )
-_ANTHROPIC_ALWAYS_ON_MODEL_KEYS = frozenset(
-    {"fable-5", "fable-5-1", "fable-5-2", "mythos-5", "mythos-preview"}
-)
 _ANTHROPIC_XHIGH_MODEL_KEYS = frozenset(
     {
         "fable-5",
         "fable-5-1",
         "fable-5-2",
         "mythos-5",
+        "mythos-5-1",
+        "mythos-5-2",
         "opus-4-7",
         "opus-4-8",
         "opus-5",
@@ -462,6 +464,17 @@ def apply_reasoning_config(
     resolved = _resolve_requested_effort(requested, profile)
     stripped_params = _strip_sampling_params(result)
     effective = _apply_resolved_effort(result, resolved=resolved, profile=profile)
+    if provider_preset == "ollama" and resolved == "none":
+        if ollama_requires_think_level(model_id):
+            # GPT-OSS cannot disable thinking and rejects `think: false`;
+            # Ollama documents low/medium/high, so use the lowest level.
+            result["reasoning_effort"] = "low"
+            effective = "low"
+        else:
+            # Thinking models think by default; LiteLLM's ollama_chat sends
+            # `think: false` only for an explicit non-positive effort.
+            result["reasoning_effort"] = "none"
+            effective = "none"
     if provider_preset == "gemini" and profile.family == "google":
         budget = result.pop("thinking_config", {}).get("thinking_budget")
         if isinstance(budget, int):
@@ -617,11 +630,7 @@ def _supports_anthropic_xhigh(model_id: str, model_info: ModelInfo | None) -> bo
 
 def _supports_anthropic_disabled(model_id: str, model_info: ModelInfo | None) -> bool:
     key = _adaptive_anthropic_model_key(model_id, model_info)
-    return (
-        key is not None
-        and key not in _ANTHROPIC_ALWAYS_ON_MODEL_KEYS
-        and anthropic_model_policy(f"claude-{key}").supports_disabled_thinking
-    )
+    return key is not None and anthropic_model_policy(f"claude-{key}").supports_disabled_thinking
 
 
 def reasoning_mode_for_model(
@@ -684,6 +693,10 @@ def _family_from_provider_preset(provider_preset: str) -> str | None:
         return "google"
     if preset == "groq":
         return "groq"
+    if preset == "ollama":
+        # Only reached for models whose /api/show capabilities include
+        # "thinking"; LiteLLM's ollama_chat maps the effort to Ollama `think`.
+        return "generic"
     return None
 
 

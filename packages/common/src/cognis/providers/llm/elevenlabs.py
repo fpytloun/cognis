@@ -20,6 +20,11 @@ from cognis.models.speech import (
 )
 from cognis.providers.llm.hosted import api_endpoint
 from cognis.providers.llm.speech_streaming import stream_transcription
+from cognis.providers.llm.stt_segments import (
+    elevenlabs_request_fields,
+    parse_elevenlabs_segments,
+    stt_capabilities,
+)
 from cognis.providers.llm.usage_binding import UsageBinding
 from cognis.providers.llm.usage_http import observed_http
 
@@ -110,11 +115,13 @@ async def transcribe(
     prompt: str | None,
     request_kwargs: dict[str, Any],
     usage_binding: UsageBinding | None = None,
+    segments: bool = False,
 ) -> SpeechToTextResult:
     """Use the selected Scribe model's native protocol without substitution."""
     if prompt:
         raise ValueError("ElevenLabs Scribe does not support a transcription prompt")
-    if speech_streaming_capabilities("elevenlabs", model).stt:
+    timed = segments and stt_capabilities(model, "elevenlabs").segments
+    if speech_streaming_capabilities("elevenlabs", model).stt and not timed:
         headers(request_kwargs)
         async with asyncio.timeout(float(request_kwargs.get("timeout") or 120)):
             pcm = await _recording_pcm(audio_bytes)
@@ -140,9 +147,14 @@ async def transcribe(
             if not complete or text is None:
                 raise RuntimeError("ElevenLabs returned an incomplete transcript")
             return SpeechToTextResult(text=text, language=language, model=model)
-    data = {"model_id": model.removeprefix("elevenlabs/"), "tag_audio_events": "false"}
+    name = model.removeprefix("elevenlabs/")
+    data = {"model_id": name, "tag_audio_events": "false"}
+    if name != "scribe_v1":
+        # Scribe v1 predates no_verbatim; later models drop fillers and false starts.
+        data["no_verbatim"] = "true"
     if language:
         data["language_code"] = language
+    data.update(elevenlabs_request_fields(segments=timed))
     async with httpx.AsyncClient(timeout=request_kwargs.get("timeout", 120)) as client:
         response = await observed_http(
             lambda: client.post(
@@ -162,6 +174,7 @@ async def transcribe(
         text=payload["text"],
         language=payload.get("language_code"),
         model=model,
+        segments=parse_elevenlabs_segments(payload) if timed else None,
     )
 
 

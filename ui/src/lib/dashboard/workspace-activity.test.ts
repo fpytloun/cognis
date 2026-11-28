@@ -3,10 +3,22 @@ import {
   entityActivityState,
   workspaceConversationForWindow,
   workspaceWindowActivityState,
+  workspaceWindowStatusLabel,
   workspaceWindowTitle,
 } from './workspace-activity';
 import type { WorkspaceWindowState } from './workspace';
 import type { Conversation } from '$lib/types/api';
+
+describe('workspace window status label', () => {
+  it.each([
+    ['deliverable', 'buffered', null],
+    ['artifact', 'attached', null],
+    ['task', 'waiting_for_input', 'Waiting for input'],
+    ['conversation', null, null],
+  ] as const)('%s with %s shows %s', (kind, status, expected) => {
+    expect(workspaceWindowStatusLabel({ kind, status })).toBe(expected);
+  });
+});
 
 describe('workspace activity states', () => {
   it.each([
@@ -59,8 +71,8 @@ describe('workspace activity states', () => {
     expect(workspaceWindowActivityState(window, conversation)).toMatchObject({
       active: true,
       attention: false,
-      unread: false,
-      label: 'Control chat is working',
+      unread: true,
+      label: 'Control chat is working · Unread control chat activity',
     });
   });
 });

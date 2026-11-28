@@ -62,8 +62,8 @@ from cognis.models.config import GenerationPerformanceSnapshot
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
-# v12: recover compaction seeds outside partial replay windows.
-PROJECTION_VERSION = "chat-v2-projection-v12"
+# v13: tool-result previews are unframed on the server, including legacy wrappers.
+PROJECTION_VERSION = "chat-v2-projection-v13"
 _projection_version = PROJECTION_VERSION
 SNAPSHOT_SESSION_EVENT_LIMIT = 5_000
 SNAPSHOT_WINDOW_EVENT_LIMIT = 800
@@ -200,9 +200,14 @@ async def build_chat_snapshot(
     session_cache: Any = None,
     initial_read_window: int | None = None,
     strict_pairing: bool = False,
+    history_from_timeline: bool = False,
     now: datetime | None = None,
 ) -> ChatSnapshot:
-    """Build an authoritative Chat v2 snapshot from current session events."""
+    """Build an authoritative Chat v2 snapshot from current session events.
+
+    ``history_from_timeline`` is set for scopes whose history is only the
+    projected timeline (side threads), not the owning conversation's.
+    """
 
     snapshot_started = time.perf_counter()
     current_time = now or datetime.now(UTC)
@@ -273,6 +278,7 @@ async def build_chat_snapshot(
     timeline = projected_window.model_copy(
         update={
             "has_more_before": has_more_before,
+            "history_start_exact": True,
             "before_cursor": _encode_before_cursor(
                 conversation_id=scope.key,
                 session_refs=session_refs,
@@ -292,6 +298,10 @@ async def build_chat_snapshot(
         cursor_secret=cursor_secret,
         now=current_time,
     )
+    if history_from_timeline and conversation is not None:
+        conversation = conversation.model_copy(
+            update={"has_message_history": bool(timeline.items) or has_more_before}
+        )
     snapshot = ChatSnapshot(
         projection_version=current_projection_version(),
         scope=scope,
@@ -322,6 +332,7 @@ async def build_chat_sync_response(
     event_post_processor: EventPostProcessor | None = None,
     event_post_processor_cache_key: str | None = None,
     session_cache: Any = None,
+    history_from_timeline: bool = False,
     now: datetime | None = None,
 ) -> ChatSyncResponse:
     """Build a conservative cursor-checked incremental sync response."""
@@ -400,6 +411,12 @@ async def build_chat_sync_response(
     )
 
     ops: list[ChatViewOp] = [UpsertTimelineItemOp(item=item) for item in touched_items]
+    if history_from_timeline and conversation is not None:
+        # A delta proves history only when it adds items; otherwise the
+        # client keeps the value of its snapshot.
+        conversation = (
+            conversation.model_copy(update={"has_message_history": True}) if touched_items else None
+        )
     if conversation is not None:
         ops.insert(0, ReplaceConversationOp(conversation=conversation))
     if state is not None:
@@ -483,6 +500,7 @@ async def build_timeline_backfill_response(
         )
         if window.has_more_before
         else None,
+        history_start_exact=True,
         server_time=current_time.isoformat(),
     )
 
@@ -585,10 +603,8 @@ async def runtime_input_from_scheduler(
     """Build minimal runtime overlay input from the current turn scheduler."""
 
     context_usage = (
-        session_cache.get_context_usage(active_session_id)
-        if session_cache is not None
-        and hasattr(session_cache, "get_context_usage")
-        and active_session_id
+        await session_cache.load_context_usage(active_session_id)
+        if session_cache is not None and active_session_id
         else None
     )
     last_generation = (
@@ -856,10 +872,12 @@ async def _read_latest_window(
             lineage_index = batch_start + batch_offset
             ref = batch_refs[batch_offset]
             page = pages[batch_offset]
-            tagged = _tag_events(page.events[-remaining:], ref)
-            raw_events.extend(tagged)
-            remaining -= len(tagged)
-            if page.has_more_before:
+            selected = page.events[-remaining:]
+            raw_events.extend(_tag_events(selected, ref))
+            remaining -= len(selected)
+            # Events dropped from a complete page are older history, including
+            # in the root session where no earlier lineage entry remains.
+            if page.has_more_before or len(selected) < len(page.events):
                 has_more_before = True
                 break
             if remaining <= 0 and lineage_index > 0:
@@ -872,14 +890,14 @@ async def _read_latest_window(
         next_index = batch_start
         batch_size = min(batch_size * 2, SNAPSHOT_MAX_SESSION_FANOUT)
 
-    selected = len(raw_events)
+    selected_count = len(raw_events)
     if record_metrics:
         SNAPSHOT_SYNC_METRICS.observe_window(
             sessions_read=sessions_read,
             pages_read=pages_read,
             events_fetched=events_fetched,
-            events_selected=selected,
-            events_discarded=events_fetched - selected,
+            events_selected=selected_count,
+            events_discarded=events_fetched - selected_count,
             rounds=rounds,
         )
     return _EventWindow(events=_sort_raw_events(raw_events), has_more_before=has_more_before)
@@ -1029,10 +1047,10 @@ async def _read_backfill_window(
         events = page.events
         if before_seq is not None:
             events = [event for event in events if event.seq < before_seq]
-        tagged = _tag_events(events[-remaining:], ref)
-        raw_events.extend(tagged)
-        remaining -= len(tagged)
-        if page.has_more_before:
+        selected = events[-remaining:]
+        raw_events.extend(_tag_events(selected, ref))
+        remaining -= len(selected)
+        if page.has_more_before or len(selected) < len(events):
             has_more_before = True
             break
         if remaining <= 0 and lineage_index > 0:
@@ -1316,6 +1334,22 @@ def _project_window(raw_events: Sequence[RawSessionEvent]) -> TimelineWindow:
     normalization = normalize_session_events(raw_events)
     projection = project_timeline(normalization.events)
     return projection.timeline
+
+
+async def project_session_window(
+    raw_events: Sequence[RawSessionEvent],
+    *,
+    ref: ConversationSessionRef,
+    event_store: SessionEventStore,
+) -> TimelineWindow:
+    """Project a window of one session the way the conversation timeline does.
+
+    The window is tagged and pairing-hydrated like snapshot windows, so its item
+    ids are the ids the main timeline shows.
+    """
+    tagged = _tag_events(_sort_raw_events(raw_events), ref)
+    hydrated = await _hydrate_window_pairings(tagged, session_refs=[ref], event_store=event_store)
+    return _project_window(hydrated)
 
 
 # Bounded backward read used to resolve tool_call events whose pairing

@@ -17,6 +17,7 @@ from cognis.core.executor_pool import ExecutorPool
 from cognis.core.tool_router import PermissionDecision, ToolRouter
 from cognis.models.workflow import StepDefinition, Workflow
 from cognis.providers.executor.delivery import DeliveryState, ExecutorDeliveryError
+from cognis.providers.executor.websocket import ExecutorRPCError
 from cognis.tools.builtin.skill_management import SKILL_LOAD_TOOL, handle_skill_management_tool
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_target_executor_routing import _target
@@ -203,15 +204,27 @@ async def test_instruction_only_load_keeps_partial_success(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "environment", [None, {"ready": False, "python_path": "", "error": "No runtime"}]
+    ("environment", "error_code"),
+    [
+        (None, "skill_assets_not_ready"),
+        (
+            {"ready": False, "python_path": "", "error": "No runtime"},
+            "skill_assets_not_ready",
+        ),
+        ("bad_descriptor", "skill_assets_preparation_failed"),
+    ],
 )
 async def test_required_environment_failure_stops_before_output_render(
-    tmp_path, monkeypatch, environment
+    tmp_path, monkeypatch, environment, error_code
 ):
     db, _, engine, task, workflow, loop, calls, connection = await _runtime(tmp_path, monkeypatch)
     original = connection.rpc_call
 
     async def incomplete(method, params, timeout=None, **kwargs):
+        if environment == "bad_descriptor":
+            raise ExecutorRPCError(
+                "Skill asset preparation failed: OSError: [Errno 9] Bad file descriptor"
+            )
         try:
             response = await original(method, params, timeout, **kwargs)
         except ExecutorDeliveryError:
@@ -224,7 +237,7 @@ async def test_required_environment_failure_stops_before_output_render(
         result = await engine.execute_workflow(task, workflow)
         assert result.status.value == "failed"
         output = result.workflow_state.step_outputs["transport_assets"]
-        assert output["metadata"]["dependency_error"]["code"] == "skill_assets_not_ready"
+        assert output["metadata"]["dependency_error"]["code"] == error_code
         assert "unsafe value" not in output["error"]
         assert "done" not in result.workflow_state.step_outputs
         loop.providers.executor.websocket.wait_for_connection.assert_not_awaited()

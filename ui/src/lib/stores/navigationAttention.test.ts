@@ -47,7 +47,7 @@ it('loads from any route and clears on logout', async () => {
   expect(get(navigationBadges)['/tasks'].count).toBe(0);
 });
 
-it('reconciles dashboard counts immediately after executor recovery invalidation', async () => {
+it('reconciles dashboard counts after executor recovery invalidation', async () => {
   mocks.load.mockResolvedValueOnce({
     ...data(), dashboard: { total: 2, critical: 2, warning: 0, info: 0, truncated: false },
   });
@@ -55,7 +55,7 @@ it('reconciles dashboard counts immediately after executor recovery invalidation
   await flush();
   expect(get(navigationBadges)['/'].count).toBe(2);
   mocks.listener?.({ type: 'scope_invalidated', reason: 'executor_state_changed' });
-  await vi.advanceTimersByTimeAsync(200);
+  await vi.advanceTimersByTimeAsync(3_000);
   expect(mocks.load).toHaveBeenCalledTimes(2);
   expect(get(navigationBadges)['/'].count).toBe(0);
 });
@@ -84,16 +84,49 @@ it('coalesces event bursts and reconciles an invalidation arriving during a requ
   let resolve!: (value: NavigationSummary) => void;
   mocks.load.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
   for (let index = 0; index < 10; index++) mocks.listener?.({ type: 'conversation_updated' });
-  await vi.advanceTimersByTimeAsync(200);
+  await vi.advanceTimersByTimeAsync(3_000);
   expect(mocks.load).toHaveBeenCalledTimes(2);
   mocks.listener?.({ type: 'scope_invalidated', reason: 'schedule_action_changed' });
   await vi.advanceTimersByTimeAsync(200);
   expect(mocks.load).toHaveBeenCalledTimes(2);
   mocks.load.mockResolvedValueOnce(data(8));
   resolve(data(4));
-  await flush();
+  await vi.advanceTimersByTimeAsync(3_000);
   expect(mocks.load).toHaveBeenCalledTimes(3);
   expect(get(navigationSummary)?.tasks).toBe(8);
+});
+
+it('reads at most once per three seconds while events stream, ignoring Work topology pushes', async () => {
+  signIn('a@example.com');
+  await flush();
+  expect(mocks.load).toHaveBeenCalledTimes(1);
+  for (let second = 0; second < 30; second++) {
+    mocks.listener?.({ type: 'work_invalidated' });
+    await vi.advanceTimersByTimeAsync(1_000);
+  }
+  expect(mocks.load).toHaveBeenCalledTimes(1);
+  for (let second = 0; second < 30; second++) {
+    mocks.listener?.({ type: 'scope_invalidated', reason: 'chat_scope_changed' });
+    await vi.advanceTimersByTimeAsync(1_000);
+  }
+  // 30 seconds of events: about one read per three seconds, not one per event.
+  expect(mocks.load.mock.calls.length - 1).toBeGreaterThanOrEqual(9);
+  expect(mocks.load.mock.calls.length - 1).toBeLessThanOrEqual(11);
+});
+
+it('keeps the event pace after a focus read', async () => {
+  signIn('a@example.com');
+  await flush();
+  mocks.listener?.({ type: 'task_paused' });
+  await vi.advanceTimersByTimeAsync(2_900);
+  window.dispatchEvent(new Event('focus'));
+  await flush();
+  expect(mocks.load).toHaveBeenCalledTimes(2);
+  // The change queued before focus is read three seconds after the focus read, not at once.
+  await vi.advanceTimersByTimeAsync(2_800);
+  expect(mocks.load).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(mocks.load).toHaveBeenCalledTimes(3);
 });
 
 it('refreshes on reconnect and focus, preserves counts on failure, and skips hidden requests', async () => {
@@ -104,7 +137,7 @@ it('refreshes on reconnect and focus, preserves counts on failure, and skips hid
   await flush();
   expect(get(navigationSummary)?.tasks).toBe(3);
   (wsState as unknown as ReturnType<typeof writable>).set({ status: 'connected' });
-  await vi.advanceTimersByTimeAsync(200);
+  await vi.advanceTimersByTimeAsync(3_000);
   expect(mocks.load).toHaveBeenCalledTimes(3);
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
   mocks.listener?.({ type: 'task_paused' });

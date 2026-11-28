@@ -43,6 +43,6 @@
 </script>
 
 <FindBar bind:query bind:inputElement={input} label="Find in document"
-  {error} count={busy ? 'Searching…' : query ? total ? `${index + 1} of ${total}` : 'No matches' : ''}
+  {error} attention={query && !busy && !total ? 'No matches' : ''} count={busy ? 'Searching…' : query ? total ? `${index + 1} of ${total}` : 'No matches' : ''}
   navigationDisabled={!total || busy} onInput={() => void search()} onSubmit={() => void move(1)}
   onPrevious={() => void move(-1)} onNext={() => void move(1)} onClose={close} />

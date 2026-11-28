@@ -1,15 +1,17 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppContactView } from '$lib/app-contacts';
 import AppContactChat from './AppContactChat.svelte';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), reply: vi.fn(), end: vi.fn(), update: vi.fn(), confirm: vi.fn(),
+  attachment: vi.fn(), textPreview: vi.fn(), deliverable: vi.fn(),
 }));
 vi.mock('$lib/api/client', () => ({
   api: {
-    appContacts: { get: mocks.get, reply: mocks.reply, end: mocks.end },
+    appContacts: { get: mocks.get, reply: mocks.reply, end: mocks.end, attachment: mocks.attachment, textPreview: mocks.textPreview },
     conversations: { update: mocks.update },
+    deliverables: { get: mocks.deliverable },
   },
 }));
 vi.mock('$lib/stores/confirm', () => ({ confirmAction: mocks.confirm }));
@@ -18,11 +20,12 @@ function contact(): AppContactView {
   return {
     id: 'contact-binding', conversation_id: 'recipient-conversation',
     agent_name: 'Incoming agent', sender_email: 'sender@cognis.test', title: 'Friday evening',
+    agent_avatar_url: '/api/v1/images/contact-avatar?conversation_id=recipient-conversation',
     state: 'waiting_external', expires_at: '2036-10-28T20:00:00Z', can_reply: true,
     blocked: false, main_conversation_id: null,
     messages: [{
       id: 'delivered-message', direction: 'incoming', content: 'Public assistant answer',
-      occurred_at: '2026-10-28T20:00:00Z', attachments: [],
+      occurred_at: '2026-10-28T20:00:00Z', attachments: [], deliverables: [],
     }],
   };
 }
@@ -37,6 +40,8 @@ beforeEach(() => {
   mocks.reply.mockResolvedValue({ status: 'accepted' });
   mocks.update.mockResolvedValue({});
   mocks.confirm.mockResolvedValue(true);
+  mocks.attachment.mockResolvedValue({ url: '/api/v1/artifacts/download/delivered-image.png' });
+  mocks.textPreview.mockResolvedValue({ content: 'Delivered file contents', truncated: false, rich_payload: null });
 });
 
 describe('recipient chat', () => {
@@ -50,6 +55,9 @@ describe('recipient chat', () => {
     expect(screen.queryByTitle('Attach file')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Open conversation mode' })).not.toBeInTheDocument();
     expect(initialLoaded).toHaveBeenCalledOnce();
+    const avatars = screen.getAllByRole('img', { name: 'Incoming agent' });
+    expect(avatars).toHaveLength(3);
+    for (const avatar of avatars) expect(avatar).toHaveAttribute('src', contact().agent_avatar_url);
   });
 
   it('retains the normal draft and idempotency key after an ambiguous send failure', async () => {
@@ -80,8 +88,8 @@ describe('recipient chat', () => {
   it('renames only the recipient-owned display conversation', async () => {
     render(AppContactChat, { contactId: 'contact-binding' });
     await screen.findByRole('heading', { name: 'Friday evening' });
-    await fireEvent.click(screen.getByLabelText('Conversation actions'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Rename conversation' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'More conversation options' }));
+    await fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename conversation' }));
     await fireEvent.input(screen.getByRole('textbox', { name: 'Conversation title' }), { target: { value: 'My evening plan' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await screen.findByRole('heading', { name: 'My evening plan' });
@@ -95,5 +103,92 @@ describe('recipient chat', () => {
     expect(screen.getByText('Public assistant answer')).toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: 'Message' })).not.toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('not accepting replies');
+  });
+
+  it('shows a one-shot message and all attachments without a reply composer', async () => {
+    const delivered = contact();
+    mocks.get.mockResolvedValue({
+      ...delivered, id: 'one-shot-delivery', state: 'one_shot', can_reply: false, expires_at: null,
+      messages: [{
+        ...delivered.messages[0],
+        attachments: [1, 2, 3, 4].map(index => ({
+          artifact_id: `one-shot-image-${index}`, filename: `view-${index}.png`,
+          kind: 'image', mime_type: 'image/png', size_bytes: 3_000_000,
+          href: `/api/v1/app-contacts/messages/one-shot-delivery/attachments/one-shot-image-${index}`,
+          app_delivery_id: 'one-shot-delivery',
+        })),
+      }],
+    });
+    render(AppContactChat, { contactId: 'one-shot-delivery' });
+    await screen.findByRole('heading', { name: 'Friday evening' });
+    expect(screen.getByText('Public assistant answer')).toBeInTheDocument();
+    expect(screen.getAllByRole('img', { name: 'Incoming agent' })).toHaveLength(3);
+    for (const index of [1, 2, 3, 4]) {
+      expect(await screen.findByRole('button', { name: `View view-${index}.png` })).toBeVisible();
+      expect(screen.getByRole('img', { name: `view-${index}.png` })).toHaveAttribute('src', '/api/v1/artifacts/download/delivered-image.png');
+    }
+    expect(screen.queryByRole('textbox', { name: 'Message' })).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('One-way message');
+  });
+
+  it('uses the normal file card and text preview without offering private document actions', async () => {
+    const delivered = contact();
+    delivered.messages[0].attachments = [{
+      artifact_id: 'delivered-file', filename: 'notes.txt', kind: 'file', mime_type: 'text/plain',
+      size_bytes: 23, href: '/api/v1/app-contacts/messages/delivered-message/attachments/delivered-file',
+      app_delivery_id: 'delivered-message',
+    }];
+    mocks.get.mockResolvedValue(delivered);
+    render(AppContactChat, { contactId: delivered.id });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Preview notes.txt' }));
+    await screen.findByRole('dialog', { name: 'notes.txt' });
+    expect(await screen.findByText('Delivered file contents')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /favorite/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /share link/i })).not.toBeInTheDocument();
+  });
+
+  it('shows a sent deliverable in the normal deliverable viewer, not as a file', async () => {
+    const delivered = contact();
+    delivered.messages[0].deliverables = [{
+      deliverable_id: 'dlv_sent', lineage_id: 'dlv_lineage', revision: 2,
+      title: 'Product comparison', format: 'rich',
+    }];
+    mocks.get.mockResolvedValue(delivered);
+    mocks.deliverable.mockResolvedValue({
+      deliverable_id: 'dlv_sent', lineage_id: 'dlv_lineage', revision: 2, latest_deliverable_id: 'dlv_newer',
+      latest_revision: 3, revision_count: 3, is_latest: false, content: 'Comparison body', format: 'markdown',
+      title: 'Product comparison', status: 'buffered', outputs: {}, rich_payload: null, validation_warnings: [],
+      render_metadata: {}, export_metadata: {}, step_run_id: null, version: 1, attempt_number: 1,
+      supersedes_deliverable_id: 'dlv_lineage', target: null, evaluator_feedback: null, created_at: null, updated_at: null,
+    });
+    render(AppContactChat, { contactId: delivered.id });
+    await screen.findByRole('heading', { name: 'Friday evening' });
+    const card = await waitFor(() => {
+      const found = document.querySelector('[data-deliverable-id="dlv_sent"]');
+      expect(found).toHaveTextContent('Revision 2 of 3');
+      return found as HTMLElement;
+    });
+    expect(card).toHaveTextContent('Product comparison');
+    // The message keeps the sent revision and offers the newer one.
+    expect(card).toHaveTextContent('Superseded by revision 3');
+    expect(within(card).getByRole('button', { name: /View latest/ })).toBeVisible();
+    expect(mocks.deliverable.mock.calls[0][0]).toBe('dlv_sent');
+    expect(screen.queryByRole('button', { name: /Preview .*\.md/ })).not.toBeInTheDocument();
+    expect(mocks.attachment).not.toHaveBeenCalled();
+  });
+
+  it('opens recipient details and navigates back to conversations without exposing agent controls', async () => {
+    const openSidebar = vi.fn();
+    render(AppContactChat, { contactId: 'contact-binding', onOpenSidebar: openSidebar });
+    await screen.findByRole('heading', { name: 'Friday evening' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open conversations' }));
+    expect(openSidebar).toHaveBeenCalledOnce();
+    await fireEvent.click(screen.getByRole('button', { name: 'Toggle session details' }));
+    expect(screen.getByRole('region', { name: 'Conversation details' })).toHaveTextContent('On behalf of sender@cognis.test');
+    await fireEvent.click(screen.getByRole('button', { name: 'More conversation options' }));
+    expect(await screen.findByRole('menuitem', { name: 'Block sender' })).toBeEnabled();
+    expect(screen.queryByRole('menuitem', { name: 'Search conversation' })).not.toBeInTheDocument();
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
   });
 });

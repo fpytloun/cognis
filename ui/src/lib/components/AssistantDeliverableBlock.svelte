@@ -5,7 +5,7 @@
   import ChatFeedbackIntent from '$lib/components/chat-v2/ChatFeedbackIntent.svelte';
   import { readable, type Readable } from 'svelte/store';
   import { DELIVERABLE_SHARING_CONTEXT } from '$lib/deliverable-permissions';
-  import { api } from '$lib/api/client';
+  import { api, ApiError } from '$lib/api/client';
   import { loadConversationDeliverable, peekConversationDeliverable, rememberConversationDeliverable } from '$lib/conversation-deliverables';
   import RichDeliverable from '$lib/components/rich/RichDeliverable.svelte';
   import DeliverableRevisionBar from '$lib/components/DeliverableRevisionBar.svelte';
@@ -65,6 +65,24 @@
   let error: string | null = null;
   let accessorConversationId = '';
   let loadGeneration = 0;
+  // Timelines hand over a new item object on every update; only a different
+  // deliverable, loader or mode (or an earlier failure) needs another read.
+  // The reactive block below only calls these functions: referencing the
+  // record there would make its own bookkeeping re-run the block.
+  const lastLoad: {
+    id: string | null;
+    loader: typeof loadDeliverable;
+    previewOnly: boolean;
+    failed: boolean;
+  } = { id: null, loader: undefined, previewOnly: false, failed: false };
+  function claimLoad(id: string, loader: typeof loadDeliverable, previewOnly: boolean): boolean {
+    if (!lastLoad.failed && lastLoad.id === id && lastLoad.loader === loader && lastLoad.previewOnly === previewOnly) {
+      return false;
+    }
+    Object.assign(lastLoad, { id, loader, previewOnly, failed: false });
+    return true;
+  }
+  function forgetLoad(): void { Object.assign(lastLoad, { id: null }); }
   onDestroy(() => { loadGeneration += 1; revisionGeneration += 1; });
   $: deliverableId = 'deliverable_id' in item ? item.deliverable_id : item.deliverableId;
 
@@ -72,7 +90,9 @@
   $: agentName = agent ? (agent.display_name ?? agent.name) : 'Assistant';
   $: messageTimestamp = ('deliverable_id' in item ? item.created_at : item.createdAt) ?? baseDeliverable?.created_at ?? null;
   $: nowDate = new Date($nowStore);
-  $: standaloneUrl = deliverable ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/view` : '';
+  $: standaloneUrl = deliverable
+    ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/view${accessorConversationId ? `?accessor_conversation_id=${encodeURIComponent(accessorConversationId)}` : ''}`
+    : '';
   $: pdfUrl = deliverable ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/download.pdf` : '';
   $: htmlUrl = deliverable ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/download.html` : '';
   $: markdownUrl = deliverable && ['rich', 'markdown'].includes(deliverable.format)
@@ -104,9 +124,9 @@
   // relying on the generic multi-block heuristic here.
   $: richPayload = deliverable ? deliverablePresentation(deliverable) : null;
 
-  function authenticatedMediaUrlFor(mediaKey: string): string {
+  function authenticatedMediaUrlFor(mediaKey: string, revisionId?: string): string {
     if (!deliverable) return '';
-    return privateDeliverableMediaUrl(deliverable.deliverable_id, mediaKey, accessorConversationId);
+    return privateDeliverableMediaUrl(revisionId ?? deliverable.deliverable_id, mediaKey, accessorConversationId);
   }
 
   function currentConversationId(): string {
@@ -166,6 +186,10 @@
       if (generation === loadGeneration && deliverableId === id) baseDeliverable = result;
     } catch (err) {
       if (generation === loadGeneration && deliverableId === id) {
+        // Missing or forbidden stays so until the item changes; retrying it on
+        // every timeline update only repeats the same refusal.
+        const permanent = err instanceof ApiError && [401, 403, 404, 410].includes(err.status);
+        Object.assign(lastLoad, { failed: !permanent });
         error = err instanceof Error ? err.message : 'Failed to load deliverable';
       }
     } finally {
@@ -190,7 +214,8 @@
     if (!loadDeliverable) rememberConversationDeliverable(item.deliverable, accessorConversationId);
     error = null;
     loading = false;
-  } else {
+    forgetLoad();
+  } else if (claimLoad(deliverableId, loadDeliverable, displayOnly)) {
     void loadCurrent(deliverableId, loadDeliverable, displayOnly);
   }
 
@@ -256,7 +281,8 @@
   </div>
 {:else}
 <div class="assistant-deliverable-wrapper" class:conversational data-deliverable-id={deliverableId} data-collapsed-by-default={collapsedByDefault ? 'true' : undefined}>
-  {#if !fullscreenOnly && !displayOnly}
+  <!-- A conversational card shows the count with its controls, so it never sits above the document's page bar. -->
+  {#if !fullscreenOnly && !displayOnly && !conversational}
     <div class="flex justify-end"><DocumentCommentCount id={deliverableId} /></div>
   {/if}
   {#if loading && !deliverable}
@@ -303,6 +329,7 @@
       onCloseFullscreen={onClose}
       content={deliverable.content}
       payload={richPayload}
+      liveMode={revisionView ? 'pinned' : 'follow'}
        instanceId={deliverable.deliverable_id}
       internalUrl={conversational && (!showLibraryLink || displayOnly) ? '' : `/library/deliverable/${encodeURIComponent(deliverable.deliverable_id)}`}
       mediaUrlFor={authenticatedMediaUrlFor}
@@ -320,8 +347,8 @@
       {#snippet extraActions(showLabel = false)}
         <DocumentFavoriteButton kind="deliverable" id={deliverable.deliverable_id} {showLabel} />
       {/snippet}
-      {#snippet revisionControls()}
-        <DeliverableRevisionBar part="switcher" current={deliverable} anchorId={baseDeliverable?.deliverable_id ?? deliverableId} onSelect={(revision) => void openRevision(revision)} />
+      {#snippet revisionControls(menu = false)}
+        <DeliverableRevisionBar part="switcher" {menu} {accessorConversationId} current={deliverable} anchorId={baseDeliverable?.deliverable_id ?? deliverableId} onSelect={(revision) => void openRevision(revision)} />
         {#if revisionError}<span role="alert" class="text-xs text-danger">{revisionError}</span>{/if}
       {/snippet}
       {#snippet audioControls()}
@@ -330,6 +357,7 @@
         {/if}
       {/snippet}
       {#snippet footer()}
+        {#if conversational && !fullscreenOnly && !displayOnly}<DocumentCommentCount id={deliverableId} />{/if}
         {#if showMessageIdentity}
           <div class="flex min-w-0 items-center gap-1.5 text-[11px] opacity-80" data-testid="deliverable-message-identity">
             <AgentAvatar name={agentName} avatarUrl={agent?.avatar_url ?? null} class="h-4 w-4 rounded-md text-[9px]" />

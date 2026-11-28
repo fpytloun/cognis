@@ -482,6 +482,108 @@ async def test_task_control_rejects_non_root_execution_even_for_owner(control, k
     assert control.launched == []
 
 
+async def _fail_control_task(control) -> None:
+    async with control.factory() as db:
+        task = await get_task(db, control.task_id)
+        task.status = "failed"
+        state = dict(task.workflow_state)
+        state.update(
+            status="failed", current_step_index=1, step_outputs={"plan": {"summary": "plan"}}
+        )
+        task.workflow_state = state
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_retry_with_instruction_resumes_failed_task_in_place(control):
+    await _fail_control_task(control)
+
+    result = await control.call(
+        "retry_task", instruction="Use the staging database.", from_step="plan"
+    )
+
+    assert not result.is_error, result.output
+    assert json.loads(result.output)["current_step_index"] == 0
+    async with control.factory() as db:
+        task = await get_task(db, control.task_id)
+    assert task.status == "running"
+    assert task.attempt_number == 1
+    assert task.workflow_state["current_step_index"] == 0
+    assert task.workflow_state["last_operator_instruction"] == "Use the staging database."
+    # plan runs again, so its old output no longer feeds later steps.
+    assert task.workflow_state["step_outputs"] == {}
+    assert len(control.launched) == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_with_instruction_refuses_non_owner(control):
+    await _fail_control_task(control)
+    async with control.factory() as db:
+        task = await get_task(db, control.task_id)
+        task.created_by = "other@example.com"
+        await db.commit()
+
+    result = await control.call("retry_task", instruction="Take over.", from_step="plan")
+
+    assert result.is_error
+    async with control.factory() as db:
+        task = await get_task(db, control.task_id)
+    assert task.status == "failed"
+    assert task.workflow_state.get("last_operator_instruction") is None
+    assert control.launched == []
+
+
+@pytest.mark.asyncio
+async def test_retry_with_instruction_rejects_later_step_and_non_failed_task(control):
+    await _fail_control_task(control)
+    later = await control.call("retry_task", instruction="Skip ahead.", from_step="review")
+    assert later.is_error
+    assert "earlier workflow step" in later.output
+    async with control.factory() as db:
+        task = await get_task(db, control.task_id)
+        assert task.status == "failed"
+        task.status = "paused"
+        await db.commit()
+    paused = await control.call("retry_task", instruction="Continue.")
+    assert paused.is_error
+    assert "only to failed tasks" in paused.output
+    assert control.launched == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_retries_with_instruction_admit_one_run(control):
+    await _fail_control_task(control)
+    competing_queue = TaskQueue(
+        session_factory=control.factory,
+        workflow_engine=control.queue._workflow_engine,
+        workflow_registry=WorkflowRegistry(control.factory),
+        event_bus=EventBus(),
+    )
+    competing_queue._launch_claimed_task_run = control.queue._launch_claimed_task_run
+    competing_loop = copy(control.loop)
+    competing_loop._task_queue = competing_queue
+
+    results = await asyncio.gather(
+        control.call("retry_task", instruction="First", from_step="plan"),
+        competing_loop._handle_orchestration_tool(
+            ToolCall(
+                call_id=uuid4().hex,
+                name="retry_task",
+                arguments={"task_id": control.task_id, "instruction": "Second"},
+            ),
+            ctx=control.ctx,
+            events_to_record=[],
+        ),
+    )
+
+    assert sum(not result.is_error for result in results) == 1
+    assert len(control.launched) == 1
+    async with control.factory() as db:
+        task = await get_task(db, control.task_id)
+    assert task.attempt_number == 1
+    assert task.workflow_state["last_operator_instruction"] in {"First", "Second"}
+
+
 @pytest.mark.asyncio
 async def test_revision_fences_and_joins_active_attempt_before_relaunch(control):
     async with control.factory() as db:

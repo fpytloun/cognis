@@ -32,8 +32,11 @@ test.describe('rich deliverable interactive data blocks', () => {
 
     const chart = page.locator('[data-rich-block-type="chart"] canvas').first();
     await chart.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    const card = page.locator('[data-rich-block-type="chart"]').first();
+    const heightBefore = await card.evaluate((element) => element.getBoundingClientRect().height);
     await chart.hover({ position: { x: 160, y: 90 } });
-    await expect(page.getByTestId('rich-chart-tooltip')).toBeVisible();
+    // The canvas tooltip overlays the chart; hovering never shifts the layout.
+    expect(await card.evaluate((element) => element.getBoundingClientRect().height)).toBe(heightBefore);
     await chart.click({ position: { x: 160, y: 90 } });
     await expect(page.getByTestId('rich-chart-pinned')).toBeVisible();
 

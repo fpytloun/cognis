@@ -7,11 +7,12 @@
   import PublicDocumentControls from './PublicDocumentControls.svelte';
   import FeedbackWorkspace from './FeedbackWorkspace.svelte';
   import FeedbackIndicator from './FeedbackIndicator.svelte';
+  import DocumentToolbar from '../document/DocumentToolbar.svelte';
+  import { provideContentsBridge } from '../document/toolbar-bridge';
   import Button from '../ui/Button.svelte';
   import CompactHeaderActions from '../CompactHeaderActions.svelte';
   import Search from 'lucide-svelte/icons/search';
   import { requestFind } from '$lib/find';
-  import { isCompactViewport } from '$lib/stores/viewport';
   import { normalizeThemeFamily } from '$lib/theme/catalog';
   import { fetchHostedAppearance, loadViewerTheme, resolveViewerTheme, viewerTheme, type ViewerAppearance } from '../rich/viewer-theme';
   let { content, mediaUrl, guard, contentRef, client }: {
@@ -29,6 +30,7 @@
   let systemDark = $state(false);
   let refresh = $state(0);
   let root = $state<HTMLDivElement>();
+  const contents = provideContentsBridge();
   const searchable = $derived(['text', 'markdown', 'mermaid', 'csv', 'html', 'pdf'].includes(kind ?? ''));
   function searchDocument(event?: MouseEvent) {
     const details = event?.currentTarget instanceof Element ? event.currentTarget.closest('details') : null;
@@ -72,7 +74,7 @@
     let disposed = false;
     void tick().then(() => {
       if (disposed) return;
-      const header = node.querySelector('[data-testid="rich-viewer-chrome"], header') ?? node;
+      const header = node.querySelector('.rich-deliverable') ?? node;
       const color = getComputedStyle(header).backgroundColor;
       html.style.setProperty('--app-bottom-chrome-bg', color);
       html.style.colorScheme = theme;
@@ -97,22 +99,24 @@
 <div bind:this={root} class="theme-palette h-full min-h-0 bg-canvas text-foreground" data-theme-family={family} data-resolved-theme={appearance}>
 {#if content.format === 'rich' && content.rich_payload}
   <RichDeliverable payload={content.rich_payload} content={content.content ?? ''} title={content.filename} surface="standalone"
+    instanceId={contentRef ?? ''}
     publicationThemeFamily={normalizeThemeFamily(content.theme_family)} {accountAppearance}
     mediaUrlFor={() => ''} audioControls={controls} />
 {:else}
-  <div data-find-container class="flex h-full min-h-0 flex-col">
-    <header data-find-toolbar class="flex min-h-12 shrink-0 items-center gap-3 border-b border-separator bg-surface px-3 pt-[env(safe-area-inset-top)]">
-      <h1 class="min-w-0 flex-1 truncate text-sm font-medium">{content.filename}</h1>
-      <div data-find-actions class="flex shrink-0 items-center gap-2">
-        <FeedbackIndicator />
-        <CompactHeaderActions alwaysShowMenu={searchable}>
-          {#snippet children(menu: boolean)}
-            {#if menu && searchable}<Button variant="ghost" size="inline" data-menu-close onclick={searchDocument}><Search size={18} />Search in document</Button>{/if}
-            {#if !menu || $isCompactViewport}{@render controls()}{/if}
+  <div data-find-container class="flex min-h-full flex-col">
+    <DocumentToolbar title={content.filename} safeTop showProgress={!['pdf', 'html'].includes(kind ?? '')}
+      toc={!!$contents} tocOpen={$contents?.open ?? false} onToggleToc={$contents?.toggle}
+          contents={$contents?.items ?? []} onNavigateContents={$contents?.navigate}>
+      <FeedbackIndicator />
+      {@render controls()}
+      {#if searchable}
+        <CompactHeaderActions menuOnly>
+          {#snippet children()}
+            <Button variant="ghost" size="inline" data-menu-close onclick={searchDocument}><Search size={18} />Search in document</Button>
           {/snippet}
         </CompactHeaderActions>
-      </div>
-    </header>
+      {/if}
+    </DocumentToolbar>
     <div class="min-h-0 flex-1">
       <FeedbackWorkspace>
         <ArtifactPreviewContent {kind} filename={content.filename} mime={content.mime_type}

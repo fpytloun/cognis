@@ -16,7 +16,7 @@ const source: ResolvedFeedbackSource = {
   context: { kind: 'chat', conversation_id: 'originating-conversation' },
   content_digest: 'a'.repeat(64), lineage_id: null, revision: 1, latest_content_ref: null,
   title: 'A document produced elsewhere', format: 'markdown', availability: 'available',
-  capabilities: { read: true, comment: true, dispatch: true, moderate: true, disclose: true },
+  capabilities: { read: true, comment: true, act: false, dispatch: true, moderate: true, disclose: true },
   canonical_text: null, permitted_locator_kinds: ['whole', 'text'],
 };
 const controllers: FeedbackController[] = [];

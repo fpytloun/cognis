@@ -606,6 +606,7 @@ async def build_work_evidence_backfill_response(
             if has_more_before and page_frontiers is not None
             else None
         ),
+        history_start_exact=True,
         server_time=current_time.isoformat(),
     )
     latency = time.monotonic() - started

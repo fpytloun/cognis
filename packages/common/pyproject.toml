@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-common"
-version = "0.19.2"
+version = "0.20.0"
 description = "Shared contracts and portable runtimes for Cognis"
 readme = "README.md"
 license = { text = "BUSL-1.1" }
@@ -13,6 +13,7 @@ authors = [
     { name = "Filip Pytloun", email = "filip@pytloun.cz" },
 ]
 dependencies = [
+    "babel>=2.16",
     "beautifulsoup4>=4.14.3",
     "google-auth[requests]>=2.0.0",
     "httpx>=0.27.0",

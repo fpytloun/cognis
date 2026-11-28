@@ -14,6 +14,12 @@ from sqlalchemy import select
 from sqlalchemy.engine import CursorResult
 
 from cognis.core.artifact_access import readable_artifact_ids
+from cognis.core.attachment_compat import (
+    finish_before_cancel,
+    native_video_block,
+    native_video_slots,
+    video_size_error,
+)
 from cognis.core.project_access import resolve_agent_use_grant
 from cognis.models.usage import (
     UsageAttribution,
@@ -259,36 +265,35 @@ class VideoService:
             provider_id=request.provider_id,
             owner=owner,
         )
-        url = self.artifacts.get_public_url(
-            source.namespace,
-            source.object_id,
-            source.filename,
-            ttl_seconds=1800,
-            expires_at=source.expires_at,
-        )
-        result = await self.llm.generate(
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": request.question
-                            + "\nReport time-coded observations where possible. State coverage limitations; do not claim frame-exact review.",
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": url, "format": source.mime_type},
-                        },
-                    ],
-                }
-            ],
-            model=model,
-            provider_id=provider_id,
-            task_type="video_analysis",
-            acting_user_email=owner,
-            max_tokens=4096,
-        )
+        if (error := video_size_error(source.size_bytes)) is not None:
+            raise ValueError(error)
+        async with native_video_slots:
+            content, _stored_type = await finish_before_cancel(
+                self.artifacts.async_load(source.namespace, source.object_id, source.filename)
+            )
+            video_block = await native_video_block(content, source.mime_type)
+            del content
+            result = await self.llm.generate(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": request.question
+                                + "\nReport time-coded observations where possible. State coverage limitations; do not claim frame-exact review.",
+                            },
+                            video_block,
+                        ],
+                    }
+                ],
+                model=model,
+                provider_id=provider_id,
+                task_type="video_analysis",
+                acting_user_email=owner,
+                max_tokens=4096,
+            )
+            del video_block
         await self.context(owner, conversation_id)
         return {
             "source_artifact_id": source.artifact_id,

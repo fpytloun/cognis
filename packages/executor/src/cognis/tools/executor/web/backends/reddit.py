@@ -41,6 +41,22 @@ def parse_reddit_comment_url(url: str) -> RedditCommentUrl | None:
     )
 
 
+def logged_out_reddit_url(url: str) -> str:
+    """Return the URL that serves ``url``'s public Reddit content without a login.
+
+    Reddit redirects every logged-out old.reddit.com request to
+    ``/login/?reason=lor2``. The same public pages still render on
+    www.reddit.com for anonymous browsers, so fetches use that host.
+    """
+    try:
+        parsed = urlparse(sanitise_url(url))
+    except ValueError:
+        return url
+    if parsed.netloc.lower() != "old.reddit.com":
+        return url
+    return urlunparse(parsed._replace(netloc="www.reddit.com"))
+
+
 def reddit_json_url(url: str) -> str | None:
     parsed = parse_reddit_comment_url(url)
     if parsed is None:

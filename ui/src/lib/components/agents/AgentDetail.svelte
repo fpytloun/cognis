@@ -17,6 +17,7 @@
   import { confirmAction } from '$lib/stores/confirm';
   import { addToast } from '$lib/stores/toasts';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import UserIdentity from '$lib/components/UserIdentity.svelte';
   import type { Agent, AgentGrant, AgentProjectAssignment, AgentSkillUsage, CredentialMetadata, EffectiveToolItem, EffectiveToolsResponse, ExecutorConfig, IntarisMCPServer, KnowledgebaseModel, LLMProvider, MemoryBackendDescriptor, SecretMetadata, Skill, Workflow } from '$lib/types/api';
 
   let { agentId } = $props<{ agentId: string }>();
@@ -669,7 +670,7 @@
           {#each shares as grant}
             <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
               <div class="min-w-0">
-                <p class="truncate text-sm font-medium text-strong">{grant.grantee_user_email ?? grant.grantee_group_id ?? 'Unknown grantee'}</p>
+                <p class="truncate text-sm font-medium text-strong"><UserIdentity label={grant.grantee_user_email ?? grant.grantee_group_id ?? 'Unknown grantee'} disabled={grant.grantee_disabled} /></p>
                 <p class="mt-1 text-xs text-quiet">Permission: {grant.permission}{grant.note ? ` · ${grant.note}` : ''}</p>
               </div>
               <div class="flex flex-wrap items-center gap-2">
@@ -677,7 +678,7 @@
                   value={grant.executor_scope}
                   onchange={(event) => updateShareScope(grant, event)}
                   class="rounded-xl border border-control-border bg-canvas px-3 py-1.5 text-xs text-foreground outline-none focus:border-accent"
-                  disabled={updatingShareId === grant.grant_id}
+                  disabled={updatingShareId === grant.grant_id || grant.grantee_disabled}
                 >
                   <option value="owner_executor">Owner executor</option>
                   <option value="grantee_executor">Grantee executor</option>

@@ -121,15 +121,15 @@ async def test_ongoing_work_sources_block_automatic_recap(monkeypatch, kind) -> 
     if kind == "managed_queued":
         service._scheduler.get_queued_messages.return_value = [{"queue_id": "queued-child"}]
     monkeypatch.setattr(
-        "cognis.core.recap.list_active_delegation_sessions",
+        "cognis.core.conversation_ongoing_work.list_active_delegation_sessions",
         AsyncMock(return_value=[object()] if kind == "delegated" else []),
     )
     monkeypatch.setattr(
-        "cognis.core.recap.list_active_tasks_by_source_conversation",
+        "cognis.core.conversation_ongoing_work.list_active_tasks_by_source_conversation",
         AsyncMock(return_value=[object()] if kind == "task" else []),
     )
     monkeypatch.setattr(
-        "cognis.core.recap.list_open_managed_conversation_links",
+        "cognis.core.conversation_ongoing_work.list_open_managed_conversation_links",
         AsyncMock(
             return_value=[
                 SimpleNamespace(

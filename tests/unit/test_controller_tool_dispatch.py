@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -32,9 +33,9 @@ class _Router:
         after_executor_send: object = None,
         workflow_step_scope: object = None,
         workflow_executor_id: str | None = None,
-        turn_id: str | None = None,
+        **_dispatch: object,
     ) -> ToolResult:
-        del output_chunk_callback, before_executor_send, after_executor_send, turn_id
+        del output_chunk_callback, before_executor_send, after_executor_send
         self.calls.append((tool_call, executor))
         return ToolResult(output="ok", metadata={"executor_id": "executor-b"})
 
@@ -162,7 +163,9 @@ async def test_dispatch_rejects_incompatible_editor(model_id: str, tool_name: st
 
 
 @pytest.mark.asyncio
-async def test_regular_agent_tool_uses_shared_dispatch_and_strips_target_executor() -> None:
+async def test_regular_agent_tool_uses_shared_dispatch_and_strips_target_executor(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     registry = ToolRegistry()
     registry.register(
         RegisteredTool(
@@ -261,6 +264,23 @@ async def test_regular_agent_tool_uses_shared_dispatch_and_strips_target_executo
     assert retry_executor == routed_executor
     assert retry_call.runtime_metadata["approval_call_id"] == "approved-evaluation"
     assert "approval_call_id" not in routed_call.runtime_metadata
+    router.execute = AsyncMock(side_effect=asyncio.CancelledError())
+    with (
+        caplog.at_level("INFO", logger="cognis.core.agent_loop"),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await loop.execute_controller_tool(
+            ctx,
+            ToolCall(
+                call_id="call-cancelled",
+                name="read_file",
+                arguments={"path": "/tmp/input", "target_executor": "executor-b"},
+            ),
+        )
+    completed = [
+        record for record in caplog.records if record.message == "agent: tool execution completed"
+    ]
+    assert completed[-1].extra_data["outcome"] == "cancelled"
 
 
 @pytest.mark.asyncio

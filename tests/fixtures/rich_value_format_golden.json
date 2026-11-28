@@ -1,0 +1,700 @@
+{
+  "time_zone": "UTC",
+  "cases": [
+    {
+      "value": 9349277,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "9.349.277 Kč"
+    },
+    {
+      "value": 9349277,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "9,3 mil. Kč",
+      "compact": true
+    },
+    {
+      "value": 350000,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "350 tis. Kč",
+      "compact": true
+    },
+    {
+      "value": 9349277.5,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "9 349 277,50 Kč"
+    },
+    {
+      "value": 470000,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "470.000,00 Kč",
+      "decimals": 2
+    },
+    {
+      "value": -12500,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "-12.500 Kč"
+    },
+    {
+      "value": 9349277.5,
+      "unit": "currencyUSD",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "$9,349,277.50"
+    },
+    {
+      "value": 9349277.5,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "CZK 9,349,277.50"
+    },
+    {
+      "value": 9349277,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "CZK 9.3M",
+      "compact": true
+    },
+    {
+      "value": 9349277.5,
+      "unit": "currencyEUR",
+      "number_format": {
+        "locale": "de-DE"
+      },
+      "expected": "9.349.277,50 €"
+    },
+    {
+      "value": 9349277.5,
+      "unit": "currencyJPY",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "9 349 278 JP¥"
+    },
+    {
+      "value": 1234.5,
+      "unit": "currency:EUR",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "1 234,50 €"
+    },
+    {
+      "value": 1234.5,
+      "unit": "currency:Gems",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "Gems1,235"
+    },
+    {
+      "value": 500555,
+      "unit": "currency:financial:€:suffix",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "500,555 €",
+      "compact": true
+    },
+    {
+      "value": -1234.5678,
+      "unit": "none",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "-1 235"
+    },
+    {
+      "value": -1234.5678,
+      "unit": "none",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "-1,235"
+    },
+    {
+      "value": 1234.5678,
+      "unit": "none",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "1.234,57",
+      "decimals": 2
+    },
+    {
+      "value": 0.12345,
+      "unit": "none",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "0.123"
+    },
+    {
+      "value": 9349277,
+      "unit": "none",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": ""
+      },
+      "expected": "9349277"
+    },
+    {
+      "value": 950,
+      "unit": "short",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "950",
+      "compact": true
+    },
+    {
+      "value": 1234,
+      "unit": "short",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "1,2 tis.",
+      "compact": true
+    },
+    {
+      "value": 12345,
+      "unit": "short",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "12K",
+      "compact": true
+    },
+    {
+      "value": 123456,
+      "unit": "short",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "123 tis.",
+      "compact": true
+    },
+    {
+      "value": 999950,
+      "unit": "short",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "1 mil.",
+      "compact": true
+    },
+    {
+      "value": -9349277,
+      "unit": "short",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "-9.3M",
+      "compact": true
+    },
+    {
+      "value": 9349277,
+      "unit": "short",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "9.349.277"
+    },
+    {
+      "value": 12.5,
+      "unit": "percent",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "12,5 %"
+    },
+    {
+      "value": 0.125,
+      "unit": "percentunit",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "12.5%"
+    },
+    {
+      "value": 99.5,
+      "unit": "percent",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "100%",
+      "decimals": 0
+    },
+    {
+      "value": 1536,
+      "unit": "bytes",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1.5 KiB"
+    },
+    {
+      "value": 1500000,
+      "unit": "decbytes",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "1,5 MB"
+    },
+    {
+      "value": 2048,
+      "unit": "kbytes",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "2 MiB"
+    },
+    {
+      "value": 1500,
+      "unit": "watt",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "1,5 kW"
+    },
+    {
+      "value": 2.5,
+      "unit": "kwatth",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "2.5 kWh"
+    },
+    {
+      "value": 0.0015,
+      "unit": "s",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1.5 ms"
+    },
+    {
+      "value": 90,
+      "unit": "s",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1.5 min"
+    },
+    {
+      "value": 7200000,
+      "unit": "ms",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "2 h"
+    },
+    {
+      "value": 0,
+      "unit": "ms",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "0 ms"
+    },
+    {
+      "value": 0,
+      "unit": "s",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "0 s"
+    },
+    {
+      "value": 0.5,
+      "unit": "ms",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "0.5 ms"
+    },
+    {
+      "value": 0.5,
+      "unit": "h",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "0.5 h"
+    },
+    {
+      "value": 0,
+      "unit": "h",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "0 h"
+    },
+    {
+      "value": 1234.5,
+      "unit": "none",
+      "number_format": {
+        "locale": "ar-EG"
+      },
+      "expected": "1,235"
+    },
+    {
+      "value": 1e+28,
+      "unit": "none",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "10,000,000,000,000,000,000,000,000,000",
+      "decimals": 0
+    },
+    {
+      "value": 21.5,
+      "unit": "celsius",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "21,5 °C"
+    },
+    {
+      "value": 63,
+      "unit": "humidity",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "63 %H"
+    },
+    {
+      "value": 120,
+      "unit": "reqps",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "120 req/s"
+    },
+    {
+      "value": 45000,
+      "unit": "reqps",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "45K req/s",
+      "compact": true
+    },
+    {
+      "value": 1250,
+      "unit": "lengthm",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1.25 km"
+    },
+    {
+      "value": 350000,
+      "unit": "suffix:Kč",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "350 tis. Kč",
+      "compact": true
+    },
+    {
+      "value": 350000,
+      "unit": "suffix:Kč",
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "350.000 Kč"
+    },
+    {
+      "value": 42,
+      "unit": "prefix:#",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "#42"
+    },
+    {
+      "value": 1500,
+      "unit": "si:kW",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1.5 MW"
+    },
+    {
+      "value": 1500,
+      "unit": "count:items",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1.5K items",
+      "compact": true
+    },
+    {
+      "value": 1700000000000,
+      "unit": "dateTimeAsIso",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "2023-11-14 22:13:20"
+    },
+    {
+      "value": 1700000000000,
+      "unit": "dateTimeAsUS",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "11/14/2023 10:13:20 pm"
+    },
+    {
+      "value": 1700000000000,
+      "unit": "time:YYYY-MM-DD",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "2023-11-14"
+    },
+    {
+      "value": 5400,
+      "unit": "dtdurations",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1h 30m"
+    },
+    {
+      "value": 93784,
+      "unit": "dtdhms",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1d 02:03:04"
+    },
+    {
+      "value": 3725,
+      "unit": "dthms",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "01:02:05"
+    },
+    {
+      "value": 255,
+      "unit": "hex0x",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "0xFF"
+    },
+    {
+      "value": 255,
+      "unit": "hex",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "FF"
+    },
+    {
+      "value": 123456,
+      "unit": "sci",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "1.23e5"
+    },
+    {
+      "value": 23,
+      "unit": "ordinal",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "23rd"
+    },
+    {
+      "value": 1,
+      "unit": "bool_yes_no",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "Yes"
+    },
+    {
+      "value": 0,
+      "unit": "bool:Ano/Ne",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "Ne"
+    },
+    {
+      "value": 2500,
+      "unit": "pressurepsi",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "2.5 ksi"
+    }
+  ],
+  "percent_shares": [
+    {
+      "share": 0.6,
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "60 %"
+    },
+    {
+      "share": 0.034,
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "3.4%"
+    }
+  ],
+  "footers": [
+    {
+      "values": [
+        1e+16,
+        1,
+        -1e+16
+      ],
+      "aggregate": "sum",
+      "column": {},
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "Sum: 1"
+    },
+    {
+      "values": [
+        0.1,
+        0.2,
+        0.3
+      ],
+      "aggregate": "sum",
+      "column": {
+        "decimals": 10
+      },
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "Sum: 0.6000000000"
+    },
+    {
+      "values": [
+        1,
+        2,
+        "470.000 Kč",
+        null
+      ],
+      "aggregate": "avg",
+      "column": {},
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "Average: 1.5"
+    },
+    {
+      "values": [
+        1e+308,
+        1e+308
+      ],
+      "aggregate": "avg",
+      "column": {
+        "unit": "sci"
+      },
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "Average: 1e308"
+    },
+    {
+      "values": [
+        9349277,
+        350000,
+        "470.000 Kč"
+      ],
+      "aggregate": "sum",
+      "column": {
+        "unit": "currencyCZK"
+      },
+      "number_format": {
+        "locale": "cs-CZ",
+        "grouping": "."
+      },
+      "expected": "Sum: 9.699.277 Kč"
+    },
+    {
+      "values": [
+        3,
+        "x",
+        7,
+        true
+      ],
+      "aggregate": "count",
+      "column": {
+        "unit": "currencyCZK"
+      },
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": "Count: 2"
+    },
+    {
+      "values": [
+        0.25,
+        0.5
+      ],
+      "aggregate": "max",
+      "column": {
+        "unit": "percentunit",
+        "decimals": 1
+      },
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": "Max: 50.0%"
+    },
+    {
+      "values": [
+        "a"
+      ],
+      "aggregate": "min",
+      "column": {},
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": ""
+    }
+  ]
+}

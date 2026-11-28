@@ -12,10 +12,10 @@ const source: ResolvedFeedbackSource = {
   context: { kind: 'standalone' }, availability: 'available', format: 'plain',
   permitted_locator_kinds: ['whole'], lineage_id: null, revision: 1, latest_content_ref: null,
   canonical_text: null, title: 'Shared document',
-  capabilities: { read: true, comment: true, moderate: true, dispatch: false, disclose: true },
+  capabilities: { read: true, comment: true, act: false, moderate: true, dispatch: false, disclose: true },
 };
 const share: FeedbackShare = {
-  share_id: crypto.randomUUID(), share_token: null, version: 1, allow_comments: false, discussion: 'own_only',
+  share_id: crypto.randomUUID(), share_token: null, version: 1, allow_comments: false, allow_actions: false, discussion: 'own_only',
   expires_at: '2100-01-01T00:00:00Z', revoked: false, can_copy: true, link_mode: 'view',
 };
 const copy = vi.fn();
@@ -28,8 +28,8 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 it('updates comment permission after asynchronous authority validation and refreshes the confirmed state', async () => {
-  calls.updateShare.mockImplementation(async (current: FeedbackShare, allow_comments: boolean) => {
-    const updated = { ...current, allow_comments, version: current.version + 1 };
+  calls.updateShare.mockImplementation(async (current: FeedbackShare, changes: Partial<Pick<FeedbackShare, 'allow_comments' | 'allow_actions'>>) => {
+    const updated = { ...current, ...changes, version: current.version + 1 };
     calls.shares.mockResolvedValue({ items: [updated] });
     return updated;
   });
@@ -39,12 +39,12 @@ it('updates comment permission after asynchronous authority validation and refre
   await fireEvent.click(checkbox);
   await waitFor(() => expect(checkbox).toBeEnabled());
   expect(checkbox).toBeChecked();
-  expect(calls.updateShare).toHaveBeenCalledWith(share, true);
+  expect(calls.updateShare).toHaveBeenCalledWith(share, { allow_comments: true });
   expect(screen.queryByRole('alert')).toBeNull();
   await fireEvent.click(checkbox);
   await waitFor(() => expect(checkbox).toBeEnabled());
   expect(checkbox).not.toBeChecked();
-  expect(calls.updateShare).toHaveBeenLastCalledWith({ ...share, allow_comments: true, version: 2 }, false);
+  expect(calls.updateShare).toHaveBeenLastCalledWith({ ...share, allow_comments: true, version: 2 }, { allow_comments: false });
 });
 it('copies the existing token with a copy icon without creating or changing a share', async () => {
   const token = crypto.randomUUID();

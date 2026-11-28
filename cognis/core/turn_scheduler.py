@@ -50,7 +50,7 @@ from cognis.core.assistant_stream_checkpoint import (
     ASSISTANT_OUTPUT_UNPERSISTED_MESSAGE,
     AssistantStreamCheckpoint,
 )
-from cognis.core.attachment_compat import supports_native_image_input
+from cognis.core.attachment_compat import is_video_mime_type, supports_native_image_input
 from cognis.core.attachment_utils import (
     attachment_placeholder_text,
     attachment_refs_to_dicts,
@@ -80,8 +80,10 @@ from cognis.core.direct_turn_runtime import (
 from cognis.core.errors import ImmutablePrefixUnavailable
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.executor_recovery import ExecutorRecoveryTimeout
+from cognis.core.follow_up_currency import FollowUpCurrencyRegistry
 from cognis.core.followups import (
     LLM_CYCLE_CEILING_CONTINUATION_REASON,
+    LOOP_FOLLOW_UP_ID_PREFIX,
     MID_STREAM_FAILURE_CONTINUATION_REASON,
     MISSING_STEP_COMPLETE_CONTINUATION_REASON,
     STEP_TIMEOUT_CONTINUATION_REASON,
@@ -93,10 +95,13 @@ from cognis.core.followups import (
     FollowUpRelevanceHint,
     FollowUpRequiredAction,
     FollowUpStatus,
+    LoopFollowUp,
     TaskResultFollowUp,
     build_automatic_continuation_follow_up,
     build_follow_up_id,
+    follow_up_origin_kind,
     is_hook_follow_up,
+    loop_iteration_identity,
     parse_follow_up_metadata,
     positive_optional_int,
     render_follow_up_turn_notice,
@@ -126,6 +131,7 @@ from cognis.core.session_recovery import (
     SESSION_TRANSIENT_MAX_ATTEMPTS as DIRECT_TURN_TRANSIENT_MAX_ATTEMPTS,
 )
 from cognis.core.session_recovery import step_failure_traits
+from cognis.core.step_profiles import STEP_PROFILE_UNAVAILABLE
 from cognis.core.title_policy import can_generate_title
 from cognis.core.tool_output_presentation import build_transport_tool_output_preview
 from cognis.core.tool_output_spool import ToolOutputSpool, ToolOutputSpoolPage
@@ -179,6 +185,7 @@ from cognis.models.session import (
     next_event_page_after_seq,
 )
 from cognis.models.task import TaskDelivery
+from cognis.models.tool import executor_retry_call_id
 from cognis.providers.executor.delivery import AmbiguousToolOutcome
 from cognis.providers.guardrails.event_keys import event_idempotency_key
 from cognis.providers.retry import is_retryable_http_error
@@ -218,6 +225,7 @@ from cognis.store.queries import get_setting_value
 logger = get_logger(__name__)
 _MAX_AUDIO_TRANSCRIPT_CHARS = 16_000
 _MAX_AUDIO_TRANSCRIPT_CONTEXT_CHARS = 32_000
+_MAX_RECORDING_TRANSCRIPT_CHARS = 32_000
 
 _CANCELLED_TURN_ERROR_CODES = {"cancelled", "queued_turn_cancelled", "turn_cancelled"}
 
@@ -275,6 +283,8 @@ def _durable_turn_error_message(error: TurnError) -> str:
         )
     if error.code == "assistant_output_unpersisted":
         return ASSISTANT_OUTPUT_UNPERSISTED_MESSAGE
+    if error.code == STEP_PROFILE_UNAVAILABLE:
+        return "A step profile this turn uses is no longer available."
     if error.code in _CANCELLED_TURN_ERROR_CODES:
         return "The turn was cancelled."
     if error.code.startswith("provider_"):
@@ -460,6 +470,43 @@ class TurnError:
     transient: bool = False
 
 
+def _follow_up_provenance(follow_up: FollowUpMetadata | None) -> dict[str, Any]:
+    """Lifecycle-event fields naming the follow-up a turn ran for.
+
+    ``follow_up_origin_kind`` is null for user turns; automatic successors of a
+    loop fire report ``loop``. ``loop_fire`` names that exact loop iteration.
+    """
+    loop_iteration = loop_iteration_identity(follow_up)
+    return {
+        "follow_up_origin_kind": follow_up_origin_kind(follow_up),
+        "loop_fire": (
+            {"driver_id": loop_iteration[0], "fire_seq": loop_iteration[1]}
+            if loop_iteration is not None
+            else None
+        ),
+    }
+
+
+def _payload_follow_up_origin_kind(payload: dict[str, Any]) -> str | None:
+    """``follow_up_origin_kind`` of a durable direct-turn request payload."""
+    raw = (payload.get("metadata") or {}).get("follow_up")
+    return follow_up_origin_kind(parse_follow_up_metadata(raw)) if isinstance(raw, dict) else None
+
+
+def _turn_absorbs_origin(control: _TurnControl | None, origin_kind: str | None) -> bool:
+    """A loop turn never absorbs another origin's follow-up: it would finish as a loop turn."""
+    return (
+        control is None
+        or control.follow_up_origin_kind != FollowUpOriginKind.LOOP.value
+        or origin_kind in (None, FollowUpOriginKind.LOOP.value)
+    )
+
+
+def _follow_up_not_admitted(code: str, message: str, *, transient: bool = False) -> TurnError:
+    """Describe a follow-up that no turn owns."""
+    return TurnError(code=code, message=message, recoverable=transient, transient=transient)
+
+
 @dataclass(slots=True)
 class TurnResult:
     """Result of a completed turn."""
@@ -495,6 +542,8 @@ class TurnResult:
     continuation_successor_turn_id: str | None = None
     continuation_reason: str | None = None
     runtime: dict[str, Any] | None = None
+    # The follow-up this turn ran for; None for user turns.
+    follow_up: FollowUpMetadata | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -779,6 +828,8 @@ class _TurnControl:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     settled: bool = False
     turn_id: str | None = None
+    # ``follow_up_origin_kind`` of the follow-up the turn runs for (None: user turn).
+    follow_up_origin_kind: str | None = None
     chat_mode: ChatMode = "default"
     chat_mode_source: str = "system_default"
     turn_observers: list[TurnObserver] = field(default_factory=list)
@@ -916,6 +967,13 @@ def _turn_error_from_step_output(step_output: Any | None) -> TurnError | None:
             "The database reported a deadlock or serialization conflict. "
             "Cognis can retry this operation."
         )
+    profile_unavailable = (
+        isinstance(metadata, dict) and metadata.get("error_code") == STEP_PROFILE_UNAVAILABLE
+    )
+    if profile_unavailable:
+        # The refusal names only the profile and its referrer; keep it readable
+        # in durable history and reloaded clients.
+        detail["client_safe_detail"] = message
     if isinstance(model_error, dict):
         detail["model_error"] = dict(model_error)
         retry_after_seconds = model_error.get("retry_after_seconds")
@@ -928,8 +986,9 @@ def _turn_error_from_step_output(step_output: Any | None) -> TurnError | None:
         provider_message = model_error.get("message")
         if isinstance(provider_message, str) and provider_message.strip():
             detail.setdefault("client_safe_detail", provider_message.strip())
+    code = "database_conflict" if database_conflict else "step_failed"
     return TurnError(
-        code="database_conflict" if database_conflict else "step_failed",
+        code=STEP_PROFILE_UNAVAILABLE if profile_unavailable else code,
         message=message[:500],
         recoverable=True,
         detail=detail,
@@ -1246,8 +1305,10 @@ class TurnScheduler:
         controller_runtime: ControllerRuntime | None = None,
         runtime_mode: str = "simple",
         initial_profile_selector: Any | None = None,
+        follow_up_currency: FollowUpCurrencyRegistry | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._follow_up_currency = follow_up_currency or FollowUpCurrencyRegistry()
         self._workflow_engine = workflow_engine
         self._decision_engine = decision_engine
         self._task_queue = task_queue
@@ -2526,6 +2587,7 @@ class TurnScheduler:
         finish_reason: str = "user_cancelled",
         chat_mode: ChatMode = "default",
         chat_mode_source: str = "system_default",
+        follow_up: FollowUpMetadata | None = None,
     ) -> AssistantStreamCheckpoint:
         """Account for streamed text before cancellation, retry, or error cleanup."""
         checkpoint = await self._persist_cancelled_active_stream(
@@ -2555,6 +2617,7 @@ class TurnScheduler:
                 durable_agent=agent,
                 durable_user_email=user_email,
                 require_durable=True,
+                follow_up=follow_up,
             )
             if execution_fence is not None:
                 execution_fence.confirm_stream_checkpoint()
@@ -3554,6 +3617,7 @@ class TurnScheduler:
                                     error,
                                     turn_id=admitted_turn_id,
                                     turn_observers=tuple(turn_observers or ()),
+                                    follow_up=follow_up,
                                 )
                                 return error
                         try:
@@ -3608,6 +3672,7 @@ class TurnScheduler:
                                 error,
                                 turn_id=admitted_turn_id,
                                 turn_observers=tuple(turn_observers or ()),
+                                follow_up=follow_up,
                             )
                             with contextlib.suppress(Exception):
                                 await self._notify_queue_updated(
@@ -3705,6 +3770,9 @@ class TurnScheduler:
                 "retry_attempt": max(1, retry_attempt),
                 "absorbable": not is_hook_follow_up(follow_up)
                 and not bool((user_message_metadata or {}).get("feedback"))
+                # A document chat turn carries its reader, params and untrusted
+                # envelope; absorbing it into a running turn would drop them.
+                and not bool((user_message_metadata or {}).get("document_chat"))
                 and all(
                     getattr(observer, "supports_mid_turn_absorb", False)
                     for observer in (turn_observers or ())
@@ -3954,6 +4022,7 @@ class TurnScheduler:
                                 delivery_id=delivery_id,
                                 delivery_fallback_text=delivery_fallback_text,
                                 turn_observers=tuple(turn_observers or ()),
+                                follow_up=follow_up,
                             )
                             return error
                     try:
@@ -4001,6 +4070,7 @@ class TurnScheduler:
                             delivery_id=delivery_id,
                             delivery_fallback_text=delivery_fallback_text,
                             turn_observers=tuple(turn_observers or ()),
+                            follow_up=follow_up,
                         )
                         with contextlib.suppress(Exception):
                             await self._notify_queue_updated(
@@ -4114,6 +4184,7 @@ class TurnScheduler:
                         delivery_id=delivery_id,
                         delivery_fallback_text=delivery_fallback_text,
                         turn_observers=tuple(turn_observers or ()),
+                        follow_up=follow_up,
                     )
                     return error
             try:
@@ -4202,6 +4273,7 @@ class TurnScheduler:
                     delivery_id=delivery_id,
                     delivery_fallback_text=delivery_fallback_text,
                     turn_observers=tuple(turn_observers or ()),
+                    follow_up=follow_up,
                 )
                 return error
         return None
@@ -4314,6 +4386,9 @@ class TurnScheduler:
                 and isinstance(exc, PermanentDirectTurnControllerError)
                 else []
             )
+            # Rebuild the event only from admitted request state: the append is
+            # keyed by turn, so a recovery replay must be byte-identical to the
+            # first attempt or Intaris rejects it as conflicting (HTTP 409).
             await self._persist_admitted_user_message(
                 session=session,
                 agent=agent,
@@ -4326,6 +4401,12 @@ class TurnScheduler:
                 chat_mode=chat_mode,
                 cancel_event=asyncio.Event(),
                 queue_id=row.request_id,
+                user_message_metadata=metadata.get("user_message_metadata"),
+                contextual_messages=metadata.get("contextual_messages") or None,
+                admission_origin=(
+                    deserialize_evidence_origin(metadata.get("evidence_origin"))
+                    or fail_closed_evidence_origin()
+                ),
                 evidence_admission=deserialize_evidence_admission(
                     metadata.get(TRUSTED_EVIDENCE_ADMISSION_KEY)
                 ),
@@ -4363,6 +4444,11 @@ class TurnScheduler:
             durable_session=session,
             durable_agent=agent,
             durable_user_email=row.user_id,
+            follow_up=(
+                parse_follow_up_metadata(metadata["follow_up"])
+                if isinstance(metadata.get("follow_up"), dict)
+                else None
+            ),
         )
         await self._notify_queue_updated(row.conversation_id)
 
@@ -5045,7 +5131,11 @@ class TurnScheduler:
                     connection is not None
                     and getattr(connection, "executor_instance_id", None) == executor_instance_id
                 ):
-                    await connection.cancel_call(descriptor["call_id"])
+                    await connection.cancel_call(
+                        executor_retry_call_id(
+                            descriptor["call_id"], descriptor.get("executor_retry_attempt", 0)
+                        )
+                    )
             if datetime.now(UTC) >= deadline:
                 break
             await asyncio.sleep(min(0.5, max(0.0, (deadline - datetime.now(UTC)).total_seconds())))
@@ -5199,7 +5289,9 @@ class TurnScheduler:
             return "unavailable"
         calls: list[Any] = [*snapshot.active, *snapshot.recent_terminal]
         for call in calls:
-            if call.call_id != descriptor["call_id"]:
+            if call.call_id != executor_retry_call_id(
+                descriptor["call_id"], descriptor.get("executor_retry_attempt", 0)
+            ):
                 continue
             if call.tool_name != descriptor["tool_name"] or call.turn_id != turn_id:
                 return "unconfirmed"
@@ -5353,6 +5445,31 @@ class TurnScheduler:
             "reconciled_canonical_append",
             "user_appended",
         }
+        delivery_id = metadata.get("delivery_id")
+        if (
+            follow_up is not None
+            # The turn started once its input was appended; never cut it off.
+            and not recovered_after_user_append
+            and await self._drop_if_stale_admitted_follow_up(
+                row.conversation_id,
+                follow_up,
+                delivery_id=delivery_id if isinstance(delivery_id, str) else None,
+            )
+        ):
+            # Queued (or claimed before a restart) but never started: settle the
+            # request instead of running it.
+            if (
+                self._direct_turn_store is None
+                or await self._direct_turn_store.mark_terminal(
+                    row.request_id,
+                    lease=fence.lease,
+                    status=DirectTurnStatus.CANCELLED,
+                    outcome={"phase": "stale_follow_up", "error_code": "stale_follow_up"},
+                )
+                is None
+            ):
+                raise StaleDirectTurnOwner(row.request_id)
+            return
         self._durable_request_by_conversation[row.conversation_id] = row.request_id
         self._durable_fences[row.request_id] = fence
         row_session_id = getattr(row, "session_id", None)
@@ -5930,6 +6047,64 @@ class TurnScheduler:
             )
         return True
 
+    async def cancel_active_turn(self, conversation_id: str, *, turn_id: str) -> bool:
+        """Cancel the conversation's active turn only while it is still ``turn_id``.
+
+        Queued messages stay pending and run after the cancelled turn settles.
+        A turn that already finished, or a newer turn, is left alone and the
+        call returns False. With the durable store the cancel is recorded on
+        the exact request row, so the owning replica cancels it from the
+        cluster signal or from its fence check.
+        """
+        if self._direct_turn_store is not None:
+            rows = await self._direct_turn_store.list_conversations_active([conversation_id])
+            row = rows.get(conversation_id)
+            if row is None or row.turn_id != turn_id:
+                return False
+            result = await self._direct_turn_store.request_cancel(row.request_id)
+            if result is None or not result.cancellation_requested:
+                return False
+            await self._publish_durable_turn_change(result.request)
+            runtime = getattr(self, "_direct_turn_runtime", None)
+            if runtime is not None:
+                await runtime.wake()
+            cluster_signals = getattr(self, "cluster_signals", None)
+            if cluster_signals is not None:
+                from cognis.core.cluster_signals import ClusterSignalKind, ClusterSignalScope
+
+                await cluster_signals.publish(
+                    ClusterSignalKind.TURN_CANCEL_REQUESTED,
+                    scope=ClusterSignalScope(
+                        conversation_id=conversation_id,
+                        direct_request_id=row.request_id,
+                    ),
+                    revision=datetime.now(UTC),
+                )
+            if await self._cancel_local_active_turn(conversation_id, request_id=row.request_id):
+                session_id = self._turn_sessions.get(conversation_id)
+                if session_id:
+                    self._schedule_child_cancellation(conversation_id, session_id)
+            return True
+        async with self._turn_lock(conversation_id):
+            control = self._turn_controls.get(conversation_id)
+            active_task = self._active_turns.get(conversation_id)
+            if (
+                control is None
+                or isinstance(control, asyncio.Event)
+                or control.turn_id != turn_id
+                or control.settled
+                or active_task is None
+                or active_task.done()
+            ):
+                return False
+            control.cancel_event.set()
+            if not active_task.cancelling():
+                active_task.cancel()
+            session_id = self._turn_sessions.get(conversation_id)
+        if session_id:
+            self._schedule_child_cancellation(conversation_id, session_id)
+        return True
+
     async def cancel_turn(
         self,
         conversation_id: str,
@@ -6019,6 +6194,7 @@ class TurnScheduler:
                 delivery_id=getattr(queued, "delivery_id", None),
                 delivery_fallback_text=getattr(queued, "delivery_fallback_text", None),
                 turn_observers=tuple(getattr(queued, "turn_observers", ()) or ()),
+                follow_up=queued.follow_up,
             )
         await self._suppress_channel_delivery_ids(
             queued_delivery_ids,
@@ -6055,26 +6231,29 @@ class TurnScheduler:
                     name=f"turn-cancel-signal:{conversation_id}",
                 )
             )
-        # Also cancel child sub-sessions via the agent loop
         if session_id:
-
-            async def _cancel_children() -> None:
-                async with asyncio.timeout(5.0):
-                    cancelled = await self._agent_loop.cancel_children(session_id)
-                if cancelled:
-                    logger.info(
-                        "turn_scheduler: cancelled child sub-sessions",
-                        extra={"extra_data": {"count": cancelled, "session_id": session_id}},
-                    )
-
-            self._track_best_effort_task(
-                asyncio.create_task(
-                    _cancel_children(),
-                    name=f"turn-cancel-children:{conversation_id}",
-                )
-            )
+            self._schedule_child_cancellation(conversation_id, session_id)
         TURN_CONTROL_STAGE_DURATION.labels(stage="cancel_ack").observe(monotonic() - cancel_started)
         return control is not None or cleared_queue or durable_cancelled
+
+    def _schedule_child_cancellation(self, conversation_id: str, session_id: str) -> None:
+        """Cancel a cancelled turn's child sub-sessions via the agent loop."""
+
+        async def _cancel_children() -> None:
+            async with asyncio.timeout(5.0):
+                cancelled = await self._agent_loop.cancel_children(session_id)
+            if cancelled:
+                logger.info(
+                    "turn_scheduler: cancelled child sub-sessions",
+                    extra={"extra_data": {"count": cancelled, "session_id": session_id}},
+                )
+
+        self._track_best_effort_task(
+            asyncio.create_task(
+                _cancel_children(),
+                name=f"turn-cancel-children:{conversation_id}",
+            )
+        )
 
     def has_active_turn(self, conversation_id: str) -> bool:
         """Check if a turn is currently active for a conversation."""
@@ -6516,10 +6695,18 @@ class TurnScheduler:
                 }:
                     continue
                 metadata = row.payload.get("metadata") or {}
-                if row.status not in {
-                    DirectTurnStatus.QUEUED.value,
-                    DirectTurnStatus.RECOVERABLE.value,
-                } or not metadata.get("absorbable"):
+                if (
+                    row.status
+                    not in {
+                        DirectTurnStatus.QUEUED.value,
+                        DirectTurnStatus.RECOVERABLE.value,
+                    }
+                    or not metadata.get("absorbable")
+                    or not _turn_absorbs_origin(
+                        self._turn_controls.get(conversation_id),
+                        _payload_follow_up_origin_kind(row.payload),
+                    )
+                ):
                     break
                 if not metadata.get("system_initiated"):
                     return "queued_user_input"
@@ -6530,8 +6717,9 @@ class TurnScheduler:
         queue = self._queued_messages.get(conversation_id)
         if not queue:
             return None
+        control = self._turn_controls.get(conversation_id)
         for queued in queue:
-            if not self._queued_message_is_absorbable(queued):
+            if not self._queued_message_is_absorbable(queued, control):
                 break
             if not queued.system_initiated:
                 return "queued_user_input"
@@ -7098,10 +7286,20 @@ class TurnScheduler:
                 }:
                     continue
                 metadata = row.payload.get("metadata") or {}
-                if row.status not in {
-                    DirectTurnStatus.QUEUED.value,
-                    DirectTurnStatus.RECOVERABLE.value,
-                } or not metadata.get("absorbable"):
+                if (
+                    row.status
+                    not in {
+                        DirectTurnStatus.QUEUED.value,
+                        DirectTurnStatus.RECOVERABLE.value,
+                    }
+                    or not metadata.get("absorbable")
+                    or not _turn_absorbs_origin(
+                        control, _payload_follow_up_origin_kind(row.payload)
+                    )
+                    or not await self._may_absorb_follow_up(
+                        conversation_id, metadata.get("follow_up")
+                    )
+                ):
                     break
                 absorbing = await self._direct_turn_store.begin_absorb(
                     row.request_id,
@@ -7212,7 +7410,14 @@ class TurnScheduler:
             return []
 
         batch: list[_QueuedMessage] = []
-        while queue and self._queued_message_is_absorbable(queue[0]):
+        while queue and self._queued_message_is_absorbable(queue[0], control):
+            head = queue[0]
+            if head.follow_up is not None and not await self._may_absorb_follow_up(
+                conversation_id, head.follow_up
+            ):
+                break
+            if not queue or queue[0] is not head:
+                continue  # Cancelled while its currency was checked.
             batch.append(queue.popleft())
         if not batch:
             return []
@@ -7289,12 +7494,40 @@ class TurnScheduler:
         await self._notify_queue_updated(conversation_id, turn_observers=control.turn_observers)
         return payloads
 
-    def _queued_message_is_absorbable(self, queued: _QueuedMessage) -> bool:
-        """Return whether a queued message can be merged mid-turn."""
+    async def _may_absorb_follow_up(
+        self, conversation_id: str, follow_up: FollowUpMetadata | dict[str, Any] | None
+    ) -> bool:
+        """Whether a queued follow-up is still current enough to join the running turn.
 
-        return not is_hook_follow_up(queued.follow_up) and all(
-            getattr(observer, "supports_mid_turn_absorb", False)
-            for observer in queued.turn_observers
+        A stale or uncheckable one is left queued; it is settled when its own
+        turn would start.
+        """
+        if follow_up is None:
+            return True
+        try:
+            if isinstance(follow_up, dict):
+                follow_up = parse_follow_up_metadata(follow_up)
+            return await self._follow_up_currency.is_current(conversation_id, follow_up)
+        except Exception:
+            logger.warning(
+                "turn_scheduler: follow-up currency check failed; not absorbed",
+                extra={"extra_data": {"conversation_id": conversation_id}},
+                exc_info=True,
+            )
+            return False
+
+    def _queued_message_is_absorbable(
+        self, queued: _QueuedMessage, control: _TurnControl | None = None
+    ) -> bool:
+        """Return whether a queued message can be merged into the active turn."""
+
+        return (
+            not is_hook_follow_up(queued.follow_up)
+            and _turn_absorbs_origin(control, follow_up_origin_kind(queued.follow_up))
+            and all(
+                getattr(observer, "supports_mid_turn_absorb", False)
+                for observer in queued.turn_observers
+            )
         )
 
     def _merge_active_turn_observers(
@@ -7856,8 +8089,11 @@ class TurnScheduler:
     # ------------------------------------------------------------------
 
     async def _handle_follow_up_event(self, event: Event) -> None:
+        await self._admit_follow_up_event(event)
+
+    async def _admit_follow_up_event(self, event: Event) -> TurnError | None:
         try:
-            await self._handle_follow_up_event_inner(event)
+            return await self._handle_follow_up_event_inner(event)
         except Exception as exc:
             conversation_id = event.data.get("conversation_id")
             raw_follow_up = event.data.get("follow_up")
@@ -7868,17 +8104,39 @@ class TurnScheduler:
                 await self._mark_follow_up_intent(
                     conversation_id,
                     follow_up_id,
-                    status="pending",
+                    # The loop driver owns loop retries; recovery never replays a fire.
+                    status="failed"
+                    if follow_up_id.startswith(LOOP_FOLLOW_UP_ID_PREFIX)
+                    else "pending",
                     error=str(exc),
                 )
             raise
 
-    async def _handle_follow_up_event_inner(self, event: Event) -> None:
-        """Handle a FOLLOW_UP_TURN_REQUESTED event."""
+    async def request_follow_up_turn(
+        self, conversation_id: str, follow_up: FollowUpMetadata
+    ) -> TurnError | None:
+        """Admit a typed follow-up through the FOLLOW_UP_TURN_REQUESTED path.
+
+        Returns ``None`` when a turn owns the follow-up, otherwise why it was not
+        admitted. Loop follow-ups never queue behind another turn: a busy
+        conversation rejects them with a transient ``queueing_not_allowed``.
+        """
+        return await self._admit_follow_up_event(
+            Event(
+                type=EventType.FOLLOW_UP_TURN_REQUESTED,
+                data={
+                    "conversation_id": conversation_id,
+                    "follow_up": follow_up.model_dump(mode="json"),
+                },
+            )
+        )
+
+    async def _handle_follow_up_event_inner(self, event: Event) -> TurnError | None:
+        """Handle a FOLLOW_UP_TURN_REQUESTED event; ``None`` when a turn owns it."""
         conversation_id = event.data.get("conversation_id")
         if not isinstance(conversation_id, str):
             logger.warning("turn_scheduler: follow-up event missing conversation_id, dropping")
-            return
+            return _follow_up_not_admitted("invalid_follow_up", "Follow-up is malformed.")
 
         raw_follow_up = event.data.get("follow_up")
         if not isinstance(raw_follow_up, dict):
@@ -7886,7 +8144,7 @@ class TurnScheduler:
                 "turn_scheduler: follow-up event missing typed metadata, dropping",
                 extra={"extra_data": {"conversation_id": conversation_id}},
             )
-            return
+            return _follow_up_not_admitted("invalid_follow_up", "Follow-up is malformed.")
         try:
             follow_up = parse_follow_up_metadata(raw_follow_up)
         except Exception as exc:
@@ -7902,7 +8160,7 @@ class TurnScheduler:
                 },
                 exc_info=True,
             )
-            return
+            return _follow_up_not_admitted("invalid_follow_up", "Follow-up is malformed.")
         origin_session_id = event.data.get("origin_session_id")
         from cognis.core.task_followups import task_follow_up_owner
 
@@ -7940,7 +8198,9 @@ class TurnScheduler:
                         "direct execution is forbidden."
                     )
                 await db_session.commit()
-                return
+                return _follow_up_not_admitted(
+                    "task_owned_follow_up", "The task workflow consumes this follow-up."
+                )
         if isinstance(origin_session_id, str):
             async with self._session_factory() as db_session:
                 is_current = await queries.origin_session_is_in_active_scope(
@@ -7966,7 +8226,44 @@ class TurnScheduler:
                             selected_delivery_id=None,
                             reason="stale_origin_session",
                         )
-                    return
+                    return _follow_up_not_admitted(
+                        "stale_origin_session", "The follow-up origin session is stale."
+                    )
+        # Owning features (for example /goal) can withdraw a requested turn
+        # before it is admitted; new and recovered intents both pass through here.
+        try:
+            current = await self._follow_up_currency.is_current(conversation_id, follow_up)
+        except Exception:
+            # Unknown currency: neither admit nor drop. Persist the intent as
+            # pending so periodic recovery re-checks it. Not re-raised: raising
+            # would count against this shared bus subscriber and abort the rest
+            # of a recovery batch.
+            logger.warning(
+                "turn_scheduler: follow-up currency check failed; left pending",
+                extra={
+                    "extra_data": {
+                        "conversation_id": conversation_id,
+                        "follow_up_id": follow_up.follow_up_id,
+                        "origin_kind": follow_up.origin_kind.value,
+                    }
+                },
+                exc_info=True,
+            )
+            async with self._session_factory() as db_session:
+                await self._persist_follow_up_intent(
+                    db_session,
+                    conversation_id=conversation_id,
+                    event_payload=dict(event.data),
+                )
+                await db_session.commit()
+            return _follow_up_not_admitted(
+                "follow_up_currency_unknown",
+                "Could not check whether the follow-up is still current.",
+                transient=True,
+            )
+        if not current:
+            await self._drop_stale_follow_up(conversation_id, dict(event.data), follow_up)
+            return _follow_up_not_admitted("stale_follow_up", "The follow-up is no longer current.")
         # Use submit_turn for unified serialization
         # Determine user_email from the conversation
         async with self._session_factory() as db_session:
@@ -7982,7 +8279,7 @@ class TurnScheduler:
                 "turn_scheduler: follow-up conversation not found",
                 extra={"extra_data": {"conversation_id": conversation_id}},
             )
-            return
+            return _follow_up_not_admitted("not_found", "Conversation not found")
 
         delivery_id = event.data.get("delivery_id")
         if not isinstance(delivery_id, str):
@@ -8017,11 +8314,22 @@ class TurnScheduler:
             follow_up.follow_up_id,
             dict(event.data),
         )
+        loop_fire = isinstance(follow_up, LoopFollowUp)
         if not await self._durably_admit_follow_up(
             conversation_id,
             dict(event.data),
         ):
-            return
+            if loop_fire and delivery_id is not None:
+                # Each loop fire is requested once, so no other admission owns
+                # this grace delivery.
+                await self._suppress_channel_delivery_ids(
+                    [delivery_id], selected_delivery_id=None, reason="loop_fire_not_admitted"
+                )
+            return _follow_up_not_admitted(
+                "follow_up_not_admitted",
+                "The follow-up is already handled or could not be fenced.",
+                transient=True,
+            )
 
         try:
             error = await self.submit_turn(
@@ -8043,6 +8351,7 @@ class TurnScheduler:
                 one_shot_chat_mode=event.data.get("one_shot_chat_mode")
                 if event.data.get("one_shot_chat_mode") in {"default", "plan", "build"}
                 else None,
+                allow_queue=not loop_fire,
             )
         except DirectTurnConflictError:
             if await self._reconcile_conflicting_follow_up_admission(
@@ -8050,7 +8359,7 @@ class TurnScheduler:
                 user_email=row.user_email,
                 follow_up_id=follow_up.follow_up_id,
             ):
-                return
+                return None
             logger.error(
                 "turn_scheduler: follow-up direct-turn admission conflict",
                 extra={
@@ -8066,9 +8375,17 @@ class TurnScheduler:
                 status="failed",
                 error="Follow-up admission conflicted with another durable request.",
             )
-            return
+            if loop_fire and delivery_id is not None:
+                await self._suppress_channel_delivery_ids(
+                    [delivery_id], selected_delivery_id=None, reason="loop_fire_not_admitted"
+                )
+            return _follow_up_not_admitted(
+                "follow_up_admission_conflict",
+                "Follow-up admission conflicted with another durable request.",
+                transient=True,
+            )
         if error is not None:
-            if not error.transient:
+            if not error.transient and not loop_fire:
                 await self._publish_turn_error(
                     conversation_id,
                     row.active_session_id or "",
@@ -8077,13 +8394,25 @@ class TurnScheduler:
                     channel_deliverable=channel_deliverable,
                     delivery_id=delivery_id,
                     delivery_fallback_text=delivery_fallback_text,
+                    follow_up=follow_up,
                 )
             await self._mark_follow_up_intent(
                 conversation_id,
                 follow_up.follow_up_id,
-                status="pending" if error.transient else "failed",
+                # A rejected loop fire is settled by its driver (deferred or skipped).
+                status="pending" if error.transient and not loop_fire else "failed",
                 error=error.message,
             )
+            if loop_fire and delivery_id is not None:
+                # No turn will ever answer this fire; its grace delivery must not
+                # tell the channel that an iteration ran.
+                await self._suppress_channel_delivery_ids(
+                    [delivery_id],
+                    selected_delivery_id=None,
+                    reason="loop_fire_not_admitted",
+                )
+            return error
+        return None
 
     async def _reconcile_conflicting_follow_up_admission(
         self,
@@ -8180,6 +8509,82 @@ class TurnScheduler:
         )
         return True
 
+    async def _drop_stale_follow_up(
+        self,
+        conversation_id: str,
+        event_payload: dict[str, Any],
+        follow_up: FollowUpMetadata,
+    ) -> None:
+        """Settle a follow-up its owner withdrew: consume the fence, admit nothing."""
+
+        follow_up_id = follow_up.follow_up_id
+        async with self._session_factory() as db_session:
+            await self._persist_follow_up_intent(
+                db_session,
+                conversation_id=conversation_id,
+                event_payload=event_payload,
+            )
+            await db_session.commit()
+        # Claim first so a recovered intent with an expired foreign lease settles too.
+        if await self._claim_follow_up_intent(conversation_id, follow_up_id) is not True:
+            return
+        delivery_id = event_payload.get("delivery_id")
+        await self._settle_stale_follow_up(
+            conversation_id, follow_up, delivery_id if isinstance(delivery_id, str) else None
+        )
+
+    async def _drop_if_stale_admitted_follow_up(
+        self,
+        conversation_id: str,
+        follow_up: FollowUpMetadata,
+        *,
+        delivery_id: str | None,
+    ) -> bool:
+        """Re-check an admitted follow-up right before its turn starts or absorbs it.
+
+        Its owner can withdraw it while it waits in the queue (goal met, /stop,
+        loop stopped). Returns True when it was dropped; the caller settles the
+        queue entry. A started turn is never re-checked. Raises when currency
+        cannot be checked.
+        """
+        if await self._follow_up_currency.is_current(conversation_id, follow_up):
+            return False
+        await self._settle_stale_follow_up(conversation_id, follow_up, delivery_id)
+        return True
+
+    async def _settle_stale_follow_up(
+        self,
+        conversation_id: str,
+        follow_up: FollowUpMetadata,
+        delivery_id: str | None,
+    ) -> None:
+        follow_up_id = follow_up.follow_up_id
+        # Suppress the fallback before terminalizing: if the process dies in
+        # between, the still-processing intent is reclaimed after its lease and
+        # dropped again (suppression is idempotent).
+        if delivery_id is not None:
+            await self._suppress_channel_delivery_ids(
+                [delivery_id],
+                selected_delivery_id=None,
+                reason="stale_follow_up",
+            )
+        await self._mark_follow_up_intent(
+            conversation_id,
+            follow_up_id,
+            status="failed",
+            error="Dropped: the follow-up is no longer current.",
+        )
+        logger.info(
+            "turn_scheduler: dropped stale follow-up",
+            extra={
+                "extra_data": {
+                    "conversation_id": conversation_id,
+                    "follow_up_id": follow_up_id,
+                    "origin_kind": follow_up.origin_kind.value,
+                }
+            },
+        )
+
     async def _durably_admit_follow_up(
         self,
         conversation_id: str,
@@ -8226,6 +8631,21 @@ class TurnScheduler:
             )
             return False
         return True
+
+    async def persist_follow_up_request(
+        self, db_session: Any, conversation_id: str, follow_up: FollowUpMetadata
+    ) -> None:
+        """Record a follow-up turn request in the caller's transaction.
+
+        The owner commits it with its own state; follow-up recovery admits it
+        if the request is never published (for example after a restart), and
+        publishing it admits the same intent once.
+        """
+        await self._persist_follow_up_intent(
+            db_session,
+            conversation_id=conversation_id,
+            follow_up=follow_up.model_dump(mode="json"),
+        )
 
     async def _persist_follow_up_intent(
         self,
@@ -8877,6 +9297,10 @@ class TurnScheduler:
                                 # unprovable task origins. They cannot consume the
                                 # bounded interactive recovery page.
                                 FollowUpIntentRow.event_payload["task_owner"].as_string().is_(None),
+                                # Loop drivers own loop fires: recovery never replays one.
+                                ~FollowUpIntentRow.follow_up_id.startswith(
+                                    LOOP_FOLLOW_UP_ID_PREFIX
+                                ),
                                 ~select(StepRun.step_run_id)
                                 .where(StepRun.conversation_id == FollowUpIntentRow.conversation_id)
                                 .exists(),
@@ -9518,6 +9942,14 @@ class TurnScheduler:
                 "I could not deliver the detailed follow-up reply, so please open the conversation for details."
             )
 
+        if isinstance(follow_up, LoopFollowUp):
+            # Also sent when the controller stopped before the iteration started,
+            # so it must not claim that the iteration ran.
+            return (
+                f"Loop {follow_up.driver_id} iteration #{follow_up.iteration} could not "
+                "report here. Please open the conversation for details."
+            )
+
         title = getattr(follow_up, "title", None) or "Follow-up turn"
         summary = getattr(follow_up, "summary", None)
         suffix = f" Summary: {summary}" if summary else ""
@@ -9715,7 +10147,17 @@ class TurnScheduler:
         audio_transcripts: list[str] = []
         audio_transcript_chars = 0
         omitted_audio_transcripts = False
+        recording_transcripts: list[str] = []
         for attachment in attachments:
+            if attachment.kind == ArtifactKind.RECORDING:
+                # Rendered once into the recorded attachment context, so replay stays
+                # byte-stable and later speaker renames never rewrite history.
+                rendered = await self._recording_attachment_text(attachment)
+                if rendered is None:
+                    unsupported.append(f"{attachment.filename} (recording)")
+                else:
+                    recording_transcripts.append(rendered)
+                continue
             if attachment.kind == ArtifactKind.IMAGE and supports_native_image_input(
                 model_info,
                 attachment.mime_type,
@@ -9750,7 +10192,8 @@ class TurnScheduler:
                     audio_transcripts.append(f"Transcript of {safe_filename}:\n{safe_transcript}")
                     continue
             if (
-                attachment.kind in {ArtifactKind.FILE, ArtifactKind.VIDEO}
+                attachment.kind == ArtifactKind.FILE
+                and not is_video_mime_type(attachment.mime_type)
                 and model_info.supports_file_input
             ):
                 continue
@@ -9771,12 +10214,13 @@ class TurnScheduler:
             joined = ", ".join(unsupported)
             notice = (
                 f"The current model ({resolved_model}) cannot read some attachments natively: {joined}. "
-                "Use artifact_read with the attachment artifact_id to inspect those files. "
-                "artifact_read keeps the current model when it already supports the file and falls back to "
-                "the attachment_analysis route only when needed. If extracted fallback text is available, use it "
+                "Use artifact_read with the attachment artifact_id, and your question as prompt, to inspect "
+                "those files. artifact_read keeps the current model when it already supports the file and "
+                "falls back to the attachment_analysis route (video_analysis for videos) only when needed. "
+                "If extracted fallback text is available, use it "
                 "carefully and mention any uncertainty."
             )
-        attachment_fallbacks = [*audio_transcripts, *pdf_fallbacks]
+        attachment_fallbacks = [*recording_transcripts, *audio_transcripts, *pdf_fallbacks]
         if not attachment_fallbacks:
             return notice, None
         context = (
@@ -9819,6 +10263,32 @@ class TurnScheduler:
             acting_user_email=acting_user_email,
         )
         return context
+
+    async def _recording_attachment_text(self, attachment: AttachmentRef) -> str | None:
+        """Header and transcript lines of an attached recording (parent id only)."""
+        from cognis.core.recordings.transcripts import agent_text
+
+        rendered = await agent_text(
+            self._session_factory, self._artifact_store, attachment.artifact_id
+        )
+        if rendered is None:
+            return None
+        header, lines = rendered
+        body: list[str] = []
+        used = 0
+        for line in lines:
+            if used + len(line) > _MAX_RECORDING_TRANSCRIPT_CHARS:
+                break
+            body.append(line)
+            used += len(line) + 1
+        text = "\n".join([header, "", *body]) if body else header
+        if len(body) < len(lines) or not lines:
+            text += f"\n[Use artifact_read with artifact_id {attachment.artifact_id} " + (
+                f"and offset={len(body) + 1} for the rest of the transcript.]"
+                if lines
+                else "once the transcript is ready.]"
+            )
+        return f"Recording {html.escape(attachment.artifact_id)}:\n{html.escape(text)}"
 
     async def _extract_pdf_text(self, attachment: AttachmentRef) -> str | None:
         from cognis.store.queries import get_artifact_record
@@ -10087,6 +10557,7 @@ class TurnScheduler:
         if channel_delivery is not None:
             turn_control.channel_delivery = channel_delivery
         turn_control.turn_id = turn_id
+        turn_control.follow_up_origin_kind = follow_up_origin_kind(follow_up)
         # Keep the mutable control-owned list so observers attached by an
         # in-flight managed wait receive subsequent child progress.
         turn_observers = turn_control.turn_observers
@@ -10428,6 +10899,7 @@ class TurnScheduler:
                     attachments=normalize_attachment_refs(outbound_attachments or []) or None,
                     chat_mode=resolved_chat_mode.mode,
                     chat_mode_source=resolved_chat_mode.source,
+                    follow_up=follow_up,
                 )
                 turn_control.settled = True
                 if is_retry and retry_source_turn_id:
@@ -10706,6 +11178,7 @@ class TurnScheduler:
                     durable_session=session,
                     durable_agent=agent,
                     durable_user_email=user_email,
+                    follow_up=follow_up,
                 )
                 TURNS_TOTAL.labels(outcome="error").inc()
                 record_attributed_turn(status="error")
@@ -10824,6 +11297,7 @@ class TurnScheduler:
                     else None
                 ),
                 runtime=runtime,
+                follow_up=follow_up,
             )
             turn_control.settled = True
             if is_retry and retry_source_turn_id:
@@ -10920,6 +11394,7 @@ class TurnScheduler:
                 chat_mode=resolved_chat_mode.mode,
                 chat_mode_source=resolved_chat_mode.source,
                 execution_fence=execution_fence,
+                follow_up=follow_up,
             )
             if checkpoint.failed:
                 return
@@ -10984,6 +11459,7 @@ class TurnScheduler:
                         agent,
                         self._tool_runtime_info(session.session_id),
                     ),
+                    follow_up=follow_up,
                 )
                 await self._publish_turn_completed(result, turn_observers=turn_observers)
             error = TurnError(
@@ -11011,6 +11487,7 @@ class TurnScheduler:
                     durable_session=session,
                     durable_agent=agent,
                     durable_user_email=user_email,
+                    follow_up=follow_up,
                 )
             TURNS_TOTAL.labels(outcome="cancelled").inc()
             record_attributed_turn(status="cancelled")
@@ -11092,6 +11569,7 @@ class TurnScheduler:
                     execution_fence=execution_fence,
                     chat_mode=resolved_chat_mode.mode,
                     chat_mode_source=resolved_chat_mode.source,
+                    follow_up=follow_up,
                 )
                 if checkpoint.failed:
                     return
@@ -11142,6 +11620,7 @@ class TurnScheduler:
                     durable_session=session,
                     durable_agent=agent,
                     durable_user_email=user_email,
+                    follow_up=follow_up,
                 )
                 return
             turn_control.settled = True
@@ -11178,6 +11657,7 @@ class TurnScheduler:
                 durable_session=session,
                 durable_agent=agent,
                 durable_user_email=user_email,
+                follow_up=follow_up,
             )
             TURNS_TOTAL.labels(outcome="error").inc()
             record_attributed_turn(status="error")
@@ -11285,6 +11765,7 @@ class TurnScheduler:
                         durable_session=session,
                         durable_agent=agent,
                         durable_user_email=user_email,
+                        follow_up=follow_up,
                     )
                     direct_turn_store = self._direct_turn_store
                     if direct_turn_store is None or (
@@ -11327,7 +11808,10 @@ class TurnScheduler:
                     await self._mark_follow_up_intent(
                         conversation_id,
                         follow_up.follow_up_id,
-                        status="pending" if turn_failure_transient else "failed",
+                        # A failed loop iteration is retried by its driver as a new fire.
+                        status="pending"
+                        if turn_failure_transient and not isinstance(follow_up, LoopFollowUp)
+                        else "failed",
                         error="Follow-up turn did not complete.",
                     )
 
@@ -11388,43 +11872,51 @@ class TurnScheduler:
                 queued = queued_to_drain
                 relaunch_accepted = False
                 try:
-                    queued_channel_profile_id = (
-                        await self._current_channel_default_agent_profile_id(
-                            conversation_id=conversation_id,
-                            account_id=getattr(queued, "channel_account_id", None),
+                    dropped = (
+                        queued.follow_up is not None
+                        and await self._drop_if_stale_admitted_follow_up(
+                            conversation_id, queued.follow_up, delivery_id=queued.delivery_id
                         )
                     )
-                    queued_error = await self.submit_turn(
-                        conversation_id,
-                        queued.content,
-                        user_email=queued.user_email,
-                        intention_eligible=getattr(queued, "intention_eligible", True),
-                        user_message_metadata=getattr(queued, "user_message_metadata", None),
-                        admission_origin=getattr(queued, "admission_origin", None),
-                        contextual_messages=getattr(queued, "contextual_messages", None),
-                        attachments=queued.attachments,
-                        outbound_attachments=queued.outbound_attachments,
-                        system_initiated=queued.system_initiated,
-                        follow_up=queued.follow_up,
-                        channel_deliverable=queued.channel_deliverable,
-                        delivery_id=queued.delivery_id,
-                        delivery_fallback_text=queued.delivery_fallback_text,
-                        turn_observers=queued.turn_observers,
-                        client_message_id=queued.client_message_id,
-                        queued_message_id=queued.queue_id,
-                        prepared_attachment_notice=queued.attachment_notice,
-                        prepared_attachment_context=queued.attachment_context,
-                        one_shot_chat_mode=queued.one_shot_chat_mode,
-                        channel_default_agent_profile_id=queued_channel_profile_id,
-                        channel_account_id=getattr(queued, "channel_account_id", None),
-                        channel_delivery=getattr(queued, "channel_delivery", None),
-                        turn_id=getattr(queued, "turn_id", None),
-                        is_retry=getattr(queued, "is_retry", False),
-                        retry_source_turn_id=getattr(queued, "retry_source_turn_id", None),
-                        retry_reason=getattr(queued, "retry_reason", None),
-                        retry_attempt=getattr(queued, "retry_attempt", 1),
-                    )
-                    relaunch_accepted = queued_error is None
+                    queued_error: TurnError | None = None
+                    if not dropped:
+                        queued_channel_profile_id = (
+                            await self._current_channel_default_agent_profile_id(
+                                conversation_id=conversation_id,
+                                account_id=getattr(queued, "channel_account_id", None),
+                            )
+                        )
+                        queued_error = await self.submit_turn(
+                            conversation_id,
+                            queued.content,
+                            user_email=queued.user_email,
+                            intention_eligible=getattr(queued, "intention_eligible", True),
+                            user_message_metadata=getattr(queued, "user_message_metadata", None),
+                            admission_origin=getattr(queued, "admission_origin", None),
+                            contextual_messages=getattr(queued, "contextual_messages", None),
+                            attachments=queued.attachments,
+                            outbound_attachments=queued.outbound_attachments,
+                            system_initiated=queued.system_initiated,
+                            follow_up=queued.follow_up,
+                            channel_deliverable=queued.channel_deliverable,
+                            delivery_id=queued.delivery_id,
+                            delivery_fallback_text=queued.delivery_fallback_text,
+                            turn_observers=queued.turn_observers,
+                            client_message_id=queued.client_message_id,
+                            queued_message_id=queued.queue_id,
+                            prepared_attachment_notice=queued.attachment_notice,
+                            prepared_attachment_context=queued.attachment_context,
+                            one_shot_chat_mode=queued.one_shot_chat_mode,
+                            channel_default_agent_profile_id=queued_channel_profile_id,
+                            channel_account_id=getattr(queued, "channel_account_id", None),
+                            channel_delivery=getattr(queued, "channel_delivery", None),
+                            turn_id=getattr(queued, "turn_id", None),
+                            is_retry=getattr(queued, "is_retry", False),
+                            retry_source_turn_id=getattr(queued, "retry_source_turn_id", None),
+                            retry_reason=getattr(queued, "retry_reason", None),
+                            retry_attempt=getattr(queued, "retry_attempt", 1),
+                        )
+                    relaunch_accepted = not dropped and queued_error is None
                     await self._notify_queue_updated(
                         conversation_id, turn_observers=queued.turn_observers
                     )
@@ -11446,6 +11938,7 @@ class TurnScheduler:
                             delivery_id=queued.delivery_id,
                             delivery_fallback_text=queued.delivery_fallback_text,
                             turn_observers=queued.turn_observers,
+                            follow_up=queued.follow_up,
                         )
                 except Exception:
                     if queued.follow_up is not None:
@@ -11470,6 +11963,7 @@ class TurnScheduler:
                         delivery_id=queued.delivery_id,
                         delivery_fallback_text=queued.delivery_fallback_text,
                         turn_observers=queued.turn_observers,
+                        follow_up=queued.follow_up,
                     )
                     logger.exception(
                         "turn_scheduler: failed to load runtime for queued message",
@@ -12055,6 +12549,7 @@ class TurnScheduler:
                     "logical_turn_id": result.logical_turn_id,
                     "continuation_successor_turn_id": result.continuation_successor_turn_id,
                     "continuation_reason": result.continuation_reason,
+                    **_follow_up_provenance(result.follow_up),
                 },
             )
         )
@@ -12295,6 +12790,7 @@ class TurnScheduler:
         durable_agent: AgentDefinition | None = None,
         durable_user_email: str | None = None,
         require_durable: bool = False,
+        follow_up: FollowUpMetadata | None = None,
     ) -> None:
         """Notify observers and publish lifecycle event."""
         await self._assert_durable_conversation_fence(conversation_id)
@@ -12317,6 +12813,7 @@ class TurnScheduler:
                 finish_reason="turn_interrupted",
                 chat_mode=chat_mode,
                 chat_mode_source=chat_mode_source,
+                follow_up=follow_up,
             )
             if checkpoint.failed:
                 return
@@ -12392,6 +12889,7 @@ class TurnScheduler:
                     "delivery_id": delivery_id,
                     "delivery_fallback_text": delivery_fallback_text,
                     "completed_at": settled_at.isoformat(),
+                    **_follow_up_provenance(follow_up),
                 },
             )
         )

@@ -486,6 +486,24 @@ describe('ScopedChatV2Timeline history backfill', () => {
     await waitFor(() => expect(snapshotApi).toHaveBeenCalledTimes(2));
   });
 
+  it('reports no runtime while the timeline load has failed, and the loaded runtime after retry', async () => {
+    const onRuntimeChange = vi.fn();
+    const loaded = snapshot(scope, [message(1)], null);
+    loaded.runtime.context_usage = { session_id: 'child', prompt_tokens: 1200 } as never;
+    const snapshotApi = vi.fn()
+      .mockRejectedValueOnce(new Error('snapshot failed'))
+      .mockResolvedValueOnce(loaded);
+    render(ScopedChatV2Timeline, {
+      scope, api: { snapshot: snapshotApi, sync: vi.fn(), timeline: vi.fn() }, realtime: realtime(), onRuntimeChange,
+    });
+    await screen.findByText('snapshot failed');
+    expect(onRuntimeChange).toHaveBeenLastCalledWith(null);
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(onRuntimeChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context_usage: expect.objectContaining({ session_id: 'child' }) }),
+    ));
+  });
+
   it('hides ambient refresh in compact mode but keeps error-local retry', async () => {
     const snapshotApi = vi.fn().mockRejectedValue(new Error('compact snapshot failed'));
     render(ScopedChatV2Timeline, {
@@ -526,6 +544,45 @@ describe('ScopedChatV2Timeline history backfill', () => {
       },
     });
   });
+
+  it('mounts the newest rows of a long history and reveals loaded older rows before fetching', async () => {
+    const api = {
+      snapshot: vi.fn().mockResolvedValue(snapshot(scope, Array.from({ length: 80 }, (_, index) => message(index + 1)), 'before-1')),
+      sync: vi.fn(),
+      timeline: vi.fn().mockResolvedValue(backfill(scope, [message(0)], null)),
+    };
+    // Every row ever mounted, including ones removed again in the same flush.
+    const mountedRowKeys = new Set<string>();
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (!(node instanceof HTMLElement)) continue;
+          for (const row of [node, ...node.querySelectorAll<HTMLElement>('[data-timeline-row-key]')]) {
+            if (row.dataset.timelineRowKey) mountedRowKeys.add(row.dataset.timelineRowKey);
+          }
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    render(ScopedChatV2Timeline, { scope, api, realtime: realtime(), hasEditableComposer: true });
+    const viewport = await readyViewport();
+    await screen.findByText('message 80');
+    await tick();
+    observer.disconnect();
+    expect(mountedRowKeys.size).toBe(60);
+    expect(viewport.querySelectorAll('[data-timeline-row-key]').length).toBe(60);
+    expect(screen.queryByText('message 20')).toBeNull();
+
+    viewport.scrollTop = 0;
+    await fireEvent.wheel(viewport, { deltaY: -20 });
+
+    await screen.findByText('message 1');
+    expect(api.timeline).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Load earlier history' }));
+    await screen.findByText('message 0');
+    expect(api.timeline).toHaveBeenCalledWith(scope, timelineOptions('before-1'));
+  }, 60_000);
 
   it('loads on wheel-up at the top without a prior click', async () => {
     const api = {

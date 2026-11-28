@@ -2,9 +2,7 @@
 @import './lib/theme/document-toc.css';
 @import './lib/markdown.css';
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import './lib/theme/primitives.css';
 
 html[data-native-surface="rail"], html[data-native-surface="rail"] body {
   background: transparent !important;
@@ -60,15 +58,8 @@ html[data-native-surface="rail"], html[data-native-surface="rail"] body {
   --app-viewport-offset-top: 0px;
   --app-visual-viewport-offset-top: 0px;
   --app-safe-area-top: env(safe-area-inset-top, 0px);
-  /* Raw bottom inset for full-screen overlays; app chrome uses
-     --app-bottom-comfort-inset. Components must not read env() directly. */
-  --app-safe-area-bottom: env(safe-area-inset-bottom, 0px);
   --app-bottom-inset: 0px;
   --app-bottom-chrome-bg: var(--app-chrome-bg);
-  /* Browser/desktop fallback. Installed display modes override this below with
-     a larger optical gutter that keeps controls inside rounded screen edges. */
-  --app-bottom-comfort-inset: 0.5rem;
-  --app-bottom-control-inset: var(--app-bottom-comfort-inset);
   --app-shell-top-offset: 0px;
   --app-shell-bottom-offset: 0px;
   --app-overlay-gap: 0.75rem;
@@ -95,28 +86,6 @@ html[data-native-surface="rail"], html[data-native-surface="rail"] body {
   .chat-state-handoff, .chat-disclosure-chevron {
     transition: none;
   }
-}
-
-@media (display-mode: standalone), (display-mode: fullscreen) {
-  :root {
-    /* Browsers expose no physical corner-radius environment variable. Use the
-       larger of Cognis's optical minimum and the UA-reported safe boundary. */
-    --app-bottom-comfort-inset: max(
-      1.25rem,
-      env(safe-area-inset-bottom, 0px),
-      env(safe-area-max-inset-bottom, 0px)
-    );
-  }
-}
-
-:root[data-standalone-pwa='true'] {
-  /* Older iOS releases expose installed mode only through
-     navigator.standalone. The viewport store mirrors that signal here. */
-  --app-bottom-comfort-inset: max(
-    1.25rem,
-    env(safe-area-inset-bottom, 0px),
-    env(safe-area-max-inset-bottom, 0px)
-  );
 }
 
 html {
@@ -152,11 +121,6 @@ html,
 body,
 #svelte {
   height: 100vh;
-}
-
-.app-viewport-frame {
-  top: var(--app-viewport-offset-top, 0px);
-  bottom: 0;
 }
 
 /*
@@ -272,7 +236,6 @@ textarea:focus-visible,
   background: var(--recap-bg, rgb(var(--color-surface)));
   border-color: var(--recap-border, rgb(var(--color-blue-border)));
 }
-.primitive-button:focus-visible { --tw-ring-color: var(--primitive-focus, rgb(var(--color-accent))); }
 
 @media (forced-colors: none) {
   [data-theme-family='paper'] { scrollbar-width: thin; }
@@ -284,23 +247,6 @@ textarea:focus-visible,
 /* Bubble pairs are separate from action accents. Utilities may still supply
    explicit plan/build edge colors without fighting component specificity. */
 @layer components {
-  .primitive-card {
-    background: var(--primitive-card-bg, rgb(var(--color-surface)));
-    border-color: var(--primitive-card-border, rgb(var(--color-separator) / .8));
-  }
-  .primitive-badge {
-    background: var(--primitive-badge-bg, rgb(var(--color-inset) / .8));
-    color: var(--primitive-badge-fg, rgb(var(--color-foreground)));
-  }
-  .primitive-danger {
-    background: var(--primitive-danger-bg, rgb(var(--color-danger)));
-    color: var(--primitive-danger-fg, rgb(var(--color-on-accent)));
-  }
-  .primitive-danger:hover { background: var(--primitive-danger-hover, rgb(var(--color-danger))); }
-  .primitive-secondary:hover, .primitive-ghost:hover {
-    background: var(--primitive-control-hover, rgb(var(--color-inset)));
-  }
-  .primitive-ghost:hover { color: var(--primitive-ghost-hover-fg, rgb(var(--color-foreground))); }
   .chat-message-user {
     background: var(--message-user-bg);
     color: var(--message-user-fg);
@@ -632,19 +578,6 @@ textarea:focus-visible,
 
 .chat-queue-item-enter {
   animation: chat-queue-in 150ms ease-out both;
-}
-
-/*
- * App overlays live inside the same viewport shell as the mobile header
- * and bottom tab bar. Reserve that chrome via shared CSS variables so
- * dialogs, drawers, and sheets size against the actually visible area
- * instead of blindly using the full viewport.
- */
-.app-viewport-overlay {
-  position: fixed;
-  inset-inline: 0;
-  top: var(--app-shell-top-offset, 0px);
-  bottom: var(--app-shell-bottom-offset, 0px);
 }
 
 /* Floating overlays clear app chrome when present, otherwise raw safe areas. */

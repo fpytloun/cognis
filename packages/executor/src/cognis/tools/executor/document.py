@@ -132,6 +132,7 @@ ARTIFACT_PUBLISH_TOOL = ToolDefinition(
         "back to the user or pass them to remote tools through artifact value refs such as "
         "$artifact:<artifact_id>.content_b64, $artifact:<artifact_id>.filename, "
         "$artifact:<artifact_id>.mime_type, or $artifact:<artifact_id>.public_url."
+        " For Rich or complex content, draft first, then publish."
     ),
     parameters={
         "type": "object",
@@ -140,6 +141,11 @@ ARTIFACT_PUBLISH_TOOL = ToolDefinition(
                 "type": "string",
                 "description": "Local executor file path to publish.",
             },
+            "draft": {
+                "type": "boolean",
+                "description": "Create a private mutable drf_ working document.",
+            },
+            "expected_version": {"type": "integer", "minimum": 1},
             "filename": {
                 "type": "string",
                 "description": "Optional output filename override.",
@@ -150,7 +156,12 @@ ARTIFACT_PUBLISH_TOOL = ToolDefinition(
             },
             "purpose": {
                 "type": "string",
-                "description": "Optional purpose label stored with the artifact.",
+                "description": (
+                    "Optional purpose label stored with the artifact: a lowercase identifier "
+                    "such as coffee_image, which a Rich table image column selects with "
+                    "image_purpose. Defaults to artifact_publish; Cognis-owned purposes "
+                    "such as chat_input are rejected."
+                ),
             },
             "allow_comments": {
                 "type": "boolean",

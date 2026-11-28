@@ -1,0 +1,63 @@
+/* Shared UI foundations. App-shell scroll ownership stays in app.css. */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --app-safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --app-bottom-comfort-inset: 0.5rem;
+  --app-bottom-control-inset: var(--app-bottom-comfort-inset);
+}
+
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  :root {
+    --app-bottom-comfort-inset: max(
+      1.25rem,
+      env(safe-area-inset-bottom, 0px),
+      env(safe-area-max-inset-bottom, 0px)
+    );
+  }
+}
+
+:root[data-standalone-pwa='true'] {
+  --app-bottom-comfort-inset: max(
+    1.25rem,
+    env(safe-area-inset-bottom, 0px),
+    env(safe-area-max-inset-bottom, 0px)
+  );
+}
+
+.app-viewport-frame {
+  top: var(--app-viewport-offset-top, 0px);
+  bottom: 0;
+}
+
+/* Overlays reserve app chrome when present and use the full viewport in readers. */
+.app-viewport-overlay {
+  position: fixed;
+  inset-inline: 0;
+  top: var(--app-shell-top-offset, 0px);
+  bottom: var(--app-shell-bottom-offset, 0px);
+}
+
+.primitive-button:focus-visible { --tw-ring-color: var(--primitive-focus, rgb(var(--color-accent))); }
+
+@layer components {
+  .primitive-card {
+    background: var(--primitive-card-bg, rgb(var(--color-surface)));
+    border-color: var(--primitive-card-border, rgb(var(--color-separator) / .8));
+  }
+  .primitive-badge {
+    background: var(--primitive-badge-bg, rgb(var(--color-inset) / .8));
+    color: var(--primitive-badge-fg, rgb(var(--color-foreground)));
+  }
+  .primitive-danger {
+    background: var(--primitive-danger-bg, rgb(var(--color-danger)));
+    color: var(--primitive-danger-fg, rgb(var(--color-on-accent)));
+  }
+  .primitive-danger:hover { background: var(--primitive-danger-hover, rgb(var(--color-danger))); }
+  .primitive-secondary:hover, .primitive-ghost:hover {
+    background: var(--primitive-control-hover, rgb(var(--color-inset)));
+  }
+  .primitive-ghost:hover { color: var(--primitive-ghost-hover-fg, rgb(var(--color-foreground))); }
+}

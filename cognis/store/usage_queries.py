@@ -156,13 +156,18 @@ def project_resources(source: Any, project_id: str) -> Any:
                         or_(
                             step.session_id.is_(None),
                             step.session_id == source.session_id,
+                            # Auto-correlation reaches only the enclosing step select;
+                            # without this the usage source is re-added as an
+                            # uncorrelated FROM and any row on the lineage matches.
                             exists(
-                                select(1).where(
+                                select(1)
+                                .where(
                                     lineage.c.step_run_id == step.step_run_id,
                                     lineage.c.task_id == source.task_id,
                                     lineage.c.session_id == source.session_id,
                                     lineage.c.conversation_id == source.conversation_id,
                                 )
+                                .correlate_except(lineage)
                             ),
                         ),
                         or_(
@@ -220,12 +225,6 @@ def scope_predicate(source: Any, scope: AuthorizedUsageScope) -> Any:
             if scope.mode == "project"
             else source.project_id == scope.project_id
         )
-    if scope.invocation is not None:
-        predicates.append(source.agent_id == scope.invocation.agent_id)
-        for name in ("conversation_id", "task_id"):
-            value = getattr(scope.invocation, name)
-            if value is not None:
-                predicates.append(getattr(source, name) == value)
     return and_(*predicates) if predicates else true()
 
 
@@ -440,8 +439,6 @@ def authorized_selector(selector_kind: Any, selector_id: Any, scope: AuthorizedU
             conversation.context_type.not_in(_MANAGED_CONTEXT_TYPES),
             conversation.context_data["app_contact_binding_id"].as_string().is_(None),
         )
-    if scope.invocation is not None:
-        owner = and_(owner, conversation.agent_id == scope.invocation.agent_id)
     return or_(
         and_(
             selector_kind == "conversation",

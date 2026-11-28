@@ -136,6 +136,8 @@ async def discover_hosted_models(
             ("scribe_v1", "Scribe v1"),
             ("scribe_v2", "Scribe v2"),
             ("scribe_v2_realtime", "Scribe v2 Realtime"),
+            ("scribe_v3", "Scribe v3"),
+            ("scribe_v3_live", "Scribe v3 Live"),
         )
         transcription_ids = {model_id for model_id, _ in transcription_models}
         response = await client.get(api_endpoint(base, "models"), headers={"xi-api-key": api_key})

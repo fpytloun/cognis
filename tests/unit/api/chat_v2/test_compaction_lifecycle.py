@@ -46,42 +46,31 @@ def test_reload_projects_durable_start() -> None:
     assert items[0].status == "running"
 
 
-def test_pressure_reason_uses_binding_projection_limit() -> None:
-    from cognis.core.agent_loop import (
-        CompactionRunContext,
-        ContextPressureSnapshot,
-        ProjectedMessages,
-    )
-    from cognis.core.context_projection import ProjectionPolicy
+def test_pressure_reason_names_the_prompt_and_the_projection_trigger() -> None:
+    from cognis.core.agent_loop import CompactionRunContext, ContextPressureSnapshot
 
+    # 85% of an 839,232-token prompt budget.
     snapshot = ContextPressureSnapshot(
-        prompt_tokens=668585,
+        prompt_tokens=720_000,
         max_context_tokens=1000000,
         max_input_tokens=872000,
         reserve_output_tokens=128000,
         effective_reserve_output_tokens=32768,
         available_prompt_tokens=839232,
-        threshold_prompt_tokens=797270,
-        exceeded=False,
-        reason="within_budget",
+        threshold_prompt_tokens=713_347,
+        exceeded=True,
+        reason="over_threshold",
     )
     run = CompactionRunContext.from_snapshot(
         snapshot, trigger="tool_loop_pressure", reason="pressure"
     )
-    run.apply_projection_boundary(
-        ProjectedMessages(
-            messages=[],
-            snapshot=snapshot,
-            policy=ProjectionPolicy.from_budget(
-                max_context_tokens=1000000,
-                available_prompt_tokens=839232,
-            ),
-        )
-    )
-    assert run.compaction_threshold_prompt_tokens == 660000
+    # Three quarters of the way from the 25% target (209,808) to the trigger.
+    run.mark_projection_exhausted(587_462)
+
+    assert run.compaction_threshold_prompt_tokens == 713_347
     assert run.hard_pressure_exceeded
-    assert "668,585" in run.reason and "660,000" in run.reason
-    assert "797,270" not in run.reason
+    assert run.phase == "mid_turn"
+    assert all(number in run.reason for number in ("720,000", "587,462", "713,347"))
 
 
 def test_idle_start_is_superseded_by_new_owner_occurrence() -> None:

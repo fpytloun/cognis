@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { conversationTimelineScope } from '$lib/chat-v2/types';
+import { conversationTimelineScope, sessionTimelineScope } from '$lib/chat-v2/types';
+import { recordWorkMembership } from './workMembership';
 import {
   clearWorkViewStates,
   clearWorkResponseCache,
@@ -78,6 +79,75 @@ describe('workViewState', () => {
       workRevision: 42,
       overviewAdvanced: true,
     });
+    window.removeEventListener('cognis:work-invalidated', listener);
+  });
+
+  it('refreshes every read scope whose graph contains the changed conversation', () => {
+    clearWorkViewStates();
+    const node = (conversationId: string, sessionId: string) => ({
+      key: sessionId, kind: 'session', root_key: 'root', edge_kind: 'delegate', ordinal: 0,
+      conversation_id: conversationId, session_id: sessionId, event_store_session_id: sessionId, title: sessionId,
+      agent_id: 'laforge', status: 'running', current: true, superseded: false,
+    });
+    recordWorkMembership(conversationTimelineScope('parent'), {
+      workstreams: [node('parent', 'session-parent'), node('child', 'session-child')],
+    });
+    recordWorkMembership(sessionTimelineScope('session-child', 'child'), { workstreams: [] });
+    recordWorkMembership(conversationTimelineScope('unrelated'), {
+      workstreams: [node('unrelated', 'session-unrelated')],
+    });
+    const listener = vi.fn();
+    window.addEventListener('cognis:work-invalidated', listener);
+    invalidateWorkFromSocket({
+      type: 'work_invalidated',
+      reason: 'work_invalidated',
+      revision: '50',
+      work_scope_key: 'conversation:child',
+    });
+    expect(listener.mock.calls.map(([event]) => (event as CustomEvent).detail.scopeKey).sort()).toEqual([
+      'conversation:child',
+      'conversation:parent',
+      'session:session-child',
+    ]);
+    listener.mockClear();
+
+    // A graph read that predates a member's change it reveals is stale at once.
+    invalidateWorkFromSocket({
+      type: 'work_invalidated',
+      reason: 'work_invalidated',
+      revision: '51',
+      work_scope_key: 'conversation:new-child',
+    });
+    listener.mockClear();
+    recordWorkMembership(conversationTimelineScope('other-parent'), {
+      workstreams: [node('other-parent', 'session-other'), node('new-child', 'session-new')],
+      work_revision: 50,
+    });
+    expect(listener.mock.calls.map(([event]) => (event as CustomEvent).detail)).toEqual([
+      { scopeKey: 'conversation:other-parent', workRevision: 51, overviewAdvanced: true },
+    ]);
+    listener.mockClear();
+    recordWorkMembership(conversationTimelineScope('other-parent'), {
+      workstreams: [node('other-parent', 'session-other'), node('new-child', 'session-new')],
+      work_revision: 51,
+    });
+    expect(listener).not.toHaveBeenCalled();
+
+    // A late, older full read does not forget a member a newer read recorded.
+    recordWorkMembership(conversationTimelineScope('other-parent'), {
+      workstreams: [node('other-parent', 'session-other')],
+      work_revision: 49,
+    });
+    invalidateWorkFromSocket({
+      type: 'work_invalidated',
+      reason: 'work_invalidated',
+      revision: '52',
+      work_scope_key: 'conversation:new-child',
+    });
+    expect(listener.mock.calls.map(([event]) => (event as CustomEvent).detail.scopeKey).sort()).toEqual([
+      'conversation:new-child',
+      'conversation:other-parent',
+    ]);
     window.removeEventListener('cognis:work-invalidated', listener);
   });
 

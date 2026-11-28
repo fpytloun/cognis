@@ -91,6 +91,112 @@ async function fixture(page: Page) {
   return (event: object) => socket!.send(JSON.stringify(event));
 }
 
+test('a cold deep link renders history while the status-filter sidebar response is pending', async ({ page }) => {
+  await fixture(page);
+  const conversation = {
+    ...row('conv-task-chat', 'Release safety review'),
+    active_session_id: 'sess-task-chat',
+  };
+  await page.route(/\/api\/v1\/conversations\/conv-task-chat(\?|$)/, route =>
+    route.fulfill({ json: conversation }));
+  let requested = false;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/v1/conversations/sidebar?**', async route => {
+    requested = true;
+    await held;
+    await route.fulfill({ json: projection([conversation], '1') });
+  });
+  try {
+    await page.goto('/chat/conv-task-chat?status=starred');
+    await expect.poll(() => requested).toBe(true);
+    await expect(page).toHaveURL(url => !url.searchParams.has('status'));
+    await expect(page.getByText(/Release evidence answer 6:/)).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
+test('a cached sidebar avatar requests the display-sized image before refresh', async ({ page }) => {
+  await fixture(page);
+  const avatar = '/api/v1/images/img_legacy_cache?conversation_id=legacy-avatar';
+  const cachedRow = { ...row('legacy-avatar', 'Cached legacy avatar'), agent_avatar_url: avatar };
+  const imageRequests: URL[] = [];
+  await page.route(url => url.pathname === '/api/v1/images/img_legacy_cache', route => {
+    imageRequests.push(new URL(route.request().url()));
+    return route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"/>',
+    });
+  });
+  let serveSidebar = true;
+  let release!: () => void;
+  const pendingSidebar = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/v1/conversations/sidebar?**', async route => {
+    if (!serveSidebar) await pendingSidebar;
+    await route.fulfill({ json: projection([cachedRow], '1') });
+  });
+  try {
+    await openApp(page);
+    const cached = page.getByTestId('sidebar-conversation-row-legacy-avatar');
+    await expect(cached).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(() => page.evaluate(() => new Promise<boolean>((resolve, reject) => {
+      const request = indexedDB.open('cognis-offline');
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('entries');
+        const entries = tx.objectStore('entries').getAll();
+        entries.onsuccess = () => resolve(entries.result.some(entry => entry.kind === 'sidebar'
+          && entry.value.conversations?.items?.some((item: { conversation_id: string }) => item.conversation_id === 'legacy-avatar')));
+        tx.oncomplete = () => db.close();
+      };
+    }))).toBe(true);
+
+    serveSidebar = false;
+    imageRequests.length = 0;
+    await page.reload();
+    await expect(cached).toBeVisible();
+    await expect.poll(() => imageRequests.length).toBeGreaterThan(0);
+    expect(imageRequests.every(url => url.searchParams.get('size') === '256'
+      && url.searchParams.get('conversation_id') === 'legacy-avatar')).toBe(true);
+  } finally {
+    release();
+  }
+});
+
+test('running chat keeps its unread dot until a read update without leaving Active', async ({ page }) => {
+  const send = await fixture(page);
+  const running = { ...row('running-notification', 'Working with new notification'), has_active_turn: true };
+  await page.route('**/api/v1/conversations/sidebar?**', route =>
+    route.fulfill({ json: projection([running], '1') }));
+  await openApp(page);
+  const chat = page.getByTestId('sidebar-conversation-row-running-notification');
+  await expect(chat.getByTestId('activity-avatar-orbit')).toBeVisible();
+  await expect(chat.getByTestId('activity-avatar-unread')).toHaveCount(0);
+
+  send({
+    type: 'sidebar_conversation_upsert',
+    conversation_id: running.conversation_id,
+    revision: '2',
+    conversation: { ...running, has_unread: true, pending_notification_types: ['managed_conversation_completed'] },
+  });
+  await expect(chat.getByTestId('activity-avatar-unread')).toBeVisible();
+  await expect(chat.getByTestId('activity-avatar-orbit')).toBeVisible();
+  await expect(page.getByTestId('sidebar-conversations-active')).toContainText(running.title);
+  await page.screenshot({ path: test.info().outputPath('running-unread.png') });
+
+  send({
+    type: 'sidebar_conversation_upsert',
+    conversation_id: running.conversation_id,
+    revision: '3',
+    conversation: { ...running, has_unread: false, last_read_at: running.last_message_at },
+  });
+  await expect(chat.getByTestId('activity-avatar-unread')).toHaveCount(0);
+  await expect(chat.getByTestId('activity-avatar-orbit')).toBeVisible();
+});
+
 test('executor and schedule bursts refresh metadata without rebuilding the active chat', async ({ page }) => {
   const send = await fixture(page);
   let sidebarCalls = 0;

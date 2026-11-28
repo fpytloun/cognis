@@ -2,6 +2,7 @@ import {
   isDashboardConversationActive,
   isDashboardConversationWaiting,
 } from '$lib/dashboard/dashboard';
+import { isDocumentChat } from '$lib/managed-channel';
 import { backgroundWorkItemIsRunning } from '$lib/ongoing-work';
 import type { BackgroundWorkItem, Conversation } from '$lib/types/api';
 
@@ -13,10 +14,12 @@ export interface SidebarConversationLanes {
 
 /** The canonical Waiting eligibility; session outcomes only affect row color. */
 export function isSidebarConversationWaiting(
-  conversation: Pick<Conversation, 'has_unread' | 'pending_notification_types' | 'is_readonly_for_caller'>,
+  conversation: Pick<Conversation, 'has_unread' | 'pending_notification_types' | 'is_readonly_for_caller'>
+    & Partial<Pick<Conversation, 'context'>>,
   isActive: boolean,
 ): boolean {
-  if (conversation.is_readonly_for_caller) return false;
+  // Readers drive document chats; they are never the owner's open work.
+  if (conversation.is_readonly_for_caller || isDocumentChat(conversation)) return false;
   return isDashboardConversationWaiting(conversation)
     || (conversation.has_unread && !isActive);
 }

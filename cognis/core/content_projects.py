@@ -5,10 +5,12 @@ acting agent may read or write documents in. A document's project is stored on
 the document itself (shared by every revision of a lineage), so access does not
 depend on the chat or task that happened to produce a revision.
 
-Project-wide access requires agent assignment and current human permission.
-Human membership alone never grants access to an unrelated agent. The content
-read policy separately retains directly owned documents and specific descendant
-outputs; descendant reads still respect the acting work's project context.
+Project-wide access requires agent assignment and current human permission,
+and holds from any work context. Human membership alone never grants access to
+an unrelated agent. The content policy separately lets the owning agent read
+and revise its own documents from any work context, and retains specific
+descendant outputs; descendant reads still respect the acting work's project
+context.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from cognis.core.project_access import (
     resolve_project_role_by_id,
     role_satisfies,
 )
+from cognis.models.artifact import RESERVED_ARTIFACT_PURPOSES
 from cognis.models.deliverable import DeliverableRevisionError
 from cognis.store.models import (
     Agent,
@@ -133,8 +136,20 @@ async def content_project_ids(
     conversation_id: str | None,
     session_id: str | None,
     access: ContentAccess = "read",
+    listing: bool = False,
 ) -> list[str]:
-    """Return projects whose documents this agent session may read or write."""
+    """Return projects whose documents this agent session may read or write.
+
+    Assignment to an active project grants both, from any work context of the
+    person, while the person holds the project role (view to read, use to
+    write) and may use the agent in that project (its owner, or a direct or
+    project-derived use grant). The acting conversation must be the agent's
+    own. Specialist (``system:``) sessions keep
+    their earlier scope: their parent agent's assignment to their work's
+    project, or all of the parent's assignments when the work has no project.
+    ``listing`` narrows the result to the acting work's project for default
+    discovery listings; it is a presentation scope, not an authorization rule.
+    """
 
     if not user_email or not agent_id:
         return []
@@ -147,23 +162,26 @@ async def content_project_ids(
         conversation = await session.get(Conversation, conversation_id)
         if conversation is None or conversation.user_email != user_email:
             return []
+        if not agent_id.startswith("system:") and conversation.agent_id != agent_id:
+            return []
     agent = await session.get(Agent, acting)
     if agent is None or getattr(agent, "status", "active") != "active":
         return []
-    context = await work_project(
-        session,
-        user_email=user_email,
-        agent_id=agent_id,
-        conversation_id=conversation_id,
-        session_id=session_id,
-    )
     stmt = (
         sa.select(ProjectAgentRow.project_id)
         .join(ProjectRow, ProjectRow.project_id == ProjectAgentRow.project_id)
         .where(ProjectAgentRow.agent_id == acting, ProjectRow.status == "active")
     )
-    if context.project_id:
-        stmt = stmt.where(ProjectAgentRow.project_id == context.project_id)
+    if listing or agent_id.startswith("system:"):
+        context = await work_project(
+            session,
+            user_email=user_email,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            session_id=session_id,
+        )
+        if context.project_id:
+            stmt = stmt.where(ProjectAgentRow.project_id == context.project_id)
     allowed: list[str] = []
     for project_id in (await session.scalars(stmt)).all():
         _project, role = await resolve_project_role_by_id(session, project_id, user_email)
@@ -216,7 +234,19 @@ async def resolve_new_content_project_id(
         if requested_project_id and requested_project_id != inherited_project_id:
             raise ContentProjectError("A revision keeps the project of the document it supersedes.")
         return inherited_project_id
-    if requested_project_id:
+    shared_project_id = await _shared_work_project_id(
+        session,
+        user_email=user_email,
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+        session_id=session_id,
+    )
+    if requested_project_id and not (
+        requested_project_id == shared_project_id
+        and await _project_active(session, requested_project_id)
+    ):
+        # Naming the active project the document would join anyway needs no
+        # assignment; any other project does.
         writable = await content_project_ids(
             session,
             user_email=user_email,
@@ -230,6 +260,19 @@ async def resolve_new_content_project_id(
                 "The project was not found or is not writable for this agent in this context."
             )
         return requested_project_id
+    return shared_project_id
+
+
+async def _shared_work_project_id(
+    session: AsyncSession,
+    *,
+    user_email: str,
+    agent_id: str | None,
+    conversation_id: str | None,
+    session_id: str | None,
+) -> str | None:
+    """Return the project new documents of this work join, if the work is shared with it."""
+
     context = await work_project(
         session,
         user_email=user_email,
@@ -246,11 +289,54 @@ async def resolve_new_content_project_id(
     return context.project_id
 
 
+async def _project_active(session: AsyncSession, project_id: str) -> bool:
+    project = await session.get(ProjectRow, project_id)
+    return project is not None and project.status == "active"
+
+
+async def person_content_project_ids(
+    session: AsyncSession, *, user_email: str | None, access: ContentAccess
+) -> list[str]:
+    """Return the active projects whose documents the person may read or write.
+
+    This is the project condition of the owner-agent rule: the agent that owns a
+    document reaches it from any work context of the same person, so the acting
+    work's project never narrows it. Only the person's current role on the
+    document's own project, and that project being active, still apply.
+    """
+
+    if not user_email:
+        return []
+    from cognis.store.queries import list_projects_for_user
+
+    allowed: list[str] = []
+    # Only projects the person owns or holds a grant to can carry a role.
+    for project in await list_projects_for_user(session, user_email, status="active"):
+        if await human_may_access_project_content(
+            session, project_id=project.project_id, user_email=user_email, access=access
+        ):
+            allowed.append(str(project.project_id))
+    return allowed
+
+
 # Documents created in a chat belong to that chat's shared project. When the
 # chat's project or visibility changes, they follow it. Only lineages that
 # started in the chat and still carry its previous scope move, so a document
 # placed explicitly elsewhere, or started in another chat or a task, stays put.
 _FOLLOWING_ARTIFACT_PURPOSES = ("artifact_write", "artifact_publish")
+
+
+def _follows_chat() -> sa.ColumnElement[bool]:
+    """Agent-written documents, including those stored under an agent-chosen purpose."""
+    from cognis.core.artifact_revisions import ARTIFACT_DOCUMENT_NAMESPACE
+
+    return sa.or_(
+        ArtifactRecordRow.purpose.in_(_FOLLOWING_ARTIFACT_PURPOSES),
+        sa.and_(
+            ArtifactRecordRow.namespace == ARTIFACT_DOCUMENT_NAMESPACE,
+            ArtifactRecordRow.purpose.not_in(RESERVED_ARTIFACT_PURPOSES),
+        ),
+    )
 
 
 async def conversation_document_scope(session: AsyncSession, row: Conversation) -> str | None:
@@ -329,7 +415,7 @@ async def move_conversation_documents(
         sa.select(ArtifactRecordRow.artifact_id)
         .where(
             ArtifactRecordRow.conversation_id == conversation_id,
-            ArtifactRecordRow.purpose.in_(_FOLLOWING_ARTIFACT_PURPOSES),
+            _follows_chat(),
             ArtifactRecordRow.revision == 1,
         )
         .scalar_subquery()
@@ -347,7 +433,7 @@ async def move_conversation_documents(
     )
     artifact_lineages = sa.select(ArtifactRecordRow.artifact_id).where(
         ArtifactRecordRow.conversation_id == conversation_id,
-        ArtifactRecordRow.purpose.in_(_FOLLOWING_ARTIFACT_PURPOSES),
+        _follows_chat(),
         ArtifactRecordRow.revision == 1,
         _scope_matches(ArtifactRecordRow.project_id, old_scope),
     )

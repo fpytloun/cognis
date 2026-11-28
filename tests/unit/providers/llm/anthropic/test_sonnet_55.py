@@ -167,14 +167,17 @@ def test_between_tools_is_explicit_and_none_keeps_tools_in_signed_prefix() -> No
     assert wire["tools"]
 
 
-def test_litellm_transport_is_explicitly_unsupported() -> None:
+@pytest.mark.parametrize(
+    "model", [MODEL, "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-5-1"]
+)
+def test_litellm_transport_is_explicitly_unsupported(model: str) -> None:
     provider = LiteLLMProvider.__new__(LiteLLMProvider)
     with pytest.raises(ValueError, match="native anthropic_messages"):
         provider._prepare_generation_request_kwargs(
             {},
-            model_id=MODEL,
+            model_id=model,
             provider=_provider(protocol="litellm"),
-            model_info=ModelInfo(model_id=MODEL),
+            model_info=ModelInfo(model_id=model),
         )
 
 
@@ -301,9 +304,7 @@ async def test_exact_signed_tool_continuation_survives_persistence(
         )
 
 
-@pytest.mark.parametrize(
-    "change", ["system", "user", "tools", "provider", "unknown", "block", "reorder"]
-)
+@pytest.mark.parametrize("change", ["system", "user", "tools", "unknown", "block", "reorder"])
 async def test_changed_or_unproven_prefix_resets_only_thinking(change: str) -> None:
     history, kwargs = await _first_response()
     if change == "system":
@@ -324,10 +325,6 @@ async def test_changed_or_unproven_prefix_resets_only_thinking(change: str) -> N
             bundle,
             wire_tools=tuple({**tool, "description": "Changed"} for tool in bundle.wire_tools),
         )
-    elif change == "provider":
-        from dataclasses import replace
-
-        context = replace(context, chain_id="another-provider-chain")
     original = deepcopy(history)
     wire = _payload(context, request, bundle, stream=False)
     assert history == original
@@ -348,28 +345,59 @@ async def test_cache_annotations_and_appended_messages_are_not_prefix_edits() ->
     _payload(context, request, bundle, stream=False)
 
 
+async def test_account_change_keeps_thinking_for_the_api_to_judge() -> None:
+    # Real API, 2026-11-19: Sonnet 5.5 blocks sent to another account come back
+    # as input_transformations thinking_dropped/end_user_binding_mismatch, 200.
+    history, kwargs = await _first_response()
+    from dataclasses import replace
+
+    context, request, bundle = _build(history, **kwargs)
+    context = replace(context, chain_id="another-provider-chain")
+    wire = _payload(context, request, bundle, stream=False)
+    assert [block["type"] for block in wire["messages"][1]["content"]] == [
+        "thinking",
+        "redacted_thinking",
+        "tool_use",
+    ]
+
+
+_SIGNED = ["thinking", "redacted_thinking", "tool_use"]
+
+
 @pytest.mark.parametrize(
-    "source,target",
+    "source,target,sent",
     [
-        ("claude-opus-5", MODEL),
-        ("claude-opus-5-5", MODEL),
-        ("claude-sonnet-5", MODEL),
-        (MODEL, "claude-opus-5"),
-        (MODEL, "claude-opus-5-5"),
-        (MODEL, "claude-sonnet-5"),
+        # Earlier models' blocks are not prefix-bound: they pass without a
+        # proof through the provider and endpoint that produced them.
+        ("claude-opus-5", MODEL, _SIGNED),
+        ("claude-sonnet-5", MODEL, _SIGNED),
+        # Preserved-thinking models keep the whole conversation; the API drops
+        # what the target cannot read (preserved-thinking#switching-models).
+        ("claude-opus-5-5", MODEL, _SIGNED),
+        (MODEL, "claude-opus-5-5", _SIGNED),
+        # Earlier models read no preserved-thinking blocks
+        # (preserved-thinking#earlier-models).
+        (MODEL, "claude-opus-5", ["tool_use"]),
+        (MODEL, "claude-sonnet-5", ["tool_use"]),
     ],
 )
 async def test_cross_model_replay_preserves_tool_history_in_both_directions(
-    source: str, target: str
+    source: str, target: str, sent: list[str]
 ) -> None:
     history, kwargs = await _first_response()
-    history[2]["_anthropic_native_envelope"]["model_fingerprint"] = source
+    envelope = history[2]["_anthropic_native_envelope"]
+    envelope["model_fingerprint"] = source
+    source_context, _, _ = _build(history, model=source, **kwargs)
+    envelope["provider_fingerprint"] = source_context.chain_id
+    if source in {"claude-opus-5", "claude-sonnet-5"}:
+        # Only preserved-thinking responses are sealed with a prefix proof.
+        envelope.pop("thinking_prefix_fingerprints")
     original = deepcopy(history)
     projected = prepare_model_history(target, history)
     context, request, bundle = _build(projected, model=target, **kwargs)
     wire = _payload(context, request, bundle, stream=False)
     assert history == original
-    assert [block["type"] for block in wire["messages"][1]["content"]] == ["tool_use"]
+    assert [block["type"] for block in wire["messages"][1]["content"]] == sent
     assert wire["messages"][2]["content"][0]["tool_use_id"] == "toolu_read"
 
 
@@ -484,10 +512,13 @@ async def test_prefix_reset_preserves_fresh_reasoning_on_subsequent_turns() -> N
     assert len(history[2]["_anthropic_native_envelope"]["native_blocks"]) == 3
 
 
-async def test_switch_back_does_not_resurrect_old_reasoning_and_keeps_new_reasoning() -> None:
+async def test_switch_and_back_keeps_every_models_thinking() -> None:
+    # preserved-thinking#switching-models: keep sending the whole conversation;
+    # back on the original model both models' blocks are read again.
     history, kwargs = await _first_response()
     context, request, bundle = _build(history, model="claude-opus-5-5", **kwargs)
     wire = _payload(context, request, bundle, stream=False)
+    assert [block["type"] for block in wire["messages"][1]["content"]] == _SIGNED
     history.extend(
         [
             {
@@ -502,11 +533,6 @@ async def test_switch_back_does_not_resurrect_old_reasoning_and_keeps_new_reason
     )
     context, request, bundle = _build(history, **kwargs)
     wire = _payload(context, request, bundle, stream=False)
-    assert not any(
-        block["type"] in {"thinking", "redacted_thinking"}
-        for message in wire["messages"]
-        for block in message["content"]
-    )
     history.extend(
         [
             {
@@ -526,4 +552,4 @@ async def test_switch_back_does_not_resurrect_old_reasoning_and_keeps_new_reason
         for message in wire["messages"]
         for block in message["content"]
         if block["type"] == "thinking"
-    ] == ["returned-signature"]
+    ] == ["signed-empty-thinking", "opus-signature", "returned-signature"]

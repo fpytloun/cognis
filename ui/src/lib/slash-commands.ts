@@ -32,10 +32,13 @@ const STATIC_SLASH_COMMANDS: StaticSlashCommand[] = [
   { command: '/build', description: 'Build/implementation mode; add text for one-shot build', acceptsArgument: true },
   { command: '/default', description: 'Return to agent default mode; add text for one-shot default', acceptsArgument: true },
   { command: '/compact', description: 'Compact conversation' },
+  { command: '/btw', description: 'Ask a side question that stays out of this conversation', acceptsArgument: true },
   { command: '/recap', description: 'Summarize work in this conversation' },
   { command: '/handoff', description: 'Prepare a handoff for another conversation or agent', acceptsArgument: true },
   { command: '/summarize', description: 'Alias for /compact' },
   { command: '/fork', description: 'Fork conversation; add text to start the fork', acceptsArgument: true },
+  { command: '/goal', description: 'Keep working until a condition is met (status, clear, resume)', acceptsArgument: true },
+  { command: '/loop', description: 'Repeat a prompt in this chat: /loop [30m] <prompt>, list, stop, run', acceptsArgument: true, parameterSuggestions: true },
   { command: '/task', description: 'Create a background task', acceptsArgument: true },
   { command: '/research', description: 'Start a research task', acceptsArgument: true },
   { command: '/implement', description: 'Start an implementation task', acceptsArgument: true },
@@ -59,8 +62,11 @@ const PARAMETER_SUGGESTION_COMMANDS = new Set(
   STATIC_SLASH_COMMANDS.filter((item) => item.parameterSuggestions).map((item) => item.command)
 );
 const PREFIX_SYSTEM_COMMANDS = new Set([
+  '/loop',
+  '/btw',
   '/handoff',
   '/fork',
+  '/goal',
   '/model',
   '/thinking',
   '/fast',
@@ -142,7 +148,7 @@ export function slashParameterSuggestionCommand(input: string): string | null {
   const command = normalized.slice(0, firstSpace);
   if (!PARAMETER_SUGGESTION_COMMANDS.has(command)) return null;
   const partial = normalized.slice(firstSpace + 1).trim();
-  if (command !== '/hook' && partial.includes(' ')) return null;
+  if (command !== '/hook' && command !== '/loop' && partial.includes(' ')) return null;
   return command;
 }
 

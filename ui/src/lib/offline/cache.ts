@@ -126,16 +126,21 @@ export class OfflineCache {
         value,
         updated_at: Date.now(),
       } satisfies OfflineCacheRecord);
-      const request = store.index('owner_kind').getAll([owner, kind]) as IDBRequest<OfflineCacheRecord[]>;
-      request.onsuccess = () => {
-        const sameKind = request.result;
-        const limit = OFFLINE_CACHE_LIMITS[kind];
-        if (sameKind.length > limit) {
+      // Count first: reading every record of a kind (sidebars are large)
+      // only happens when a write actually added an entry over the limit.
+      const index = store.index('owner_kind');
+      const limit = OFFLINE_CACHE_LIMITS[kind];
+      const counted = index.count([owner, kind]);
+      counted.onsuccess = () => {
+        if (counted.result <= limit) return;
+        const request = index.getAll([owner, kind]) as IDBRequest<OfflineCacheRecord[]>;
+        request.onsuccess = () => {
+          const sameKind = request.result;
           sameKind
             .sort((a, b) => a.updated_at - b.updated_at)
             .slice(0, sameKind.length - limit)
             .forEach((record) => store.delete(record.key));
-        }
+        };
       };
       await done;
       return true;

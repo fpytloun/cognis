@@ -1,6 +1,9 @@
 <script lang="ts">
   import type { TaskDeliverableFreshness } from '$lib/types/api';
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { onDestroy, setContext, tick, untrack } from 'svelte';
+  import { failedUserMessageActionsContext, type FailedUserMessageActions } from '$lib/chat-message-actions';
+  import type { ChatV2Outbox, OutboxEntry } from '$lib/chat-v2/outbox';
+  import { updateFailedOutboxEntry, type FailedOutboxAction } from '$lib/chat-v2/outbox-send';
   import ChatV2TimelineList from '$lib/components/chat-v2/ChatV2TimelineList.svelte';
   import TaskStepOutcomeEpilogue from '$lib/components/tasks/TaskStepOutcomeEpilogue.svelte';
   import TimelineTodoDrawer from '$lib/components/timeline/TimelineTodoDrawer.svelte';
@@ -12,7 +15,7 @@
   import { acquireTimeline, recoverTimeline, TimelineOwnershipError, TimelineProviderConflictError, type TimelineController } from '$lib/chat-v2/timeline-controller.svelte';
   import { isOfflineError } from '$lib/offline/cache';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
-  import type { QueueMessage, QueueMutationResponse, TimelineScope, TurnCycleState } from '$lib/chat-v2/types';
+  import type { QueueMessage, QueueMutationResponse, RuntimeOverlaySnapshot, TimelineScope, TurnCycleState } from '$lib/chat-v2/types';
   import type { Agent, BackgroundWorkItem, CognisWebSocketEvent, StepRun, UserPreferences } from '$lib/types/api';
   import { DEFAULT_USER_PREFERENCES } from '$lib/user-preferences';
   import { userPreferences } from '$lib/stores/userPreferences';
@@ -49,7 +52,10 @@
     stepRun = null,
     deliverableFreshness,
     onRuntimeActiveChange,
+    onRuntimeChange,
     hasEditableComposer = false,
+    outbox,
+    retryFailedMessage,
     showQueuedMessages = true,
     showTodoDrawer = true,
     showLiveIndicator = true,
@@ -74,7 +80,14 @@
     stepRun?: StepRun | null;
     deliverableFreshness?: Record<string, TaskDeliverableFreshness>;
     onRuntimeActiveChange?: ((active: boolean) => void) | undefined;
+    /**
+     * The displayed scope's runtime overlay once a load has settled, for views
+     * that show its context usage. Null means the load failed or was cleared.
+     */
+    onRuntimeChange?: ((runtime: RuntimeOverlaySnapshot | null) => void) | undefined;
     hasEditableComposer?: boolean;
+    outbox?: ChatV2Outbox;
+    retryFailedMessage?: () => Promise<void>;
     showQueuedMessages?: boolean;
     showTodoDrawer?: boolean;
     showLiveIndicator?: boolean;
@@ -86,6 +99,36 @@
   }>();
 
   let store = $state.raw(new ChatV2Store());
+  let destroyed = false;
+
+  setContext<FailedUserMessageActions>(failedUserMessageActionsContext, {
+    enabled: (id) => !destroyed && hasEditableComposer && !!outbox && !!retryFailedMessage
+      && store.snapshot.admissionPlacements[id]?.status === 'failed',
+    retry: (id) => changeFailedMessage(id, 'retry'),
+    discard: (id) => changeFailedMessage(id, 'discard'),
+    sendWithoutFailed: (id) => changeFailedMessage(id, 'send_without_failed'),
+  });
+
+  async function changeFailedMessage(clientMessageId: string, action: FailedOutboxAction): Promise<void> {
+    const currentOutbox = outbox;
+    const currentScope = scope.key;
+    const generation = scopeGeneration;
+    const conversationId = scope.conversation_id;
+    if (destroyed || !hasEditableComposer || !currentOutbox || !conversationId || !retryFailedMessage) return;
+    const entries: OutboxEntry[] = await currentOutbox.list(conversationId);
+    if (destroyed || scopeGeneration !== generation || scope.key !== currentScope || outbox !== currentOutbox) return;
+    const entry = entries.find((candidate) => candidate.client_message_id === clientMessageId);
+    if (!entry) return;
+    const result = await updateFailedOutboxEntry(currentOutbox, entry, action);
+    if (destroyed || scopeGeneration !== generation || scope.key !== currentScope || outbox !== currentOutbox) return;
+    if (!result) return;
+    if (action === 'discard') {
+      store.discardFailedUserMessage(clientMessageId);
+      await timeline?.persist();
+    } else {
+      await retryFailedMessage();
+    }
+  }
   let search = $state<{ openSearch: (opener?: HTMLElement) => Promise<HTMLInputElement | null> } | null>(null);
   let searchQuery = $state('');
   let searchMatchedIds = $state<Set<string>>(new Set());
@@ -99,8 +142,15 @@
     const selectionScope = scope.key;
     await tick();
     if (scope.key !== selectionScope) return;
-    const element = Array.from(viewport?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [])
+    const find = () => Array.from(viewport?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [])
       .find(row => row.dataset.messageId === id);
+    let element = find();
+    if (!element && renderStart > 0) {
+      renderFrom = { scopeKey: selectionScope, itemId: MOUNT_ALL };
+      await tick();
+      if (scope.key !== selectionScope) return;
+      element = find();
+    }
     if (!element || !viewport) return;
     userScrolledUp = true;
     const top = viewport.scrollTop + element.getBoundingClientRect().top
@@ -112,6 +162,7 @@
   let ownerRecoveryRevision = $state(0);
   let recoveredTimeline: ReturnType<typeof acquireTimeline> | null = null;
   onDestroy(() => {
+    destroyed = true;
     recoveryController?.abort();
     recoveredTimeline?.release();
     recoveredTimeline = null;
@@ -172,6 +223,25 @@
   let snapshotController: AbortController | null = null;
   let backfillController: AbortController | null = null;
   let items = $derived(store.visibleItems);
+  // Only the newest rows mount when a view opens; scrolling up reveals the
+  // rest of the loaded history a page at a time before older pages are
+  // fetched. Mounting a long history made every window open and switch stall.
+  const RENDER_INITIAL_ITEMS = 60;
+  const RENDER_PAGE_ITEMS = 60;
+  const MOUNT_ALL = '';
+  // The first mounted item of a scope. Until it is pinned the newest rows
+  // mount, so even the first render never mounts the whole history; once
+  // pinned, live rows extend the window without unmounting rows above.
+  let renderFrom = $state<{ scopeKey: string; itemId: string } | null>(null);
+  const renderStart = $derived.by(() => {
+    const newest = Math.max(0, items.length - RENDER_INITIAL_ITEMS);
+    if (!renderFrom || renderFrom.scopeKey !== scope.key) return newest;
+    if (renderFrom.itemId === MOUNT_ALL) return 0;
+    const pinnedId = renderFrom.itemId;
+    const index = items.findIndex((item) => item.id === pinnedId);
+    return index < 0 ? newest : index;
+  });
+  const renderedItems = $derived(renderStart > 0 ? items.slice(renderStart) : items);
   const effectivePreferences = $derived(preferences ?? $userPreferences ?? DEFAULT_USER_PREFERENCES);
   const cycleStates = $derived<TurnCycleState[]>(store.cycleStates);
   const todos = $derived(selectLatestTodoState(items));
@@ -456,9 +526,10 @@
   export function markMessageAdmissionFailed(input: {
     scopeKey: string;
     clientMessageId: string;
+    attachments?: AttachmentRef[];
   }): boolean {
     if (input.scopeKey !== scope.key) return false;
-    store.markOptimisticUserFailed(input.clientMessageId);
+    store.markOptimisticUserFailed(input.clientMessageId, input.attachments);
     return true;
   }
 
@@ -492,8 +563,27 @@
     }
   }
 
+  function revealOlderRows(): boolean {
+    if (renderStart <= 0 || !viewport) return false;
+    const currentViewport = viewport;
+    const previousHeight = currentViewport.scrollHeight;
+    const previousTop = currentViewport.scrollTop;
+    const viewportTop = currentViewport.getBoundingClientRect().top;
+    const row = Array.from(currentViewport.querySelectorAll<HTMLElement>('[data-timeline-row-key]'))
+      .find(node => node.getBoundingClientRect().bottom > viewportTop);
+    const rowKey = row?.dataset.timelineRowKey ?? null;
+    const rowOffset = row ? row.getBoundingClientRect().top - viewportTop : 0;
+    const start = Math.max(0, renderStart - RENDER_PAGE_ITEMS);
+    renderFrom = { scopeKey: scope.key, itemId: start === 0 ? MOUNT_ALL : items[start].id };
+    void tick().then(() => {
+      if (currentViewport === viewport) restoreScrollAnchor(previousHeight, previousTop, rowKey, rowOffset);
+    });
+    return true;
+  }
+
   function beginUserBackfillPass(): void {
     if (loading || loadingOlder) return;
+    if (revealOlderRows()) return;
     seenBackfillCursors = new Set();
     autoFillAllowed = true;
     autoFillPagesRemaining = AUTO_FILL_PAGE_BUDGET - 1;
@@ -815,6 +905,14 @@
   });
 
   $effect(() => {
+    if (loading) return;
+    // A failed refresh keeps the old timeline on screen, but its runtime is no
+    // longer known to be current.
+    const runtime = error ? null : store.snapshot.runtime ?? null;
+    untrack(() => onRuntimeChange?.(runtime));
+  });
+
+  $effect(() => {
     if (!initialPinPending || loading || !viewport) return;
     initialPinPending = false;
     const pinScopeVersion = scopeGeneration;
@@ -860,11 +958,30 @@
   });
 
   $effect(() => {
+    const key = scope.key;
+    const start = renderStart;
+    const loaded = items;
+    if (loading || loaded.length === 0 || renderFrom?.scopeKey === key) return;
+    renderFrom = { scopeKey: key, itemId: start === 0 ? MOUNT_ALL : loaded[start].id };
+  });
+
+  // Collapsed tool groups can leave the newest rows shorter than the viewport;
+  // reveal loaded rows until it is filled, as backfill does for unloaded ones.
+  $effect(() => {
+    void renderedItems.length;
+    if (loading || renderStart <= 0) return;
+    void tick().then(() => {
+      if (viewport && renderStart > 0 && viewport.scrollHeight <= viewport.clientHeight + 96) revealOlderRows();
+    });
+  });
+
+  $effect(() => {
     const currentScopeVersion = scopeGeneration;
     const currentRequestVersion = requestGeneration;
     const checkVersion = ++fillCheckGeneration;
     const canFill = (
-      (initialPositionSettled || items.length === 0)
+      renderStart === 0
+      && (initialPositionSettled || items.length === 0)
       && (effectiveAutoBackfill || items.length === 0)
       && autoFillAllowed
       && !loading
@@ -918,7 +1035,7 @@
   {#if loadingOlder}
     <span class="sr-only" role="status" aria-live="polite">Loading earlier timeline history.</span>
   {/if}
-  {#if hasOlder}
+  {#if hasOlder || renderStart > 0}
     <div class="shrink-0 px-4 text-center">
       <Button size="sm" variant="ghost" onclick={beginUserBackfillPass} disabled={loading || loadingOlder}>
         {loadingOlder ? 'Loading earlier history…' : 'Load earlier history'}
@@ -935,7 +1052,7 @@
   {/if}
   <TimelineViewport
     bind:this={timelineViewport}
-    {items}
+    items={renderedItems}
     {agent}
     {compact}
     {loading}
@@ -983,9 +1100,9 @@
         </div>
       {/if}
     {:else if items.length === 0 && !(scope.kind === 'task_step' && stepRun)}
-      <div class="py-6 text-sm text-muted">{emptyLabel}</div>
+      {#if emptyLabel}<div class="py-6 text-sm text-muted">{emptyLabel}</div>{/if}
     {:else}
-      <ChatV2TimelineList {items} {agent} {compact} preferences={effectivePreferences} {cycleStates} runtime={store.snapshot.runtime} {onViewSession} {onOpenWork} {scope} {searchQuery} {searchMatchedIds} {searchSelectedId} deliverableFreshness={displayedFreshness} />
+      <ChatV2TimelineList items={renderedItems} loadedItems={items} {agent} {compact} preferences={effectivePreferences} {cycleStates} runtime={store.snapshot.runtime} {onViewSession} {onOpenWork} {scope} {searchQuery} {searchMatchedIds} {searchSelectedId} deliverableFreshness={displayedFreshness} />
     {/if}
     {#if scope.kind === 'task_step' && stepRun}
       <TaskStepOutcomeEpilogue {stepRun} deliverableFreshness={displayedFreshness}

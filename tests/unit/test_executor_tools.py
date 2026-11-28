@@ -9,6 +9,7 @@ import math
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -2127,6 +2128,53 @@ class TestGlobTool:
     """Test the glob search tool."""
 
     @pytest.mark.asyncio()
+    async def test_fd_glob_keeps_loop_responsive_during_file_metadata_reads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from cognis.tools.executor import search as search_module
+
+        target = tmp_path / "match.txt"
+        target.touch()
+        process = SimpleNamespace(
+            returncode=0,
+            communicate=AsyncMock(return_value=(f"{target}\n".encode(), b"")),
+        )
+        monkeypatch.setattr(search_module, "_FD_PATH", "fd")
+        monkeypatch.setattr(
+            search_module.asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
+        )
+        stat_started = threading.Event()
+        heartbeat_progress = threading.Event()
+        stat_released_by_heartbeat = False
+        original_stat = Path.stat
+
+        def slow_stat(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+            nonlocal stat_released_by_heartbeat
+            if path == target and not stat_started.is_set():
+                stat_started.set()
+                stat_released_by_heartbeat = heartbeat_progress.wait(timeout=2)
+            return original_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", slow_stat)
+
+        async def heartbeat() -> None:
+            await asyncio.to_thread(stat_started.wait, 2)
+            heartbeat_progress.set()
+
+        pulse = asyncio.create_task(heartbeat())
+        try:
+            result = await handle_glob({"pattern": "*.txt", "path": str(tmp_path)}, _DUMMY_CONTEXT)
+        finally:
+            heartbeat_progress.set()
+            await pulse
+
+        assert not result.is_error
+        assert result.output == str(target)
+        assert stat_released_by_heartbeat
+
+    @pytest.mark.asyncio()
     async def test_glob_finds_files(self, tmp_path: Path) -> None:
         (tmp_path / "a.py").touch()
         (tmp_path / "b.py").touch()
@@ -2494,6 +2542,61 @@ class TestGrepTool:
 
 class TestBashTool:
     """Test the bash shell tool."""
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("stream", ["stdout", "stderr"])
+    async def test_bash_reports_producer_truncation(self, stream: str) -> None:
+        short = await handle_bash(
+            {"command": f"python -c 'import sys; sys.{stream}.write(\"x\" * 10)'"},
+            _DUMMY_CONTEXT,
+        )
+        result = await handle_bash(
+            {"command": f"python -c 'import sys; sys.{stream}.write(\"x\" * 450000)'"},
+            _DUMMY_CONTEXT,
+        )
+        assert short.metadata is not None
+        assert "producer_truncated" not in short.metadata
+        assert result.metadata is not None
+        assert result.metadata.get("producer_truncated") is True
+
+    @pytest.mark.asyncio()
+    async def test_bash_output_reports_trimmed_background_output(self) -> None:
+        shared: dict[str, Any] = {}
+        ctx = ToolExecutionContext(
+            executor_handle=ExecutorHandle(executor_id="test", executor_type="in_process"),
+            runtime_metadata={},
+            shared_runtime_metadata=shared,
+        )
+        # 250,001 characters overflow the 200,000-character background buffer.
+        start = await handle_bash(
+            {
+                "command": 'python -c \'print("x" * 250000); print("done")\'',
+                "run_in_background": True,
+                "timeout": 1000,
+            },
+            ctx,
+        )
+        shell_id = (start.metadata or {})["shell_id"]
+        async with asyncio.timeout(10):
+            while not (await list_background_shell_statuses(shared, include_completed=True))[0][
+                "done"
+            ]:
+                await asyncio.sleep(0.05)
+        status = (await list_background_shell_statuses(shared, include_completed=True))[0]
+
+        from_start = await handle_bash_output({"shell_id": shell_id, "cursor": 0}, ctx)
+        filtered = await handle_bash_output(
+            {"shell_id": shell_id, "cursor": 0, "filter_regex": "^done$"}, ctx
+        )
+        retained = await handle_bash_output(
+            {"shell_id": shell_id, "cursor": status["trimmed_chars"]}, ctx
+        )
+
+        assert (from_start.metadata or {}).get("producer_truncated") is True
+        assert filtered.output == "done"
+        assert (filtered.metadata or {}).get("producer_truncated") is True
+        assert retained.output.endswith("done\n")
+        assert "producer_truncated" not in (retained.metadata or {})
 
     def test_resolve_shell_prefers_bash_over_sh_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from cognis.tools.executor.shell import _resolve_shell_path

@@ -7,6 +7,8 @@ transport payload and the exact compiled tool bundle used for the call.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import logging
 from collections.abc import Mapping, Sequence
@@ -25,6 +27,7 @@ from cognis.providers.llm.anthropic.contracts import (
     CompiledAnthropicToolBundle,
     ModelInfoCapabilitySnapshot,
     ResolvedAnthropicRequestContext,
+    native_chain_id,
     resolve_anthropic_protocol,
     sha256_fingerprint,
 )
@@ -32,7 +35,10 @@ from cognis.providers.llm.anthropic.model_policy import (
     prepare_model_history,
     validate_model_request,
 )
-from cognis.providers.llm.anthropic.thinking_replay import REPLAY_FINGERPRINTS
+from cognis.providers.llm.anthropic.thinking_replay import (
+    REPLAY_FINGERPRINTS,
+    thinking_replay_expectations,
+)
 from cognis.providers.llm.anthropic.tool_bundle import compile_anthropic_tool_bundle
 
 OFFICIAL_MESSAGES_ENDPOINT = "https://api.anthropic.com/v1/messages"
@@ -112,13 +118,11 @@ def build_native_chain(
         credential_ref=credential_ref,
         model_info=ModelInfoCapabilitySnapshot.from_model_info(model_info),
         thinking_fingerprint=sha256_fingerprint(thinking or {}),
-        chain_id=sha256_fingerprint(
-            {
-                "provider_id": provider.provider_id,
-                "model": model,
-                "endpoint": endpoint,
-                "protocol": resolution.protocol.value,
-            }
+        chain_id=native_chain_id(
+            provider_id=str(provider.provider_id),
+            model=model,
+            endpoint=endpoint,
+            protocol=resolution.protocol.value,
         ),
     )
     return context, bundle
@@ -248,7 +252,7 @@ def build_native_request(
             ):
                 tool_call_names[call_id] = function["name"]
     require_active_continuation = bool(request_kwargs.get(NATIVE_CONTINUATION_REQUIRED_KWARG))
-    replay_messages, native_tool_use_ids = _prepare_native_replay_messages(
+    replay_messages, native_tool_use_ids, replay_envelopes = _prepare_native_replay_messages(
         messages,
         context,
         bundle,
@@ -288,12 +292,9 @@ def build_native_request(
         ),
     }
     payload[REPLAY_FINGERPRINTS] = [
-        fingerprint
-        for message in replay_messages
-        if isinstance(message.get("_anthropic_native_envelope"), Mapping)
-        for fingerprint in AnthropicNativeEnvelope.from_dict(
-            message["_anthropic_native_envelope"]
-        ).thinking_prefix_fingerprints_or_unknown
+        expectation
+        for envelope in replay_envelopes
+        for expectation in thinking_replay_expectations(envelope, context)
     ]
     for key in (
         "temperature",
@@ -369,10 +370,15 @@ def _prepare_native_replay_messages(
     bundle: CompiledAnthropicToolBundle,
     *,
     require_active_continuation: bool,
-) -> tuple[list[dict[str, Any]], set[str]]:
-    """Validate and normalize exact native assistant/result groups for conversion."""
+) -> tuple[list[dict[str, Any]], set[str], list[AnthropicNativeEnvelope]]:
+    """Validate and normalize exact native assistant/result groups for conversion.
+
+    Also returns the validated envelopes in replay order, so the caller does
+    not parse them again.
+    """
 
     prepared: list[dict[str, Any]] = []
+    envelopes: list[AnthropicNativeEnvelope] = []
     native_tool_use_ids: set[str] = set()
     native_assistant_indexes = [
         position
@@ -429,6 +435,7 @@ def _prepare_native_replay_messages(
         if native_tool_use_ids.intersection(tool_ids):
             raise AnthropicContinuationRejected("Duplicate Anthropic native tool-use identity")
         native_tool_use_ids.update(tool_ids)
+        envelopes.append(envelope)
         native_assistant = deepcopy(source)
         native_assistant["_anthropic_native_blocks"] = envelope.to_dict()["native_blocks"]
         prepared.append(native_assistant)
@@ -459,7 +466,7 @@ def _prepare_native_replay_messages(
             raise AnthropicContinuationRejected("Incomplete Anthropic native tool-result group")
         prepared.extend(result_messages[call_id] for call_id in tool_ids)
         prepared.extend(trailing_messages)
-    return prepared, native_tool_use_ids
+    return prepared, native_tool_use_ids, envelopes
 
 
 def _validate_frozen_tool_search_references(
@@ -720,6 +727,8 @@ def _content_to_blocks(content: Any) -> list[dict[str, Any]]:
                     image_block = _image_url_to_anthropic_block(item.get("image_url"))
                     if image_block is not None:
                         blocks.append(image_block)
+                elif block_type == "file":
+                    blocks.append(_file_to_anthropic_block(item.get("file")))
                 elif block_type in {"thinking", "redacted_thinking"}:
                     blocks.extend(_content_to_anthropic_thinking_blocks([item]))
                 else:
@@ -758,9 +767,48 @@ def _image_url_to_anthropic_block(raw: Any) -> dict[str, Any] | None:
                 "data": payload,
             },
         }
-    if url.startswith(("http://", "https://")):
-        return {"type": "image", "source": {"type": "url", "url": url}}
+    # Remote URLs are never forwarded; the controller inlines attachments first.
     return None
+
+
+def _file_to_anthropic_block(raw: Any) -> dict[str, Any]:
+    """Convert an inline OpenAI ``file`` part to an Anthropic content block."""
+
+    file_part = raw if isinstance(raw, dict) else {}
+    filename = str(file_part.get("filename") or "file")
+    file_data = file_part.get("file_data")
+    header, separator, payload = (
+        file_data.partition(",") if isinstance(file_data, str) else ("", "", "")
+    )
+    media_type = header[5:].split(";", 1)[0].lower() if header.startswith("data:") else ""
+    if separator and header.endswith(";base64"):
+        if media_type == "application/pdf":
+            return {
+                "type": "document",
+                "source": {"type": "base64", "media_type": media_type, "data": payload},
+                "title": filename,
+            }
+        if media_type.startswith("image/"):
+            return {
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": payload},
+            }
+        if media_type.startswith("text/"):
+            try:
+                text = base64.b64decode(payload, validate=True).decode("utf-8")
+            except (binascii.Error, UnicodeDecodeError):
+                text = None
+            if text is not None:
+                return {
+                    "type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": text},
+                    "title": filename,
+                }
+    described = f" ({media_type})" if media_type else ""
+    return {
+        "type": "text",
+        "text": f'[File "{filename}"{described} cannot be sent to this model as native input.]',
+    }
 
 
 def _content_to_anthropic_thinking_blocks(value: Any) -> list[dict[str, Any]]:

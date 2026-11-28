@@ -13,8 +13,12 @@ const mocks = vi.hoisted(() => ({ send: vi.fn(), command: vi.fn(), receipt: vi.f
 vi.mock('$lib/chat-v2/api', () => ({ chatV2Api: { sendMessage: mocks.send, executeCommand: mocks.command } }));
 vi.mock('$lib/feedback/api', () => ({ feedbackApi: { receipt: mocks.receipt } }));
 vi.mock('$lib/chat-v2/attachment-uploads', () => ({
-  attachmentUploads: { prepare: async () => undefined, resolveAll: async (refs: unknown[]) => refs, forget: vi.fn(), isDurable: async () => true },
-  isLocalAttachment: () => false, toServerAttachment: (ref: unknown) => ref,
+  attachmentUploads: {
+    prepare: async (refs: unknown[]) => refs.map((ref) => ({ ref, error: null })),
+    settleAll: async (refs: unknown[]) => refs.map((ref) => ({ ref, server: ref, error: null })),
+    forget: vi.fn(), isDurable: async () => true,
+  },
+  isLocalAttachment: () => false, isUnsendableAttachment: () => false, toServerAttachment: (ref: unknown) => ref,
 }));
 const feedback = { creation_key: 'reviewed-packet-key', preflight_id: 'reviewed-preflight', manifest_hash: 'a'.repeat(64) };
 const attachment = { artifact_id: 'art_87d6238b098f4798919dc4b299894379', kind: 'file' as const,

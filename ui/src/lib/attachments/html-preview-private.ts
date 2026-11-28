@@ -5,16 +5,19 @@ import { HTML_PREVIEW_MAX_BYTES, type SignedHtmlPreview } from './html-preview';
 export type { SignedHtmlPreview } from './html-preview';
 
 /** Private-only authorization. Never import this module in a standalone entry graph. */
-export async function resolveHtmlPreviewUrl(id: string, signal?: AbortSignal): Promise<SignedHtmlPreview> {
+export async function resolveHtmlPreviewUrl(
+  id: string, signal?: AbortSignal,
+  signedUrl: (id: string, ttl: number, mode: 'download' | 'view', signal?: AbortSignal) => Promise<{ url: string }> = api.artifacts.signedUrl,
+): Promise<SignedHtmlPreview> {
   const lease = documentCoordination().capture();
   await lease.validate();
   const combined = signal ? AbortSignal.any([signal, lease.signal]) : lease.signal;
   combined.throwIfAborted();
-  const result = await api.artifacts.signedUrl(id, 3600, 'view', combined);
+  const result = await signedUrl(id, 3600, 'view', combined);
   await lease.validate(); combined.throwIfAborted();
   let url = signedHtmlUrl(result.url);
   if (new URL(url).pathname.startsWith('/api/v1/artifacts/virtual/deliverables/view/')) {
-    const exported = await api.artifacts.signedUrl(id, 3600, 'download', combined);
+    const exported = await signedUrl(id, 3600, 'download', combined);
     await lease.validate(); combined.throwIfAborted();
     const exportUrl = signedHtmlUrl(exported.url);
     const expected = new URL(url).pathname.replace('/virtual/deliverables/view/', '/virtual/deliverables/');

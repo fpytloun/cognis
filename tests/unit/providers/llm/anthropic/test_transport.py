@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
-from types import MappingProxyType, ModuleType
+from dataclasses import replace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 
 import httpx
 import pytest
@@ -27,6 +28,7 @@ from cognis.providers.llm.anthropic import (
     compile_anthropic_tool_bundle,
     decode_sse,
 )
+from cognis.providers.llm.anthropic.integration import build_native_chain, build_native_request
 from cognis.providers.llm.anthropic.transport import (
     UNBOUND_ANTHROPIC_TOOL_ARGUMENT,
     UNBOUND_ANTHROPIC_TOOL_NAME,
@@ -263,15 +265,28 @@ def test_tool_choice_translation_supports_auto_any_named_none_and_parallel_contr
     assert "tool_choice" not in disabled
 
 
-@pytest.mark.parametrize("thinking_type", ["enabled", "adaptive"])
-def test_extended_thinking_rejects_forced_tool_choice(thinking_type: str) -> None:
-    with pytest.raises(AnthropicTransportError, match="Extended thinking"):
+def test_manual_extended_thinking_rejects_forced_tool_choice() -> None:
+    # build-with-claude/thinking: forced tool use is incompatible with manual mode.
+    with pytest.raises(AnthropicTransportError, match="Manual extended thinking"):
         _payload(
             _context(AnthropicAuthPolicy.API_KEY),
-            {"thinking": {"type": thinking_type}, "tool_choice": "required"},
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}, "tool_choice": "required"},
             _bundle(),
             stream=False,
         )
+
+
+def test_adaptive_thinking_allows_forced_tool_choice() -> None:
+    # Adaptive thinking supports forced tool use except on the models that
+    # reject it on every request (covered in test_preserved_thinking.py).
+    payload = _payload(
+        _context(AnthropicAuthPolicy.API_KEY),
+        {"thinking": {"type": "adaptive"}, "tool_choice": "required"},
+        _bundle(),
+        stream=False,
+    )
+
+    assert payload["tool_choice"] == {"type": "any"}
 
 
 def test_disabled_adaptive_thinking_allows_forced_tool_choice() -> None:
@@ -862,17 +877,43 @@ def test_omitted_adaptive_thinking_stream_is_persisted_and_replayed() -> None:
 
     envelope = AnthropicNativeEnvelope.from_dict(decoder.envelope().to_dict())
     assert envelope.native_blocks[0]["thinking"] == ""
-    payload = _payload(
-        _context(AnthropicAuthPolicy.API_KEY),
-        {
-            "messages": (
-                {"role": "assistant", "content": envelope.native_blocks},
-                {"role": "user", "content": "continue"},
-            )
-        },
-        _bundle(),
-        stream=False,
+    # Replay goes through the request builder: thinking is sent back only with
+    # its provenance (same provider and endpoint for this earlier-model block).
+    provider = SimpleNamespace(
+        provider_id="anthropic",
+        location="controller",
+        config={"preset": "anthropic", "auth_config": {"mode": "secret"}},
     )
+    chain, _ = build_native_chain(
+        provider=provider,
+        model="claude-test",
+        model_info=ModelInfo(model_id="claude-test"),
+        exposed_tools=[],
+        alias_map={},
+        stable_id_map={},
+        argument_alias_map={},
+        thinking={},
+        credential_ref="$credential:token",
+    )
+    persisted = replace(
+        envelope, provider_fingerprint=chain.chain_id, model_fingerprint="claude-test"
+    )
+    context, request, bundle = build_native_request(
+        provider=provider,
+        model="claude-test",
+        model_info=ModelInfo(model_id="claude-test"),
+        messages=[
+            {
+                "role": "assistant",
+                "content": None,
+                "_anthropic_native_envelope": persisted.to_dict(),
+            },
+            {"role": "user", "content": "continue"},
+        ],
+        request_kwargs={},
+        credential_ref="$credential:token",
+    )
+    payload = _payload(context, request, bundle, stream=False)
     assert payload["messages"][0]["content"][0] == {
         "type": "thinking",
         "thinking": "",

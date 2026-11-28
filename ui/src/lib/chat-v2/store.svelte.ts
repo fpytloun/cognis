@@ -26,6 +26,7 @@ import {
   applySnapshot,
   applySyncResponse,
   deleteQueuedAdmission,
+  discardFailedOptimisticUserMessage,
   emptyChatV2State,
   normalizeTimelineItems,
   markOptimisticUserMessageFailed,
@@ -155,8 +156,12 @@ export class ChatV2Store {
     this.replaceState(addOptimisticUserMessage(this._state, input));
   }
 
-  markOptimisticUserFailed(clientMessageId: string): void {
-    this.replaceState(markOptimisticUserMessageFailed(this._state, clientMessageId));
+  markOptimisticUserFailed(clientMessageId: string, attachments?: AttachmentRef[]): void {
+    this.replaceState(markOptimisticUserMessageFailed(this._state, clientMessageId, attachments));
+  }
+
+  discardFailedUserMessage(clientMessageId: string): void {
+    this.replaceState(discardFailedOptimisticUserMessage(this._state, clientMessageId));
   }
 
   promoteQueuedUser(input: {

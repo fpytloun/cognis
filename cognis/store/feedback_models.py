@@ -14,6 +14,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -279,6 +280,9 @@ class FeedbackShareRow(Base):
     content_digest: Mapped[str] = mapped_column(String)
     version: Mapped[int] = mapped_column(Integer, default=1)
     allow_comments: Mapped[bool] = mapped_column(Boolean, default=False)
+    allow_actions: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
     discussion: Mapped[str] = mapped_column(String, default="own_only")
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -291,6 +295,7 @@ class FeedbackGuestSessionRow(Base):
     share_id: Mapped[str] = mapped_column(ForeignKey("feedback_shares.share_id"), index=True)
     token_hash: Mapped[str] = mapped_column(String, unique=True)
     display_name: Mapped[str] = mapped_column(String)
+    principal_email: Mapped[str | None] = mapped_column(String)
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
 

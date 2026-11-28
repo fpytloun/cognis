@@ -30,10 +30,9 @@ def test_threshold_policy_survives_snapshot_removal() -> None:
         llm=ExactCounter(),
         session_cache=_SessionCache(),
         session_manager=_SessionManager(),
-        compaction_threshold=0.85,
     )
     messages: list[dict] = [{"role": "user", "content": "Inspect"}]
-    for index in range(4):
+    for index in range(30):
         messages.extend(
             [
                 {
@@ -61,19 +60,19 @@ def test_threshold_policy_survives_snapshot_removal() -> None:
         result, *_ = assembler._finalize_assembled_messages(
             messages=copy.deepcopy(items),
             resolved_model="test-model",
-            max_context_tokens=10_000,
-            available_prompt_tokens=10_000,
-            effective_input_tokens=10_000,
-            max_prompt_tokens=9_800,
+            max_context_tokens=70_000,
+            available_prompt_tokens=70_000,
             tool_schema_tokens=0,
         )
         return result
 
-    below = messages[:5]
+    below = messages[:51]
     result = project(below)
     assert [m.get("content") for m in result] == [m.get("content") for m in below]
-    assert project(messages) != messages
-    assert ExactCounter().count_messages_tokens(project(messages), "test-model") <= 3_500
+    kept = [m["content"] == "evidence " * 240 for m in project(messages) if m["role"] == "tool"]
+    # Projection at the trigger down to 25% (17,500): oldest first, so the seven
+    # newest 2,160-token results (five of them protected) remain.
+    assert kept == [False] * 23 + [True] * 7
 
 
 def test_retired_snapshots_cannot_override_canonical_events() -> None:

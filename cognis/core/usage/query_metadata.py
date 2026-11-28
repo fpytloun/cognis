@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import and_, inspect, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.usage import query_limits
 from cognis.core.usage.access import AuthorizedUsageScope
 from cognis.core.usage.query_models import (
     UsageAvailability,
@@ -161,11 +162,14 @@ async def source_meta(
         await session.scalars(
             select(state)
             .where(*dates, or_(*witnesses, captured(fact), captured(request_scope.c)))
-            .limit(1001)
+            .limit(query_limits.MAX_RESULT_ROWS + 1)
         )
     ).all()
-    if len(rows) > 1000:
-        raise UsageQueryError("query_budget_exceeded", "Projection scope exceeds 1000 owner-days")
+    if len(rows) > query_limits.MAX_RESULT_ROWS:
+        raise UsageQueryError(
+            "query_budget_exceeded",
+            f"Projection scope exceeds {query_limits.MAX_RESULT_ROWS} owner-days",
+        )
     ready = bool(rows) and all(
         row.ready and not row.capture_only and row.building_generation is None for row in rows
     )
@@ -192,10 +196,10 @@ async def source_meta(
                         | (UsageCoverageEpochRow.ended_at >= start)
                     ),
                 )
-                .limit(1001)
+                .limit(query_limits.MAX_RESULT_ROWS + 1)
             )
         ).all()
-        if 0 < len(epochs) <= 1000:
+        if 0 < len(epochs) <= query_limits.MAX_RESULT_ROWS:
             losses = sum(
                 row.dropped_started + row.dropped_finalized + row.dropped_stats for row in epochs
             )

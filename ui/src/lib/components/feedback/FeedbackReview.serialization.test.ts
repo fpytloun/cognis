@@ -33,7 +33,7 @@ function fixture() {
     source_summaries: [{ subject_id: subject, source_token: crypto.randomUUID(), source,
       content_digest: 'c'.repeat(64), availability: 'available', permitted_locator_kinds: ['whole'],
       context: { kind: 'standalone' }, lineage_id: crypto.randomUUID(), revision: 2, latest_content_ref: null,
-      capabilities: { read: true, comment: true, moderate: true, dispatch: true, disclose: false },
+      capabilities: { read: true, comment: true, act: false, moderate: true, dispatch: true, disclose: false },
       title: 'Pinned rich dashboard', format: 'rich', canonical_text: null }],
     warnings: ['Selected exact entry version.'], task_consequences: null,
   };

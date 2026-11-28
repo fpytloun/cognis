@@ -1041,14 +1041,19 @@ class InboundPipeline:
     ) -> None:
         """Keep existing channel conversation context aligned with channel delivery settings."""
 
-        from cognis.store.queries import get_conversation, update_conversation_context_data
+        from cognis.store.queries import (
+            get_conversation_for_update,
+            update_conversation_context_data,
+        )
 
         async with self._session_factory() as session:
             guard = self._executor_admission_guard(executor_connection_owner)
             if guard is not None and not await guard(session):
                 await session.rollback()
                 return
-            conversation = await get_conversation(session, conversation_id)
+            # Row-locked so the whole-record write cannot overwrite a concurrent
+            # context_data change (for example a /goal transition).
+            conversation = await get_conversation_for_update(session, conversation_id)
             if conversation is None:
                 return
             if not self._conversation_matches_channel_type(conversation, channel_type):

@@ -21,7 +21,7 @@ const source: ResolvedFeedbackSource = {
   context: { kind: 'chat', conversation_id: 'source-panel-conversation' }, content_digest: 'a'.repeat(64),
   availability: 'available', permitted_locator_kinds: ['whole'], lineage_id: null, revision: 1,
   latest_content_ref: null, title: 'Panel source', format: 'plain', canonical_text: null,
-  capabilities: { read: true, comment: false, moderate: false, dispatch: true, disclose: false },
+  capabilities: { read: true, comment: false, act: false, moderate: false, dispatch: true, disclose: false },
 };
 const entry: FeedbackEntryVersion = { entry_id: 'panel-entry', entry_version_id: 'panel-entry-version',
   version: 1, thread_id: 'panel-thread', body: 'Reviewed source correction', audience: 'internal',

@@ -2,7 +2,7 @@ import { defineConfig, devices } from '../../../ui/node_modules/@playwright/test
 
 export default defineConfig({
   testDir: '.',
-  testMatch: ['capture.spec.ts', 'sweep.spec.ts'],
+  testMatch: ['capture.spec.ts', 'sweep.spec.ts', 'coffee.spec.ts', 'coffee-add-bag.spec.ts', 'coffee-custom.spec.ts'],
   timeout: 240_000,
   expect: { timeout: 20_000 },
   workers: 1,
@@ -20,6 +20,38 @@ export default defineConfig({
     screenshot: 'off',
   },
   projects: [
+    { name: 'coffee-bag-desktop', testMatch: 'coffee-add-bag.spec.ts', use: {
+      viewport: { width: 1440, height: 900 },
+    } },
+    { name: 'coffee-bag-phone', testMatch: 'coffee-add-bag.spec.ts', use: {
+      viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true,
+    } },
+    { name: 'coffee-bag-webkit', testMatch: 'coffee-add-bag.spec.ts', use: {
+      browserName: 'webkit', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2,
+      isMobile: true, hasTouch: true,
+    } },
+    { name: 'coffee-custom-desktop', testMatch: 'coffee-custom.spec.ts', use: {
+      viewport: { width: 1440, height: 900 },
+    } },
+    { name: 'coffee-custom-phone', testMatch: 'coffee-custom.spec.ts', use: {
+      viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true,
+    } },
+    { name: 'coffee-custom-webkit', testMatch: 'coffee-custom.spec.ts', use: {
+      ...devices['iPhone 13'], viewport: { width: 390, height: 844 },
+    } },
+    { name: 'coffee', testMatch: 'coffee.spec.ts', use: { viewport: { width: 1440, height: 844 } } },
+    { name: 'coffee-phone', testMatch: 'coffee.spec.ts', use: {
+      viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true,
+    } },
+    { name: 'coffee-webkit', testMatch: 'coffee.spec.ts', use: {
+      browserName: 'webkit', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2,
+      isMobile: true, hasTouch: true,
+    } },
+    { name: 'coffee-webkit', testMatch: 'coffee.spec.ts', use: {
+      browserName: 'webkit', viewport: { width: 390, height: 848 }, deviceScaleFactor: 2,
+      isMobile: true, hasTouch: true,
+    } },
+    { name: 'coffee-docs', testMatch: 'capture.spec.ts', grep: /coffee-docs:/ },
     { name: 'task-outcomes', testMatch: 'task-outcomes.spec.ts' },
     { name: 'task-interactions', testMatch: 'interactions.spec.ts' },
     { name: 'comparison', grep: /theme comparison$/ },

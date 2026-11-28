@@ -5,16 +5,13 @@ from __future__ import annotations
 import json
 
 from cognis.core.context_projection import (
-    PressureMode,
     apply_projection_decisions,
     build_compacted_tool_result_placeholder,
-    compacted_tool_group_anchors,
     compaction_shrinks_tool_result,
-    project_messages,
+    project_tool_history,
     projection_decisions_from_diff,
 )
 from cognis.core.message_markers import PROJECTED_COMPACTED
-from cognis.core.pruning import prune_tool_outputs
 
 LARGE = "L" * 4_000
 
@@ -64,10 +61,8 @@ def test_group_compaction_keeps_small_results_and_records_no_decision_for_them()
         _result("recent", "recent"),
     ]
 
-    projected = project_messages(
-        messages,
-        preserve_recent_completed_tool_groups=1,
-        pressure_mode=PressureMode.pressure,
+    projected = project_tool_history(
+        messages, required_savings_tokens=10**6, token_counter=len, protected_recent_results=1
     )
 
     assert projected.messages[2]["content"] == "ok"
@@ -76,8 +71,6 @@ def test_group_compaction_keeps_small_results_and_records_no_decision_for_them()
     decisions = projection_decisions_from_diff(messages, projected.messages)
     assert "small" not in decisions
     assert [d["operation"] for d in decisions["large"]] == ["compact_result"]
-    # A partially rewritten batch is not reported as a fully compacted group.
-    assert compacted_tool_group_anchors(projected.messages) == set()
 
     def without_estimates(rows: list[dict[str, object]]) -> list[dict[str, object]]:
         return [{k: v for k, v in row.items() if k != "_token_estimate"} for row in rows]
@@ -87,7 +80,7 @@ def test_group_compaction_keeps_small_results_and_records_no_decision_for_them()
     )
 
 
-def test_repeated_projection_of_a_demoted_mixed_group_is_byte_stable() -> None:
+def test_repeated_projection_of_a_mixed_group_is_byte_stable() -> None:
     messages = [
         {"role": "user", "content": "task"},
         _call("small", "large"),
@@ -97,48 +90,15 @@ def test_repeated_projection_of_a_demoted_mixed_group_is_byte_stable() -> None:
         _result("recent", "recent"),
     ]
 
-    first = project_messages(
-        messages, preserve_recent_completed_tool_groups=1, pressure_mode=PressureMode.critical
+    first = project_tool_history(
+        messages, required_savings_tokens=10**6, token_counter=len, protected_recent_results=1
     )
-    second = project_messages(
-        first.messages,
-        preserve_recent_completed_tool_groups=1,
-        pressure_mode=PressureMode.critical,
+    second = project_tool_history(
+        first.messages, required_savings_tokens=10**6, token_counter=len, protected_recent_results=1
     )
 
     assert [m.get("content") for m in second.messages] == [m.get("content") for m in first.messages]
-
-
-def test_fallback_prune_skips_small_results_and_counts_net_savings() -> None:
-    messages = [
-        _call("old-small"),
-        _result("old-small", "tiny"),
-        _call("old-large"),
-        _result("old-large", LARGE),
-        _call("new"),
-        _result("new", "newest"),
-    ]
-
-    pruned = prune_tool_outputs(
-        messages,
-        protect_tokens=0,
-        minimum_savings=1,
-        pressure_mode=PressureMode.critical,
-        token_counter=len,
-    )
-
-    assert pruned[1]["content"] == "tiny"
-    assert "Tool output omitted" in str(pruned[3]["content"])
-
-    net_savings = len(LARGE) - len(build_compacted_tool_result_placeholder(messages[3]))
-    unchanged = prune_tool_outputs(
-        messages,
-        protect_tokens=0,
-        minimum_savings=net_savings + 1,
-        pressure_mode=PressureMode.critical,
-        token_counter=len,
-    )
-    assert unchanged == messages
+    assert not second.changed
 
 
 def test_existing_compact_decision_for_a_small_result_remains_authoritative() -> None:

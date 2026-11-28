@@ -83,6 +83,7 @@ async def save_human_artifact(
     supersedes: str | None = None,
     project_id: str | None = None,
     agent_ids: list[str] | None = None,
+    is_upload: bool = False,
 ) -> str:
     """Use the canonical two-transaction revision writer, with human provenance."""
     filename = sanitize_artifact_filename(filename)
@@ -92,14 +93,19 @@ async def save_human_artifact(
         async with session_factory() as session:
             target = await owned_document(session, "artifact", supersedes, owner)
             assert isinstance(target, ArtifactRecordRow)
-            if not is_editable(target.filename, target.mime_type, target.size_bytes):
+            if mime_type != target.mime_type:
+                raise ValueError("Revisions must preserve the file format.")
+            if not is_upload and not is_editable(
+                target.filename, target.mime_type, target.size_bytes
+            ):
                 raise ValueError("This file cannot be edited in the browser.")
-            if mime_type != target.mime_type or not is_editable(filename, mime_type, len(content)):
+            if not is_upload and not is_editable(filename, mime_type, len(content)):
                 raise ValueError("Editing must preserve the file format and remain within 1 MB.")
-        try:
-            content.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("Only UTF-8 text files can be edited.") from exc
+        if not is_upload:
+            try:
+                content.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Only UTF-8 text files can be edited.") from exc
     row, _view = await write_artifact_document(
         session_factory=session_factory,
         artifact_store=artifact_store,

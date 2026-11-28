@@ -194,7 +194,7 @@ async def test_exact_direct_and_granted_reads_do_not_construct_work_graph(
     def forbidden_graph(**_kwargs):
         raise AssertionError("direct authorization constructed the recursive work graph")
 
-    monkeypatch.setattr(artifact_access, "_work_nodes", forbidden_graph)
+    monkeypatch.setattr(artifact_access, "_work_edges", forbidden_graph)
     async with factory() as db:
         assert await _allowed(db, ref, agent="agent-owner", conversation="conv-author-second")
         assert await _allowed(db, ref)
@@ -390,7 +390,7 @@ async def test_kb_image_discovery_inference_and_hydration_agree(
     from PIL import Image
 
     from cognis.core.attachment_utils import hydrate_attachment_refs
-    from cognis.providers.llm.codex_artifacts import materialize_codex_artifact_images
+    from cognis.providers.llm.codex_artifacts import materialize_artifact_inputs
     from cognis.tools.builtin.artifact_tools import handle_artifact_tool
 
     factory = task_continuation_db
@@ -514,7 +514,7 @@ async def test_kb_image_discovery_inference_and_hydration_agree(
                 ],
             }
         ]
-        projected = await materialize_codex_artifact_images(
+        projected = await materialize_artifact_inputs(
             messages,
             session_factory=factory,
             artifact_store=store,

@@ -6,7 +6,7 @@ beforeEach(() => {
   sessionStorage.clear();
   savePublicFeedbackSession({
     access: { share_id: 'guest-draft-share', capability: 'public-draft-capability', expires_at: '2099-01-01T00:00:00Z',
-      allow_comments: true, discussion: 'own_only', permitted_locator_kinds: ['whole'],
+      allow_comments: true, allow_actions: false, discussion: 'own_only', permitted_locator_kinds: ['whole'],
       source: { source_token: 'public-source-proof', content_digest: 'a'.repeat(64),
         content_ref: 'art_87d6238b098f4798919dc4b299894379', format: 'plain', title: null, canonical_text: null } },
     guest: { guest_session_id: 'draft-guest', guest_capability: 'guest-draft-capability', expires_at: '2099-01-01T00:00:00Z' },

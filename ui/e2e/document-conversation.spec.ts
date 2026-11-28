@@ -121,7 +121,7 @@ for (const width of [390, 1440]) {
          working = false;
          socketSend!(JSON.stringify({ type: 'conversation_updated', conversation_id: conversationId, has_active_turn: false }));
          await expect(details.getByText('No new activity', { exact: true })).toBeVisible();
-        if (width === 390) await details.getByRole('button', { name: 'Close details' }).click();
+        if (width === 390) await details.getByRole('button', { name: 'Hide details panel' }).click();
         // One button opens the list; on wide screens it docks next to Details instead of floating.
         await comments.click();
         if (width === 1440) await expect(details.getByRole('tab', { name: /^Comments/ })).toHaveAttribute('aria-selected', 'true');

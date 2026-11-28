@@ -1,18 +1,30 @@
 <script lang="ts" generics="T extends string">
   /** Single choice between a few peer options (view mode, grouping, range preset). */
-  let { options, value, label, onchange }: {
+  let { options, value, label, onchange, disabled = false, required = false }: {
     options: { value: T; label: string }[];
     /** Null when no option is active (for example a custom range). */
     value: T | null;
     label: string;
     onchange: (value: T) => void;
+    disabled?: boolean;
+    required?: boolean;
   } = $props();
+  const name = `segmented-${crypto.randomUUID()}`;
 </script>
 
-<div class="inline-flex max-w-full flex-wrap rounded-xl border border-control-border bg-inset p-0.5" role="radiogroup" aria-label={label}>
+<div class="inline-flex max-w-full flex-wrap rounded-xl border border-control-border bg-inset p-0.5" class:opacity-50={disabled} role="radiogroup" aria-label={label}>
   {#each options as option (option.value)}
-    <button type="button" role="radio" aria-checked={value === option.value}
-      class="min-h-[40px] rounded-[10px] px-3 text-xs font-medium text-secondary transition hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent aria-checked:bg-surface aria-checked:text-foreground aria-checked:shadow-card md:min-h-[30px]"
-      onclick={() => onchange(option.value)}>{option.label}</button>
+    <label class={['segmented-option relative inline-flex cursor-pointer items-center justify-center min-h-[40px] rounded-[10px] px-3 text-xs font-medium transition hover:text-foreground md:min-h-[30px]',
+      value === option.value ? 'bg-surface text-foreground shadow-card' : 'text-secondary']}>
+      <input type="radio" {name} value={option.value} checked={value === option.value} {disabled} {required}
+        onchange={() => onchange(option.value)} />
+      {option.label}
+    </label>
   {/each}
 </div>
+
+<style>
+  .segmented-option input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
+  .segmented-option:has(input:focus-visible) { outline: 2px solid var(--primitive-focus, rgb(var(--color-accent))); outline-offset: 2px; }
+  @media (pointer: coarse) { .segmented-option { min-height: 2.75rem; min-width: 2.75rem; } }
+</style>

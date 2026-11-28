@@ -9,6 +9,7 @@
   import X from 'lucide-svelte/icons/x';
 
   import NewChatModal from '$lib/components/NewChatModal.svelte';
+  import { createWebConversation } from '$lib/chat/start-conversation';
   import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
   import AttentionActionDialog from '$lib/components/attention/AttentionActionDialog.svelte';
   import CreateTaskModal from '$lib/components/tasks/CreateTaskModal.svelte';
@@ -438,11 +439,18 @@
     };
   }
 
+  let schedulesRequest = 0;
+
   async function loadSchedules(): Promise<void> {
+    // Only the latest load may commit; an older one can settle later.
+    const request = ++schedulesRequest;
     try {
-      schedules = await api.schedules.list({ enabled: true });
+      const next = await api.schedules.list({ enabled: true });
+      if (request !== schedulesRequest) return;
+      schedules = next;
       schedulesError = null;
     } catch (caught) {
+      if (request !== schedulesRequest) return;
       schedulesError = asApiError(caught).message || 'Could not load schedules.';
     }
   }
@@ -862,7 +870,7 @@
       kind: input.kind,
       entityId: input.id,
       title: input.title,
-      status: input.status,
+      status: input.kind === 'artifact' || input.kind === 'deliverable' ? null : input.status,
       agentId: input.agent_id,
       canonicalHref: input.href,
     });
@@ -1111,16 +1119,8 @@
     newChatCreating = true;
     newChatError = '';
     try {
-      const conversation = await api.conversations.create({
-        agent_id: newChatAgentId,
-        agent_profile_id: newChatAgentProfileId || null,
-        agent_profile_mode: newChatAgentProfileMode,
-        context: {
-          type: 'web',
-          ref: null,
-          platform_data: {},
-          memory_labels: {},
-        },
+      const conversation = await createWebConversation({
+        agentId: newChatAgentId, agentProfileId: newChatAgentProfileId, agentProfileMode: newChatAgentProfileMode,
       });
       conversations = [conversation, ...(conversations ?? []).filter(
         (item) => item.conversation_id !== conversation.conversation_id,
@@ -1181,9 +1181,10 @@
     };
   });
 
+  const signedInEmail = $derived($auth.user?.email ?? null);
   $effect(() => {
     if (!mounted || workspaceDevice === 'phone' || !useWorkspaceWindows()) return;
-    const owner = $auth.user?.email;
+    const owner = signedInEmail;
     if (!owner || owner !== workspaceOwner) return;
     return registerDashboardLauncher({
       projectId: selectedProjectId || null,

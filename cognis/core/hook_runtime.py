@@ -24,6 +24,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Select
 
 from cognis.core.canonical_history import read_complete_history
+from cognis.core.document_chat_policy import DOCUMENT_CHAT_KIND
 from cognis.core.events import Event, EventType
 from cognis.core.hook_evidence import hook_envelope, turn_evidence, uses_turn_evidence
 from cognis.core.hook_handoff import (
@@ -33,7 +34,11 @@ from cognis.core.hook_handoff import (
     pin_claim,
     slot,
 )
-from cognis.core.hook_subsessions import HookSubsessions, internal_execution
+from cognis.core.hook_subsessions import (
+    FORK_CHILD_CONTRACT,
+    HookSubsessions,
+    internal_execution,
+)
 from cognis.core.hooks import BUNDLED_HOOKS, HookError, require_hook, validate_learning_tools
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.core.session import _to_conversation_model, _to_session_model
@@ -65,6 +70,12 @@ IDLE_PAGE_SIZE = 100
 
 def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+def _hooks_apply(context_data: dict[str, Any] | None) -> bool:
+    """Owner hooks never run in hook runs or document chats (reader turns)."""
+    data = context_data or {}
+    return not data.get("hook_run_id") and data.get("kind") != DOCUMENT_CHAT_KIND
 
 
 class HookRuntime:
@@ -315,7 +326,7 @@ class HookRuntime:
         if (
             ctx.system_initiated
             or ctx.task_id
-            or conversation.context.platform_data.get("hook_run_id")
+            or not _hooks_apply(conversation.context.platform_data)
             or ctx.agent.owner_email != ctx.session.user_email
         ):
             return []
@@ -421,7 +432,7 @@ class HookRuntime:
                 or source.agent_id != conversation.agent_id
                 or source.status != "active"
                 or source.context_type != "web"
-                or (source.context_data or {}).get("hook_run_id")
+                or not _hooks_apply(source.context_data)
             ):
                 raise HookError("Manual hooks require an owned, active web conversation.")
             assignments = (
@@ -1063,7 +1074,7 @@ class HookRuntime:
             return
         async with self.session_factory() as db:
             row = await get_conversation(db, str(data.get("conversation_id") or ""))
-            if row is None or (row.context_data or {}).get("hook_run_id"):
+            if row is None or not _hooks_apply(row.context_data):
                 return
             session_row = await get_session_row(db, str(data.get("session_id") or ""))
             agent = await get_agent(db, row.agent_id)
@@ -1547,7 +1558,7 @@ class HookRuntime:
                 query = query.where(Conversation.conversation_id == conversation_id)
             candidates = (await db.scalars(query)).all()
         for row in candidates:
-            if (row.context_data or {}).get("hook_run_id") or row.context_type == "task":
+            if not _hooks_apply(row.context_data) or row.context_type == "task":
                 continue
             if not await self._track_idle_readiness(row):
                 continue
@@ -1754,6 +1765,7 @@ class HookRuntime:
                         "execution": {
                             "kind": "hook",
                             "version": 2,
+                            "fork_contract": FORK_CHILD_CONTRACT,
                             "phase": "reserved",
                             "session_id": "sess_hook_" + run.run_id.removeprefix("hrun_"),
                             "started_at": datetime.now(UTC).isoformat(),

@@ -306,7 +306,8 @@ async def test_current_valuation_cannot_apply_standard_metadata_to_another_tier(
     await h.pump()
     async with h.sessions() as session:
         receipt = (await session.scalars(select(UsageValuationRow))).one()
-        assert receipt.historical_cost is None
+        # The publication's backfill binds the unpinned attempt to the same price.
+        assert receipt.historical_cost == receipt.current_cost
         if tier not in {"default", "standard"}:
             assert receipt.current_cost is None and receipt.current_status == "unpriced"
         else:

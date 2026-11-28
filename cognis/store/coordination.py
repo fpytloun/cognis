@@ -234,18 +234,23 @@ class DatabaseLeaseStore:
     async def release(self, lease: Lease) -> bool:
         """Expire only the current owner/fence tuple."""
         async with self._session_factory() as session:
-            now = database_now_expression(session)
-            result = await session.execute(
-                update(CoordinationLeaseRow)
-                .where(
-                    CoordinationLeaseRow.resource_key == lease.resource_key,
-                    CoordinationLeaseRow.owner_id == lease.owner_id,
-                    CoordinationLeaseRow.fencing_token == lease.fencing_token,
-                )
-                .values(lease_expires_at=now, updated_at=now)
-            )
+            released = await self.release_in_session(session, lease)
             await session.commit()
-            return bool(cast(Any, result).rowcount)
+            return released
+
+    async def release_in_session(self, session: AsyncSession, lease: Lease) -> bool:
+        """Expire only the current owner/fence tuple in a caller transaction."""
+        now = database_now_expression(session)
+        result = await session.execute(
+            update(CoordinationLeaseRow)
+            .where(
+                CoordinationLeaseRow.resource_key == lease.resource_key,
+                CoordinationLeaseRow.owner_id == lease.owner_id,
+                CoordinationLeaseRow.fencing_token == lease.fencing_token,
+            )
+            .values(lease_expires_at=now, updated_at=now)
+        )
+        return bool(cast(Any, result).rowcount)
 
     async def revoke(self, resource_key: str) -> bool:
         """Invalidate any current owner and advance the resource fence."""

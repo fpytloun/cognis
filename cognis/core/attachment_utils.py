@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.models.artifact import ArtifactKind
-from cognis.store.models import ArtifactRecordRow
+from cognis.store.models import RECORDING_FAMILY_PURPOSES, ArtifactRecordRow
 
 _CANONICAL_ATTACHMENT_KEYS = {
     "artifact_id",
@@ -21,6 +21,7 @@ _CANONICAL_ATTACHMENT_KEYS = {
     "filename",
     "size_bytes",
     "url",
+    "app_delivery_id",
 }
 
 
@@ -58,6 +59,9 @@ def normalize_attachment_ref(attachment: dict[str, Any]) -> dict[str, Any] | Non
     url = attachment.get("url")
     if isinstance(url, str) and url:
         normalized["url"] = url
+    delivery_id = attachment.get("app_delivery_id")
+    if isinstance(delivery_id, str) and delivery_id:
+        normalized["app_delivery_id"] = delivery_id
     return normalized
 
 
@@ -142,6 +146,7 @@ class _HydrationRecord:
     session_id: str | None
     status: str
     deleted_at: datetime | None
+    purpose: str | None = None
     authorized: bool = False
 
     @classmethod
@@ -159,6 +164,7 @@ class _HydrationRecord:
             session_id=row.session_id,
             status=row.status,
             deleted_at=row.deleted_at,
+            purpose=row.purpose,
             authorized=authorized,
         )
 
@@ -248,9 +254,35 @@ async def hydrate_attachment_ref_groups(
     if not artifact_ids:
         return [[] for _group in normalized_groups]
 
+    delivered: dict[tuple[str, str], ArtifactRecordRow] = {}
+    if owner_email is not None and any(
+        attachment.get("app_delivery_id") for group in normalized_groups for attachment in group
+    ):
+        from cognis.core.app_contact_access import get_app_contact_attachment
+
+        async with session_factory() as session:
+            for group in normalized_groups:
+                for attachment in group:
+                    delivery_id = attachment.get("app_delivery_id")
+                    if delivery_id:
+                        artifact_id = str(attachment["artifact_id"])
+                        published_artifact = await get_app_contact_attachment(
+                            session, delivery_id, artifact_id, owner_email
+                        )
+                        if published_artifact is not None:
+                            delivered[(delivery_id, artifact_id)] = published_artifact
+
+    normal_ids = sorted(
+        {
+            str(attachment["artifact_id"])
+            for group in normalized_groups
+            for attachment in group
+            if not attachment.get("app_delivery_id")
+        }
+    )
     rows = await _load_hydration_records(
         session_factory,
-        artifact_ids,
+        normal_ids,
         owner_email=owner_email,
         conversation_id=conversation_id,
         session_id=session_id,
@@ -262,6 +294,21 @@ async def hydrate_attachment_ref_groups(
         hydrated: list[dict[str, Any]] = []
         for attachment in normalized:
             artifact_id = str(attachment["artifact_id"])
+            delivery_id = attachment.get("app_delivery_id")
+            if delivery_id:
+                receipt = delivered.get((delivery_id, artifact_id))
+                if receipt is not None:
+                    hydrated.append(
+                        {
+                            "artifact_id": artifact_id,
+                            "app_delivery_id": delivery_id,
+                            "kind": receipt.kind,
+                            "mime_type": receipt.mime_type,
+                            "filename": receipt.filename,
+                            "size_bytes": receipt.size_bytes,
+                        }
+                    )
+                continue
             row = rows.get(artifact_id)
             if row is None:
                 legacy = _legacy_attachment_fallback(attachment)
@@ -289,6 +336,12 @@ async def hydrate_attachment_ref_groups(
                 "filename": str(attachment.get("filename") or row.object_id or row.filename),
                 "size_bytes": _attachment_size_bytes(attachment, row),
             }
+            if row.purpose in RECORDING_FAMILY_PURPOSES:
+                # Recordings have no public or signed link (D21); the viewer reads
+                # them through the recordings API.
+                hydrated_attachment.pop("url", None)
+                hydrated.append(hydrated_attachment)
+                continue
             try:
                 public_url = public_urls.get(artifact_id)
                 if public_url is None:

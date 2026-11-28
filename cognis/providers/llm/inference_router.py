@@ -21,13 +21,17 @@ from cognis.providers.executor.websocket import (
     WebSocketExecutorConnection,
     WebSocketExecutorProvider,
 )
-from cognis.providers.llm.ollama import ollama_model_name
+from cognis.providers.llm.ollama import OllamaToolCallSequencer, ollama_model_name
 from cognis.providers.llm.terminal import (
     ResponseIncompleteDetails,
     response_incomplete_details,
 )
 from cognis.providers.llm.usage_binding import take_binding
-from cognis.providers.llm.usage_executor import executor_metadata, ingest_executor
+from cognis.providers.llm.usage_executor import (
+    executor_metadata,
+    ingest_executor,
+    record_unobserved,
+)
 from cognis.store.models import (
     ExecutorRow,
     LocalModelDeployment,
@@ -237,6 +241,9 @@ class InferenceRouter:
         )
         request_id = uuid.uuid4().hex
         terminal_received = False
+        tool_call_sequencer = (
+            OllamaToolCallSequencer() if model.startswith("ollama_chat/") else None
+        )
         try:
             async for chunk in conn.llm_complete_stream(
                 request_id=request_id,
@@ -354,6 +361,8 @@ class InferenceRouter:
                 response_message_phase = chunk.get("response_message_phase")
                 if isinstance(response_message_phase, str | int):
                     out_chunk["response_message_phase"] = response_message_phase
+                if tool_call_sequencer is not None:
+                    tool_call_sequencer.apply(out_chunk)
                 yield out_chunk
         except ExecutorDisconnectedError:
             yield {
@@ -740,10 +749,21 @@ class InferenceRouter:
         request_kwargs: dict[str, Any] | None = None,
         prompt: str | None = None,
         language: str | None = None,
+        segments: bool = False,
+        require_segments_protocol: bool = False,
     ) -> SpeechToTextResult:
+        from cognis.providers.llm.stt_segments import (
+            SpeechCapabilityMissing,
+            SpeechNotDelivered,
+        )
+
         conn = await self._find_executor(executor_id, executor_labels)
         if conn is None:
-            raise RuntimeError("No executor matches the provider selector for speech-to-text")
+            raise SpeechNotDelivered("No executor matches the provider selector for speech-to-text")
+        if require_segments_protocol and not getattr(
+            getattr(conn, "capabilities", None), "stt_segments_v1", False
+        ):
+            raise SpeechCapabilityMissing("Executor does not support recording transcription")
 
         try:
             result = await self._media_rpc(
@@ -760,6 +780,7 @@ class InferenceRouter:
                     "supported_audio_mime_types": supported_audio_mime_types,
                     "prompt": prompt,
                     "language": language,
+                    "segments": segments,
                     "request_kwargs": request_kwargs or {},
                 },
             )
@@ -846,7 +867,13 @@ class InferenceRouter:
         )
         if context is not None:
             params["backend_metadata"] = metadata
-        result = await conn.rpc_call(method=method, params=params)
+        try:
+            result = await conn.rpc_call(method=method, params=params)
+        except BaseException as exc:
+            # The executor may have sent the media without reporting back; the
+            # usage record is the durable evidence of that possible charge.
+            record_unobserved(binding, context, exc)
+            raise
         result = ingest_executor(result, binding, context)
         failure = stream_failure(result)
         if failure is not None:

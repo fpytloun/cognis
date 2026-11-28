@@ -6,6 +6,8 @@
   import { annotateRichPayload } from '$lib/feedback/annotations/rich';
   import type { FeedbackSurfaceBinding } from '$lib/feedback/types';
   import type { RichBlock } from '$lib/rich-deliverable';
+  // The viewer loads the formatter lazily; this test harness provides it up front.
+  import * as valueFormat from '$lib/rich-value-format';
   import '$lib/components/rich/rich-blocks.css';
   let { binding, block = { id: 'release-table', type: 'table', columns: ['name', 'count'],
     rows: [['Zulu', 3], { values: ['Alpha', 4] }, { name: 'Beta', count: 5 }] } }: {
@@ -16,7 +18,7 @@
 {#snippet content()}
   <div class="rich-deliverable">
     <RichAnnotations block={authored} index={0} semantic={true}>
-      {#if block.type === 'table'}<TableBlock block={authored} />
+      {#if block.type === 'table'}<TableBlock block={authored} {valueFormat} />
       {:else}<DecisionMatrixBlock block={authored} />{/if}
     </RichAnnotations>
   </div>

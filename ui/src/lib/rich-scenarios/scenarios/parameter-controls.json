@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "parameter-controls",
+  "title": "Parameters and keyed data",
+  "description": "Typed filter defaults and a keyed data table, previewed without an external data source.",
+  "group": "reference",
+  "sort_key": 1201,
+  "content": "Typed parameter controls and a keyed data table.",
+  "visibility": ["gallery", "docs"],
+  "payload": {
+    "params": {
+      "meal": { "type": "enum", "options": ["Breakfast", "Dinner"], "default": "Dinner" },
+      "period": { "type": "date_range", "max_span_days": 366, "default": ["2026-10-01", "2026-11-01"] },
+      "hide_empty": { "type": "boolean", "default": true },
+      "search": { "type": "text", "max_length": 120, "default": "" },
+      "interval": { "type": "enum", "options": ["Day", "Week"], "default": "Week" }
+    },
+    "blocks": [
+      {
+        "type": "section_header",
+        "eyebrow": "Design-system reference",
+        "title": "Parameters and keyed data",
+        "subtitle": "Typed filter defaults and keyed rows."
+      },
+      { "type": "select", "title": "Meal", "param": "meal" },
+      { "type": "date_range", "title": "Period", "param": "period" },
+      { "type": "toggle", "title": "Hide empty bowls", "param": "hide_empty" },
+      { "type": "search", "title": "Find a cat", "param": "search" },
+      { "type": "segmented", "title": "Interval", "param": "interval" },
+      {
+        "type": "data_table",
+        "title": "Meal portions",
+        "row_key": "id",
+        "columns": [{ "key": "name", "label": "Cat" }, { "key": "grams", "label": "Grams" }],
+        "rows": [
+          { "id": "luna", "name": "Luna", "grams": 250 },
+          { "id": "milo", "name": "Milo", "grams": 500 }
+        ]
+      }
+    ]
+  }
+}

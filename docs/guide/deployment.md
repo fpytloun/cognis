@@ -255,6 +255,49 @@ lifecycle rule to abort incomplete multipart uploads as a further safeguard.
 These IAM and ingress changes are deployment work, not automatic consequences
 of upgrading application code.
 
+### Artifact compression
+
+`COGNIS_ARTIFACT_COMPRESSION` (Helm: `artifacts.compression`) controls how new
+artifact bytes are stored. It is `none` by default; `zstd` compresses new and
+rewritten text-like objects (text, JSON, Markdown, Rich documents, XML, SVG,
+CSV, YAML and similar) of at least 4 KiB when compression saves at least 20%.
+Images, PDFs, audio, video, archives and recording uploads are always stored as
+they are. Existing objects are not converted.
+
+Compression is transparent. Downloads, signed and public URLs, range requests,
+`artifact_read`, deliverable rendering, knowledgebase indexing and executor
+transfers all receive the original bytes, decoded by the controller; recorded
+sizes and hashes remain those of the original bytes. A compressed object is
+stored beside its logical name as `{namespace}/{object_id}/{filename}~zst`, so a
+plain copy of the bucket or directory (for example an rclone backup) restores
+it as-is. Turning compression off affects new writes only; compressed objects
+stay readable. The separate tool-output store (`COGNIS_TOOL_OUTPUT_*`) is not
+compressed.
+
+Readers look up the original name first and fall back to the `~zst` name, so
+on S3 the controller credentials need `s3:ListBucket` on the artifact bucket:
+without it S3 answers a missing key with `403 AccessDenied` instead of `404`,
+and compressed objects cannot be reached. MinIO root or bucket-owner
+credentials already have it. Each write also removes the other form of the
+same file, which adds one delete request per write even with compression off.
+
+Enable it in two steps:
+
+1. Deploy a release that contains this option with `none` and wait until every
+   controller replica runs it. Every replica of that release can read compressed
+   objects.
+2. Set `zstd` and restart the controllers. During a mixed rollout an older
+   replica cannot read objects that a newer replica wrote compressed, so never
+   enable it in the same rollout that introduces the release.
+
+Watch `cognis_artifact_compression_writes_total{outcome}` and
+`cognis_artifact_compression_bytes_total{kind="original"|"stored"}` to see the
+effect. To roll back, set `none`. Do not downgrade the controller below this
+release after enabling compression: older releases cannot read `~zst` objects.
+If a downgrade is unavoidable, first decompress each `*~zst` object to its
+name without the suffix (for example with `zstd -d`) and remove the `~zst`
+copy.
+
 ## Kubernetes and high availability
 
 The Helm chart at [`deploy/helm/cognis`](../../deploy/helm/cognis/) supports the
@@ -288,6 +331,18 @@ Compression uses a bounded versioned wire format and a hard 16 MiB
 decompressed-value limit. Disabling Redis retains the configured local L1
 policy; Redis and codec failures remain cache misses rather than readiness or
 request failures.
+
+### Chat attachment size
+
+`COGNIS_ATTACHMENT_UPLOAD_MAX_SIZE_MB` (default `200`) is the largest file a
+chat attachment upload accepts. Clients read it from
+`GET /api/v1/artifacts/upload/limits` and reject larger files before uploading.
+The controller rejects a request whose declared `Content-Length` is too large
+before reading it. A streamed or under-declared body is cut off once it passes
+the limit (plus 1 MiB for multipart framing), so at most that much reaches the
+pod's temporary disk before the 413. Each file is one request, so a
+proxy read timeout (Traefik defaults to 60 seconds) also limits how large a file
+can be on a slow link.
 
 ### Trusted Mnemory evidence rollout
 

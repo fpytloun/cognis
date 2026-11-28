@@ -1,15 +1,18 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { savePublicFeedbackSession } from '$lib/feedback/public-session';
 import PublicFeedbackHost from './PublicFeedbackHost.svelte';
 import type { FeedbackThread } from '$lib/feedback/types';
+// Keep lazy-viewer compilation outside the rendered assertions.
+import '$lib/components/rich/live-data-controller';
+import '$lib/components/rich/ActionRunsPanel.svelte';
 
 const calls = vi.hoisted(() => ({ create: vi.fn(), join: vi.fn(), threads: vi.fn(async () => ({ items: [] as FeedbackThread[], next_cursor: null })) }));
 const publicState = vi.hoisted(() => ({
   joined: true,
   guest: { guest_session_id: 'recoverable-guest', guest_capability: 'recoverable-guest-capability', expires_at: '2099-01-01T00:00:00Z' },
   access: { share_id: 'recoverable-share', capability: 'recoverable-public-capability', expires_at: '2099-01-01T00:00:00Z',
-    allow_comments: true, discussion: 'own_only' as const, permitted_locator_kinds: ['whole'] as ['whole'],
+    allow_comments: true, allow_actions: false, discussion: 'own_only' as const, permitted_locator_kinds: ['whole'] as ['whole'],
     source: { source_token: 'recoverable-source-proof', content_digest: 'a'.repeat(64),
       content_ref: 'art_87d6238b098f4798919dc4b299894379', title: 'Public source', format: 'plain', canonical_text: null } },
 }));
@@ -20,8 +23,24 @@ vi.mock('$lib/feedback/public-api', () => ({
     adoptCapability = async () => publicState.access;
     resume() {}
     resolve = async () => publicState.access;
-    content = async () => ({ format: 'plain', mime_type: 'text/plain', filename: 'source.txt',
-      content: 'Shared source evidence', rich_payload: null, bytes_path: null });
+    content = async () => publicState.access.source.format === 'rich'
+      ? { format: 'rich', mime_type: 'application/vnd.cognis.rich+json', filename: 'source.json',
+          content: '', rich_payload: { type: 'report', title: 'Action-only source',
+            actions: {
+              check: { label: 'Check ledger', chat: 'Check the ledger.' },
+              upload: { label: 'Upload label', inputs: { photo: { type: 'file', accept: ['image/*'], max_bytes: 1024, max_files: 1 } }, chat: 'Read the label.' },
+            },
+            blocks: [{ type: 'action', title: 'Ledger check', run: 'check' }, { type: 'action', title: 'Coffee label', run: 'upload' }] }, bytes_path: null }
+      : { format: 'plain', mime_type: 'text/plain', filename: 'source.txt',
+          content: 'Shared source evidence', rich_payload: null, bytes_path: null };
+    actions = () => ({
+      list: async () => ({ items: [], can_act: publicState.access.allow_actions && Boolean(this.guest), can_inspect: false }),
+    });
+    data = () => ({
+      evaluate: async () => ({ deliverable_id: publicState.access.source.content_ref,
+        source_vector: {}, params: {}, options: {}, invalid_params: [], blocks: {} }),
+      watch: () => () => {},
+    });
     audio = () => ({});
     threads = calls.threads;
     outcomes = async () => ({ items: [] });
@@ -29,6 +48,7 @@ vi.mock('$lib/feedback/public-api', () => ({
     close() {}
   },
 }));
+beforeAll(async () => { await import('$lib/components/rich/ActionControl.svelte'); });
 beforeEach(() => {
   publicState.joined = true;
   calls.join.mockReset();
@@ -110,4 +130,49 @@ it('hides comment controls for links that do not allow comments', async () => {
     expect(screen.getByRole('button', { name: 'Listen to this document' })).toBeVisible();
     expect(screen.getByLabelText('Download document')).toBeVisible();
   } finally { publicState.access.allow_comments = previous; }
+});
+
+it('enables actions on a fresh action-only link without opening Comments', async () => {
+  const contentRef = publicState.access.source.content_ref;
+  publicState.joined = false;
+  publicState.access.allow_comments = false;
+  publicState.access.allow_actions = true;
+  publicState.access.source.format = 'rich';
+  publicState.access.source.content_ref = `dlv_${crypto.randomUUID().replace(/-/g, '')}`;
+  try {
+    savePublicFeedbackSession({ access: publicState.access, guest: null });
+    render(PublicFeedbackHost);
+    const control = await screen.findByRole('button', { name: 'Check ledger' });
+    await waitFor(() => expect(control).toBeEnabled());
+    expect(await screen.findByRole('button', { name: 'Upload label' })).toBeEnabled();
+    expect(screen.getByText('Coffee label')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Choose file' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /^Comments/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Join as guest' })).toBeNull();
+  } finally {
+    publicState.access.allow_comments = true;
+    publicState.access.allow_actions = false;
+    publicState.access.source.format = 'plain';
+    publicState.access.source.content_ref = contentRef;
+  }
+});
+
+it('does not offer file actions on a link without Allow actions', async () => {
+  const contentRef = publicState.access.source.content_ref;
+  publicState.access.allow_actions = false;
+  publicState.access.source.format = 'rich';
+  publicState.access.source.content_ref = `dlv_${crypto.randomUUID().replace(/-/g, '')}`;
+  try {
+    savePublicFeedbackSession({ access: publicState.access, guest: publicState.guest });
+    render(PublicFeedbackHost);
+    const scalar = await screen.findByRole('button', { name: 'Check ledger' });
+    expect(scalar).toBeDisabled();
+    const fileCard = screen.getByText('Coffee label').closest('article');
+    expect(fileCard).toHaveTextContent('Running actions is not permitted for this view.');
+    expect(screen.queryByRole('button', { name: 'Upload label' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Choose file' })).toBeNull();
+  } finally {
+    publicState.access.source.format = 'plain';
+    publicState.access.source.content_ref = contentRef;
+  }
 });

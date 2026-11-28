@@ -21,7 +21,7 @@ class FeedbackReadArguments(FeedbackModel):
 
 
 class CommentReplyArguments(FeedbackModel):
-    """Answer one sent comment: reply, resolve, or both."""
+    """Answer one sent comment. Answering resolves it unless the author must respond."""
 
     comment_id: Id = Field(description="The comment id shown in the comments context (fbt_…).")
     reply: str | None = Field(
@@ -30,14 +30,19 @@ class CommentReplyArguments(FeedbackModel):
         max_length=8192,
         description="Short reply to the comment author: what you did or why not.",
     )
+    # Resolving by default keeps an answered comment from being sent to the agent again.
     resolve: bool = Field(
-        default=False, description="Mark the comment resolved once it has been handled."
+        default=True,
+        description=(
+            "Resolve the comment (default). Set false only when the reply asks the author a "
+            "question and the comment must stay open for their answer."
+        ),
     )
 
     @model_validator(mode="after")
     def reply_or_resolve(self) -> Self:
         if not self.reply and not self.resolve:
-            raise ValueError("Provide a reply, set resolve, or both")
+            raise ValueError("Provide a reply when keeping the comment open")
         return self
 
 

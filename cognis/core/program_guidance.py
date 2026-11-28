@@ -31,14 +31,28 @@ Python/IPython is not a sandbox and does not replace dedicated tools."""
 PROGRAM_ROUTING_GUIDANCE = """\
 ## Programmatic tool execution
 
-- Use `python_execute` for a bounded read stage with predictable loops or
-  dependent calls, especially fan-out, filtering, joining, or aggregation that
-  returns much less data. Prefer direct calls for one lookup, adaptive judgment,
-  writes, approval-sensitive actions, and final citation or artifact validation.
+- Use `python_execute` with nested tool calls for bulk reads: loops over many
+  items, joins across tools, and large outputs you only need to filter or
+  aggregate. Nested results arrive complete and stay in the kernel, up to
+  32 MiB per run; only the emitted value and printed output, at most 1 MiB,
+  enter your context. Call tools directly for
+  one or two small lookups, adaptive judgment, writes, approval-sensitive actions,
+  anything that may need a user answer mid-run, and final citation or artifact
+  validation.
 - Describe what this execution will do and why. Define eligible tools, required
   result fields/evidence, a stopping condition, and a finite retry allowance.
   Parallelize only independent safe reads. Return a small structured result;
   do not redo completed calls. Missing required data must be explicit, not guessed.
+- Probe first: make one nested call and emit its keys or a small excerpt before
+  writing the loop; do not guess nested field layouts. A nested call returns a
+  `ToolValue` with parsed JSON in `.data` (`None` for non-JSON or truncated
+  output; then read `.text`) plus `.is_error` and `.truncated`.
+- Catch errors per nested call and emit completed results together with the
+  errors, so one failure does not lose finished work.
+- After the first call, pass `expected_generation` set to the previous result's
+  `kernel_generation` (or the value from `python_kernel_status`). A
+  `stale_generation` rejection or a `state_lost_reason` means earlier variables
+  are gone: rebuild them, omitting `expected_generation` or passing the new value.
 - Do not start nested agents.
 - Finish with `await cognis.emit(json_value)`; printing is diagnostic, not completion.
 - Keep credentials out of `inputs`; Python code can inspect every value it receives.

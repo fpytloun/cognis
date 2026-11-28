@@ -334,8 +334,12 @@ async def test_approved_revision_requires_reconfirmation_but_unchanged_head_can_
     receipt = await h.service.submissions.dispatch(h.actor, pending.submission_id)
     assert receipt.delivery == "accepted" and len(h.scheduler.calls) == 1
     detail = await h.service.submissions.detail(h.actor, receipt.submission_id)
-    assert detail.manifest.sources[0].source == source.source
-    assert detail.manifest.sources[0].content_digest == source.content_digest
+    # Comments belong to the document: one written on revision 1 is sent on the head.
+    [sent] = detail.manifest.sources
+    assert sent.source.content_ref == second.deliverable_id and sent.revision == 2
+    [entry] = detail.manifest.entries
+    assert entry.anchor.source == sent.source and not entry.outdated
+    assert entry.written_on is not None and entry.written_on.source == source.source
 
 
 @pytest.mark.asyncio

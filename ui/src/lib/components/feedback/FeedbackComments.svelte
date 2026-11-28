@@ -3,7 +3,7 @@
   import type { FeedbackPresentationPort } from '$lib/feedback/presentation';
   import type { FeedbackEntryVersion, FeedbackThread } from '$lib/feedback/types';
   import type { FeedbackReviewSource } from '$lib/feedback/review-selection';
-  import { feedbackSourceState, targetSummary } from '$lib/feedback/target-summary';
+  import { feedbackSourceState, isOutdated, targetSummary, viewedAnchor } from '$lib/feedback/target-summary';
   import { commentStatus, entrySent, sendableEntry } from '$lib/feedback/thread-status';
   import FeedbackThreadItem from './FeedbackThreadItem.svelte';
   import TargetQuote from './TargetQuote.svelte';
@@ -24,11 +24,15 @@
     open: $snapshot.threads.filter(thread => thread.state !== 'resolved').length,
     resolved: $snapshot.threads.filter(thread => thread.state === 'resolved').length,
   });
+  const listed = $derived($snapshot.threads.filter(thread => (thread.state === 'resolved') === resolved));
+  // Open comments whose quote is gone from this revision; resolved ones stay under Resolved.
+  const outdated = $derived(resolved ? [] : listed.filter(isOutdated));
   // Threads on the same exact anchor share one target heading instead of repeating its quote.
   const groups = $derived.by(() => {
     const result: { key: string; threads: FeedbackThread[] }[] = [];
-    for (const thread of $snapshot.threads.filter(thread => (thread.state === 'resolved') === resolved)) {
-      const key = JSON.stringify([thread.anchor.source, thread.anchor.locator, thread.anchor.content_digest]);
+    for (const thread of listed.filter(thread => resolved || !isOutdated(thread))) {
+      const anchor = viewedAnchor(thread);
+      const key = JSON.stringify([anchor.source, anchor.locator, anchor.content_digest]);
       const group = result.find(value => value.key === key);
       if (group) group.threads.push(thread); else result.push({ key, threads: [thread] });
     }
@@ -49,8 +53,9 @@
   const canWhole = $derived(!!port.commentWhole && !!$snapshot.source?.capabilities.comment
     && !!$snapshot.source.permitted_locator_kinds.includes('whole') && $snapshot.source.source.kind !== 'transcript');
   function summary(thread: FeedbackThread) {
-    const state = feedbackSourceState(thread.anchor, $snapshot.source);
-    return targetSummary({ locator: thread.anchor.locator, source: thread.anchor.source, sourceTitle: state === 'current' ? $snapshot.source?.title ?? null : null });
+    const anchor = viewedAnchor(thread);
+    const state = feedbackSourceState(anchor, $snapshot.source);
+    return targetSummary({ locator: anchor.locator, source: anchor.source, sourceTitle: state === 'current' ? $snapshot.source?.title ?? null : null });
   }
   function select(id: string, checked: boolean) { overrides = { ...overrides, [id]: checked }; }
   async function resolveAnswered() {
@@ -97,7 +102,16 @@
             <FeedbackThreadItem {thread} {port} selected={selection} onSelect={select} showTarget={false} selectable={canDispatch} />
           {/each}
         </div>
-      {:else}<p class="py-6 text-center text-sm text-muted">{resolved ? 'No resolved comments.' : 'No open comments. Select text in the document to add one.'}</p>{/each}
+      {:else}{#if !outdated.length}<p class="py-6 text-center text-sm text-muted">{resolved ? 'No resolved comments.' : 'No open comments. Select text in the document to add one.'}</p>{/if}{/each}
+      {#if outdated.length}
+        <section class="mt-4" aria-label="Outdated comments" data-outdated-comments>
+          <h3 class="text-xs font-semibold text-muted">Outdated {outdated.length}</h3>
+          <p class="text-xs text-muted">Their text is no longer in this revision.</p>
+          {#each outdated as thread (thread.thread_id)}
+            <FeedbackThreadItem {thread} {port} selected={selection} onSelect={select} selectable={canDispatch} />
+          {/each}
+        </section>
+      {/if}
       {#if $snapshot.next_cursor}<Button variant="ghost" size="sm" class="mt-2 text-accent" onclick={port.more}>Load more comments</Button>{/if}
     {/if}
   </div>

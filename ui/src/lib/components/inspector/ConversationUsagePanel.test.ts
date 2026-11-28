@@ -8,8 +8,9 @@ import type { Writable } from 'svelte/store';
 import { meta, metrics } from '$lib/usage/wire.test-data';
 import type { UsageSummaryResponse } from '$lib/types/api';
 
-const transport = vi.hoisted(() => ({ fetch: vi.fn() }));
+const transport = vi.hoisted(() => ({ fetch: vi.fn(), breakdown: vi.fn(() => new Promise(() => {})) }));
 vi.mock('$lib/usage/conversation-api', () => ({ fetchUsageSummaries: transport.fetch }));
+vi.mock('$lib/usage/conversation-breakdown', () => ({ loadConversationBreakdown: transport.breakdown }));
 vi.mock('$lib/stores/auth', async () => {
   const { writable } = await import('svelte/store');
   return { auth: writable({}) };
@@ -56,6 +57,7 @@ describe('ConversationUsagePanel', () => {
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
     authStore.set(signedIn);
     transport.fetch.mockReset();
+    transport.breakdown.mockClear();
   });
   afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -93,6 +95,19 @@ describe('ConversationUsagePanel', () => {
       { kind: 'conversation', id: 'retained-conversation' }, 'inclusive', expect.any(AbortSignal),
     ));
   });
+
+  it('reads the scope its caller selected when the caller renders the scope switch', async () => {
+    // The chat page keeps its own switch mounted while the panel loads, so a choice made then holds.
+    const source = vi.fn<UsageSource>(async () => result);
+    render(ConversationUsagePanel, {
+      scope: conversationTimelineScope('retained-conversation'), source, frame: false, inclusion: 'inclusive',
+    });
+    expect(await screen.findByText('<$0.01')).toBeInTheDocument();
+    expect(source).toHaveBeenLastCalledWith(
+      { kind: 'conversation', id: 'retained-conversation' }, 'inclusive', expect.any(AbortSignal),
+    );
+    expect(screen.queryByRole('group', { name: 'Usage scope' })).toBeNull();
+  });
   it('labels provider-reported media charges separately from estimates', async () => {
     render(ConversationUsagePanel, {
       scope: conversationTimelineScope('retained-conversation'),
@@ -107,6 +122,20 @@ describe('ConversationUsagePanel', () => {
     expect(screen.getByText('Cost', { exact: true })).toBeInTheDocument();
     expect(screen.getByText('USD · Provider-reported cost')).toBeInTheDocument();
     expect(screen.queryByText('Estimated cost', { exact: true })).toBeNull();
+  });
+
+  it('keeps the breakdown when the parent passes an equal scope again', async () => {
+    const view = render(ConversationUsagePanel, {
+      scope: conversationTimelineScope('steady-conversation'), source: async () => result,
+    });
+    await waitFor(() => expect(transport.breakdown).toHaveBeenCalledOnce());
+    await view.rerender({ scope: conversationTimelineScope('steady-conversation') });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(transport.breakdown).toHaveBeenCalledOnce();
+    await view.rerender({ scope: conversationTimelineScope('other-conversation') });
+    await waitFor(() => expect(transport.breakdown).toHaveBeenLastCalledWith(
+      'other-conversation', 'direct', expect.any(AbortSignal), 'auto',
+    ));
   });
 
   it('gates reads on panel and document visibility and scopes invalidation', async () => {

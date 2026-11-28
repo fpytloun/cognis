@@ -10,7 +10,14 @@ import sqlalchemy as sa
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.core import artifact_access
 from cognis.core.deliverable_reads import readable_deliverables
-from cognis.store.models import Agent, ArtifactGrantRow, DeliverableRow, ProjectRow, User
+from cognis.store.models import (
+    Agent,
+    ArtifactGrantRow,
+    DeliverableRow,
+    ProjectRow,
+    Session,
+    User,
+)
 from cognis.store.queries import create_deliverable
 from tests.integration.test_read_paths import read_db as read_db
 from tests.unit.test_artifact_virtual_deliverable_refs import _seed_managed_deliverables
@@ -74,7 +81,7 @@ async def test_output_grants_batch_without_recursive_work(documents, monkeypatch
     def forbidden_graph(**kwargs):
         raise AssertionError("An exact output grant must not construct the work graph")
 
-    monkeypatch.setattr(artifact_access, "_work_nodes", forbidden_graph)
+    monkeypatch.setattr(artifact_access, "_work_edges", forbidden_graph)
     statements = []
     engine = factory.kw["bind"]
 
@@ -89,13 +96,11 @@ async def test_output_grants_batch_without_recursive_work(documents, monkeypatch
         assert set(await _read(factory, ids)) == set(ids)
         assert len(statements) == single_count
         assert not any("content_managed_lineage" in sql for sql in statements)
-        candidates = [
-            sql
-            for sql in statements
-            if "JOIN" in sql and "projects" in sql and "SELECT DISTINCT" in sql
-        ]
-        assert candidates
-        assert all("deliverables.deliverable_id IN" in sql for sql in candidates)
+        # Projects come from the agent's assignments, not per document, so every
+        # document lookup is one batch over the requested IDs.
+        document_reads = [sql for sql in statements if "\nFROM deliverables" in sql]
+        assert document_reads
+        assert all("deliverables.deliverable_id IN" in sql for sql in document_reads)
     finally:
         sa.event.remove(engine.sync_engine, "before_cursor_execute", capture)
 
@@ -127,16 +132,83 @@ async def test_legacy_provenance_is_batched_and_matches_canonical_policy(documen
                 )
             )
         )
-    original = artifact_access._work_nodes
+    original = artifact_access._candidate_work_content_ids
     constructions = []
 
-    def capture_graph(**kwargs):
+    def capture_graph(*args, **kwargs):
         constructions.append(kwargs)
-        return original(**kwargs)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(artifact_access, "_work_nodes", capture_graph)
+    monkeypatch.setattr(artifact_access, "_candidate_work_content_ids", capture_graph)
     assert set(await _read(factory, requested)) == expected == set(ids)
     assert len(constructions) == 1
+
+
+async def test_exact_provenance_follows_shared_ancestors_through_cycles(documents):
+    factory, _ids = documents
+    unseeded = "conv-branch-child"
+    sessions = {
+        # Reached from the seeded controller conversation.
+        "sess-walk-root": dict(conversation_id="conv-controller"),
+        "sess-walk-mid": dict(conversation_id=unseeded, previous_session_id="sess-walk-root"),
+        # Corrupt cycle that leads to the root only through the middle session.
+        "sess-walk-a": dict(conversation_id=unseeded, previous_session_id="sess-walk-b"),
+        "sess-walk-b": dict(
+            conversation_id=unseeded,
+            previous_session_id="sess-walk-a",
+            source_session_id="sess-walk-mid",
+        ),
+        # Corrupt cycle with no path to anything the controller owns.
+        "sess-walk-x": dict(conversation_id=unseeded, previous_session_id="sess-walk-y"),
+        "sess-walk-y": dict(conversation_id=unseeded, previous_session_id="sess-walk-x"),
+    }
+    placed = {
+        "dlv_walk_late": "sess-walk-a",
+        "dlv_walk_early": "sess-walk-mid",
+        "dlv_walk_isolated": "sess-walk-x",
+    }
+    async with factory() as db:
+        await db.execute(
+            sa.insert(Session),
+            [
+                dict(session_id=sid, user_email=OWNER, agent_id="agent-branch-child", **fields)
+                for sid, fields in sessions.items()
+            ],
+        )
+        await db.execute(
+            sa.insert(DeliverableRow),
+            [
+                dict(
+                    deliverable_id=ref,
+                    owner_email=OWNER,
+                    owner_agent_id="agent-branch-child",
+                    conversation_id=sessions[sid]["conversation_id"],
+                    session_id=sid,
+                    storage_object_id=ref,
+                    content_mime="text/markdown",
+                    content_hash=hashlib.sha256(b"").hexdigest(),
+                )
+                for ref, sid in placed.items()
+            ],
+        )
+        await db.commit()
+        canonical = await artifact_access.content_read_predicate(
+            db,
+            owner_email=OWNER,
+            agent_id="agent-owner",
+            conversation_id="conv-controller",
+            model=DeliverableRow,
+        )
+        expected = set(
+            await db.scalars(
+                sa.select(DeliverableRow.deliverable_id).where(
+                    DeliverableRow.deliverable_id.in_(placed), canonical
+                )
+            )
+        )
+    assert expected == {"dlv_walk_late", "dlv_walk_early"}
+    assert set(await _read(factory, list(placed))) == expected
+    assert set(await _read(factory, ["dlv_walk_late"])) == {"dlv_walk_late"}
 
 
 async def test_exact_document_grant_revocation_is_fresh(documents):

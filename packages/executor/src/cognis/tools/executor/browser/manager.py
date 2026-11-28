@@ -403,7 +403,7 @@ class BrowserManager:
                 "Browser lifecycle ownership is unavailable for this execution.",
             )
         if reclaim_stale:
-            self._reap_orphan_profile_locks()
+            await asyncio.to_thread(self._reap_orphan_profile_locks)
         if include_unclaimed and executor_owner_email != owner.user_email:
             raise BrowserLifecycleError(
                 "browser_unauthorized",
@@ -488,7 +488,7 @@ class BrowserManager:
 
         async with self._lock:
             if reclaim_stale:
-                self._reap_orphan_profile_locks()
+                await asyncio.to_thread(self._reap_orphan_profile_locks)
             profile_dir = self.profile_base_dir / normalized_profile_id
             if (
                 not profile_dir.is_dir()
@@ -1509,7 +1509,12 @@ class BrowserManager:
     def _reap_orphan_profile_locks(self) -> None:
         if not self.profile_base_dir.exists():
             return
-        for lock_path in self.profile_base_dir.glob("**/SingletonLock"):
+        # Chromium keeps SingletonLock at the user-data-dir root and every profile
+        # is a direct child. Never descend into profile contents: caches hold
+        # hundreds of thousands of entries and the walk can take minutes.
+        for lock_path in self.profile_base_dir.glob("*/SingletonLock"):
+            if lock_path.parent.is_symlink():
+                continue
             identity = self._orphaned_profile_lock_identity(lock_path)
             if identity is None:
                 continue
@@ -1529,7 +1534,7 @@ class BrowserManager:
     ) -> bool:
         quarantine = lock_path.with_name(f".{lock_path.name}.stale-{uuid.uuid4().hex}")
         lock_path.rename(quarantine)
-        if self._profile_lock_identity(quarantine) == expected_identity:
+        if self._orphaned_profile_lock_identity(quarantine) == expected_identity:
             quarantine.unlink()
             return True
         if not lock_path.exists() and not lock_path.is_symlink():
@@ -1571,7 +1576,7 @@ class BrowserManager:
             if time.time() - lock_path.stat().st_mtime < 24 * 60 * 60:
                 return None
             content = lock_path.read_text(errors="ignore")[:200]
-            pid_match = re.search(r"\b(\d{2,})\b", content)
+            pid_match = re.search(r"\b(\d+)\b", content)
             orphaned = not (pid_match and self._pid_is_alive(int(pid_match.group(1))))
             return (
                 identity
@@ -1588,7 +1593,8 @@ class BrowserManager:
         try:
             stat = lock_path.lstat()
             target = os.readlink(lock_path) if lock_path.is_symlink() else None
-            return (stat.st_dev, stat.st_ino, stat.st_mode, stat.st_ctime_ns, target)
+            # Rename changes ctime even when the lock itself hasn't changed.
+            return (stat.st_dev, stat.st_ino, stat.st_mode, stat.st_mtime_ns, target)
         except OSError:
             return None
 

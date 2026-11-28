@@ -5,30 +5,34 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.logging import get_logger
 from cognis.store.coordination import DatabaseLeaseStore
-from cognis.store.models import ArtifactRecordRow, TtsCacheRow
+from cognis.store.models import RECORDING_FAMILY_PURPOSES, ArtifactRecordRow, TtsCacheRow
 from cognis.store.queries import (
     claim_artifact_cleanup,
     delete_artifact_record,
     get_setting_value,
     list_expired_temporary_artifacts,
-    list_orphaned_attached_artifacts,
 )
+
+if TYPE_CHECKING:
+    from cognis.core.recordings.service import RecordingService
 
 logger = get_logger(__name__)
 
 
 _DEFAULT_TTS_TTL_DAYS = 30
+# Longer than any recording writer's storage call (part PUT, chunk or transcript write).
+RECORDING_WRITE_SETTLE = timedelta(minutes=30)
 
 
 class ArtifactMaintenanceService:
-    """Background cleanup for temporary and orphaned artifacts."""
+    """Background cleanup for expired temporary artifacts and deleted tombstones."""
 
     def __init__(
         self,
@@ -37,8 +41,10 @@ class ArtifactMaintenanceService:
         artifact_store: Any,
         interval_seconds: int = 300,
         lease_store: DatabaseLeaseStore | None = None,
+        recordings: RecordingService | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._recordings = recordings
         self._artifact_store = artifact_store
         self._interval_seconds = interval_seconds
         self._task: asyncio.Task[None] | None = None
@@ -60,11 +66,17 @@ class ArtifactMaintenanceService:
             self._task = None
 
     async def run_once(self) -> None:
+        if self._recordings is not None:
+            await self._recordings.sweep()
         now = datetime.now(UTC)
         async with self._session_factory() as session:
+            from cognis.store.models import DocumentDraftRow
+
+            await session.execute(
+                sa.delete(DocumentDraftRow).where(DocumentDraftRow.expires_at <= now)
+            )
             expired = await list_expired_temporary_artifacts(session, now=now)
-            orphaned = await list_orphaned_attached_artifacts(session)
-            for row in [*expired, *orphaned]:
+            for row in expired:
                 await claim_artifact_cleanup(session, row, now=now)
 
             # Tombstone physical generations; cache entries remain readable only
@@ -116,12 +128,34 @@ class ArtifactMaintenanceService:
                 (
                     await session.scalars(
                         sa.select(ArtifactRecordRow)
-                        .where(ArtifactRecordRow.status == "deleted")
+                        .where(
+                            ArtifactRecordRow.status == "deleted",
+                            sa.or_(
+                                ArtifactRecordRow.purpose.is_(None),
+                                ArtifactRecordRow.purpose.not_in(RECORDING_FAMILY_PURPOSES),
+                            ),
+                        )
                         .order_by(ArtifactRecordRow.updated_at)
                         .limit(600)
                     )
                 ).all()
             )
+            recording_tombstones = list(
+                (
+                    await session.scalars(
+                        sa.select(ArtifactRecordRow)
+                        .where(
+                            ArtifactRecordRow.status == "deleted",
+                            ArtifactRecordRow.purpose.in_(RECORDING_FAMILY_PURPOSES),
+                            # A first pass moves updated_at to its second pass's due time.
+                            ArtifactRecordRow.updated_at <= now,
+                        )
+                        .order_by(ArtifactRecordRow.updated_at)
+                        .limit(600)
+                    )
+                ).all()
+            )
+        await self._reclaim_recording_family(recording_tombstones, now=now)
         deleted = 0
         for row in pending:
             try:
@@ -146,11 +180,47 @@ class ArtifactMaintenanceService:
                 extra={
                     "extra_data": {
                         "expired_deleted": len(expired),
-                        "orphan_candidates": len(orphaned),
                         "deleted": deleted,
                     }
                 },
             )
+
+    async def _reclaim_recording_family(
+        self, rows: list[ArtifactRecordRow], *, now: datetime
+    ) -> None:
+        """Reclaim bytes and multipart uploads at once and again after the settle period.
+
+        A writer that was in flight at delete time, or died after its storage call,
+        can still create bytes under the prefix; the tombstone stays until
+        ``RECORDING_WRITE_SETTLE`` has passed so the second pass reclaims them.
+        """
+        for row in rows:
+            try:
+                await self._artifact_store.async_discard_staged_object(row.namespace, row.object_id)
+            except Exception:
+                logger.warning(
+                    "Recording storage cleanup failed",
+                    extra={"artifact_id": row.artifact_id},
+                    exc_info=True,
+                )
+                continue
+            deleted_at = row.deleted_at
+            if deleted_at is not None and deleted_at.tzinfo is None:
+                deleted_at = deleted_at.replace(tzinfo=UTC)
+            if deleted_at is None or deleted_at > now - RECORDING_WRITE_SETTLE:
+                # First pass done: park the tombstone until its second pass is due, so
+                # later deletions are not starved behind it.
+                async with self._session_factory() as session:
+                    await session.execute(
+                        sa.update(ArtifactRecordRow)
+                        .where(ArtifactRecordRow.artifact_id == row.artifact_id)
+                        .values(updated_at=(deleted_at or now) + RECORDING_WRITE_SETTLE)
+                    )
+                    await session.commit()
+                continue
+            async with self._session_factory() as session:
+                await delete_artifact_record(session, row.artifact_id)
+                await session.commit()
 
     async def _run_loop(self) -> None:
         await run_periodic_maintenance(

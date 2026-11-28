@@ -8,7 +8,7 @@ import json
 import socket
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -45,6 +45,27 @@ from cognis.core.mcp_oauth import (
 from cognis.models.tool import MCPServerConfig
 from cognis.runtime_context import RuntimeAccessContext
 from cognis.store.models import MCPOAuthTokenRow, MCPOAuthTransactionRow
+
+
+@pytest.fixture(autouse=True)
+def _memory_transaction_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Back the conditional transaction claim with the test's patched row lookup."""
+
+    import cognis.core.mcp_oauth as mcp_oauth_module
+
+    async def claim(
+        session, transaction_id: str, *, status: str, from_status: str = "pending"
+    ) -> bool:
+        # Check only: callers set the row status themselves, and the in-memory
+        # session cannot roll back a mutation here the way the database would.
+        row = await mcp_oauth_module.get_mcp_oauth_transaction(session, transaction_id)
+        return row is not None and row.status == from_status
+
+    monkeypatch.setattr("cognis.core.mcp_oauth.claim_pending_mcp_oauth_transaction", claim)
+    # Supersession runs real SQL; tests/unit/test_mcp_oauth_transaction_claims.py covers it.
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.fail_unfinished_mcp_oauth_transactions", AsyncMock(return_value=[])
+    )
 
 
 def test_parse_www_authenticate_bearer_challenge() -> None:
@@ -1068,7 +1089,8 @@ async def test_start_authorization_uses_metadata_scopes_in_url_and_transaction(
         AsyncMock(
             return_value={
                 "issuer": "https://issuer.example",
-                "authorization_endpoint": "https://issuer.example/authorize",
+                # Keycloak-style endpoint that already carries a query component.
+                "authorization_endpoint": "https://issuer.example/authorize?kc_idp_hint=tenant-a",
                 "token_endpoint": "https://issuer.example/token",
                 _AUTHORIZATION_CHALLENGE_KEY: {},
                 _PROTECTED_RESOURCE_METADATA_KEY: {
@@ -1095,7 +1117,12 @@ async def test_start_authorization_uses_metadata_scopes_in_url_and_transaction(
         server_id="mcp-1",
     )
 
-    query = parse_qs(urlsplit(result.authorization_url).query)
+    authorization_url = urlsplit(result.authorization_url)
+    assert authorization_url.path == "/authorize"
+    query = parse_qs(authorization_url.query)
+    assert query["kc_idp_hint"] == ["tenant-a"]
+    assert query["response_type"] == ["code"]
+    assert query["client_id"] == ["configured-client"]
     assert query["scope"] == ["openid email roles"]
     assert query["resource"] == ["https://mcp.example/mcp"]
     assert query["code_challenge_method"] == ["S256"]
@@ -1846,6 +1873,67 @@ async def test_terminal_callback_cleanup_recovers_once_for_current_owner(
 
 
 @pytest.mark.asyncio
+async def test_terminal_cleanup_finishes_when_challenge_already_expired(tmp_path) -> None:
+    # Production shape: the auth challenge expired (resolved as cancel) before
+    # the callback failed, and the failed attempt completed without applying a
+    # generation bump. Cleanup must finish once instead of re-resolving forever.
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from cognis.store.models import Base
+
+    key_path = tmp_path / "key"
+    key_path.write_bytes(base64.urlsafe_b64encode(b"8" * 32))
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cleanup.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    resolve_calls: list[str] = []
+
+    async def resolve_internal(_notification_id, decision, _data, *, admission_guard=None):
+        resolve_calls.append(decision)
+        return False
+
+    async def get(_notification_id):
+        return SimpleNamespace(status="resolved")
+
+    service = MCPOAuthService(
+        session_factory=session_factory,
+        key_path=str(key_path),
+        public_base_url="https://cognis.example",
+        notification_service=SimpleNamespace(resolve_internal=resolve_internal, get=get),
+    )
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        session.add(
+            MCPOAuthTransactionRow(
+                transaction_id="txn-expired",
+                state_hash="state-hash",
+                user_email="owner@example.com",
+                mcp_server_id="mcp-1",
+                issuer="https://auth.example",
+                authorization_server="https://auth.example",
+                redirect_uri="https://cognis.example/callback",
+                client_id="client",
+                code_challenge="challenge",
+                status="failed",
+                notification_id="notif-expired",
+                encrypted_payload=service._encrypt({"callback_mode": "public"}),
+                expires_at=now,
+                terminal_cleanup_required=True,
+                terminal_reconfigure_completed_at=now,
+            )
+        )
+        await session.commit()
+
+    try:
+        assert await service.recover_terminal_callback_cleanup() == 1
+        assert await service.recover_terminal_callback_cleanup() == 0
+        assert resolve_calls == ["failed"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_auto_flow_preserves_pkce_when_client_id_configured_even_with_device_metadata(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2251,6 +2339,76 @@ async def test_oauth_status_exposes_safe_pending_device_authorization(
     assert "refresh-secret" not in serialized
     assert "client-secret" not in serialized
     assert '"device_code":' not in serialized
+
+
+@pytest.mark.asyncio
+async def test_oauth_status_exposes_pending_loopback_authorization_without_secrets(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _oauth_service_for_tests(tmp_path, _MemorySession())
+    server = SimpleNamespace(
+        server_id="mcp-1",
+        url="https://mcp.example/mcp",
+        headers={},
+        auth_config={"type": "oauth2", "issuer": "https://issuer.example"},
+    )
+    pending = SimpleNamespace(
+        transaction_id="code-tx",
+        redirect_uri="http://127.0.0.1:8976/oauth/callback",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        encrypted_payload=service._encrypt(
+            {
+                "code_verifier": "verifier-secret",
+                "client_secret": "client-secret",
+                "callback_mode": "loopback_manual",
+                "oauth_executor_id": None,
+                "oauth_executor_name": None,
+                "authorization_url": "https://issuer.example/authorize?state=s",
+            }
+        ),
+    )
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                session_factory=_MemorySessionFactory(_MemorySession(server=server)),
+                mcp_oauth_service=service,
+            )
+        )
+    )
+    monkeypatch.setattr(
+        "cognis.api.routes.mcp_oauth.require_current_user",
+        lambda request: SimpleNamespace(email="alice@example.com"),
+    )
+    monkeypatch.setattr(
+        "cognis.api.routes.mcp_oauth.get_mcp_server", AsyncMock(return_value=server)
+    )
+    monkeypatch.setattr(
+        "cognis.api.routes.mcp_oauth.get_mcp_oauth_token", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        "cognis.api.routes.mcp_oauth.list_pending_mcp_oauth_transactions",
+        AsyncMock(return_value=[pending]),
+    )
+    monkeypatch.setattr(
+        "cognis.api.routes.mcp_oauth.list_websocket_executors_for_mcp_server",
+        AsyncMock(return_value=[]),
+    )
+
+    payload = await mcp_oauth_status(request, "mcp-1")
+
+    assert payload["pending_authorization"] == {
+        "flow": "authorization_code",
+        "transaction_id": "code-tx",
+        "authorization_url": "https://issuer.example/authorize?state=s",
+        "callback_mode": "loopback_manual",
+        "oauth_executor_id": None,
+        "oauth_executor_name": None,
+        "redirect_uri": "http://127.0.0.1:8976/oauth/callback",
+        "expires_at": pending.expires_at.isoformat(),
+    }
+    serialized = json.dumps(payload)
+    assert "verifier-secret" not in serialized
+    assert "client-secret" not in serialized
 
 
 @pytest.mark.asyncio
@@ -2874,6 +3032,49 @@ async def test_invalid_grant_refresh_marks_token_invalid_and_starts_reauthorizat
     assert token.status == "invalid"
     assert result.transaction_id == "mcpoauth_tx"
     assert result.authorization_url == "https://issuer.example/authorize"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_status", [None, "refresh_outcome_unknown"])
+async def test_executor_oauth_lookup_does_not_start_authorization(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, token_status: str | None
+) -> None:
+    key_path = tmp_path / "key"
+    key_path.write_bytes(base64.urlsafe_b64encode(b"1" * 32))
+    server = SimpleNamespace(
+        server_id="mcp-1", url="https://mcp.example/mcp", auth_config={"type": "oauth2"}, headers={}
+    )
+    token = SimpleNamespace(
+        status=token_status, issuer="https://issuer.example", expires_at=None, resource=None
+    )
+    service = MCPOAuthService(
+        session_factory=_MemorySessionFactory(_MemorySession()),
+        key_path=str(key_path),
+        public_base_url="https://cognis.example",
+    )
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_oauth_token_for_server",
+        AsyncMock(return_value=token if token_status else None),
+    )
+    discover = AsyncMock()
+    start = AsyncMock()
+    monkeypatch.setattr(service, "discover_metadata", discover)
+    monkeypatch.setattr(service, "start_authorization_for_server", start)
+
+    for _ in range(2):
+        result = await service.inject_authorization_header(
+            user_email="alice@example.com",
+            server=server,
+            headers={"X-Tenant": "demo"},
+            start_authorization_if_required=False,
+        )
+        assert result.authorization_required is True
+        assert result.reason == (token_status or "authorization_required")
+        assert result.headers == {"X-Tenant": "demo"}
+        assert result.transaction_id is None
+
+    discover.assert_not_awaited()
+    start.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -3768,6 +3969,57 @@ async def test_mcp_server_reconfigure_helper_schedules_assigned_executor(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previously_bumped", [False, True])
+async def test_superseded_oauth_cleanup_never_reconfigures_executor(
+    monkeypatch: pytest.MonkeyPatch, previously_bumped: bool
+) -> None:
+    cleanup = SimpleNamespace(
+        status="failed",
+        error_code="superseded",
+        terminal_cleanup_required=True,
+        terminal_reconfigure_applied_at=datetime.now(UTC) if previously_bumped else None,
+        terminal_reconfigure_completed_at=None,
+    )
+    executor = SimpleNamespace(
+        executor_id="maitrea", desired_config_version=5, applied_config_version=4
+    )
+    session = _MemorySession()
+    monkeypatch.setattr(session, "scalar", AsyncMock(return_value=cleanup), raising=False)
+    monkeypatch.setattr(session, "rollback", AsyncMock(), raising=False)
+    monkeypatch.setattr(
+        "cognis.api.mcp_reconfigure.list_websocket_executors_for_mcp_server",
+        AsyncMock(return_value=[executor]),
+    )
+    bump = AsyncMock(return_value=True)
+    schedule = Mock()
+    monkeypatch.setattr("cognis.api.mcp_reconfigure.bump_executor_reconfigure_generation", bump)
+    monkeypatch.setattr("cognis.api.mcp_reconfigure.schedule_executor_reconfigure", schedule)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            session_factory=_MemorySessionFactory(session),
+            providers=SimpleNamespace(
+                executor=SimpleNamespace(websocket=SimpleNamespace(get_connection=Mock()))
+            ),
+        )
+    )
+
+    for _ in range(2):
+        assert (
+            await schedule_mcp_server_executor_reconfigure_for_app(
+                app,
+                server_id="mcp-1",
+                reason="mcp_oauth_authorization",
+                terminal_cleanup_transaction_id="txn-1",
+            )
+            == []
+        )
+
+    bump.assert_not_awaited()
+    schedule.assert_not_called()
+    assert cleanup.terminal_reconfigure_completed_at is not None
+
+
+@pytest.mark.asyncio
 async def test_oauth_completion_schedules_reconfigure_and_emits_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3859,6 +4111,21 @@ async def test_callback_route_does_not_schedule_duplicate_reconfigure_when_servi
     service.complete_callback.assert_awaited_once_with(state="state", code="code")
     schedule.assert_not_awaited()
     assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_callback_route_shows_provider_error() -> None:
+    app = SimpleNamespace(state=SimpleNamespace(mcp_oauth_service=SimpleNamespace()))
+
+    response = await mcp_oauth_callback(
+        SimpleNamespace(app=app),
+        state="state",
+        error="invalid_request",
+        error_description="Missing parameter: <response_type>",
+    )
+
+    assert response.status_code == 400
+    assert b"Missing parameter: &lt;response_type&gt;" in response.body
 
 
 @pytest.mark.asyncio
@@ -4284,3 +4551,367 @@ async def test_reauthorization_unions_existing_and_challenge_scopes(
     assert start.await_args.kwargs["authorization_challenge"]["scope"] == (
         "configured.read existing.inspect challenge.write"
     )
+
+
+def _start_test_service(
+    tmp_path, monkeypatch, *, auth_config, public_base_url="https://cognis.example"
+):
+    key_path = tmp_path / "key"
+    key_path.write_bytes(base64.urlsafe_b64encode(b"2" * 32))
+    server = SimpleNamespace(
+        server_id="mcp-1",
+        name="OAuth MCP",
+        transport="streamable_http",
+        command=None,
+        url="https://mcp.example/mcp",
+        args=[],
+        env={},
+        headers={},
+        auth_config={"type": "oauth2", "resource": "https://mcp.example/mcp", **auth_config},
+        timeout_seconds=30,
+    )
+    service = MCPOAuthService(
+        session_factory=_MemorySessionFactory(_MemorySession(server=server)),
+        key_path=str(key_path),
+        public_base_url=public_base_url,
+    )
+    transaction_rows: list[SimpleNamespace] = []
+
+    async def fake_create_transaction(session, **kwargs):
+        row = SimpleNamespace(notification_id=None, **kwargs)
+        transaction_rows.append(row)
+        return row
+
+    monkeypatch.setattr("cognis.core.mcp_oauth.get_mcp_server", AsyncMock(return_value=server))
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.create_mcp_oauth_transaction", fake_create_transaction
+    )
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))],
+    )
+    monkeypatch.setattr(
+        service,
+        "discover_metadata",
+        AsyncMock(
+            return_value={
+                "issuer": "https://issuer.example",
+                "authorization_endpoint": "https://issuer.example/authorize",
+                "token_endpoint": "https://issuer.example/token",
+                "registration_endpoint": "https://issuer.example/register",
+            }
+        ),
+    )
+    return service, transaction_rows
+
+
+@pytest.mark.asyncio
+async def test_auto_callback_falls_back_to_loopback_when_registration_rejects_public_redirect(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, transaction_rows = _start_test_service(tmp_path, monkeypatch, auth_config={})
+    registered_redirects: list[str] = []
+
+    async def register(*, redirect_uri, **_kwargs):
+        registered_redirects.append(redirect_uri)
+        if not redirect_uri.startswith("http://127.0.0.1"):
+            raise MCPOAuthError("invalid_redirect_uri", status_code=400)
+        return OAuthClientRegistration(client_id="native-client")
+
+    monkeypatch.setattr(service, "_register_dynamic_client", register)
+
+    result = await service.start_authorization(user_email="alice@example.com", server_id="mcp-1")
+
+    assert registered_redirects == [
+        "https://cognis.example/api/v1/mcp/oauth/callback",
+        "http://127.0.0.1:8976/oauth/callback",
+    ]
+    assert result.callback_mode == "loopback_manual"
+    assert result.redirect_uri == "http://127.0.0.1:8976/oauth/callback"
+    assert result.instructions
+    query = parse_qs(urlsplit(result.authorization_url).query)
+    assert query["redirect_uri"] == ["http://127.0.0.1:8976/oauth/callback"]
+    assert query["client_id"] == ["native-client"]
+    assert transaction_rows[0].redirect_uri == "http://127.0.0.1:8976/oauth/callback"
+    payload = service._decrypt(transaction_rows[0].encrypted_payload)
+    assert payload["callback_mode"] == "loopback_manual"
+    assert payload["authorization_url"] == result.authorization_url
+
+
+@pytest.mark.asyncio
+async def test_auto_callback_keeps_public_redirect_when_registration_accepts_it(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _rows = _start_test_service(tmp_path, monkeypatch, auth_config={})
+    monkeypatch.setattr(
+        service,
+        "_register_dynamic_client",
+        AsyncMock(return_value=OAuthClientRegistration(client_id="web-client")),
+    )
+
+    result = await service.start_authorization(user_email="alice@example.com", server_id="mcp-1")
+
+    assert result.callback_mode == "controller_public"
+    assert result.redirect_uri == "https://cognis.example/api/v1/mcp/oauth/callback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_config", "public_base_url", "expected_redirect"),
+    [
+        (
+            {"client_id": "desktop", "redirect_uri": "http://localhost:3334/callback"},
+            "https://cognis.example",
+            "http://localhost:3334/callback",
+        ),
+        ({"client_id": "desktop"}, "", "http://127.0.0.1:8976/oauth/callback"),
+    ],
+)
+async def test_auto_callback_uses_loopback_for_loopback_redirect_or_missing_public_url(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, auth_config, public_base_url, expected_redirect
+) -> None:
+    service, _rows = _start_test_service(
+        tmp_path, monkeypatch, auth_config=auth_config, public_base_url=public_base_url
+    )
+
+    result = await service.start_authorization(user_email="alice@example.com", server_id="mcp-1")
+
+    assert result.callback_mode == "loopback_manual"
+    assert result.redirect_uri == expected_redirect
+
+
+def _pending_loopback_transaction(service, *, callback_mode="loopback_manual"):
+    state = base64.urlsafe_b64encode(
+        json.dumps({"t": "txn-1", "s": "nonce"}, separators=(",", ":")).encode()
+    ).decode()
+    executor_loopback = callback_mode == "executor_loopback"
+    row = SimpleNamespace(
+        transaction_id="txn-1",
+        state_hash=hashlib.sha256(state.encode()).hexdigest(),
+        notification_id=None,
+        status="pending",
+        used_at=None,
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        encrypted_payload=service._encrypt(
+            {
+                "code_verifier": "verifier",
+                "state": state,
+                "token_endpoint": "https://issuer.example/token",
+                "callback_mode": callback_mode,
+                "oauth_executor_id": "exec-1" if executor_loopback else None,
+                "loopback_listener_id": "listener-1" if executor_loopback else None,
+            }
+        ),
+        mcp_server_id="mcp-1",
+        user_email="alice@example.com",
+        redirect_uri="http://127.0.0.1:8976/oauth/callback",
+        client_id="native-client",
+        issuer="https://issuer.example",
+        resource="https://mcp.example/mcp",
+        scopes=[],
+        terminal_cleanup_required=False,
+        terminal_notification_resolved_at=None,
+        terminal_reconfigure_completed_at=None,
+    )
+    return state, row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callback_mode", ["loopback_manual", "executor_loopback"])
+async def test_pasted_loopback_callback_completes_authorization(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, callback_mode
+) -> None:
+    stopped: list[str] = []
+
+    class FakeConnection:
+        async def oauth_loopback_stop(self, *, listener_id: str) -> None:
+            stopped.append(listener_id)
+
+    class FakeExecutorProvider:
+        def get_connection(self, executor_id: str) -> FakeConnection:
+            return FakeConnection()
+
+    key_path = tmp_path / "key"
+    key_path.write_bytes(base64.urlsafe_b64encode(b"2" * 32))
+    service = MCPOAuthService(
+        session_factory=_MemorySessionFactory(_MemorySession()),
+        key_path=str(key_path),
+        public_base_url="https://cognis.example",
+        executor_provider=FakeExecutorProvider(),
+    )
+    state, row = _pending_loopback_transaction(service, callback_mode=callback_mode)
+    server = SimpleNamespace(server_id="mcp-1", url="https://mcp.example/mcp", headers={})
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_oauth_transaction", AsyncMock(return_value=row)
+    )
+    monkeypatch.setattr("cognis.core.mcp_oauth.get_mcp_server", AsyncMock(return_value=server))
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))],
+    )
+    exchange = AsyncMock(
+        return_value={"access_token": "access", "token_type": "Bearer", "expires_in": 900}
+    )
+    monkeypatch.setattr(service, "_exchange_code", exchange)
+    upsert = AsyncMock()
+    monkeypatch.setattr("cognis.core.mcp_oauth.upsert_mcp_oauth_token", upsert)
+
+    transaction_id = await service.complete_pasted_callback(
+        user_email="alice@example.com",
+        server_id="mcp-1",
+        callback_url=f"  http://127.0.0.1:8976/oauth/callback?code=the-code&state={state}  ",
+    )
+
+    assert transaction_id == "txn-1"
+    assert row.status == "completed"
+    assert exchange.await_args.kwargs["code"] == "the-code"
+    assert exchange.await_args.kwargs["redirect_uri"] == "http://127.0.0.1:8976/oauth/callback"
+    assert exchange.await_args.kwargs["code_verifier"] == "verifier"
+    upsert.assert_awaited_once()
+    assert stopped == (["listener-1"] if callback_mode == "executor_loopback" else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_email", "server_id", "url_template", "error"),
+    [
+        (
+            "mallory@example.com",
+            "mcp-1",
+            "http://127.0.0.1:8976/oauth/callback?code=c&state={state}",
+            "Invalid OAuth transaction",
+        ),
+        (
+            "alice@example.com",
+            "mcp-2",
+            "http://127.0.0.1:8976/oauth/callback?code=c&state={state}",
+            "Invalid OAuth transaction",
+        ),
+        (
+            "alice@example.com",
+            "mcp-1",
+            "http://127.0.0.1:9999/oauth/callback?code=c&state={state}",
+            "does not match",
+        ),
+        (
+            "alice@example.com",
+            "mcp-1",
+            "http://127.0.0.1:8976/oauth/callback?state={state}",
+            "authorization code",
+        ),
+        ("alice@example.com", "mcp-1", "code=c&state={state}", "full address"),
+    ],
+)
+async def test_pasted_loopback_callback_rejects_foreign_or_mismatched_addresses(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, user_email, server_id, url_template, error
+) -> None:
+    service = _oauth_service_for_tests(tmp_path, _MemorySession())
+    state, row = _pending_loopback_transaction(service)
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_oauth_transaction", AsyncMock(return_value=row)
+    )
+    exchange = AsyncMock()
+    monkeypatch.setattr(service, "_exchange_code", exchange)
+
+    with pytest.raises(MCPOAuthError, match=error):
+        await service.complete_pasted_callback(
+            user_email=user_email,
+            server_id=server_id,
+            callback_url=url_template.format(state=state),
+        )
+
+    assert row.status == "pending"
+    assert row.used_at is None
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pasted_provider_error_fails_transaction(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _oauth_service_for_tests(tmp_path, _MemorySession())
+    state, row = _pending_loopback_transaction(service)
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_oauth_transaction", AsyncMock(return_value=row)
+    )
+
+    with pytest.raises(MCPOAuthError, match="access_denied"):
+        await service.complete_pasted_callback(
+            user_email="alice@example.com",
+            server_id="mcp-1",
+            callback_url=f"http://127.0.0.1:8976/oauth/callback?error=access_denied&state={state}",
+        )
+
+    assert row.status == "failed"
+    assert row.error_code == "provider_error"
+
+
+@pytest.mark.asyncio
+async def test_manual_loopback_transaction_rejects_unauthenticated_public_callback(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _oauth_service_for_tests(tmp_path, _MemorySession())
+    state, row = _pending_loopback_transaction(service)
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_oauth_transaction", AsyncMock(return_value=row)
+    )
+
+    with pytest.raises(MCPOAuthError, match="pasting the address"):
+        await service.complete_callback(state=state, code="c")
+
+    assert row.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_pasted_callback_loses_race_to_already_claimed_transaction(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _oauth_service_for_tests(tmp_path, _MemorySession())
+    state, row = _pending_loopback_transaction(service, callback_mode="executor_loopback")
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_oauth_transaction", AsyncMock(return_value=row)
+    )
+
+    # The executor listener claimed the row between this request's read and its claim.
+    async def claimed_elsewhere(session, transaction_id, *, status):
+        row.status = "exchanging"
+        return False
+
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.claim_pending_mcp_oauth_transaction", claimed_elsewhere
+    )
+    exchange = AsyncMock()
+    monkeypatch.setattr(service, "_exchange_code", exchange)
+
+    with pytest.raises(MCPOAuthError, match="already used"):
+        await service.complete_pasted_callback(
+            user_email="alice@example.com",
+            server_id="mcp-1",
+            callback_url=f"http://127.0.0.1:8976/oauth/callback?code=c&state={state}",
+        )
+
+    exchange.assert_not_awaited()
+    assert row.status == "exchanging"
+
+
+@pytest.mark.asyncio
+async def test_pasted_callback_matches_default_http_port(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _oauth_service_for_tests(tmp_path, _MemorySession())
+    state, row = _pending_loopback_transaction(service)
+    row.redirect_uri = "http://127.0.0.1:80/oauth/callback"
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_oauth_transaction", AsyncMock(return_value=row)
+    )
+
+    with pytest.raises(MCPOAuthError, match="access_denied"):
+        await service.complete_pasted_callback(
+            user_email="alice@example.com",
+            server_id="mcp-1",
+            callback_url=f"http://127.0.0.1/oauth/callback?error=access_denied&state={state}",
+        )
+
+    assert row.status == "failed"

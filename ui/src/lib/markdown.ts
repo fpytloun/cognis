@@ -9,6 +9,19 @@ marked.setOptions({
 
 const forbiddenAttributes = ['onerror', 'onclick', 'onload', 'onmouseover'];
 const forbiddenTags = ['iframe', 'script', 'style'];
+/** Raw HTML tags that render in Markdown; keep in sync with cognis/rendering/deliverables.py. */
+const inlineHtmlTags = ['small', 'sub', 'sup', 'kbd', 'mark', 'abbr', 'ins', 'del', 's', 'u', 'br'];
+const inlineHtmlTagPattern = new RegExp(`^\\s*<(/?)(${inlineHtmlTags.join('|')})(?=[\\s/>])`, 'i');
+
+marked.use({
+  tokenizer: {
+    // An allowlisted tag never opens a raw HTML block, so a line starting with one stays Markdown.
+    html(src) {
+      return inlineHtmlTagPattern.test(src) ? undefined : false;
+    },
+  },
+});
+
 const markdownRenderPolicyVersion = 'markdown-policy-v3';
 const youtubeVideoIdPattern = /^[A-Za-z0-9_-]{11}$/;
 const youtubePlaceholderPattern = /<span data-cognis-youtube-embed="(\d+)"><\/span>/g;
@@ -590,13 +603,30 @@ function createLinkRenderer(state?: MarkdownRenderState): Renderer {
 
   renderer.html = (token) => {
     const videoId = youtubeVideoIdFromIframe(token.text);
-    if (!videoId || !state) return escapeHtml(token.text);
-    const index = state.youtubeVideoIds.push(videoId) - 1;
-    return `<span data-cognis-youtube-embed="${index}"></span>`;
+    if (videoId && state) {
+      const index = state.youtubeVideoIds.push(videoId) - 1;
+      return `<span data-cognis-youtube-embed="${index}"></span>`;
+    }
+    return token.block ? escapeHtml(token.text) : renderInlineHtml(token.text);
   };
   renderer.table = (...args) => `<div class="markdown-table-wrap">${baseTable(...args)}</div>`;
 
   return renderer;
+}
+
+/** Rebuilds one allowlisted tag without attributes other than an abbr title; other HTML stays text. */
+function renderInlineHtml(value: string): string {
+  const match = inlineHtmlTagPattern.exec(value);
+  if (!match) return escapeHtml(value);
+  const tag = match[2].toLowerCase();
+  if (match[1]) return tag !== 'br' && /^<\/[a-z]+\s*>$/i.test(value) ? `</${tag}>` : escapeHtml(value);
+  if (tag !== 'abbr') return `<${tag}>`;
+  return DOMPurify.sanitize(value, {
+    ALLOWED_TAGS: ['abbr'],
+    ALLOWED_ATTR: ['title'],
+    ALLOW_ARIA_ATTR: false,
+    ALLOW_DATA_ATTR: false,
+  }).replace(/<\/abbr>$/, '');
 }
 
 function cacheGet(key: string): string | undefined {
@@ -726,7 +756,7 @@ function createNoLinkInlineRenderer(): Renderer {
       ? html.replace(/^<a\b[^>]*>/i, '').replace(/<\/a>\s*$/i, '')
       : html;
   };
-  renderer.html = (token) => escapeHtml(token.text);
+  renderer.html = (token) => renderInlineHtml(token.text);
   return renderer;
 }
 

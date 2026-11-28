@@ -32,34 +32,40 @@ export function preprocessingUnits(source: string, rendered: string): (number | 
 
 type Located = { start: number; end: number };
 type NestedToken = Token & { text?: string; tokens?: Token[]; items?: Token[] };
+/**
+ * Text the parser tokenized, with the source offset of each unit. The root frame is the
+ * normalized source; a list item whose continuation lines lost their indentation gets its own.
+ */
+type Frame = { text: string; offsets: (number | null)[] };
 
 /** Renderer-local markers are removed before HTML is returned and never trusted from authored DOM. */
 export class MarkdownProvenance {
-  private positions = new WeakMap<object, Located>();
+  private positions = new WeakMap<object, Located & { frame: Frame }>();
   private spans: ({ text: string; units: MarkdownSourceMap['units'] })[] = [];
   private nonce = `cognis-map-${crypto.randomUUID()}`;
   private barriers: Located[] = [];
-  constructor(private source: string, private normalized: string, tokens: TokensList, private offsets = preprocessingUnits(source, normalized)) {
-    this.sequence(tokens, 0, normalized.length);
+  constructor(private source: string, normalized: string, tokens: TokensList, offsets = preprocessingUnits(source, normalized)) {
+    const root = { text: normalized, offsets };
+    this.sequence(root, tokens, 0, normalized.length);
   }
-  private sequence(tokens: Token[], start: number, end: number) {
+  private sequence(frame: Frame, tokens: Token[], start: number, end: number) {
     let cursor = start;
     for (const token of tokens) {
-      const at = this.normalized.indexOf(token.raw, cursor);
+      const at = frame.text.indexOf(token.raw, cursor);
       if (at < cursor || at + token.raw.length > end) return;
-      this.visit(token as NestedToken, at);
+      this.visit(frame, token as NestedToken, at);
       cursor = at + token.raw.length;
     }
   }
-  private visit(token: NestedToken, start: number) {
+  private visit(frame: Frame, token: NestedToken, start: number) {
     const end = start + token.raw.length;
-    this.positions.set(token, { start, end });
-    if (token.type === 'table') { this.table(token as unknown as Tokens.Table, start); return; }
+    this.positions.set(token, { start, end, frame });
+    if (token.type === 'table') { this.table(frame, token as unknown as Tokens.Table, start); return; }
     if (!['list', 'list_item', 'heading', 'strong', 'del', 'em', 'link', 'paragraph', 'text', 'codespan', 'escape', 'space', 'br'].includes(token.type)) {
-      this.block(start, end);
+      this.block(frame, start, end);
       return;
     }
-    if (token.type === 'list' && token.items) { this.sequence(token.items, start, end); return; }
+    if (token.type === 'list' && token.items) { this.sequence(frame, token.items, start, end); return; }
     if (!token.tokens || typeof token.text !== 'string') return;
     let prefix = 0;
     switch (token.type) {
@@ -72,15 +78,35 @@ export class MarkdownProvenance {
       // Indentation-stripped blockquotes and other transformed containers stay unmapped.
       default: return;
     }
-    if (token.raw.slice(prefix, prefix + token.text.length) !== token.text) { this.block(start, end); return; }
-    this.sequence(token.tokens, start + prefix, start + prefix + token.text.length);
+    if (token.raw.slice(prefix, prefix + token.text.length) === token.text) {
+      this.sequence(frame, token.tokens, start + prefix, start + prefix + token.text.length);
+      return;
+    }
+    // A list item's continuation lines and nested lists lose their indentation in the parsed
+    // text; map that text through the removed indentation instead of giving up on the item.
+    const inner = token.type === 'list_item' ? this.dedented(frame, token.raw, token.text, start + prefix, prefix) : null;
+    if (!inner) { this.block(frame, start, end); return; }
+    this.sequence(inner, token.tokens, 0, inner.text.length);
+  }
+  /** Align item text with its raw source, skipping only leading indentation after a newline. */
+  private dedented(frame: Frame, raw: string, text: string, start: number, prefix: number): Frame | null {
+    const offsets: (number | null)[] = [];
+    let j = prefix, lineStart = false;
+    for (let i = 0; i < text.length; i++) {
+      while (lineStart && text[i] !== raw[j] && (raw[j] === ' ' || raw[j] === '\t')) j++;
+      if (text[i] !== raw[j]) return null;
+      offsets.push(frame.offsets[start + j - prefix] ?? null);
+      lineStart = text[i] === '\n';
+      j++;
+    }
+    return { text, offsets };
   }
   /**
    * Map each cell's inline text on its own source line (header, then body rows after the
    * delimiter row). A cell whose text is not verbatim in its line (an escaped pipe) stays
    * unmapped, so selections may not include it; the rest of the table stays selectable.
    */
-  private table(token: Tokens.Table, start: number) {
+  private table(frame: Frame, token: Tokens.Table, start: number) {
     const lines: { start: number; end: number }[] = [];
     let at = start;
     for (const line of token.raw.split('\n')) { lines.push({ start: at, end: at + line.length }); at += line.length + 1; }
@@ -88,46 +114,46 @@ export class MarkdownProvenance {
     rows.forEach((cells, index) => {
       const line = lines[index === 0 ? 0 : index + 1];
       if (!line) return;
-      const spans = this.cellSpans(line.start, line.end);
+      const spans = this.cellSpans(frame, line.start, line.end);
       // Each cell is matched only inside its own source span; an escaped pipe changes the split,
       // so a row whose spans do not match its cells stays unmapped rather than mis-anchored.
       if (spans.length !== cells.length) return;
       cells.forEach((cell, column) => {
         const span = spans[column];
-        const found = cell.text ? this.normalized.indexOf(cell.text, span.start) : -1;
+        const found = cell.text ? frame.text.indexOf(cell.text, span.start) : -1;
         if (found < span.start || found + cell.text.length > span.end) return;
-        this.sequence(cell.tokens, found, found + cell.text.length);
+        this.sequence(frame, cell.tokens, found, found + cell.text.length);
       });
     });
   }
   /** Source spans between unescaped pipes of one table row, without the outer pipes. */
-  private cellSpans(start: number, end: number): { start: number; end: number }[] {
+  private cellSpans(frame: Frame, start: number, end: number): { start: number; end: number }[] {
     const pipes: number[] = [];
     for (let at = start; at < end; at++) {
-      if (this.normalized[at] === '\\') { at++; continue; }
-      if (this.normalized[at] === '|') pipes.push(at);
+      if (frame.text[at] === '\\') { at++; continue; }
+      if (frame.text[at] === '|') pipes.push(at);
     }
     const bounds = [start - 1, ...pipes, end];
     const spans = bounds.slice(1).map((to, index) => ({ start: bounds[index] + 1, end: to }));
     // Leading and trailing pipes leave empty edge spans that are not cells.
-    if (spans.length && !this.normalized.slice(spans[0].start, spans[0].end).trim()) spans.shift();
-    if (spans.length && !this.normalized.slice(spans.at(-1)!.start, spans.at(-1)!.end).trim()) spans.pop();
+    if (spans.length && !frame.text.slice(spans[0].start, spans[0].end).trim()) spans.shift();
+    if (spans.length && !frame.text.slice(spans.at(-1)!.start, spans.at(-1)!.end).trim()) spans.pop();
     return spans;
   }
-  private block(start: number, end: number) {
-    const from = this.offsets[start], to = this.offsets[end - 1];
+  private block(frame: Frame, start: number, end: number) {
+    const from = frame.offsets[start], to = frame.offsets[end - 1];
     if (from != null && to != null) this.barriers.push({ start: from, end: to + 1 });
   }
-  private rawUnits(start: number, raw: string): MarkdownSourceMap['units'] {
+  private rawUnits(frame: Frame, start: number, raw: string): MarkdownSourceMap['units'] {
     const result: MarkdownSourceMap['units'] = [];
     for (let i = 0; i < raw.length;) {
       const entity = raw.slice(i).match(/^&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]+);/i)?.[0];
       const chunk = entity ?? raw[i];
       let decoded = chunk;
       if (entity) { const textarea = document.createElement('textarea'); textarea.innerHTML = entity; decoded = textarea.value; }
-      const from = this.offsets[start + i], to = this.offsets[start + i + chunk.length - 1];
+      const from = frame.offsets[start + i], to = frame.offsets[start + i + chunk.length - 1];
       const range = from != null && to != null
-        && this.offsets.slice(start + i, start + i + chunk.length).every((value, index) => value === from + index)
+        && frame.offsets.slice(start + i, start + i + chunk.length).every((value, index) => value === from + index)
         ? { start: from, end: to + 1 } : null;
       for (let j = 0; j < decoded.length; j++) result.push(range);
       i += chunk.length;
@@ -153,12 +179,12 @@ export class MarkdownProvenance {
     template.innerHTML = html;
     const text = template.content.textContent ?? '';
     const raw = token.raw.slice(skip, skip + length);
-    const units = this.rawUnits(position.start + skip, raw);
+    const units = this.rawUnits(position.frame, position.start + skip, raw);
     const decoded = document.createElement('textarea');
     decoded.innerHTML = raw.replace(/</g, '&lt;');
     // Never infer a map when a parser transformation has not been characterized.
     if (decoded.value.replace(/\n/g, token.type === 'codespan' ? ' ' : '\n') !== text || units.length !== text.length) {
-      this.block(position.start, position.end); return html;
+      this.block(position.frame, position.start, position.end); return html;
     }
     const index = this.spans.push({ text, units }) - 1;
     return `<span data-${this.nonce}="${index}">${html}</span>`;

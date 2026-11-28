@@ -105,6 +105,7 @@ def _row() -> SimpleNamespace:
         session_id="session-1",
         status="attached",
         deleted_at=None,
+        purpose=None,
     )
 
 

@@ -423,6 +423,10 @@ async def test_legacy_generation_normalizes_confirms_and_is_restart_idempotent(
         _update_runtime_state,
     )
     monkeypatch.setattr(executor_runtime, "_build_configure_payload", _build_payload)
+    # The store's answer for this executor's empty catalog.
+    monkeypatch.setattr(
+        executor_runtime, "repair_executor_observed_tool_names", AsyncMock(return_value=None)
+    )
 
     assert await executor_runtime.reconcile_executor(app, "remote-1") is True
     assert row.desired_config_version == 1
@@ -462,6 +466,7 @@ async def test_legacy_applied_generation_fast_path_persists_desired_floor(
         applied_config_version=1,
         runtime_state="active",
         runtime_metadata=runtime_metadata,
+        observed_tool_names=["read"],
     )
     persisted = AsyncMock(return_value=row)
     executor_reads: list[dict[str, object]] = []
@@ -529,6 +534,36 @@ async def test_legacy_applied_generation_fast_path_persists_desired_floor(
 
 
 @pytest.mark.asyncio
+async def test_fast_resume_advertises_the_stored_catalog_names_over_stale_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ready metadata copied before the catalog last changed still lists old tools.
+    row = _executor_row(
+        desired_config_version=3,
+        applied_config_version=3,
+        runtime_state="active",
+        runtime_metadata={"capabilities": {"tools": ["read"]}},
+        observed_tool_names=["read", "write"],
+    )
+    connection = SimpleNamespace(connected=True, capabilities=ExecutorCapabilities())
+    app = _app_with_ws_connection(connection)
+    app.state.executor_connection_ownership = object()
+    ready = Mock(return_value=True)
+    app.state.providers.executor.websocket.mark_ready = ready
+    persisted = AsyncMock(return_value=row)
+    monkeypatch.setattr(executor_runtime, "get_executor_row", AsyncMock(return_value=row))
+    monkeypatch.setattr(executor_runtime, "_persist_runtime_state", persisted)
+    monkeypatch.setattr(
+        executor_runtime, "_connection_ownership_is_current", AsyncMock(return_value=True)
+    )
+
+    assert await executor_runtime.reconcile_executor(app, "remote-1") is True
+    assert ready.call_args.args[1].tools == ["read", "write"]
+    capabilities = persisted.await_args.kwargs["runtime_metadata"]["capabilities"]
+    assert capabilities["tools"] == ["read", "write"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fast_path", [False, True])
 @pytest.mark.parametrize("negotiated", [False, True])
 @pytest.mark.parametrize("configured", [False, True])
@@ -541,18 +576,22 @@ async def test_reconcile_preserves_negotiated_protocol_capabilities(
     row = _executor_row(
         applied_config_version=2 if fast_path else 1,
         runtime_state="active",
+        observed_tool_names=["read"],
         runtime_metadata={
             "capabilities": {
                 "tools": ["read"],
                 "binary_transfers": not negotiated,
                 "mcp_credential_bindings": not negotiated,
+                "program_full_results": not negotiated,
             }
         },
     )
     connection = SimpleNamespace(
         connected=True,
         capabilities=ExecutorCapabilities(
-            binary_transfers=negotiated, mcp_credential_bindings=negotiated
+            binary_transfers=negotiated,
+            mcp_credential_bindings=negotiated,
+            program_full_results=negotiated,
         ),
         rpc_call=AsyncMock(
             return_value={
@@ -597,6 +636,13 @@ async def test_reconcile_preserves_negotiated_protocol_capabilities(
     assert (
         persisted.await_args.kwargs["runtime_metadata"]["capabilities"]["mcp_credential_bindings"]
         is expected
+    )
+    # Full program results are negotiated only at executor.ready, so configure
+    # neither grants nor revokes them.
+    assert capabilities.program_full_results is negotiated
+    assert (
+        persisted.await_args.kwargs["runtime_metadata"]["capabilities"]["program_full_results"]
+        is negotiated
     )
     if fast_path:
         connection.rpc_call.assert_not_awaited()
@@ -645,6 +691,10 @@ async def test_fast_resume_cannot_promote_replacement_executor_protocol(
 
     websocket.mark_ready = mark_ready
     monkeypatch.setattr(executor_runtime, "get_executor_row", AsyncMock(return_value=row))
+    # The store's answer for this executor's empty catalog.
+    monkeypatch.setattr(
+        executor_runtime, "repair_executor_observed_tool_names", AsyncMock(return_value=None)
+    )
     monkeypatch.setattr(executor_runtime, "_persist_runtime_state", persist)
     monkeypatch.setattr(
         executor_runtime, "_connection_ownership_is_current", AsyncMock(return_value=True)
@@ -1024,6 +1074,7 @@ async def test_executor_mcp_payload_propagates_runtime_authorization_challenge(
 
     class _OAuthService:
         async def inject_authorization_header(self, **kwargs: object) -> object:
+            assert kwargs["start_authorization_if_required"] is False
             seen_challenges.append(kwargs.get("authorization_challenge"))
             return SimpleNamespace(
                 authorization_required=True,

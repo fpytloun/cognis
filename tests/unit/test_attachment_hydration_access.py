@@ -133,8 +133,8 @@ async def test_batch_authorizes_once_and_rechecks_revocation(hydration_db, legac
         for statement in statements
         if "FROM artifacts" in statement and not statement.startswith("SET")
     ]
-    assert len(artifact_queries) == (3 if legacy else 2), statements
-    assert any("content_work_scope" in statement for statement in artifact_queries) == legacy
+    assert len(artifact_queries) == (4 if legacy else 2), statements
+    assert any("content_work_edges" in statement for statement in statements) == legacy
     if db.engine.dialect.name == "postgresql":
         assert statements[0] == "SET LOCAL jit = off"
         async with db.engine.connect() as connection:

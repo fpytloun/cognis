@@ -20,6 +20,7 @@ from cognis.models.config import (
     TextToSpeechResult,
 )
 from cognis.providers.llm.activity import InferenceActivity, cache_lifetime_seconds
+from cognis.providers.llm.anthropic.integration import NATIVE_REQUEST_CONTEXT_KWARG
 from cognis.providers.llm.availability import InferenceAvailability
 from cognis.providers.llm.bindings import InferenceBindings
 from cognis.providers.llm.execution import (
@@ -43,6 +44,20 @@ from cognis.providers.llm.usage_attribution import controller_request
 from cognis.providers.llm.usage_binding import USAGE_REQUEST_KEY
 from cognis.providers.llm.usage_capture import UsageCapture, UsageRequest
 from cognis.store.models import LLMProvider
+
+
+def _carries_prefix_cache_policy(kwargs: dict[str, Any]) -> bool:
+    """Return whether a request was prepared from a conversation's cached prefix.
+
+    Such requests keep the conversation's cache TTLs: rewriting them would miss
+    its cache and break the fingerprint of a frozen native Anthropic chain.
+    """
+    if kwargs.get(NATIVE_REQUEST_CONTEXT_KWARG) is not None:
+        return True
+    breakpoints = kwargs.get("cache_breakpoint_index")
+    return isinstance(breakpoints, list) and any(
+        isinstance(point, dict) and "ttl" in point for point in breakpoints
+    )
 
 
 class LLMService(LiteLLMProvider):
@@ -242,16 +257,19 @@ class LLMService(LiteLLMProvider):
                         target.model, provider_id=target.provider_id, acting_user_email=plan.owner
                     )
                     validate_request_compatibility(args[0], kwargs, info)
-                attempt_args = copy.deepcopy(args)
+                # A prepared candidate brings its own messages; copying the
+                # caller's full history only to discard it blocked the event
+                # loop for hundreds of milliseconds on long sessions.
                 call_kwargs = copy.deepcopy(kwargs)
                 call_kwargs[USAGE_REQUEST_KEY] = usage_request
                 if prepare is not None:
                     prepared: PreparedInference | None = await prepare(candidate)
                     assert prepared is not None
-                    attempt_args = (prepared.messages, *attempt_args[1:])
+                    attempt_args = (prepared.messages, *copy.deepcopy(args[1:]))
                     call_kwargs.update(prepared.kwargs)
                 else:
                     prepared = None
+                    attempt_args = copy.deepcopy(args)
                 call_kwargs.update(
                     provider_id=target.provider_id,
                     acting_user_email=plan.owner,
@@ -260,7 +278,11 @@ class LLMService(LiteLLMProvider):
                 )
                 if operation in {"stream_generate", "generate"}:
                     validate_request_compatibility(attempt_args[0], call_kwargs, info)
-                    if prepare is None and info.supported_cache_ttls:
+                    if (
+                        prepare is None
+                        and info.supported_cache_ttls
+                        and not _carries_prefix_cache_policy(call_kwargs)
+                    ):
                         from cognis.providers.llm.cache_policy import (
                             apply_cache_ttl,
                             cache_breakpoints,
@@ -571,6 +593,8 @@ class LLMService(LiteLLMProvider):
         provider_id: str | None = None,
         timeout: float = 120,
         max_retries: int | None = None,
+        segments: bool = False,
+        input_audio_ms: int | None = None,
         _cognis_usage_request: UsageRequest | None = None,
     ) -> SpeechToTextResult:
         kwargs = dict(
@@ -583,6 +607,8 @@ class LLMService(LiteLLMProvider):
             timeout=timeout,
             _cognis_usage_request=_cognis_usage_request,
         )
+        if segments:
+            kwargs.update(segments=True, input_audio_ms=input_audio_ms)
         if max_retries is not None:
             kwargs["max_retries"] = max_retries
         return cast(

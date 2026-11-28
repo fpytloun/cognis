@@ -529,6 +529,7 @@ class RemoteChannelAdapterProxy:
             "supports_unicode",
             "supports_sanitized_html",
             "supports_inline_media",
+            "supports_media_bytes",
             "supports_buttons",
             "supports_idempotent_send",
         ):

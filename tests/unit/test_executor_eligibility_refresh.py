@@ -28,7 +28,7 @@ def _target(executor_id: str, state: ExecutorAvailability) -> ResolvedExecutorTa
         selection_source="explicit",
         description="Assigned executor",
         state=state,
-        observed_tools=[{"name": "bash"}],
+        observed_tool_names=frozenset({"bash"}),
         owner_email="owner@cognis.test",
     )
 
@@ -41,7 +41,7 @@ async def test_refresh_uses_current_scoped_resolution_without_expanding_membersh
         retained,
         state=ExecutorAvailability.USABLE,
         enabled_tools=["read"],
-        observed_tools=[{"name": "read"}],
+        observed_tool_names=frozenset({"read"}),
         applied_config_version=4,
     )
     resolver = AsyncMock(
@@ -73,7 +73,7 @@ async def test_refresh_uses_current_scoped_resolution_without_expanding_membersh
     )
     assert [target.executor_id for target in refreshed.all] == [retained.executor_id]
     assert refreshed.primary[0].usable
-    assert refreshed.primary[0].observed_tools is retained.observed_tools
+    assert refreshed.primary[0].observed_tool_names is retained.observed_tool_names
     assert refreshed.primary[0].enabled_tools == ["read"]
     assert refreshed.primary[0].applied_config_version == 4
     assert pool.primary[0].state is ExecutorAvailability.OFFLINE

@@ -94,12 +94,12 @@ export const feedbackApi = {
   saveDraft: (key: string, body: FeedbackDraftRequest) => request<{ version: number }>(`${root}/drafts/${id(key)}`, { method: 'PUT', body: JSON.stringify(body) }),
   shares: (subject: string) => request<{ items: FeedbackShare[] }>(`${root}/subjects/${id(subject)}/public-shares`),
   copyShare: (share: string) => request<FeedbackShare>(`${root}/public-shares/${id(share)}/link`),
-  share: (subject: string, body: { source: Extract<FeedbackSourceRef, { kind: 'document' }>; expected_content_digest: string; allow_comments: boolean; discussion: 'own_only' | 'shared'; expires_at: string; link_mode?: 'view' | 'download' }) =>
+  share: (subject: string, body: { source: Extract<FeedbackSourceRef, { kind: 'document' }>; expected_content_digest: string; allow_comments: boolean; allow_actions?: boolean; discussion: 'own_only' | 'shared'; expires_at: string; link_mode?: 'view' | 'download' }) =>
     request<FeedbackShare>(`${root}/subjects/${id(subject)}/public-shares`, { method: 'POST', body: JSON.stringify(body) }),
   revokeShare: (share: FeedbackShare) =>
     request<FeedbackShare>(`${root}/public-shares/${id(share.share_id)}?expected_version=${share.version}`, { method: 'DELETE' }),
-  updateShare: (share: FeedbackShare, allow_comments: boolean) => request<FeedbackShare>(`${root}/public-shares/${id(share.share_id)}`,
-    { method: 'PUT', body: JSON.stringify({ expected_version: share.version, allow_comments }) }),
+  updateShare: (share: FeedbackShare, changes: Partial<Pick<FeedbackShare, 'allow_comments' | 'allow_actions'>>) => request<FeedbackShare>(`${root}/public-shares/${id(share.share_id)}`,
+    { method: 'PUT', body: JSON.stringify({ expected_version: share.version, ...changes }) }),
   grants: (subject: string) => request<{ items: FeedbackGrant[] }>(`${root}/subjects/${id(subject)}/grants`),
   grant: (subject: string, principal_email: string, expected_version: number, capabilities: FeedbackCapabilities) =>
     request<FeedbackGrant>(`${root}/subjects/${id(subject)}/grants`, { method: 'PUT', body: JSON.stringify({ principal_email, expected_version, capabilities }) }),

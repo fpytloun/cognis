@@ -7,13 +7,27 @@
   import { preferenceKey, preferenceKeys, readPreferences, savePreferences } from '$lib/library-preferences';
   import { api } from '$lib/api/client';
   import Search from 'lucide-svelte/icons/search';
-  import List from 'lucide-svelte/icons/list';
-  import FolderTree from 'lucide-svelte/icons/folder-tree';
+  import SlidersHorizontal from 'lucide-svelte/icons/sliders-horizontal';
+  import X from 'lucide-svelte/icons/x';
+  import Button from '$lib/components/ui/Button.svelte';
+  import Sheet from '$lib/components/ui/Sheet.svelte';
+  import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
+  import Badge from '$lib/components/ui/Badge.svelte';
   import ResourceBranch from './ResourceBranch.svelte';
+  import ViewMenu from './ViewMenu.svelte';
   import ResourceModal from './ResourceModal.svelte';
   import NewArtifactModal from './NewArtifactModal.svelte';
+  import UploadRecordingModal from './UploadRecordingModal.svelte';
+  import RecordAudioModal from './RecordAudioModal.svelte';
+  import { recorderStore, type RecordingDraft } from '$lib/recorder-store';
+  import { formatClock } from '$lib/recordings';
+  import AudioLines from 'lucide-svelte/icons/audio-lines';
+  // Not the chat composer's mic icon: sharing it splits icon chunks on the chat critical path.
+  import MicVocal from 'lucide-svelte/icons/mic-vocal';
   import Plus from 'lucide-svelte/icons/plus';
   import Star from 'lucide-svelte/icons/star';
+  import TimeRangePicker from '$lib/components/ui/TimeRangePicker.svelte';
+  import { addDays, browserTimeRangeLocale, localToday } from '$lib/time-range';
   import { favoriteRevision } from '$lib/document-favorites';
   import { formatLabel, type LibraryFilters, type LibraryGrouping, type LibraryGroup, type LibraryItem } from '$lib/library';
 
@@ -22,7 +36,27 @@
   const selectedKind = $derived(page.url.searchParams.get('lib_item_kind') === 'artifact' ? 'artifact' : 'deliverable');
   let readyScope = $state('');
   let creating = $state(false);
+  let uploading = $state(false);
   let revision = $state(0);
+  // Recording in the browser; `draft` continues one found on this device.
+  // Raw: drafts go back into IndexedDB, which cannot clone reactive proxies.
+  let recording = $state.raw<{ account: string; draft?: RecordingDraft } | null>(null);
+  let drafts = $state.raw<RecordingDraft[]>([]);
+  const canRecord = typeof MediaRecorder !== 'undefined' && typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
+  const account = $derived($auth.user?.email ?? '');
+  async function loadDrafts() {
+    const current = account;
+    if (!current || !canRecord) { drafts = []; return; }
+    const found = await recorderStore().drafts(current).catch(() => []);
+    if (account === current) drafts = found;
+  }
+  $effect(() => { void account; void loadDrafts(); });
+  // A draft keeps the destination it was recorded for; a project shows only its own.
+  const shownDrafts = $derived(projectId ? drafts.filter((d) => d.projectId === projectId) : drafts);
+  const draftDestination = (draft: RecordingDraft) => draft.projectId
+    ? ` · ${projects.find((p) => p.id === draft.projectId)?.label ?? 'a project'}`
+    : '';
+  const draftLength = (draft: RecordingDraft) => draft.sessions.reduce((sum, s) => sum + (s.durationMs ?? s.recordedMs), 0);
   function changed(item: LibraryItem) {
     revision++;
     const url = new URL(page.url);
@@ -50,7 +84,8 @@
   });
   const param = (name: string) => page.url.searchParams.get(`lib_${name}`) ?? '';
   const kind = $derived(param('kind') === 'artifact' ? 'artifact' : 'deliverable');
-  const grouping = $derived((['project', 'conversation', 'project_conversation'].includes(param('group')) ? param('group') : 'none') as LibraryGrouping);
+  // A project-scoped browser has no project level, so the project groupings fall back to the list.
+  const grouping = $derived((((projectId ? ['conversation'] : ['project', 'conversation', 'project_conversation']).includes(param('group')) ? param('group') : 'none')) as LibraryGrouping);
   const levels = $derived(grouping === 'project_conversation' ? ['project', 'conversation'] as const : grouping === 'none' ? [] : [grouping] as ('project' | 'conversation')[]);
   // Modal query parameters must not invalidate loaded list pages or folders.
   const filterKey = $derived(JSON.stringify({
@@ -75,6 +110,36 @@
   let facetError = $state('');
   const activeFilterCount = $derived(['project', 'agent', 'origin', 'ownership', 'format', 'after', 'before'].filter((key) => param(key)).length);
 
+  let wide = $state(false);
+  $effect(() => {
+    const query = window.matchMedia('(min-width: 768px)');
+    const sync = () => { wide = query.matches; };
+    sync();
+    query.addEventListener('change', sync);
+    return () => query.removeEventListener('change', sync);
+  });
+  const groupLabels: Record<string, string> = { project: 'By project', conversation: 'By conversation / task', project_conversation: 'Project / conversation / task' };
+  const originLabels: Record<string, string> = { user: 'User uploads', agent: 'Agent outputs', other: 'Other files' };
+  const ownershipLabels: Record<string, string> = { mine: 'My work', shared: 'Shared with me' };
+  // Everything set outside the default is visible here and removable in one tap.
+  const chips = $derived.by(() => {
+    const found: { key: string; label: string; clear: () => void }[] = [];
+    const add = (key: string, label: string | undefined, name = key) => {
+      if (param(key) && label) found.push({ key, label, clear: () => void change(name, '') });
+    };
+    if (!projectId) add('project', `Project: ${projects.find((p) => p.id === param('project'))?.label ?? param('project')}`);
+    add('agent', `Agent: ${agents.find((a) => a.id === param('agent'))?.label ?? param('agent')}`);
+    add('ownership', ownershipLabels[param('ownership')]);
+    add('format', `Format: ${formatLabel(param('format'))}`);
+    if (kind === 'artifact') add('origin', originLabels[param('origin')]);
+    if (param('after') || param('before')) {
+      const range = createdRanges.find((r) => r.id === createdSelected)?.label ?? `${param('after') || '…'} – ${param('before') || '…'}`;
+      found.push({ key: 'created', label: `Created: ${range}`, clear: () => void changeCreated('', '') });
+    }
+    add('group', groupLabels[grouping]);
+    if (filters.sort === 'created') add('sort', 'Recently created');
+    return found;
+  });
   $effect(() => { search = param('q'); });
   async function change(name: string, value: string) {
     clearTimeout(timer);
@@ -92,6 +157,31 @@
     clearTimeout(timer);
     timer = setTimeout(() => void change('q', value.trim()), 250);
   }
+  async function changeCreated(after: string, before: string) {
+    const url = new URL(page.url);
+    url.searchParams.set('lib_view', '1');
+    for (const [key, value] of [['lib_after', after], ['lib_before', before]]) {
+      if (value) url.searchParams.set(key, value); else url.searchParams.delete(key);
+    }
+    await goto(url, { keepFocus: true, noScroll: true });
+  }
+  const createdLocale = browserTimeRangeLocale();
+  const createdRanges = createdLocale === 'cs'
+    ? [{ id: 'any', label: 'Kdykoli' }, { id: 'today', label: 'Dnes' }, { id: '7', label: 'Posledních 7 dní' },
+      { id: '30', label: 'Posledních 30 dní' }, { id: 'month', label: 'Tento měsíc' }, { id: 'year', label: 'Tento rok' }]
+    : [{ id: 'any', label: 'Any time' }, { id: 'today', label: 'Today' }, { id: '7', label: 'Last 7 days' },
+      { id: '30', label: 'Last 30 days' }, { id: 'month', label: 'This month' }, { id: 'year', label: 'This year' }];
+  function createdRange(id: string): [string, string] {
+    const today = localToday();
+    if (id === 'any') return ['', ''];
+    if (id === 'month') return [`${today.slice(0, 8)}01`, today];
+    if (id === 'year') return [`${today.slice(0, 5)}01-01`, today];
+    return [addDays(today, id === 'today' ? 0 : 1 - Number(id)), today];
+  }
+  const createdSelected = $derived(createdRanges.find(range => {
+    const [after, before] = createdRange(range.id);
+    return after === param('after') && before === param('before');
+  })?.id ?? null);
   async function clearFilters() {
     clearTimeout(timer);
     const url = new URL(page.url);
@@ -106,6 +196,13 @@
     url.searchParams.set('lib_item', item.id);
     url.searchParams.set('lib_item_kind', item.kind);
     void goto(url, { noScroll: true, keepFocus: true });
+  }
+  function openRecording(id: string) {
+    const url = new URL(page.url);
+    url.searchParams.set('lib_kind', 'artifact');
+    url.searchParams.set('lib_item', id);
+    url.searchParams.set('lib_item_kind', 'artifact');
+    void goto(url, { noScroll: true, keepFocus: true, invalidateAll: true });
   }
   function closeResource() {
     const url = new URL(page.url);
@@ -136,43 +233,54 @@
   onDestroy(() => clearTimeout(timer));
 </script>
 
-<div class="min-w-0 space-y-4" data-testid="resource-browser">
-  <div class="flex flex-wrap items-end justify-between gap-3 border-b border-separator">
-    <div class="flex gap-5" role="tablist" aria-label="Resource type">
-      {#each [['deliverable', 'Deliverables'], ['artifact', 'Files']] as [value, label]}
-        <button type="button" role="tab" aria-selected={kind === value} class={`min-h-12 border-b-2 pb-3 pt-2 text-sm font-medium ${kind === value ? 'border-accent text-accent' : 'border-transparent text-muted hover:text-foreground'}`} onclick={() => change('kind', value)}>{label}</button>
-      {/each}
+<div class="min-w-0 space-y-3" data-testid="resource-browser">
+  <div class="flex items-end justify-between gap-3 border-b border-separator">
+    <AccessibleTabs tabs={[{ id: 'deliverable', label: 'Deliverables' }, { id: 'artifact', label: 'Files' }]} activeId={kind}
+      idPrefix="library-kind" ariaLabel="Resource type" divider={false} edgeFade={false} onChange={(id) => change('kind', id)} />
+    <div class="mb-1.5 flex min-w-0 items-center gap-3">
+      <span class="hidden truncate text-xs text-quiet lg:block">Latest revision of each document</span>
+      {#if $auth.user?.role !== 'viewer'}
+        {#if canRecord}<Button variant="secondary" size="sm" class="gap-2" aria-label="Record audio" onclick={() => { recording = { account }; }}><MicVocal size={16} aria-hidden="true" /><span class="hidden md:inline">Record</span></Button>{/if}
+        <Button variant="secondary" size="sm" class="gap-2" aria-label="Upload recording" onclick={() => { uploading = true; }}><AudioLines size={16} aria-hidden="true" /><span class="hidden md:inline">Upload recording</span></Button>
+        <Button size="sm" class="gap-2" aria-label="New artifact" onclick={() => { creating = true; }}><Plus size={16} aria-hidden="true" /><span class="hidden md:inline">New artifact</span></Button>
+      {/if}
     </div>
-    <span class="pb-3 text-xs text-quiet">Latest revision of each document</span>
-    {#if $auth.user?.role !== 'viewer'}<button class="mb-2 inline-flex min-h-11 items-center gap-2 rounded-lg bg-accent px-3 text-sm text-on-accent" onclick={() => { creating = true; }}><Plus size={16} />New artifact</button>{/if}
   </div>
-  <div class="flex flex-wrap items-end gap-3">
-    <label class="relative block min-w-48 flex-1">
+  {#each shownDrafts as draft (draft.draftId)}
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-subtle px-3 py-2 text-sm" data-testid="recording-draft">
+      <span class="text-secondary">Recording not uploaded: {new Date(draft.startedAt).toLocaleString()}, <span class="tabular-nums">{formatClock(draftLength(draft))}</span>{draftDestination(draft)}</span>
+      <Button variant="secondary" size="sm" onclick={() => { recording = { account, draft }; }}>Review</Button>
+    </div>
+  {/each}
+  <div class="flex items-center gap-2">
+    <label class="relative block min-w-0 flex-1">
       <span class="sr-only">Search titles and filenames</span>
-      <Search size={16} class="pointer-events-none absolute left-3 top-3.5 text-quiet" />
-      <input use:findTarget type="search" value={search} oninput={(event) => searchChanged(event.currentTarget.value)} placeholder={kind === 'deliverable' ? 'Search deliverable titles…' : 'Search filenames…'} class="min-h-11 w-full rounded-lg border border-control-border bg-canvas/60 py-2.5 pl-10 pr-3 text-sm text-foreground outline-none focus:border-accent" />
+      <Search size={16} class="pointer-events-none absolute left-3 top-3 text-quiet md:top-2.5" />
+      <input use:findTarget type="search" value={search} oninput={(event) => searchChanged(event.currentTarget.value)} placeholder={kind === 'deliverable' ? 'Search deliverables…' : 'Search files…'} class="h-10 w-full min-w-0 rounded-xl border border-control-border bg-canvas/60 py-2 pl-9 pr-3 text-sm text-foreground outline-none focus:border-accent md:h-9" />
     </label>
-    <button type="button" aria-pressed={filters.favorites ?? false} onclick={() => change('favorites', filters.favorites ? '' : 'true')} class={`inline-flex min-h-11 items-center gap-2 rounded-lg border px-3 text-sm ${filters.favorites ? 'border-warning-border text-warning' : 'border-control-border text-secondary'}`}><Star size={16} fill={filters.favorites ? 'currentColor' : 'none'} />Favorites</button>
-    <button type="button" class={`min-h-11 rounded-lg border px-3 text-sm ${showFilters || activeFilterCount ? 'border-accent/50 text-accent' : 'border-control-border text-secondary'}`} aria-expanded={showFilters} onclick={() => { showFilters = !showFilters; }}>Filters{activeFilterCount ? ` (${activeFilterCount})` : ''}</button>
-    <label class="flex min-h-11 items-center gap-2 rounded-lg border border-control-border bg-canvas/40 px-3 text-sm text-secondary">
-      {#if grouping === 'none'}<List size={16} />{:else}<FolderTree size={16} />{/if}
-      <span class="sr-only">View</span>
-      <select value={grouping} onchange={(event) => change('group', event.currentTarget.value)} class="min-w-0 bg-transparent py-2 outline-none" aria-label="View">
-        <option value="none">List</option>
-        {#if !projectId}<option value="project">By project</option>{/if}
-        <option value="conversation">By conversation / task</option>
-        {#if !projectId}<option value="project_conversation">Project / conversation / task tree</option>{/if}
-      </select>
-    </label>
-    <label class="text-xs text-muted">
-      <span class="sr-only">Sort resources</span>
-      <select aria-label="Sort resources" value={filters.sort} onchange={(event) => change('sort', event.currentTarget.value)} class="min-h-11 rounded-lg border border-control-border bg-canvas/40 px-3 text-sm">
-        <option value="updated">Recently updated</option><option value="created">Recently created</option>
-      </select>
-    </label>
+    <Button variant="secondary" size="icon" aria-label="Favorites" title="Favorites" aria-pressed={filters.favorites ?? false} class={filters.favorites ? 'border-warning-border text-warning' : ''} onclick={() => change('favorites', filters.favorites ? '' : 'true')}><Star size={18} fill={filters.favorites ? 'currentColor' : 'none'} aria-hidden="true" /></Button>
+    <ViewMenu value={grouping} scoped={!!projectId} onchange={(value) => change('group', value)} />
+    <Button variant="secondary" size="icon" class={`relative ${activeFilterCount ? 'border-accent/50 text-accent' : ''}`} aria-label={`Filters${activeFilterCount ? ` (${activeFilterCount})` : ''}`} title="Filters and sort" aria-haspopup="dialog" aria-expanded={showFilters} onclick={() => { showFilters = true; }}>
+      <SlidersHorizontal size={18} aria-hidden="true" />
+      {#if activeFilterCount}<Badge class="absolute -right-1 -top-1 min-w-4 justify-center border-transparent bg-accent px-1 py-0 text-on-accent">{activeFilterCount}</Badge>{/if}
+    </Button>
   </div>
-  {#if showFilters}
-    <div class="grid grid-cols-2 gap-3 rounded-lg border border-separator bg-surface/40 p-4 lg:grid-cols-4">
+  {#if chips.length}
+    <ul class="flex flex-wrap gap-2" aria-label="Active filters" data-testid="library-chips">
+      {#each chips as chip (chip.key)}
+        <li><Button variant="secondary" size="sm" class="min-h-7 gap-1 rounded-full px-2.5 md:min-h-7" aria-label={`Remove ${chip.label}`} onclick={chip.clear}>{chip.label}<X size={12} aria-hidden="true" /></Button></li>
+      {/each}
+    </ul>
+  {/if}
+  <Sheet open={showFilters} onClose={() => { showFilters = false; }} label="Library filters" side={wide ? 'right' : 'bottom'}>
+    {#snippet header()}<h2 class="text-base font-semibold text-foreground">Filters</h2>{/snippet}
+    <div class="grid grid-cols-1 gap-3">
+      <label class="min-w-0 space-y-1 text-xs text-muted">
+        <span class="block">Sort</span>
+        <select aria-label="Sort resources" value={filters.sort} onchange={(event) => change('sort', event.currentTarget.value)} class="min-h-11 w-full rounded-md border border-control-border bg-canvas px-2 text-sm text-foreground">
+          <option value="updated">Recently updated</option><option value="created">Recently created</option>
+        </select>
+      </label>
       {#each [
         ...(!projectId ? [{ key: 'project', label: 'Project', choices: projects.map((p) => [p.id, p.label]) }] : []),
         { key: 'agent', label: 'Agent', choices: agents.map((a) => [a.id, a.label]) },
@@ -188,19 +296,29 @@
           </select>
         </label>
       {/each}
-      {#each [['after', 'Created from'], ['before', 'Created until']] as [key, label]}
-        <label class="space-y-1 text-xs text-muted"><span class="block">{label}</span><input type="date" aria-label={label} value={param(key)} onchange={(event) => change(key, event.currentTarget.value)} class="min-h-11 w-full min-w-0 rounded-md border border-control-border bg-canvas px-2 text-sm text-foreground [color-scheme:dark]" /></label>
-      {/each}
-      <button type="button" class="self-end py-3 text-left text-xs text-accent" onclick={clearFilters}>Clear filters</button>
-      {#if facetError}<p class="col-span-full text-xs text-danger" role="alert">{facetError}</p>{/if}
+      <div class="min-w-0 space-y-1 text-xs text-muted"><span class="block">Created</span>
+        <TimeRangePicker label="Created" locale={createdLocale} required={false} quickRanges={createdRanges} selected={createdSelected}
+          from={param('after')} to={param('before')} onquick={(id) => changeCreated(...createdRange(id))} onapply={changeCreated} />
+      </div>
+      {#if facetError}<p class="text-xs text-danger" role="alert">{facetError}</p>{/if}
     </div>
-  {/if}
-  <div class="min-w-0 overflow-hidden rounded-xl border border-separator bg-canvas/25">
+    {#snippet footer()}
+      <div class="flex items-center justify-between gap-3">
+        <Button variant="link" size="inline" class="min-h-11" onclick={clearFilters}>Clear filters</Button>
+        <Button onclick={() => { showFilters = false; }}>Done</Button>
+      </div>
+    {/snippet}
+  </Sheet>
+  <div class="min-w-0 overflow-hidden rounded-xl border border-separator bg-canvas/25" role="tabpanel" id={`library-kind-panel-${kind}`} aria-labelledby={`library-kind-tab-${kind}`}>
     {#if scope && readyScope === scope}{#key `${revision}:${filters.favorites ? $favoriteRevision : ''}`}<ResourceBranch {filters} levels={[...levels]} onOpen={openResource} />{/key}{:else}<p role="status" class="p-5 text-sm text-muted">Loading preferences…</p>{/if}
   </div>
-  <p class="text-xs text-quiet">Search matches titles and filenames. Open a document to read its content and revision history.</p>
 </div>
 {#if page.url.searchParams.get('lib_item') && ['deliverable', 'artifact'].includes(page.url.searchParams.get('lib_item_kind') ?? '')}
   <ResourceModal ref={selectedRef} kind={selectedKind} onClose={closeResource} onChanged={changed} />
 {/if}
+{#if uploading}<UploadRecordingModal {projectId} onClose={() => { uploading = false; }} onUploaded={(recording) => { uploading = false; openRecording(recording.recording_id); }} />{/if}
+<!-- Signing out or switching accounts unmounts the recorder, which ends capture and stops its upload. -->
+{#if recording && recording.account === account}<RecordAudioModal account={recording.account} {projectId} draft={recording.draft}
+  onClose={() => { recording = null; void loadDrafts(); }}
+  onUploaded={(view) => { recording = null; void loadDrafts(); openRecording(view.recording_id); }} />{/if}
 {#if creating}<NewArtifactModal {projectId} onClose={() => { creating = false; }} onCreated={(item) => { creating = false; changed(item); }} />{/if}

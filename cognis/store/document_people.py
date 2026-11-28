@@ -49,7 +49,11 @@ async def direct_grant(db: AsyncSession, row: Any, email: str) -> DocumentUserGr
 async def person_may_read_document(db: AsyncSession, row: Any, email: str) -> bool:
     """Use the canonical human Library predicate, never the agent-access predicate."""
     from cognis.store.library_queries import human_content_clause
+    from cognis.store.models import RECORDING_CHILD_PURPOSES
 
+    # Derived recording content is resolved only through its recording (D21).
+    if isinstance(row, ArtifactRecordRow) and row.purpose in RECORDING_CHILD_PURPOSES:
+        return False
     if row.owner_email == email:
         return True
     model = type(row)

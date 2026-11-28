@@ -83,9 +83,14 @@ so its 40px padding cannot override the phone layout.
 | Family | Typical blocks |
 |---|---|
 | Layout and narrative | `hero`, `section`, `stack`, `columns`, `grid`, `tabs`, `accordion`, `markdown`, `callout`, `quote`, `timeline`, `steps` |
-| Status and action | `dashboard`, `status`, `status_grid`, `metric`, `action`, `checklist`, `incident_checklist` |
-| Evidence and analysis | `research_answer`, `evidence_report`, `claim_cards`, `comparison_matrix`, `decision_matrix`, `source_list`, `chart` |
+| Status and action | `dashboard`, `status`, `status_grid`, `metric`, `action`, `actions`, `checklist`, `incident_checklist` |
+| Evidence and analysis | `research_answer`, `evidence_report`, `claim_cards`, `comparison_matrix`, `decision_matrix`, `product_comparison`, `source_list`, `chart` |
 | Media and utilities | `figure`, `gallery`, `table`, `code`, `mermaid`, `link`, `link_preview`, `modal` |
+
+A product search reads best as a `hero` with the recommendation, one
+`product_comparison` (image-first cards, then the comparison table), a short
+`checklist` of what to check before buying, and a `source_list`. Keep the
+reasoning in each product's summary, pros, and cons rather than a long intro.
 
 Aliases remain supported for compatibility: `kv` and `key_value`, for
 example, render the same key-value concept. Prefer the canonical spelling in
@@ -94,8 +99,14 @@ new authored payloads.
 ## Portable semantic refinements
 
 - Set `metadata.viewer_identity` only when the deliverable supplies a specific
-  opening-header identity. It accepts plain `label` and/or a registered
-  `icon: {name, alt?}`. Do not infer it. An icon-only identity requires `alt`.
+  opening-header identity. It accepts plain `label` and/or an `icon`: a
+  registered `{name, alt?}` or an image artifact `{ref, alt}` (PNG, JPEG, WebP
+   or a small SVG). Do not infer the label. An icon-only identity requires `alt`.
+  Dashboards and microapps should set an icon and may set `accent` (a hue token,
+  or `#rrggbb` for a brand colour); an image icon alone derives one.
+- Give dashboards, apps and long-lived documents an icon so readers can tell
+  them apart in the Library, chat and browser tabs. A simple generated square
+  image or a flat SVG with a `viewBox` works best at 22–44 px.
 - Hero `badges` and `tags` accept legacy text or `{label, tone?}`. Use a tone
   only to communicate meaning; the label remains required and visible.
 - Use `key_value` with `variant: "summary"` for a compact ordered fact strip.

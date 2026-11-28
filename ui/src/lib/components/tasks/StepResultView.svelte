@@ -262,6 +262,7 @@
             <div class="mt-4">
               <RichDeliverable
                 payload={hydratedDeliverable?.rich_payload}
+                liveMode="pinned"
                 content={hydratedDeliverable?.content}
                 title={hydratedDeliverable?.title ?? 'Deliverable'}
                 instanceId={hydratedDeliverable?.deliverable_id}

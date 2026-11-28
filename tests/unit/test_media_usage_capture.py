@@ -115,7 +115,7 @@ async def test_stream_stt_measures_sent_pcm_and_executor_round_trip(monkeypatch)
     monkeypatch.setattr(speech_streaming, "connect", lambda *args, **kwargs: socket)
 
     async def audio():
-        yield b"\x01\x00" * 1600
+        yield b"\x01\x00" * 16000
 
     events = [
         e
@@ -136,7 +136,7 @@ async def test_stream_stt_measures_sent_pcm_and_executor_round_trip(monkeypatch)
     assert final.context.selection.operation == "transcribe"
     assert final.context.executor.executor_id == "executor-test"
     assert [(x.name, x.value, x.status) for x in final.usage.extras] == [
-        ("input_audio_duration_ms", 100, "derived")
+        ("input_audio_duration_ms", 1000, "derived")
     ]
 
 

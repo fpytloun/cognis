@@ -178,7 +178,7 @@ async def test_incompatible_concurrent_publications_share_the_existing_state_fen
         next(index for index, outcome in enumerate(outcomes) if isinstance(outcome, UsageJobStatus))
     ]
     successful = next(outcome for outcome in outcomes if isinstance(outcome, UsageJobStatus))
-    assert successful.kind == "reprice" and successful.status == "queued"
+    assert successful.kind == "backfill" and successful.status == "queued"
     async with h.sessions() as session:
         state = await session.get(UsagePricingStateRow, (winner.provider_id, winner.model))
         assert state is not None

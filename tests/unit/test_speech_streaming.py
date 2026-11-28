@@ -35,6 +35,8 @@ from cognis.providers.llm.errors import LLMStreamProviderError
         ("elevenlabs", "eleven_multilingual_v2", True, False),
         ("elevenlabs", "scribe_v2_realtime", False, True),
         ("elevenlabs", "scribe_v2", False, False),
+        ("elevenlabs", "scribe_v3_live", False, True),
+        ("elevenlabs", "scribe_v3", False, False),
         ("anthropic", "gpt-4o-mini-tts", False, False),
     ],
 )
@@ -91,6 +93,7 @@ class Socket:
         self.messages = []
         self.incoming = asyncio.Queue()
         self.commits = 0
+        self.uncommitted = 0
         self.closed = False
         if eleven and not dialogue:
             self.incoming.put_nowait(json.dumps({"message_type": "session_started"}))
@@ -124,7 +127,11 @@ class Socket:
             self.incoming.put_nowait(json.dumps({"type": "session.updated"}))
         elif message.get("commit") or message.get("type") == "input_audio_buffer.commit":
             self.commits += 1
-            if self.eleven:
+            if self.eleven and self.uncommitted < 0.3 * 32000:
+                # Scribe rejects the commit and closes the session.
+                event = {"message_type": "commit_throttled", "error": "only 0.17s Private"}
+            elif self.eleven:
+                self.uncommitted = 0
                 event = {"message_type": "committed_transcript", "text": f"Segment {self.commits}"}
             else:
                 self.incoming.put_nowait(
@@ -142,6 +149,9 @@ class Socket:
                 }
             self.incoming.put_nowait(json.dumps(event))
 
+        elif message.get("audio_base_64"):
+            self.uncommitted += len(base64.b64decode(message["audio_base_64"]))
+
     async def recv(self):
         return await self.incoming.get()
 
@@ -158,8 +168,9 @@ def _recording(*, rate: int = 48000, channels: int = 2, samples: int = 4800) -> 
 
 @pytest.mark.parametrize("base", ["https://api.elevenlabs.io", "https://api.elevenlabs.io/v1"])
 @pytest.mark.parametrize("container", ["wav", "mp3", "mp4"])
+@pytest.mark.parametrize("model", ["scribe_v2_realtime", "scribe_v3_live"])
 async def test_realtime_scribe_transcribes_recordings_without_model_substitution(
-    monkeypatch, tmp_path, base, container
+    monkeypatch, tmp_path, base, container, model
 ):
     content = _recording()
     if container != "wav":
@@ -197,18 +208,19 @@ async def test_realtime_scribe_transcribes_recordings_without_model_substitution
         audio_bytes=content,
         mime_type=f"audio/{container}",
         filename=f"voice.{container}",
-        model="scribe_v2_realtime",
+        model=model,
         language="cs",
         prompt=None,
         request_kwargs={"api_key": "test-key", "api_base": base},
     )
-    assert result.model == "scribe_v2_realtime"
+    assert result.model == model
     assert result.text == "Segment 1"
     assert result.language == "cs"
     assert len(connections) == 1
     url, kwargs = connections[0]
     assert url.startswith("wss://api.elevenlabs.io/v1/speech-to-text/realtime?")
-    assert "model_id=scribe_v2_realtime" in url and "language_code=cs" in url
+    assert f"model_id={model}" in url and "language_code=cs" in url
+    assert "no_verbatim=true" in url and "audio_format=pcm_16000" in url
     assert kwargs["additional_headers"] == {"xi-api-key": "test-key"}
     frames = [
         base64.b64decode(message["audio_base_64"])
@@ -219,7 +231,9 @@ async def test_realtime_scribe_transcribes_recordings_without_model_substitution
         len(frame) % 2 == 0 and len(frame) <= MAX_SPEECH_FRAME_BYTES for frame in frames
     )
     if container == "wav":
-        assert sum(map(len, frames)) == 3200
+        # 0.1 s of audio, padded with silence to Scribe's minimum commit.
+        sent = b"".join(frames)
+        assert len(sent) == 16000 and not sent[3200:].strip(b"\0")
     assert socket.commits == 1 and socket.closed
 
 
@@ -406,16 +420,27 @@ async def test_live_stt_commits_once_and_waits_for_confirmation(monkeypatch, pre
     assert socket.closed
 
 
-async def test_eleven_serializes_commits_before_automatic_boundary(monkeypatch):
+def _speech(seconds: float) -> bytes:
+    # A loud 400 Hz square wave stands in for continuous speech at 16 kHz.
+    period = b"\x40\x1f" * 20 + b"\xc0\xe0" * 20
+    return (period * int(seconds * 400))[: int(seconds * 16000) * 2]
+
+
+def _silence(seconds: float) -> bytes:
+    return b"\0\0" * int(seconds * 16000)
+
+
+async def _eleven_commit_offsets(monkeypatch, pcm: bytes) -> tuple[list[int], list]:
+    """Stream PCM in uneven frames; return the byte offset of each commit."""
     socket = Socket(eleven=True)
     monkeypatch.setattr(native, "connect", lambda *args, **kwargs: socket)
 
     async def audio():
-        remaining = 17 * 16000 * 2
-        while remaining:
-            length = min(remaining, MAX_SPEECH_FRAME_BYTES)
-            remaining -= length
-            yield b"\0" * length
+        offset = 0
+        while offset < len(pcm):
+            length = min(len(pcm) - offset, 3_998)
+            yield pcm[offset : offset + length]
+            offset += length
 
     events = [
         event
@@ -426,8 +451,67 @@ async def test_eleven_serializes_commits_before_automatic_boundary(monkeypatch):
             request_kwargs={"api_key": "test-key"},
         )
     ]
-    assert socket.commits == 2
+    offsets, sent, received = [], 0, b""
+    for message in socket.messages:
+        if message.get("commit"):
+            offsets.append(sent)
+        elif message.get("audio_base_64"):
+            chunk = base64.b64decode(message["audio_base_64"])
+            assert len(chunk) % 2 == 0 and len(chunk) <= MAX_SPEECH_FRAME_BYTES
+            sent += len(chunk)
+            received += chunk
+    # Everything is sent once, in order; only trailing silence may be added.
+    assert received[: len(pcm)] == pcm and not received[len(pcm) :].strip(b"\0")
+    return offsets, events
+
+
+async def test_eleven_commits_inside_speech_pauses(monkeypatch):
+    pcm = _speech(5) + _silence(0.4) + _speech(6) + _silence(0.6) + _speech(9)
+    offsets, events = await _eleven_commit_offsets(monkeypatch, pcm)
+    # The 5 s pause is too early for a segment; the pause at 11.4-12.0 s is used.
+    pause_start, pause_end = 11.4 * 32000, 12.0 * 32000
+    assert len(offsets) == 2
+    assert pause_start < offsets[0] <= pause_end
+    assert offsets[1] == len(pcm)
     assert events[-2].text == "Segment 1 Segment 2"
+
+
+async def test_eleven_cuts_unbroken_speech_before_automatic_boundary(monkeypatch):
+    pcm = _speech(40)
+    offsets, events = await _eleven_commit_offsets(monkeypatch, pcm)
+    assert offsets == [28 * 32000, len(pcm)]
+    assert events[-2].text == "Segment 1 Segment 2"
+
+
+async def test_eleven_short_final_segment_after_pause_is_still_committed(monkeypatch):
+    # A pause commit at ~8.5 s leaves under 0.3 s, which Scribe refuses to commit.
+    pcm = _speech(8.2) + _silence(0.57)
+    offsets, events = await _eleven_commit_offsets(monkeypatch, pcm)
+    assert len(offsets) == 2
+    assert offsets[1] - offsets[0] >= 0.3 * 32000
+    assert events[-2].text == "Segment 1 Segment 2"
+
+
+async def test_eleven_live_rejection_keeps_documented_error_type(monkeypatch):
+    socket = Socket(eleven=True)
+    socket.incoming.put_nowait(json.dumps({"message_type": "quota_exceeded", "error": "Private"}))
+    monkeypatch.setattr(native, "connect", lambda *args, **kwargs: socket)
+
+    async def audio():
+        yield _speech(1)
+
+    with pytest.raises(LLMStreamProviderError) as failure:
+        async for _ in native.stream_transcription(
+            audio(),
+            provider_preset="elevenlabs",
+            model="scribe_v3_live",
+            request_kwargs={"api_key": "test-key"},
+        ):
+            pass
+    assert failure.value.payload["code"] == "quota_exceeded"
+    assert failure.value.payload["category"] == "quota_exhausted"
+    assert "Private" not in str(failure.value.payload)
+    assert socket.closed
 
 
 async def test_live_input_failure_closes_socket_without_replay(monkeypatch):

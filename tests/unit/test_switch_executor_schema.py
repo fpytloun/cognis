@@ -10,25 +10,27 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
-from cognis.core.agent_loop import AgentLoop
+from cognis.core.agent_loop import CHAT_POLICY, AgentLoop, StepContext
 from cognis.core.executor_pool import (
     ExecutorAvailability,
     ExecutorPool,
     ResolvedExecutorTarget,
 )
-from cognis.models.agent import AgentPermissions, AgentRuntimeProfile
+from cognis.models.agent import AgentDefinition, AgentPermissions, AgentRuntimeProfile
+from cognis.models.session import ConversationContext, ConversationModel
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolSource
+from cognis.models.workflow import StepDefinition
 from cognis.tools.introspection import (
     audit_tool_descriptors,
     describe_available_tool,
     validate_available_tool_call,
 )
 from cognis.tools.registry import RegisteredTool, ToolRegistry
+from tests.unit.test_agent_loop import _SessionStub
 
 
 def _target(
@@ -47,7 +49,7 @@ def _target(
         description=None,
         state=state,
         enabled_tools=["*"],
-        observed_tools=observed_tools or [],
+        observed_tool_names=frozenset(tool["name"] for tool in observed_tools or []),
     )
 
 
@@ -60,33 +62,35 @@ def _ctx(
     *,
     active_executor_id: str | None = None,
     parent_session_id: str | None = None,
-) -> object:
-    """Build a minimal StepContext-like object."""
-    return SimpleNamespace(
-        session=SimpleNamespace(parent_session_id=parent_session_id),
-        executor_pool=pool,
-        active_executor_id=active_executor_id,
-        agent=SimpleNamespace(
+) -> StepContext:
+    """Build a chat-policy workflow StepContext with the given executor pool."""
+    return StepContext(
+        step_definition=StepDefinition(name="step", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="session-a",
+            intaris_session_id="session-a",
+            mnemory_session_id=None,
+            user_email="user@example.com",
             agent_id="a",
-            agent_type="primary",
+            parent_session_id=parent_session_id,
+        ),
+        conversation=ConversationModel(
+            conversation_id="conversation-a",
+            user_email="user@example.com",
+            agent_id="a",
+            context=ConversationContext(type="web"),
+        ),
+        agent=AgentDefinition(
+            agent_id="a",
             owner_email="user@example.com",
-            tools={},
+            name="Agent",
             permissions=AgentPermissions(),
-            skills={},
         ),
-        policy=SimpleNamespace(
-            step_complete_available=False,
-            require_step_complete=False,
-            event_flush_strategy="default",
-        ),
-        orchestration_mode=MagicMock(),
+        policy=CHAT_POLICY,
         interaction_mode="step_requests",
         controller_tool_surface="workflow",
-        feedback_comment_turn=False,
-        step_definition=SimpleNamespace(allow_questions=False, metadata_contract=None),
-        deliverable_step_run_id=None,
-        post_deliverable_pending=False,
-        orchestration_target_snapshot=None,
+        executor_pool=pool,
+        active_executor_id=active_executor_id,
     )
 
 

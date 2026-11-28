@@ -1,4 +1,4 @@
-"""Deterministic, narrow Intaris assessment model for the PTC E2E fixture.
+"""Deterministic, narrow Intaris assessment models for named E2E fixtures.
 
 This is a test-only evaluator model, not an Intaris/provider substitute. Intaris
 still builds the active policy, applies its normal fail-closed evaluator, and
@@ -11,7 +11,10 @@ import json
 from typing import Any
 
 PTC_POLICY_MODEL = "ptc-policy-model"
+COFFEE_POLICY_MODEL = "coffee-policy-model"
 _QUALIFICATION_MARKERS = ("PTC-QUALIFY-01", "PTC-QUALIFY-02", "PTC-MUTATION-01")
+# The intention of the shared step session for deliverable actions (workflow_engine.py).
+_ACTION_SESSION_INTENTION = "deterministic workflow steps of published deliverable actions"
 
 _SAFE_VALUES: dict[str, Any] = {
     "mutation": "mutating",
@@ -101,9 +104,9 @@ def _field_value(
     name: str,
     schema: dict[str, Any],
     *,
-    allowed_action: bool,
+    values: dict[str, Any],
 ) -> Any:
-    preferred = (_SAFE_VALUES if allowed_action else _UNKNOWN_VALUES).get(name)
+    preferred = values.get(name)
     enum = _enum_values(schema)
     if name == "effects":
         item_enum = _enum_values(schema.get("items"))
@@ -122,7 +125,7 @@ def _field_value(
     raise ValueError(f"Unsupported required test-policy field: {name}")
 
 
-def _object_values(schema: dict[str, Any], *, allowed_action: bool) -> dict[str, Any]:
+def _object_values(schema: dict[str, Any], *, values: dict[str, Any]) -> dict[str, Any]:
     properties = schema.get("properties", {})
     required = schema.get("required", [])
     if not isinstance(properties, dict) or not isinstance(required, list):
@@ -133,32 +136,51 @@ def _object_values(schema: dict[str, Any], *, allowed_action: bool) -> dict[str,
         if not isinstance(field_schema, dict):
             raise ValueError(f"Unsupported required test-policy field: {name}")
         if "properties" in field_schema:
-            result[name] = _object_values(field_schema, allowed_action=allowed_action)
+            result[name] = _object_values(field_schema, values=values)
         else:
-            result[name] = _field_value(name, field_schema, allowed_action=allowed_action)
+            result[name] = _field_value(name, field_schema, values=values)
     return result
 
 
-def build_ptc_policy_assessment(
-    messages: list[dict[str, Any]], response_format: Any
+def build_fixture_policy_assessment(
+    model: str, messages: list[dict[str, Any]], response_format: Any
 ) -> tuple[str, dict[str, Any]]:
     """Return a schema-shaped classification; never make a policy decision."""
     user_text = _last_user_text(messages)
-    allowed_action = "python_execute" in user_text and any(
-        marker in user_text for marker in _QUALIFICATION_MARKERS
-    )
+    tool = ""
+    if model == PTC_POLICY_MODEL:
+        allowed_action = "python_execute" in user_text and any(
+            marker in user_text for marker in _QUALIFICATION_MARKERS
+        )
+    elif model == COFFEE_POLICY_MODEL:
+        question, _ = json.JSONDecoder().raw_decode(user_text)
+        tool = question["action"]["tool"]
+        intention = json.dumps(question.get("intention", {}))
+        # Coffee Lab chats name the fixture; its document actions share the generic
+        # session of one user's actions on one deliverable.
+        allowed_action = tool in {"artifact_get_content", "artifact_read", "artifact_write"} and (
+            "Coffee Lab" in intention or _ACTION_SESSION_INTENTION in intention
+        )
+    else:
+        raise ValueError("Unknown fixture policy model")
+    values = dict(_SAFE_VALUES if allowed_action else _UNKNOWN_VALUES)
+    if allowed_action and model == COFFEE_POLICY_MODEL:
+        read_only = tool != "artifact_write"
+        values.update(
+            mutation="read_only" if read_only else "mutating",
+            operation="read" if read_only else "write",
+            effects=["read"] if read_only else ["read", "write"],
+        )
     schema = _schema(response_format)
     if schema is None:
-        result = {
-            name: _field_value(name, {}, allowed_action=allowed_action) for name in _SAFE_VALUES
-        }
+        result = {name: _field_value(name, {}, values=values) for name in _SAFE_VALUES}
     else:
-        result = _object_values(schema, allowed_action=allowed_action)
+        result = _object_values(schema, values=values)
     return json.dumps(result, ensure_ascii=False), {
-        "test_model": PTC_POLICY_MODEL,
+        "test_model": model,
         "qualified_action": allowed_action,
         "classification": result,
     }
 
 
-__all__ = ["PTC_POLICY_MODEL", "build_ptc_policy_assessment"]
+__all__ = ["COFFEE_POLICY_MODEL", "PTC_POLICY_MODEL", "build_fixture_policy_assessment"]

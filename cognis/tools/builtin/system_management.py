@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Any
 
 from pydantic import BaseModel
@@ -161,8 +162,16 @@ def _definition(
 
 
 def system_management_tools() -> list[ToolDefinition]:
-    """Build discoverable domain tools with a single authoritative action schema."""
-    return [
+    """Return discoverable domain tools with a single authoritative action schema."""
+    return list(_system_management_tools())
+
+
+@cache
+def _system_management_tools() -> tuple[ToolDefinition, ...]:
+    # The definitions depend only on code. Like the other builtin tools they
+    # are shared constants; building them derives every action schema and
+    # descriptor, which cost tens of milliseconds on each runtime build.
+    return (
         _definition(
             "manage_providers",
             "Manage LLM provider configurations, models, defaults, health, and authentication.",
@@ -412,10 +421,22 @@ def system_management_tools() -> list[ToolDefinition]:
                     ("profile_id", "payload", "expected_revision"),
                 ),
                 _operation(
+                    "step_profiles_duplicate",
+                    _CREATE,
+                    "Copy a profile's mode and rules into a new custom profile.",
+                    {"profile_id": _ID, "new_profile_id": _ID, "new_name": {"type": "string"}},
+                    ("profile_id", "new_profile_id"),
+                ),
+                _operation(
                     "step_profiles_reset",
                     _DELETE,
-                    "Reset an override or delete an unreferenced custom profile.",
-                    {"profile_id": _ID, "expected_revision": _ID},
+                    "Reset a built-in profile, or delete a custom one; a profile in use by "
+                    "tasks, schedules, agents or chats needs replacement_profile_id.",
+                    {
+                        "profile_id": _ID,
+                        "expected_revision": _ID,
+                        "replacement_profile_id": _ID,
+                    },
                     ("profile_id", "expected_revision"),
                 ),
             ],
@@ -481,4 +502,4 @@ def system_management_tools() -> list[ToolDefinition]:
                 ),
             ],
         ),
-    ]
+    )

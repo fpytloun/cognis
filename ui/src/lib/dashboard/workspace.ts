@@ -1,4 +1,5 @@
 import { get, writable, type Readable } from 'svelte/store';
+import type { DeliverableIcon } from '$lib/types/api';
 
 export type WorkspaceDeviceClass = 'desktop' | 'tablet' | 'phone';
 export type WorkspaceEntityKind = 'conversation' | 'agent' | 'task' | 'schedule' | 'attention' | 'artifact' | 'deliverable';
@@ -26,6 +27,10 @@ export interface WorkspaceWindowInput {
   status?: string | null;
   canonicalHref: string;
   agentId?: string | null;
+  /** A deliverable window's identity icon; the dock shows it instead of an agent avatar. */
+  icon?: DeliverableIcon | null;
+  /** A document window's sidebar, shown or hidden by the window's panel toggle; it follows the window through revisions. */
+  sidebarOpen?: boolean;
   ephemeral?: boolean;
 }
 
@@ -378,6 +383,9 @@ export function serializeWorkspaceWindows(
     version: 1,
     windows: cloneWindows(windows.filter((window) => !window.ephemeral)).map((window) => ({
       ...window,
+      // Fetched with the document on mount; not a persisted preference.
+      icon: undefined,
+      sidebarOpen: undefined,
       refreshToken: 0,
       focusRevision: 1,
     })),
@@ -862,7 +870,7 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
 
   updateMetadata(
     key: string,
-    metadata: { title: string; status?: string | null; agentId?: string | null },
+    metadata: { title?: string; status?: string | null; agentId?: string | null; icon?: DeliverableIcon | null; sidebarOpen?: boolean },
   ): void {
     this.store.update((windows) => windows.map((window) => (
       window.key === key ? { ...window, ...metadata } : window

@@ -157,6 +157,32 @@ async def _noop(_: ChatV2RuntimeRelayEnvelope) -> None:
     return None
 
 
+@pytest.mark.asyncio
+async def test_superseded_receive_does_not_report_delivery_expiry() -> None:
+    applied: list[ChatV2RuntimeRelayEnvelope] = []
+
+    async def apply(envelope: ChatV2RuntimeRelayEnvelope) -> None:
+        applied.append(envelope)
+
+    relay = _relay(apply=apply)
+    superseded = relay_module.RELAY_DROPPED.labels(reason="superseded")
+    stale = relay_module.RELAY_DROPPED.labels(reason="stale")
+    superseded_before = superseded._value.get()
+    stale_before = stale._value.get()
+    assert await relay.receive(_envelope(revision=3).encoded())
+    assert not await relay.receive(_envelope(revision=2).encoded())
+    assert len(applied) == 1
+    assert superseded._value.get() == superseded_before + 1
+    assert stale._value.get() == stale_before
+
+    expired = _envelope(revision=4).model_copy(
+        update={"generated_at": datetime.now(UTC) - timedelta(seconds=31)}
+    )
+    assert not await relay.receive(expired.encoded())
+    assert len(applied) == 1
+    assert stale._value.get() == stale_before + 1
+
+
 def _context(*, fence: int = 7, turn: str = "turn-1") -> RelayGenerationContext:
     return RelayGenerationContext(
         direct_request_id="request-1",
@@ -940,6 +966,29 @@ async def test_publisher_eval_contract_preserves_terminal_precedence() -> None:
 
 
 @pytest.mark.asyncio
+async def test_superseded_publish_preserves_current_update_without_delivery_expiry() -> None:
+    redis = _AdmissionFakeRedis()
+    current = _envelope(revision=3)
+    redis.current = current
+    relay = _relay(redis)
+    superseded = relay_module.RELAY_DROPPED.labels(reason="superseded")
+    stale = relay_module.RELAY_DROPPED.labels(reason="stale")
+    superseded_before = superseded._value.get()
+    stale_before = stale._value.get()
+    relay.enqueue(_envelope(revision=2))
+    publisher = asyncio.create_task(relay._publisher_loop())  # noqa: SLF001
+    try:
+        await asyncio.wait_for(relay._drain(), timeout=1)  # noqa: SLF001
+    finally:
+        relay._stop.set()  # noqa: SLF001
+        await asyncio.wait_for(publisher, timeout=1)
+
+    assert redis.current == current
+    assert superseded._value.get() == superseded_before + 1
+    assert stale._value.get() == stale_before
+
+
+@pytest.mark.asyncio
 async def test_no_subscriber_short_circuits_durable_validation() -> None:
     validated = False
 
@@ -951,6 +1000,37 @@ async def test_no_subscriber_short_circuits_durable_validation() -> None:
     relay = _relay(validator=validator, subscriber=lambda _: False)
     assert not await relay.receive(_envelope().encoded())
     assert not validated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compressed", [False, True], ids=["legacy", "compressed"])
+async def test_unservable_envelopes_are_dropped_before_strict_decoding(
+    monkeypatch: pytest.MonkeyPatch, compressed: bool
+) -> None:
+    """Every controller hears every envelope; it fully decodes only what it can apply."""
+
+    strictly_decoded: list[bytes] = []
+    real_decode = relay_module._decode_wire_sync  # noqa: SLF001
+
+    def strict_decode(payload: bytes) -> ChatV2RuntimeRelayEnvelope | None:
+        strictly_decoded.append(payload)
+        return real_decode(payload)
+
+    relay = _relay(subscriber=lambda conversation_id: conversation_id == "served")
+    foreign = _large_envelope("x" * (MAX_PAYLOAD_BYTES + 64 * 1024)) if compressed else _envelope()
+    own = foreign.model_copy(update={"origin": relay.origin})
+
+    def wire(envelope: ChatV2RuntimeRelayEnvelope) -> bytes:
+        return _wire_bytes(_wire_wrapper(envelope)) if compressed else envelope.encoded()
+
+    monkeypatch.setattr(relay_module, "_decode_wire_sync", strict_decode)
+    assert not await relay.receive(wire(foreign))
+    assert not await relay.receive(wire(own))
+    assert strictly_decoded == []
+
+    served = foreign.model_copy(update={"conversation_id": "served", "event_id": "served"})
+    assert await relay.receive(wire(served))
+    assert len(strictly_decoded) == 1
 
 
 @pytest.mark.asyncio

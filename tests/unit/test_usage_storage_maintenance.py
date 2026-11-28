@@ -82,6 +82,30 @@ async def test_storage_price_revision_late_finalize_and_backfill_rebuild(
 
 
 @pytest.mark.asyncio
+async def test_storage_price_configured_later_prices_earlier_unpriced_attempts(
+    usage_storage: UsageStorageHarness,
+) -> None:
+    h = usage_storage
+    unpriced = h.event()
+    assert h.writer.try_emit(unpriced)
+    await h.pump()
+    async with h.sessions() as session:
+        valuation = await session.scalar(select(UsageValuationRow))
+        assert valuation.historical_status == "unpriced"
+
+    h.clock.now += timedelta(hours=1)
+    configured = h.price().model_copy(update={"effective_at": h.clock.now})
+    await h.maintenance.publish_price(configured)
+    await h.pump()
+    async with h.sessions() as session:
+        valuation = await session.scalar(select(UsageValuationRow))
+        assert valuation.historical_revision_id == "price_1"
+        # 1000 input tokens at $2/M plus 100 output tokens at $4/M.
+        assert valuation.historical_cost == Decimal("0.0024")
+        assert valuation.current_cost == Decimal("0.0024")
+
+
+@pytest.mark.asyncio
 async def test_storage_proxy_retirement_keeps_late_finalized_same_start_day(
     usage_storage: UsageStorageHarness,
 ) -> None:

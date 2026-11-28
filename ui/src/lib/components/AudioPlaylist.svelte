@@ -5,15 +5,41 @@
   import { audioPlayer } from '$lib/stores/audio-player';
   import PlaybackSpeedButton from '$lib/components/PlaybackSpeedButton.svelte';
   import { applyMediaPlaybackRate } from '$lib/utils/playback-rate';
-  let { parts, playbackKey, rich = false, complete = true }: {
+  let { parts, playbackKey, rich = false, complete = true, offsets = [], mono = false, positionMs = $bindable(0) }: {
     parts: SpeechPart[]; playbackKey: string; rich?: boolean; complete?: boolean;
+    /** Timeline start of each part in ms; seekTo and positionMs use this timeline. */
+    offsets?: number[];
+    /** Downmix to mono, so a two-track recording plays in both ears. */
+    mono?: boolean;
+    positionMs?: number;
   } = $props();
+  let downmix: AudioContext | null = null;
+  /** Seek on the parts timeline (ms), switching part when needed. */
+  export function seekTo(ms: number) {
+    let target = 0;
+    for (let i = 0; i < parts.length; i++) if ((offsets[i] ?? 0) <= ms) target = i;
+    const seconds = Math.max(0, (ms - (offsets[target] ?? 0)) / 1000);
+    if (target === index && audio && Number.isFinite(audio.duration)) {
+      audio.currentTime = Math.min(seconds, audio.duration); remember();
+    } else {
+      restoreTime = seconds; playAfterLoad = playing; index = target;
+    }
+  }
+  function enableDownmix() {
+    // Web Audio needs same-origin media; a cross-origin source would play silence.
+    if (!mono || downmix || !audio || typeof AudioContext === 'undefined') return;
+    try { if (new URL(audio.currentSrc || src, location.href).origin !== location.origin) return; } catch { return; }
+    downmix = new AudioContext();
+    const gain = downmix.createGain();
+    gain.channelCount = 1; gain.channelCountMode = 'explicit'; gain.channelInterpretation = 'speakers';
+    downmix.createMediaElementSource(audio).connect(gain).connect(downmix.destination);
+  }
   let audio: HTMLAudioElement;
   let index = $state(0), time = $state(0), duration = $state(0);
   let playing = $state(false), error = $state(''), src = $state('');
   let started = $state(false);
   let waiting = $state(false);
-  let restoreTime = 0, playAfterLoad = false, playingPart = '';
+  let restoreTime = 0, playAfterLoad = false, playingPart = '', resumeAfterError = false, resuming = false;
   const storageKey = untrack(() => `cognis.audio-position.${playbackKey}`);
   try {
     const position = JSON.parse(localStorage.getItem(storageKey) ?? 'null');
@@ -24,16 +50,25 @@
   } catch { /* Browser-local resume is optional. */ }
   $effect(() => {
     const part = parts[index];
-    const position = `${index}:${part?.artifact_id ?? ''}`;
-    // Refreshing signed links must not reset audio that is already playing.
-    if (part && (position !== playingPart || (error && part.audio_url !== src))) {
+    if (!part) return;
+    const position = `${index}:${part.artifact_id ?? ''}`;
+    if (position !== playingPart) {
       const reload = src === part.audio_url;
       playingPart = position; src = part.audio_url; error = '';
       if (reload && audio) audio.load();
+      return;
+    }
+    // A refreshed signed link replaces the old one in place, at the same position.
+    // Playing audio keeps its link until it pauses or the old link fails.
+    if (part.audio_url !== src && (!playing || error)) {
+      restoreTime = untrack(() => time); playAfterLoad = resumeAfterError; resuming = resumeAfterError;
+      resumeAfterError = false;
+      src = part.audio_url; error = '';
     }
   });
   function remember() {
     time = audio?.currentTime ?? 0;
+    positionMs = (offsets[index] ?? 0) + Math.round(time * 1000);
     try { localStorage.setItem(storageKey, JSON.stringify({ part: index, time })); } catch { /* Optional. */ }
   }
   $effect(() => {
@@ -52,6 +87,8 @@
   async function play() {
     // Explicit playback owns pending loads too, including a completed playlist's restart.
     audioPlayer.attach(playbackKey, audio, { togglePause: toggle });
+    enableDownmix();
+    if (downmix?.state === 'suspended') void downmix.resume();
     if (audio.ended) {
       if (!complete && index + 1 === parts.length) {
         waiting = true; audioPlayer.buffering(playbackKey, audio, true); return;
@@ -93,7 +130,10 @@
     restoreTime = 0; remember();
     if (playAfterLoad) {
       playAfterLoad = false;
-      if (audioPlayer.isCurrent(playbackKey, audio)) void play();
+      // An expired link released playback; resume unless another player took over.
+      const resume = resuming && $audioPlayer.currentKey === null;
+      resuming = false;
+      if (resume || audioPlayer.isCurrent(playbackKey, audio)) void play();
     }
   }
   function ended() {
@@ -107,7 +147,7 @@
   function format(value: number) {
     return `${Math.floor(value / 60)}:${Math.floor(value % 60).toString().padStart(2, '0')}`;
   }
-  onDestroy(() => { remember(); if (audio) audioPlayer.stopIfKey(playbackKey, audio); });
+  onDestroy(() => { remember(); if (audio) audioPlayer.stopIfKey(playbackKey, audio); void downmix?.close(); });
 </script>
 
 <div class="space-y-2" aria-label="Audio playback">
@@ -120,7 +160,10 @@
       if (!audioPlayer.isCurrent(playbackKey, audio)) { audio.pause(); return; }
       playing = true; started = true; applyMediaPlaybackRate(audio, $audioPlayer.playbackRate);
     }}
-    onerror={() => { playing = false; audioPlayer.stopIfKey(playbackKey, audio); error = 'Audio could not load. Reopen Listen to refresh the link.'; }}></audio>
+    onerror={() => {
+      resumeAfterError = playing; playing = false; audioPlayer.stopIfKey(playbackKey, audio);
+      error = 'Audio could not load. Reopen Listen to refresh the link.';
+    }}></audio>
   <div class="audio-playlist-controls flex items-center gap-2">
     <div class="audio-transport" role="group" aria-label="Audio transport">
     {#if rich || playing}

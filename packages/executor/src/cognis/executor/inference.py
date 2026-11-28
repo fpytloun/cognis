@@ -25,6 +25,7 @@ from cognis.providers.llm.hosted import (
     is_openrouter_catalog,
 )
 from cognis.providers.llm.image_api import image_api_kwargs
+from cognis.providers.llm.stt_segments import openai_request_fields, parse_openai_segments
 from cognis.providers.llm.usage_binding import UsageBinding, observed_sdk
 from cognis.providers.llm.usage_http import observed_http
 
@@ -243,6 +244,7 @@ class InferenceHandler:
         prompt: str | None = None,
         language: str | None = None,
         usage_binding: UsageBinding | None = None,
+        segments: bool = False,
     ) -> dict[str, Any]:
         from cognis.executor.audio_preprocessing import (
             prepare_audio_for_stt as _prepare_audio_for_stt,
@@ -266,6 +268,7 @@ class InferenceHandler:
                 prompt=prompt,
                 request_kwargs=request_kwargs,
                 usage_binding=usage_binding,
+                segments=segments,
             )
             return result.model_dump()
         api_base = request_kwargs.get("api_base") or request_kwargs.get("base_url")
@@ -291,8 +294,7 @@ class InferenceHandler:
             },
         )
         data: dict[str, str] = {"model": wire_model}
-        if wire_model.rsplit("/", 1)[-1] == "whisper-1":
-            data["response_format"] = "verbose_json"
+        data.update(openai_request_fields(wire_model, segments=segments))
         if prompt:
             data["prompt"] = prompt
         if language:
@@ -316,11 +318,13 @@ class InferenceHandler:
             except httpx.HTTPStatusError as exc:
                 raise RuntimeError(_sanitize_http_error_detail(exc)) from exc
         payload = response.json()
+        parsed = parse_openai_segments(payload) if segments else None
         return {
             "text": payload.get("text", ""),
             "model": model,
             "language": payload.get("language"),
             "duration_seconds": payload.get("duration"),
+            "segments": [item.model_dump() for item in parsed] if parsed is not None else None,
         }
 
     async def synthesize(

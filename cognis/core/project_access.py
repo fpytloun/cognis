@@ -129,9 +129,12 @@ async def can_read_conversation(session: AsyncSession, row: Any, user_email: str
 
     if row is None or getattr(row, "status", None) == "deleted":
         return False
+    context_data = getattr(row, "context_data", None) or {}
+    # Document chats are the owner's audit; their readers read through the document.
     if (
         getattr(row, "context_type", None) in _MANAGED_CONTEXT_TYPES
-        or bool((getattr(row, "context_data", None) or {}).get("app_contact_binding_id"))
+        or bool(context_data.get("app_contact_binding_id"))
+        or context_data.get("kind") == "document_chat"
     ) and row.user_email != user_email:
         return False
     return await can_read_project_resource(
@@ -254,6 +257,8 @@ def project_assignment_refusal(row: Any) -> str | None:
     data = context.platform_data if isinstance(context.platform_data, dict) else {}
     if data.get("app_contact_binding_id"):
         return "Managed app channel exchanges are private to their recipient."
+    if data.get("kind") == "document_chat":
+        return "Document chats are private to their document's owner and reader."
     if data.get("kind") == "task_control" or str(context.type) == "task":
         return "Task conversations use their task's project."
     if str(context.type) in _MANAGED_CONTEXT_TYPES:
@@ -346,6 +351,12 @@ async def change_conversation_visibility(
 
     from cognis.core.content_projects import conversation_document_scope
 
+    if visibility != "private" and (row.context_data or {}).get("kind") == "document_chat":
+        raise ProjectAssignmentError(
+            "Document chats are private to their document's owner and reader.",
+            status_code=409,
+            code="document_chat_private",
+        )
     await _lock_conversation(session, row)
     old_scope = await conversation_document_scope(session, row)
     row.visibility = visibility

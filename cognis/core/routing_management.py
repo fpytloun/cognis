@@ -44,7 +44,7 @@ def route_model_is_eligible(task_type: str, *, model_id: str, model_info: Any) -
     )
     names = [model_id, getattr(model_info, "display_name", "") or ""]
     names = [name.strip().lower().replace("_", "-") for name in names]
-    if task_type == "speech_to_text":
+    if task_type in {"speech_to_text", "recording_transcription"}:
         if getattr(model_info, "supports_transcription", False):
             return True
         if mode:

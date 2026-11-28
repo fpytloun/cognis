@@ -1,5 +1,6 @@
 import { settingsTabVisible, type SettingsTab } from '$lib/settings-navigation';
 import { availableNavigationItems } from '$lib/navigation';
+import type { DeliverableIcon } from '$lib/types/api';
 
 export const entityKinds = ['agent', 'project', 'conversation', 'task', 'schedule', 'deliverable', 'artifact'] as const;
 export type EntityKind = typeof entityKinds[number];
@@ -26,6 +27,8 @@ export interface PaletteItem {
   project_avatar_url?: string | null;
   project_icon?: string | null;
   project_color?: string | null;
+  /** A deliverable's identity icon, resolved by the server. */
+  icon?: DeliverableIcon | null;
   origin?: 'agent' | 'user' | 'other' | null;
   producer_name?: string | null;
   status: string | null;

@@ -32,11 +32,14 @@ from cognis.api.models import (
     MfaStatusResponse,
     NativeTokenResponse,
     PasswordChangeRequest,
+    ProfileResponse,
     ProfileUpdateRequest,
     RefreshRequest,
     SetupRequest,
 )
 from cognis.api.proxy import trusted_request_scheme
+from cognis.api.routes.users import snapshot_user_avatar
+from cognis.api.serializers import user_avatar_url
 from cognis.mfa import (
     CHALLENGE_TTL,
     MFA_POLICY_KEY,
@@ -226,7 +229,12 @@ async def _issue_authenticated_session(
     )
     await session.commit()
     body = BrowserSessionResponse(
-        user={"email": user.email, "name": user.name, "role": user.role},
+        user={
+            "email": user.email,
+            "name": user.name,
+            "role": user.role,
+            "avatar_url": user_avatar_url(user),
+        },
         expires_at=browser_session.expires_at,
         recovery_codes=recovery_codes,
     )
@@ -594,7 +602,12 @@ async def refresh(
         )
         await session.commit()
         body = BrowserSessionResponse(
-            user={"email": user.email, "name": user.name, "role": user.role},
+            user={
+                "email": user.email,
+                "name": user.name,
+                "role": user.role,
+                "avatar_url": user_avatar_url(user),
+            },
             expires_at=browser_session.expires_at,
         )
         response = JSONResponse(content=body.model_dump(mode="json"))
@@ -626,10 +639,29 @@ async def logout(request: Request, payload: LogoutRequest | None = None) -> Resp
     return response
 
 
-@router.get("/api/auth/me")
-async def me(request: Request) -> dict[str, str | None]:
+@router.post("/api/auth/feedback-identity")
+async def feedback_identity(request: Request, response: Response) -> dict[str, str]:
+    """Exchange authenticated browser identity for explicit public-link requests."""
     user = request.state.user
-    return {"email": user.email, "name": user.name, "role": user.role}
+    async with request.app.state.session_factory() as session:
+        row = await get_user(session, user.email)
+        if row is None or not row.is_active:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        token = request.app.state.auth_provider.sign_access_token(
+            row.email, row.name, row.role, auth_version=row.auth_version, expires_in=60
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return {"token": token}
+
+
+@router.get("/api/auth/me", response_model=ProfileResponse)
+async def me(request: Request) -> ProfileResponse:
+    user = request.state.user
+    async with request.app.state.session_factory() as session:
+        row = await get_user(session, user.email)
+    return ProfileResponse(
+        email=user.email, name=user.name, role=user.role, avatar_url=user_avatar_url(row)
+    )
 
 
 @router.get("/api/auth/mfa", response_model=MfaStatusResponse)
@@ -756,16 +788,27 @@ async def regenerate_mfa_recovery_codes(
     return MfaRecoveryCodesResponse(recovery_codes=codes)
 
 
-@router.patch("/api/auth/me")
-async def update_profile(request: Request, payload: ProfileUpdateRequest) -> dict[str, str | None]:
-    """Update the current user's profile (name only)."""
+@router.patch("/api/auth/me", response_model=ProfileResponse)
+async def update_profile(request: Request, payload: ProfileUpdateRequest) -> ProfileResponse:
+    """Update the current user's name and avatar."""
     current = require_current_user(request)
+    avatar_change: dict[str, str | None] = {}
+    if "avatar_image_id" in payload.model_fields_set:
+        avatar_change["avatar_image_id"] = (
+            await snapshot_user_avatar(
+                request, payload.avatar_image_id, actor=current.email, owner=current.email
+            )
+            if payload.avatar_image_id
+            else None
+        )
     async with request.app.state.session_factory() as session:
-        user = await update_user(session, current.email, name=payload.name)
+        user = await update_user(session, current.email, name=payload.name, **avatar_change)
         if user is None:
             raise api_exception(404, "not_found", "User not found")
         await session.commit()
-    return {"email": user.email, "name": user.name, "role": user.role}
+    return ProfileResponse(
+        email=user.email, name=user.name, role=user.role, avatar_url=user_avatar_url(user)
+    )
 
 
 @router.post("/api/auth/change-password", response_model=dict[str, bool])

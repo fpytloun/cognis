@@ -484,6 +484,91 @@ async def test_runtime_relay_classifies_message_items_without_observer_failure()
 
 
 @pytest.mark.asyncio
+async def test_earlier_turn_runtime_item_does_not_stop_the_current_turn_relay() -> None:
+    """A background delegate of an earlier turn reports progress while a new turn runs."""
+    from cognis.core.chat_v2_runtime_relay import ChatV2RuntimeRedisRelay
+
+    context = RelayGenerationContext(
+        direct_request_id="request-2",
+        turn_id="turn-2",
+        session_id="session-1",
+        conversation_id="conversation-1",
+        owner_controller_id="controller-a",
+        owner_incarnation_id="boot-a",
+        fencing_token=7,
+    )
+    relay = ChatV2RuntimeRedisRelay(
+        redis_service=SimpleNamespace(),  # type: ignore[arg-type]
+        shared_secret="relay-shared-secret",
+        controller_id="controller-a",
+        incarnation_id="boot-a",
+        durable_validator=AsyncMock(return_value=AdmissionDecision.ACCEPT),
+        apply_callback=AsyncMock(),
+        has_subscriber=lambda _: True,
+    )
+    enqueued: list[ChatV2RuntimeRelayEnvelope] = []
+    relay.enqueue = lambda envelope, **_: enqueued.append(envelope) or True  # type: ignore[method-assign]
+    manager = WebSocketConnectionManager(
+        SimpleNamespace(
+            state=SimpleNamespace(
+                turn_scheduler=SimpleNamespace(
+                    relay_generation_context=Mock(return_value=context),
+                    running_turn_state=Mock(return_value={"status": "running"}),
+                ),
+                chat_v2_runtime_relay=relay,
+            )
+        )
+    )
+
+    def stream(message_id: str, turn_id: str) -> Any:
+        item = assistant_stream_runtime_item(
+            {"content": message_id, "message_id": message_id, "turn_id": turn_id}, local=0
+        )
+        assert item is not None
+        return item
+
+    await manager.send_chat_v2_runtime_to_conversation(
+        "conversation-1",
+        volatile_items=[stream("earlier", "turn-1")],
+        active_session_id="session-1",
+    )
+    await manager.send_chat_v2_runtime_to_conversation(
+        "conversation-1",
+        volatile_items=[stream("current", "turn-2")],
+        active_session_id="session-1",
+    )
+
+    assert [[item.content for item in envelope.volatile_items] for envelope in enqueued] == [
+        [],
+        ["current"],
+    ]
+
+    # Without a Redis relay, local subscribers keep receiving that progress.
+    local = WebSocketConnectionManager(
+        SimpleNamespace(
+            state=SimpleNamespace(
+                turn_scheduler=SimpleNamespace(
+                    relay_generation_context=Mock(return_value=context),
+                    running_turn_state=Mock(return_value={"status": "running"}),
+                ),
+            )
+        )
+    )
+    fanned_out: list[list[str]] = []
+
+    async def fanout(_: str, *, volatile_items: list[Any], **__: Any) -> None:
+        fanned_out.append([item.content for item in volatile_items])
+
+    local._fanout_chat_v2_runtime = fanout  # type: ignore[method-assign]  # noqa: SLF001
+    await local.send_chat_v2_runtime_to_conversation(
+        "conversation-1",
+        volatile_items=[stream("earlier", "turn-1")],
+        active_session_id="session-1",
+    )
+    assert fanned_out == [["earlier"]]
+
+
+@pytest.mark.asyncio
 async def test_terminal_relay_precedes_durable_settlement_but_requires_current_owner() -> None:
     from cognis.api.chat_v2.schemas import RuntimeAuthority
 
@@ -1296,8 +1381,10 @@ async def test_schedule_action_cluster_invalidation_forwards_schedule_id_to_owne
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "admin"])
 async def test_chat_v2_subscribe_denial_does_not_mutate_registry(
     monkeypatch: pytest.MonkeyPatch,
+    role: str,
 ) -> None:
     manager = SimpleNamespace(
         errors=[],
@@ -1305,24 +1392,31 @@ async def test_chat_v2_subscribe_denial_does_not_mutate_registry(
         send_error=AsyncMock(),
         subscribe_chat_v2=lambda *args, **kwargs: manager.subscribed.append((args, kwargs)),
     )
-    connection = SimpleNamespace(chat_v2_scopes={}, chat_v2_cursors={})
+    connection = SimpleNamespace(
+        chat_v2_scopes={}, chat_v2_cursors={}, user_email="bob@example.com", role=role
+    )
     scope = TimelineScope(
-        key="task_step:step-1",
-        kind="task_step",
-        task_id="task-1",
-        step_run_id="step-1",
+        key="conversation:conv-1",
+        kind="conversation",
         conversation_id="conv-1",
-        session_id="session-1",
     )
     monkeypatch.setattr(
         websocket_module,
         "_rehydrate_chat_v2_scope",
         AsyncMock(return_value=scope),
     )
-    monkeypatch.setattr(websocket_module, "_authorize_chat_v2_scope", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        websocket_module,
+        "get_conversation",
+        AsyncMock(return_value=SimpleNamespace(user_email="alice@example.com", status="active")),
+    )
 
     await _handle_chat_v2_subscribe(
-        SimpleNamespace(state=SimpleNamespace(chat_v2_cursor_secret="secret")),
+        SimpleNamespace(
+            state=SimpleNamespace(
+                chat_v2_cursor_secret="secret", session_factory=lambda: _NullSession()
+            )
+        ),
         manager,
         connection,
         {"scope": scope.model_dump(), "cursor": "cursor"},
@@ -1331,6 +1425,7 @@ async def test_chat_v2_subscribe_denial_does_not_mutate_registry(
     assert manager.subscribed == []
     assert connection.chat_v2_scopes == {}
     assert connection.chat_v2_cursors == {}
+    assert manager.send_error.await_args.kwargs["code"] == "forbidden"
 
 
 @pytest.mark.asyncio
@@ -1897,6 +1992,9 @@ class _RuntimeSnapshotScheduler:
 
 
 class _RuntimeSnapshotSessionCache:
+    async def load_context_usage(self, session_id: str) -> None:
+        return None
+
     def active_thinking_snapshots(self, session_id: str) -> list[dict[str, object]]:
         assert session_id == "sess-1"
         return [{"message_id": "msg-1", "blocks": [{"block_id": "think-1", "content": "thought"}]}]
@@ -4310,6 +4408,36 @@ async def test_chunk_dropped_when_buffer_full() -> None:
     blocked_ws.release.set()
     await connection.wait_outbound_drained()
     await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_side_thread_delta_never_waits_for_a_full_buffer() -> None:
+    """A stalled tab cannot hold up the side-thread turn that streams to it."""
+    blocked_ws = _BlockedWebSocket()
+    connection = AuthenticatedWebSocket(
+        connection_id="test",
+        websocket=cast(Any, blocked_ws),
+        user_email="user@test.com",
+        role="user",
+    )
+    try:
+        await connection.send_json({"type": "message_start", "message_id": "head"})
+        await blocked_ws.started.wait()
+        for index in range(DEFAULT_OUTBOUND_BUFFER):
+            await connection.send_json(
+                {"type": "side_thread_delta", "thread_id": "t", "text": str(index)}
+            )
+
+        await asyncio.wait_for(
+            connection.send_json({"type": "side_thread_delta", "thread_id": "t", "text": "new"}),
+            timeout=1,
+        )
+
+        assert connection._outbound_queue.qsize() == DEFAULT_OUTBOUND_BUFFER  # noqa: SLF001
+        assert blocked_ws.closed is None
+    finally:
+        blocked_ws.release.set()
+        await connection.close()
 
 
 @pytest.mark.asyncio

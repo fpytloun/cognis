@@ -45,6 +45,13 @@ steps (even with primary agents), secondary delegates, compaction, background jo
 and hooks. The serving target's settings apply after fallback. Backend capability
 limits take precedence: unsupported extended TTLs use `5m`.
 
+Agent turns keep the cache warm across long tool calls and shorten history when a
+turn starts after the cache expired. See
+[Context management](context-management.md#prompt-cache-keepalive). Keepalive
+refreshes are recorded with usage purpose `cache_keepalive`, so their cost is
+visible separately from inference. Anthropic does not document how cache reads
+count toward Claude subscription limits; treat refreshes as usage against the plan.
+
 The retired `session.anthropic_cache_ttl` value is no longer exposed or consumed.
 Existing models without explicit per-model settings adopt these defaults; the old
 global `5m` value is not copied into primary settings. No history or credentials

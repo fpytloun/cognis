@@ -27,6 +27,7 @@ import Server from 'lucide-svelte/icons/server';
 
   import { api } from '$lib/api/client';
   import SkillDetailSheet from '$lib/components/skills/SkillDetailSheet.svelte';
+  import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import { addToast } from '$lib/stores/toasts';
@@ -756,8 +757,9 @@ import Server from 'lucide-svelte/icons/server';
       </div>
 
       {#if showImportForm}
-        <div class="bg-raised border border-control-border rounded-lg p-4 space-y-4">
-          <h3 class="text-lg font-medium text-foreground">Import Skill</h3>
+        <BlockingDialog label="Import skill" panelClass="max-w-2xl" bodyClass="space-y-4" onClose={() => showImportForm = false}
+          backdropDismissible={!importForm.url && !importForm.content && !importForm.packageB64 && !importForm.name && !importForm.tags}>
+          <h3 class="text-lg font-semibold text-strong">Import skill</h3>
           <div class="flex flex-wrap gap-2">
             <Button size="sm" variant={importMode === 'url' ? 'primary' : 'secondary'} onclick={() => importMode = 'url'}>URL</Button>
             <Button size="sm" variant={importMode === 'content' ? 'primary' : 'secondary'} onclick={() => importMode = 'content'}>Paste content</Button>
@@ -790,10 +792,10 @@ import Server from 'lucide-svelte/icons/server';
           </div>
           <label class="flex items-center gap-2 text-sm text-muted"><input type="checkbox" bind:checked={importForm.autoLoad} class="rounded border-control-border" /> Attach to all agents</label>
           <div class="flex gap-2 justify-end">
-            <Button variant="ghost" size="sm" onclick={() => showImportForm = false}>Cancel</Button>
+            <Button variant="secondary" size="sm" onclick={() => showImportForm = false}>Cancel</Button>
             <Button variant="primary" size="sm" onclick={importSkill}>Import</Button>
           </div>
-        </div>
+        </BlockingDialog>
       {/if}
 
       {#if filteredSkills.length === 0}

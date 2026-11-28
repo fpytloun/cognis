@@ -70,9 +70,11 @@ test('compaction-tail recovery keeps an idle chat renderable and navigable', asy
     await page.getByRole('button', { name: 'Open conversations', exact: true }).click();
   }
   await page.getByRole('button', { name: 'Expand conversation filters', exact: true }).click();
-  await page.getByRole('button', { name: 'Task', exact: true }).click();
+  await page.getByRole('button', { name: 'Channel', exact: true }).click();
+  await page.getByRole('option', { name: 'Web', exact: true }).click();
+  await page.getByRole('option', { name: 'Task chat', exact: true }).click();
   await page.getByRole('link', { name: /Release safety review B$/ }).click();
-  await expect(page).toHaveURL(url => url.pathname === '/chat/conv-task-chat-b' && url.searchParams.get('status') === 'task');
+  await expect(page).toHaveURL(url => url.pathname === '/chat/conv-task-chat-b');
   await expect(page.getByRole('textbox', { name: 'Chat message', exact: true })).toBeEditable();
   expect(errors).toEqual([]);
   expect(fixture.unmockedRequests()).toEqual([]);

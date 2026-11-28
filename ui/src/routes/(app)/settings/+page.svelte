@@ -3,15 +3,18 @@
   import { ALL_SETTINGS_TABS as ALL_TABS, USER_SETTINGS_TABS as USER_TABS, type SettingsTab } from '$lib/settings-navigation';
   import { beforeNavigate, goto } from '$app/navigation';
   import { onMount, tick, untrack } from 'svelte';
-  import { SvelteMap } from 'svelte/reactivity';
 
   import type { MCPEnvVar } from '$lib/agents';
   import { api, asApiError } from '$lib/api/client';
   import { THEME_FAMILIES, type ThemeFamily } from '$lib/theme/catalog';
   import { deriveGettingStartedSteps } from '$lib/getting-started';
-  import { formatMcpOAuthStatus, isMcpOAuthStatusCritical, type MCPOAuthStatus } from '$lib/mcp-oauth-status';
+  import McpOAuthPanel from '$lib/components/settings/McpOAuthPanel.svelte';
+  import McpExecutorChecklist from '$lib/components/settings/McpExecutorChecklist.svelte';
+  import StepProfilesSettings from '$lib/components/settings/StepProfilesSettings.svelte';
+  import Pencil from 'lucide-svelte/icons/pencil';
+  import Server from 'lucide-svelte/icons/server';
+  import Trash2 from 'lucide-svelte/icons/trash-2';
   import { applyProviderPresetDefaults, PROVIDER_PRESETS, collectModelOptions, createProviderForm, deriveProviderId, isChatModel, isSpeechModelForRoute, modelEntryFromMetadata, parseExecutorSelector, presetHasBaseUrl, presetNeedsAuth, PRESET_LABELS, providerExecutorTargetError, providerFormToPayload, providerFormToUpdatePayload, providerRequiresExecutorLocation, type ProviderFormState, type ProviderModelOption, type ProviderPreset } from '$lib/providers';
-  import { STEP_PROFILE_CAPABILITIES, STEP_PROFILE_GROUPS } from '$lib/workflows';
   import { defaultModelEntry, type LocalModelDeployment, type LocalModelTargetStatus, type ModelEntry } from '$lib/types/api';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import ProviderStatusBadge from '$lib/components/ProviderStatusBadge.svelte';
@@ -34,7 +37,11 @@
   import WebBackendEditModal from '$lib/components/settings/WebBackendEditModal.svelte';
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Button from '$lib/components/ui/Button.svelte';
+  import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import AvatarField from '$lib/components/AvatarField.svelte';
+  import Badge from '$lib/components/ui/Badge.svelte';
   import Card from '$lib/components/ui/Card.svelte';
+  import DeleteUserDataDialog from '$lib/components/settings/DeleteUserDataDialog.svelte';
   import InferenceRoutes from '$lib/components/settings/InferenceRoutes.svelte';
   import VideoSettings from '$lib/components/settings/VideoSettings.svelte';
   import type { InferenceRoute } from '$lib/inference-routes';
@@ -78,7 +85,18 @@
     localExecutorTypesUnavailable,
     providerInferenceExecutors,
     providerSelectorCapabilityWarning,
-    validateStdioCommand
+    validateStdioCommand,
+    applyExecutorDraft,
+    executorDraftChanges,
+    programRuntimeHostEnabled,
+    mcpServerAssignmentUpdates,
+    mcpServerExecutorIds,
+    stageExecutorDraft,
+    executorNativeToolCatalog,
+    toggleExecutorTool,
+    toggleExecutorToolGroup,
+    type ExecutorDraft,
+    type ExecutorDraftPatch
   } from '$lib/executors';
   import type {
     ApiKeyCreateResponse,
@@ -104,7 +122,6 @@
     SystemDiagnostics,
     MCPAuthConfig,
     MCPServerConfigResponse,
-    StepProfileDefinition,
     ToolDefinitionSummary,
     UserDetail,
     UserPreferences,
@@ -114,7 +131,7 @@
 
   type CredentialKind = 'token' | 'text' | 'username_password' | 'totp_seed' | 'recovery_codes' | 'browser_storage_state';
   type MCPAuthType = 'none' | 'static_headers' | 'oauth2';
-  type MCPOAuthCallbackMode = 'auto' | 'controller_public' | 'executor_loopback';
+  type MCPOAuthCallbackMode = 'auto' | 'controller_public' | 'executor_loopback' | 'loopback_manual';
   type MCPServerFormState = {
     name: string;
     transport: string;
@@ -140,15 +157,6 @@
     oauthClientMetadataDocumentUrl: string;
     oauthAuthorizationParams: MCPEnvVar[];
   };
-  type MCPOAuthStartState = {
-    authorizationUrl: string;
-    callbackMode?: string | null;
-    oauthExecutorId?: string | null;
-    oauthExecutorName?: string | null;
-    instructions?: string | null;
-    copied: boolean;
-  };
-
   const CREDENTIAL_PAYLOAD_TEMPLATES: Record<CredentialKind, string> = {
     token: '{\n  "token": ""\n}',
     text: '{\n  "value": ""\n}',
@@ -180,7 +188,7 @@
     system: 'system',
     account: 'account'
   };
-  const ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'compaction', 'evaluator', 'audio_narrative', 'speech_to_text', 'text_to_speech', 'image_generation', 'video_generation', 'video_editing', 'video_analysis', 'attachment_analysis', 'embedding'] as const;
+  const ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'compaction', 'evaluator', 'audio_narrative', 'speech_to_text', 'recording_transcription', 'text_to_speech', 'image_generation', 'video_generation', 'video_editing', 'video_analysis', 'attachment_analysis', 'embedding'] as const;
   const TEXT_ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'compaction', 'evaluator', 'audio_narrative'] as const;
   const SAME_SESSION_MODEL_SENTINEL = '__same_session_model__';
   type RoutingKey = (typeof ROUTING_KEYS)[number];
@@ -197,6 +205,7 @@
     { key: 'compaction', label: 'compaction', description: 'Context compaction summaries. Defaults to the same model as the active agent session.', supportsThinking: true },
     { key: 'evaluator', label: 'evaluator', description: 'Workflow step evaluation. Falls back to default if not set.', supportsThinking: true },
     { key: 'speech_to_text', label: 'speech_to_text', description: 'Voice-note transcription. Use models like gpt-4o-transcribe, gpt-4o-mini-transcribe, or whisper.', supportsThinking: false },
+    { key: 'recording_transcription', label: 'Recordings (recording_transcription)', description: 'Background transcription of recordings with timestamps and speakers. Falls back to speech_to_text when unset.', supportsThinking: false },
     { key: 'text_to_speech', label: 'Speech / voice (text_to_speech)', description: 'Default speech provider and model for messages, document narration, podcasts, and conversation mode. Documents prefer their author agent’s accessible TTS provider, model, and voice.', supportsThinking: false },
     { key: 'audio_narrative', label: 'Podcast writing (audio_narrative)', description: 'Text model for source-grounded podcast scripts and optional message adaptation. Narration does not use this model. Inherits the Lite companion model when unset. Choose podcast length in the document’s Listen panel.', supportsThinking: true },
     { key: 'image_generation', label: 'image_generation', description: 'Image-capable model for avatars and tools. Must support image generation.', supportsThinking: false },
@@ -219,6 +228,7 @@
       compaction: { model: null, reasoning_effort: null },
       evaluator: { model: null, reasoning_effort: null },
       speech_to_text: { model: null, reasoning_effort: null },
+      recording_transcription: { model: null, reasoning_effort: null },
       text_to_speech: { model: null, reasoning_effort: null },
       audio_narrative: { model: null, reasoning_effort: null },
       image_generation: { model: null, reasoning_effort: null },
@@ -238,6 +248,7 @@
       compaction: emptyRoutingEntry(),
       evaluator: emptyRoutingEntry(),
       speech_to_text: emptyRoutingEntry(),
+      recording_transcription: emptyRoutingEntry(),
       text_to_speech: emptyRoutingEntry(),
       audio_narrative: emptyRoutingEntry(),
       image_generation: emptyRoutingEntry(),
@@ -318,66 +329,104 @@
   // null/empty closes the sheet.
   let toolPickerExecutorId = $state<string | null>(null);
   let toolPickerQuery = $state('');
-  // Serialize executor tool updates so rapid taps don't race each other on
-  // a stale `exec.enabled_tools` snapshot. We accumulate the latest tool
-  // list per executor and flush it via a single in-flight promise chain.
-  const toolUpdateQueues = new SvelteMap<string, { pending: string[]; inFlight: Promise<void> | null }>();
   const executorLocalInferenceSaveSequences = new Map<string, number>();
+  // Tool selection and runtime configuration edits stay local until Save.
+  // One Save sends one update (at most one runtime reconfigure), guarded by
+  // the configuration version the draft started from.
+  let executorDrafts = $state<Record<string, ExecutorDraft>>({});
+  let executorDraftConflicts = $state<Record<string, string>>({});
+  let executorDraftSavingId = $state<string | null>(null);
 
-  async function queueExecutorToolUpdate(executorId: string, nextTools: string[]): Promise<void> {
-    const current = toolUpdateQueues.get(executorId) ?? { pending: nextTools, inFlight: null };
-    current.pending = nextTools;
-    toolUpdateQueues.set(executorId, current);
-    if (current.inFlight) return;
-
-    const run = async (): Promise<void> => {
-      while (true) {
-        const entry = toolUpdateQueues.get(executorId);
-        if (!entry) return;
-        const toFlush = entry.pending;
-        try {
-          await api.executor.update(executorId, { enabled_tools: toFlush });
-        } catch (err) {
-          addToast(asApiError(err).message, 'error', 4_000, 'Unable to update tools');
-          toolUpdateQueues.delete(executorId);
-          await refreshPageState();
-          return;
-        }
-        // If nothing new arrived while the request was in flight, we're done.
-        const after = toolUpdateQueues.get(executorId);
-        if (!after || after.pending === toFlush) {
-          toolUpdateQueues.delete(executorId);
-          await refreshPageState();
-          return;
-        }
-      }
+  function stageExecutorChange(executor: ExecutorConfig, patch: ExecutorDraftPatch): void {
+    executorDrafts = {
+      ...executorDrafts,
+      [executor.executor_id]: stageExecutorDraft(executorDrafts[executor.executor_id], executor, patch)
     };
-    current.inFlight = run();
-    await current.inFlight;
+  }
+
+  function executorDraftDirty(executor: ExecutorConfig): boolean {
+    return Object.keys(executorDraftChanges(executor, executorDrafts[executor.executor_id])).length > 0;
+  }
+
+  function clearExecutorDraft(executorId: string): void {
+    const { [executorId]: _draft, ...drafts } = executorDrafts;
+    const { [executorId]: _conflict, ...conflicts } = executorDraftConflicts;
+    executorDrafts = drafts;
+    executorDraftConflicts = conflicts;
+  }
+
+  function discardExecutorDraft(executorId: string): void {
+    const conflicted = executorId in executorDraftConflicts;
+    clearExecutorDraft(executorId);
+    if (conflicted) void refreshPageState();
+  }
+
+  async function saveExecutorDraft(executor: ExecutorConfig): Promise<void> {
+    const draft = executorDrafts[executor.executor_id];
+    const changes = executorDraftChanges(executor, draft);
+    if (!draft || executorDraftSavingId || Object.keys(changes).length === 0) return;
+    executorDraftSavingId = executor.executor_id;
+    try {
+      const saved = await api.executor.update(executor.executor_id, {
+        ...changes,
+        expected_config_version: draft.baseVersion,
+        ...(draft.baseUpdatedAt ? { expected_updated_at: draft.baseUpdatedAt } : {})
+      });
+      // Show the saved executor right away, independent of the follow-up refresh,
+      // and keep edits made while the request was in flight, rebased on it.
+      executorConfigs = executorConfigs.map((item) => (item.executor_id === saved.executor_id ? saved : item));
+      const pending = Object.fromEntries(
+        Object.entries(executorDrafts[executor.executor_id]?.patch ?? {}).filter(
+          ([key, value]) => JSON.stringify(value) !== JSON.stringify((changes as Record<string, unknown>)[key])
+        )
+      ) as ExecutorDraftPatch;
+      clearExecutorDraft(executor.executor_id);
+      if (Object.keys(pending).length > 0) {
+        executorDrafts = {
+          ...executorDrafts,
+          [executor.executor_id]: {
+            baseVersion: saved.desired_config_version,
+            baseUpdatedAt: saved.updated_at ?? null,
+            patch: pending
+          }
+        };
+      }
+      addToast('Executor settings saved.', 'success');
+    } catch (err) {
+      const apiError = asApiError(err);
+      if (apiError.status === 409) {
+        executorDraftConflicts = {
+          ...executorDraftConflicts,
+          [executor.executor_id]: 'This executor configuration changed since you started editing. Nothing was saved. Discard your changes to load the current configuration.'
+        };
+      } else {
+        addToast(apiError.message, 'error', 4_000, 'Unable to save executor settings');
+      }
+      executorDraftSavingId = null;
+      return;
+    }
+    // Save stays disabled until this reload settles, so an older reload can
+    // never replace the result of a newer Save.
+    try {
+      await refreshPageState();
+    } catch (err) {
+      addToast(asApiError(err).message, 'error', 4_000, 'Saved, but unable to reload settings');
+    } finally {
+      executorDraftSavingId = null;
+    }
   }
   let mcpServerConfigs = $state<MCPServerConfigResponse[]>([]);
-  type StepProfileMatrixRow = { category: string; capabilities: string[] };
-  type StepProfileFormState = {
-    profile_id: string;
-    name: string;
-    mode: 'soft' | 'hard';
-    has_override: boolean;
-    is_custom: boolean;
-    allowToolSearch: boolean;
-    matrix: StepProfileMatrixRow[];
-    includeText: string;
-    excludeText: string;
-  };
-  let stepProfileForms = $state<StepProfileFormState[]>([]);
-  let savingStepProfileIds = $state<string[]>([]);
-  let openStepProfileIds = $state<string[]>([]);
-  let creatingStepProfile = $state(false);
-  let newStepProfileForm = $state({ profile_id: '', name: '', mode: 'soft' as 'soft' | 'hard' });
+  // An open step-profile editor with unsaved changes (owned by StepProfilesSettings).
+  let stepProfilesDirty = $state(false);
   let showMcpForm = $state(false);
   let editingMcpServer = $state<MCPServerConfigResponse | null>(null);
   let mcpForm = $state<MCPServerFormState>(createEmptyMcpForm());
-  let mcpOAuthStatuses = $state<Record<string, MCPOAuthStatus>>({});
-  let mcpOAuthStarts = $state<Record<string, MCPOAuthStartState>>({});
+  let mcpFormExecutorIds = $state<string[]>([]);
+  let mcpFormBaseline = $state('');
+  let mcpFormSaving = $state(false);
+  let assigningMcpServer = $state<MCPServerConfigResponse | null>(null);
+  let mcpAssignmentIds = $state<string[]>([]);
+  let mcpAssignmentSaving = $state(false);
   let isAdmin = $state(false);
   let tabs = $derived(isAdmin ? ALL_TABS : USER_TABS);
   let selectedProviderId = $state('');
@@ -420,8 +469,10 @@
   let showUserEditModal = $state(false);
   let showDisabledUsers = $state(false);
   let editingUser = $state<UserDetail | null>(null);
-  let userCreateForm = $state({ email: '', name: '', password: '', confirm_password: '', role: 'user' as UserRole });
-  let userEditForm = $state({ name: '', role: 'user' as UserRole, password: '', confirm_password: '' });
+  let userCreateForm = $state({ email: '', name: '', password: '', confirm_password: '', role: 'user' as UserRole, avatar_image_id: null as string | null, avatar_url: null as string | null });
+  // `avatar_image_id: undefined` keeps the user's current avatar; null removes it.
+  let userEditForm = $state({ name: '', role: 'user' as UserRole, password: '', confirm_password: '', avatar_image_id: undefined as string | null | undefined, avatar_url: null as string | null });
+  let userAvatarPending = $state(false);
   let accountNameForm = $state('');
   let accountNameDirty = $state(false);
   let selectedExecutorId = $state<string | null>(null);
@@ -477,10 +528,13 @@
   }
 
   async function closeExecutor(): Promise<void> {
-    if (executorIdentitySaving || (selectedExecutorId && isExecutorSaving(selectedExecutorId))) return;
-    if ((showExecutorForm && JSON.stringify(executorForm) !== executorIdentityBaseline) || executorInferenceDirty) {
+    if (executorIdentitySaving || executorDraftSavingId || (selectedExecutorId && isExecutorSaving(selectedExecutorId))) return;
+    const selected = executorConfigs.find((executor) => executor.executor_id === selectedExecutorId);
+    const draftDirty = selected ? executorDraftDirty(selected) : false;
+    if ((showExecutorForm && JSON.stringify(executorForm) !== executorIdentityBaseline) || executorInferenceDirty || draftDirty) {
       if (!await confirmAction({ title: 'Discard unsaved changes?', message: 'Your unsaved executor settings will be lost.' })) return;
     }
+    if (selectedExecutorId) clearExecutorDraft(selectedExecutorId);
     selectedExecutorId = null;
     showExecutorForm = false;
     editingExecutor = null;
@@ -497,17 +551,56 @@
     description: ''
   });
 
-  let credentialForm = $state({
-    credential_id: '',
-    kind: 'token',
-    label: '',
-    payload_json: CREDENTIAL_PAYLOAD_TEMPLATES.token,
-    metadata_json: '{}',
-    scope: 'user',
-    agent_id: '',
-    description: '',
-    expires_at: ''
-  });
+  let credentialForm = $state(emptyCredentialForm());
+  let secretDialogOpen = $state(false);
+  let credentialDialogOpen = $state(false);
+  let storedFormError = $state('');
+  let storedFormBaseline = $state('');
+
+  function emptyCredentialForm() {
+    return {
+      credential_id: '',
+      kind: 'token',
+      label: '',
+      payload_json: CREDENTIAL_PAYLOAD_TEMPLATES.token,
+      metadata_json: '{}',
+      scope: 'user',
+      agent_id: '',
+      description: '',
+      expires_at: ''
+    };
+  }
+
+  function openSecretDialog(): void {
+    secretForm = { name: '', value: '', scope: 'user', agent_id: '', description: '' };
+    storedFormBaseline = JSON.stringify(secretForm);
+    storedFormError = '';
+    secretDialogOpen = true;
+  }
+
+  // Saves and deletes refresh the lists without blocking further actions;
+  // only the latest request may replace the list.
+  let secretsReload = 0;
+  let credentialsReload = 0;
+
+  async function reloadSecrets(): Promise<void> {
+    const request = ++secretsReload;
+    const next = await api.secrets.list();
+    if (request === secretsReload) secrets = next;
+  }
+
+  async function reloadCredentials(): Promise<void> {
+    const request = ++credentialsReload;
+    const next = await api.credentials.list();
+    if (request === credentialsReload) credentials = next;
+  }
+
+  function openCredentialDialog(): void {
+    credentialForm = emptyCredentialForm();
+    storedFormBaseline = JSON.stringify(credentialForm);
+    storedFormError = '';
+    credentialDialogOpen = true;
+  }
 
   let passwordForm = $state({
     current_password: '',
@@ -537,8 +630,7 @@
     switch (activeTab) {
       case 'providers': return JSON.stringify(providerForm);
       case 'routing': return JSON.stringify({ routingForm, companionRouting: modelRouting });
-      case 'tools': return JSON.stringify(stepProfileForms);
-      case 'secrets': return JSON.stringify({ secretForm, credentialForm });
+      case 'tools': return JSON.stringify(stepProfilesDirty);
       case 'account': return JSON.stringify({
         passwordForm, newApiKeyName, newApiKeyExpiresInDays
       });
@@ -556,6 +648,8 @@
     if (loading || !baselineReady) return false;
     return systemSettingsDirty
       || (activeTab === 'account' && accountNameForm !== (auth.getSnapshot().user?.name ?? ''))
+      || (secretDialogOpen && JSON.stringify(secretForm) !== storedFormBaseline)
+      || (credentialDialogOpen && JSON.stringify(credentialForm) !== storedFormBaseline)
       || snapshotState() !== initialSnapshot;
   }
 
@@ -801,8 +895,9 @@
     if (routeKey === 'embedding') {
       return options.filter((option) => modelSupportsEmbedding(findModelEntry(option.value)));
     }
-    if (routeKey === 'speech_to_text' || routeKey === 'text_to_speech') {
-      return options.filter(option => isSpeechModelForRoute(routeKey, findModelEntry(option.value), option.value));
+    if (routeKey === 'speech_to_text' || routeKey === 'recording_transcription' || routeKey === 'text_to_speech') {
+      const speechRoute = routeKey === 'text_to_speech' ? 'text_to_speech' : 'speech_to_text';
+      return options.filter(option => isSpeechModelForRoute(speechRoute, findModelEntry(option.value), option.value));
     }
     if (routeKey === 'compaction') {
       return [
@@ -1251,26 +1346,6 @@
     return `Default executor (${defaultExecutor.name || defaultExecutor.executor_id})`;
   }
 
-  function oauthBarClasses(status: MCPOAuthStatus | undefined): string {
-    if (isMcpOAuthStatusCritical(status)) {
-      return 'border-danger-border bg-danger-subtle text-danger';
-    }
-    if (!status) {
-      return 'border-warning-border bg-warning-subtle text-warning';
-    }
-    return 'border-accent/20 bg-accent-subtle text-accent';
-  }
-
-  function oauthMutedTextClasses(status: MCPOAuthStatus | undefined): string {
-    if (isMcpOAuthStatusCritical(status)) {
-      return 'text-danger/85';
-    }
-    if (!status) {
-      return 'text-warning/85';
-    }
-    return 'text-accent/80';
-  }
-
   function createEmptyMcpForm(): MCPServerFormState {
     return {
       name: '',
@@ -1361,91 +1436,6 @@
     };
   }
 
-  async function refreshMcpOAuthStatus(serverId: string): Promise<void> {
-    try {
-      const status = await api.tools.mcpOAuthStatus(serverId);
-      mcpOAuthStatuses = { ...mcpOAuthStatuses, [serverId]: status };
-    } catch {
-      mcpOAuthStatuses = { ...mcpOAuthStatuses, [serverId]: { connected: false, status: 'unavailable' } };
-    }
-  }
-
-  async function startMcpOAuth(server: MCPServerConfigResponse): Promise<void> {
-    busy = true;
-    error = '';
-    try {
-      const started = await api.tools.startMcpOAuth(server.server_id);
-      if (started.callback_mode === 'executor_loopback') {
-        let copied = false;
-        if (typeof navigator !== 'undefined' && navigator.clipboard) {
-          try {
-            await navigator.clipboard.writeText(started.authorization_url);
-            copied = true;
-          } catch {
-            copied = false;
-          }
-        }
-        const baseInstructions =
-          started.instructions ||
-          `Open the authorization URL on executor ${started.oauth_executor_name || started.oauth_executor_id || 'selected executor'}.`;
-        mcpOAuthStarts = {
-          ...mcpOAuthStarts,
-          [server.server_id]: {
-            authorizationUrl: started.authorization_url,
-            callbackMode: started.callback_mode,
-            oauthExecutorId: started.oauth_executor_id,
-            oauthExecutorName: started.oauth_executor_name,
-            instructions: baseInstructions,
-            copied
-          }
-        };
-        addToast(
-          copied
-            ? `${baseInstructions} Authorization URL copied to clipboard.`
-            : `${baseInstructions} Authorization URL: ${started.authorization_url}`,
-          'success',
-          12_000,
-          'MCP OAuth authorization'
-        );
-      } else {
-        mcpOAuthStarts = {
-          ...mcpOAuthStarts,
-          [server.server_id]: {
-            authorizationUrl: started.authorization_url,
-            callbackMode: started.callback_mode,
-            oauthExecutorId: started.oauth_executor_id,
-            oauthExecutorName: started.oauth_executor_name,
-            instructions: null,
-            copied: false
-          }
-        };
-        openUrlInNewTab(started.authorization_url);
-        addToast('MCP OAuth authorization opened in a new tab.', 'success');
-      }
-      await refreshMcpOAuthStatus(server.server_id);
-    } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to start MCP OAuth');
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function disconnectMcpOAuth(server: MCPServerConfigResponse): Promise<void> {
-    busy = true;
-    error = '';
-    try {
-      await api.tools.disconnectMcpOAuth(server.server_id);
-      await refreshMcpOAuthStatus(server.server_id);
-      addToast('MCP OAuth disconnected.', 'success');
-    } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to disconnect MCP OAuth');
-    } finally {
-      busy = false;
-    }
-  }
-
   async function saveSecretFromModal(): Promise<void> {
     if (!secretModalName.trim() || !secretModalValue.trim()) {
       error = 'Secret name and value are required.';
@@ -1509,169 +1499,6 @@
 
   const presetOptions = PROVIDER_PRESETS;
 
-  function toStepProfileForm(profile: StepProfileDefinition): StepProfileFormState {
-    const matrix = Object.entries(profile.config.matrix || {})
-      .map(([category, capabilities]) => ({ category, capabilities: [...capabilities].sort() }))
-      .sort((a, b) => a.category.localeCompare(b.category));
-    const include = Array.isArray(profile.config.tool_overrides?.include)
-      ? profile.config.tool_overrides?.include ?? []
-      : [];
-    const exclude = Array.isArray(profile.config.tool_overrides?.exclude)
-      ? profile.config.tool_overrides?.exclude ?? []
-      : [];
-    return {
-      profile_id: profile.profile_id,
-      name: profile.name,
-      mode: profile.mode === 'hard' ? 'hard' : 'soft',
-      has_override: profile.has_override === true,
-      is_custom: profile.is_custom === true,
-      allowToolSearch: profile.config.allow_tool_search !== false,
-      matrix,
-      includeText: include.join(', '),
-      excludeText: exclude.join(', ')
-    };
-  }
-
-  function availableStepProfileCategories(profile: StepProfileFormState): string[] {
-    return [...STEP_PROFILE_GROUPS]
-      .filter((category) => !profile.matrix.some((row) => row.category === category))
-      .sort();
-  }
-
-  function toggleStepProfileOpen(profileId: string): void {
-    openStepProfileIds = openStepProfileIds.includes(profileId)
-      ? openStepProfileIds.filter((value) => value !== profileId)
-      : [...openStepProfileIds, profileId];
-  }
-
-  function updateStepProfileForm(
-    profileId: string,
-    updater: (profile: StepProfileFormState) => StepProfileFormState
-  ): void {
-    stepProfileForms = stepProfileForms.map((profile) =>
-      profile.profile_id === profileId ? updater(profile) : profile
-    );
-  }
-
-  function toggleSettingsStepProfileCapability(profileId: string, category: string, capability: string): void {
-    updateStepProfileForm(profileId, (profile) => {
-      const matrix = profile.matrix.map((row) => ({ category: row.category, capabilities: [...row.capabilities] }));
-      const existing = matrix.find((row) => row.category === category);
-      if (!existing) {
-        matrix.push({ category, capabilities: [capability] });
-      } else if (existing.capabilities.includes(capability)) {
-        existing.capabilities = existing.capabilities.filter((item) => item !== capability);
-        if (existing.capabilities.length === 0) {
-          return { ...profile, matrix: matrix.filter((row) => row.category !== category) };
-        }
-      } else {
-        existing.capabilities = [...existing.capabilities, capability].sort();
-      }
-      return { ...profile, matrix: matrix.sort((a, b) => a.category.localeCompare(b.category)) };
-    });
-  }
-
-  function addSettingsStepProfileCategory(profileId: string, category: string): void {
-    updateStepProfileForm(profileId, (profile) => {
-      if (profile.matrix.some((row) => row.category === category)) return profile;
-      return {
-        ...profile,
-        matrix: [...profile.matrix, { category, capabilities: ['read'] }].sort((a, b) => a.category.localeCompare(b.category))
-      };
-    });
-  }
-
-  function removeSettingsStepProfileCategory(profileId: string, category: string): void {
-    updateStepProfileForm(profileId, (profile) => ({
-      ...profile,
-      matrix: profile.matrix.filter((row) => row.category !== category)
-    }));
-  }
-
-  function serializeStepProfileForm(profile: StepProfileFormState): Record<string, unknown> {
-    const matrix = Object.fromEntries(
-      profile.matrix
-        .map((row) => [row.category.trim(), [...new Set(row.capabilities.map((item) => item.trim()).filter(Boolean))].sort()])
-        .filter(([category, capabilities]) => category && capabilities.length > 0)
-    );
-    const include = profile.includeText.split(',').map((item) => item.trim()).filter(Boolean);
-    const exclude = profile.excludeText.split(',').map((item) => item.trim()).filter(Boolean);
-    return {
-      name: profile.name.trim(),
-      mode: profile.mode,
-      config: {
-        matrix,
-        tool_overrides: {
-          include,
-          exclude
-        },
-        allow_tool_search: profile.allowToolSearch
-      }
-    };
-  }
-
-  async function saveStepProfile(profileId: string): Promise<void> {
-    const profile = stepProfileForms.find((item) => item.profile_id === profileId);
-    if (!profile) return;
-    savingStepProfileIds = [...new Set([...savingStepProfileIds, profileId])];
-    error = '';
-    try {
-      await api.settings.updateStepProfile(profileId, serializeStepProfileForm(profile));
-      await refreshPageState();
-      addToast('Step profile saved.', 'success');
-    } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to save step profile');
-    } finally {
-      savingStepProfileIds = savingStepProfileIds.filter((value) => value !== profileId);
-    }
-  }
-
-  async function resetStepProfilePreset(profileId: string): Promise<void> {
-    savingStepProfileIds = [...new Set([...savingStepProfileIds, profileId])];
-    error = '';
-    try {
-      await api.settings.resetStepProfile(profileId);
-      await refreshPageState();
-      addToast('Step profile reset to default.', 'success');
-    } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to reset step profile');
-    } finally {
-      savingStepProfileIds = savingStepProfileIds.filter((value) => value !== profileId);
-    }
-  }
-
-  function isStepProfileSaving(profileId: string): boolean {
-    return savingStepProfileIds.includes(profileId);
-  }
-
-  async function createStepProfile(): Promise<void> {
-    savingStepProfileIds = [...new Set([...savingStepProfileIds, '__new__'])];
-    error = '';
-    try {
-      await api.settings.createStepProfile({
-        profile_id: newStepProfileForm.profile_id.trim(),
-        name: newStepProfileForm.name.trim() || newStepProfileForm.profile_id.trim(),
-        mode: newStepProfileForm.mode,
-        config: {
-          matrix: {},
-          tool_overrides: { include: [], exclude: [] },
-          allow_tool_search: true
-        }
-      });
-      creatingStepProfile = false;
-      newStepProfileForm = { profile_id: '', name: '', mode: 'soft' };
-      await refreshPageState();
-      addToast('Step profile created.', 'success');
-    } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to create step profile');
-    } finally {
-      savingStepProfileIds = savingStepProfileIds.filter((value) => value !== '__new__');
-    }
-  }
-
   async function refreshPageState(): Promise<void> {
     isAdmin = auth.getSnapshot().user?.role === 'admin';
     if (!isAdmin && !USER_TABS.includes(activeTab)) {
@@ -1691,6 +1518,9 @@
         providers = await api.llmProviders.list().then((page) => page.items);
         break;
       case 'secrets':
+        // A fresh tab load supersedes refreshes still pending from earlier saves.
+        secretsReload++;
+        credentialsReload++;
         [secrets, credentials, agents] = await Promise.all([
           api.secrets.list(),
           api.credentials.list(),
@@ -1712,7 +1542,6 @@
         [mcpServerConfigs, secrets, executorConfigs, executorTools] = await Promise.all([
           api.tools.listMcpServerConfigs(), api.secrets.list(), api.executor.list(), api.tools.executorTools()
         ]);
-        stepProfileForms = isAdmin ? (await api.settings.stepProfiles()).map(toStepProfileForm) : [];
         break;
       case 'users':
         await loadUsers();
@@ -1763,6 +1592,10 @@
       },
       speech_to_text: {
         model: modelRouting.speech_to_text.model ?? '',
+        reasoningEffort: ''
+      },
+      recording_transcription: {
+        model: modelRouting.recording_transcription?.model ?? '',
         reasoningEffort: ''
       },
       text_to_speech: {
@@ -1913,6 +1746,151 @@
     return !server.owner_email || server.owner_email === currentUserEmail;
   }
 
+  function mcpServerExecutorNames(serverId: string): string[] {
+    const assigned = new Set(mcpServerExecutorIds(executorConfigs, serverId));
+    return executorConfigs
+      .filter((executor) => assigned.has(executor.executor_id))
+      .map((executor) => executor.name || executor.executor_id);
+  }
+
+  function openMcpForm(server: MCPServerConfigResponse | null): void {
+    editingMcpServer = server;
+    mcpForm = server ? mcpFormFromServer(server) : createEmptyMcpForm();
+    mcpFormExecutorIds = server ? mcpServerExecutorIds(executorConfigs, server.server_id) : [];
+    mcpFormBaseline = JSON.stringify([mcpForm, mcpFormExecutorIds]);
+    showMcpForm = true;
+  }
+
+  function openMcpAssignment(server: MCPServerConfigResponse): void {
+    assigningMcpServer = server;
+    mcpAssignmentIds = mcpServerExecutorIds(executorConfigs, server.server_id);
+  }
+
+  /** Why an executor cannot carry the server, or null when it can. Mirrors the API's executor MCP scope check. */
+  function mcpAssignmentBlocker(executor: ExecutorConfig, serverShared: boolean): string | null {
+    if (!canConfigureExecutor(executor)) return 'You cannot change this executor';
+    if (executor.shared && !serverShared) return 'Private servers cannot run on shared executors';
+    return null;
+  }
+
+  /**
+   * Save the executors carrying an MCP server; one executor update per changed executor.
+   * Reads the executor list fresh: saving a server bumps the config version of the
+   * executors that already carry it, and only this server's membership may change.
+   */
+  async function applyMcpServerAssignment(serverId: string, selected: string[]): Promise<void> {
+    const current = await api.executor.list();
+    const updates = mcpServerAssignmentUpdates(current.filter(canConfigureExecutor), serverId, selected);
+    for (const { executor, mcpServerIds } of updates) {
+      const saved = await api.executor.update(executor.executor_id, {
+        config: { ...(executor.config || {}), mcp_server_ids: mcpServerIds },
+        expected_config_version: executor.desired_config_version,
+        ...(executor.updated_at ? { expected_updated_at: executor.updated_at } : {})
+      });
+      executorConfigs = executorConfigs.map((item) => (item.executor_id === saved.executor_id ? saved : item));
+    }
+  }
+
+  function mcpAssignmentErrorMessage(err: unknown): string {
+    const apiError = asApiError(err);
+    return apiError.status === 409
+      ? 'An executor configuration changed while you were editing. Reload the page and try again.'
+      : apiError.message;
+  }
+
+  async function saveMcpAssignment(): Promise<void> {
+    const server = assigningMcpServer;
+    if (!server || mcpAssignmentSaving) return;
+    mcpAssignmentSaving = true;
+    try {
+      await applyMcpServerAssignment(server.server_id, mcpAssignmentIds);
+      assigningMcpServer = null;
+      addToast('Executor assignment saved.', 'success');
+    } catch (err) {
+      addToast(mcpAssignmentErrorMessage(err), 'error', 4_000, 'Unable to save executor assignment');
+      // Earlier executors in the batch may already be saved; show the stored state.
+      await refreshExecutorsOnly();
+      mcpAssignmentIds = mcpServerExecutorIds(executorConfigs, server.server_id);
+    } finally {
+      mcpAssignmentSaving = false;
+    }
+  }
+
+  async function saveMcpForm(): Promise<void> {
+    if (mcpFormSaving) return;
+    const args = mcpForm.args.split('\n').flatMap((s) => s.trim().split(/\s+/)).filter(Boolean);
+    const env = serializeMcpEntries(mcpForm.envVars);
+    const headers = serializeMcpEntries(mcpForm.headers);
+    const stdio = mcpForm.transport === 'stdio';
+    const editing = editingMcpServer;
+    mcpFormSaving = true;
+    let server: MCPServerConfigResponse;
+    try {
+      if (editing) {
+        server = await api.tools.updateMcpServer(editing.server_id, {
+          name: mcpForm.name,
+          transport: mcpForm.transport,
+          command: stdio ? mcpForm.command : null,
+          url: !stdio ? mcpForm.url : null,
+          args: stdio ? args : [],
+          env: stdio ? env : {},
+          headers: !stdio ? headers : {},
+          auth_config: !stdio ? mcpAuthConfigFromForm() : { type: 'none' },
+          timeout_seconds: mcpForm.timeout_seconds,
+          description: mcpForm.description || null,
+          shared: isAdmin ? mcpForm.shared : false,
+        });
+      } else {
+        server = await api.tools.createMcpServer({
+          name: mcpForm.name,
+          transport: mcpForm.transport,
+          command: stdio ? mcpForm.command : undefined,
+          url: !stdio ? mcpForm.url : undefined,
+          args: stdio ? args : [],
+          env: stdio ? env : {},
+          headers: !stdio ? headers : {},
+          auth_config: !stdio ? mcpAuthConfigFromForm() : { type: 'none' },
+          timeout_seconds: mcpForm.timeout_seconds,
+          description: mcpForm.description || undefined,
+          shared: isAdmin ? mcpForm.shared : false,
+        });
+      }
+    } catch (err) {
+      addToast(asApiError(err).message, 'error', 4_000, editing ? 'Unable to update MCP server' : 'Unable to create MCP server');
+      mcpFormSaving = false;
+      return;
+    }
+    // The server is saved at this point; an assignment failure must not reopen it as unsaved.
+    showMcpForm = false;
+    try {
+      // The shared toggle may have changed after executors were selected.
+      const selectable = new Set(executorConfigs
+        .filter((executor) => !executor.shared || server.shared)
+        .map((executor) => executor.executor_id));
+      await applyMcpServerAssignment(server.server_id, mcpFormExecutorIds.filter((id) => selectable.has(id)));
+      addToast(editing ? 'MCP server updated.' : 'MCP server created.', 'success');
+    } catch (err) {
+      addToast(mcpAssignmentErrorMessage(err), 'error', 4_000, 'MCP server saved, but executor assignment failed');
+    } finally {
+      mcpFormSaving = false;
+    }
+    try {
+      await refreshPageState();
+    } catch (err) {
+      addToast(asApiError(err).message, 'error', 4_000, 'Saved, but unable to reload settings');
+    }
+  }
+
+  async function deleteMcpServer(server: MCPServerConfigResponse): Promise<void> {
+    const confirmed = await confirmAction({ title: 'Delete MCP server', message: `Delete "${server.name}"? This cannot be undone.` });
+    if (!confirmed) return;
+    try {
+      await api.tools.deleteMcpServer(server.server_id);
+      await refreshPageState();
+      addToast('MCP server deleted.', 'success');
+    } catch (e) { error = asApiError(e).message; }
+  }
+
   function canManageProvider(provider: LLMProvider | null): boolean {
     if (!provider) return true;
     const ownerEmail = provider.owner_email ?? null;
@@ -1948,7 +1926,7 @@
     const before = new Map(executorConfigs.map(executor => [executor.executor_id, executor]));
     try {
       const [configs, status] = await Promise.all([api.executor.list(), api.executor.status()]);
-      if (savingExecutorIds.length > 0 || toolUpdateQueues.size > 0) {
+      if (savingExecutorIds.length > 0 || executorDraftSavingId !== null) {
         executorRefreshPending = true;
         return;
       }
@@ -2313,6 +2291,10 @@
           model: routingForm.speech_to_text.model || null,
           reasoning_effort: null
         },
+        recording_transcription: {
+          model: routingForm.recording_transcription.model || null,
+          reasoning_effort: null
+        },
         text_to_speech: {
           model: routingForm.text_to_speech.model || null,
           reasoning_effort: null
@@ -2356,11 +2338,15 @@
 
   async function saveSecret(): Promise<void> {
     if (!secretForm.name.trim() || !secretForm.value.trim()) {
-      error = 'Secret name and value are required.';
+      storedFormError = 'Secret name and value are required.';
+      return;
+    }
+    if (secretForm.scope === 'agent' && !secretForm.agent_id) {
+      storedFormError = 'Choose the agent this secret belongs to.';
       return;
     }
     busy = true;
-    error = '';
+    storedFormError = '';
     try {
       await api.secrets.upsert({
         name: secretForm.name,
@@ -2369,50 +2355,64 @@
         agent_id: secretForm.agent_id || null,
         description: secretForm.description || null
       });
-      secretForm = { ...secretForm, name: '', value: '', agent_id: '', description: '' };
-      secrets = await api.secrets.list();
-      notice = 'Secret saved.';
-      addToast('Secret saved.', 'success');
-      initialSnapshot = snapshotState();
     } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to save secret');
+      storedFormError = asApiError(caughtError).message;
+      return;
     } finally {
       busy = false;
+    }
+    secretDialogOpen = false;
+    secretForm = { name: '', value: '', scope: 'user', agent_id: '', description: '' };
+    addToast('Secret saved.', 'success');
+    try {
+      await reloadSecrets();
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Saved, but unable to reload secrets');
     }
   }
 
   async function saveCredential(): Promise<void> {
     if (!credentialForm.credential_id.trim() || !credentialForm.label.trim()) {
-      error = 'Credential ID and label are required.';
+      storedFormError = 'Credential ID and label are required.';
+      return;
+    }
+    if (credentialForm.scope === 'agent' && !credentialForm.agent_id) {
+      storedFormError = 'Choose the agent this credential belongs to.';
+      return;
+    }
+    let payload: Record<string, unknown>;
+    let metadata: Record<string, unknown>;
+    try {
+      payload = JSON.parse(credentialForm.payload_json || '{}');
+      metadata = JSON.parse(credentialForm.metadata_json || '{}');
+    } catch {
+      storedFormError = 'Payload and metadata must be valid JSON.';
       return;
     }
     busy = true;
-    error = '';
+    storedFormError = '';
     try {
-      const payload = JSON.parse(credentialForm.payload_json || '{}');
-      const metadata = JSON.parse(credentialForm.metadata_json || '{}');
       if (credentialForm.kind === 'browser_storage_state') {
         const origin = typeof metadata.origin === 'string' ? metadata.origin.trim() : '';
         const storageState = typeof payload.storage_state === 'object' && payload.storage_state !== null
           ? payload.storage_state
           : null;
         if (!storageState) {
-          error = 'Browser auth state credentials require payload.storage_state with cookies/origins data.';
+          storedFormError = 'Browser auth state credentials require payload.storage_state with cookies/origins data.';
           return;
         }
         if (!origin) {
-          error = 'Browser auth state credentials require metadata.origin, for example https://www.rohlik.cz.';
+          storedFormError = 'Browser auth state credentials require metadata.origin, for example https://www.rohlik.cz.';
           return;
         }
         try {
           const parsed = new URL(origin);
           if (!parsed.protocol || !parsed.host) {
-            error = 'metadata.origin must be a full origin URL such as https://www.rohlik.cz.';
+            storedFormError = 'metadata.origin must be a full origin URL such as https://www.rohlik.cz.';
             return;
           }
         } catch {
-          error = 'metadata.origin must be a valid origin URL such as https://www.rohlik.cz.';
+          storedFormError = 'metadata.origin must be a valid origin URL such as https://www.rohlik.cz.';
           return;
         }
       }
@@ -2427,24 +2427,19 @@
         description: credentialForm.description || null,
         expires_at: credentialForm.expires_at ? new Date(credentialForm.expires_at).toISOString() : null,
       });
-      credentialForm = {
-        ...credentialForm,
-        credential_id: '',
-        label: '',
-        payload_json: credentialPayloadTemplate(credentialForm.kind),
-        metadata_json: '{}',
-        agent_id: '',
-        description: '',
-        expires_at: ''
-      };
-      credentials = await api.credentials.list();
-      addToast('Credential saved.', 'success');
-      initialSnapshot = snapshotState();
     } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to save credential');
+      storedFormError = asApiError(caughtError).message;
+      return;
     } finally {
       busy = false;
+    }
+    credentialDialogOpen = false;
+    credentialForm = emptyCredentialForm();
+    addToast('Credential saved.', 'success');
+    try {
+      await reloadCredentials();
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Saved, but unable to reload credentials');
     }
   }
 
@@ -2459,7 +2454,7 @@
     error = '';
     try {
       await api.credentials.remove(credential.credential_id);
-      credentials = await api.credentials.list();
+      await reloadCredentials();
       addToast('Credential deleted.', 'success');
       initialSnapshot = snapshotState();
     } catch (caughtError) {
@@ -2483,7 +2478,7 @@
     error = '';
     try {
       await api.secrets.remove(secret.name, secret.scope, secret.agent_id);
-      secrets = await api.secrets.list();
+      await reloadSecrets();
       notice = 'Secret deleted.';
       addToast('Secret deleted.', 'success');
       initialSnapshot = snapshotState();
@@ -2776,13 +2771,13 @@
   }
 
   function openCreateUserModal(): void {
-    userCreateForm = { email: '', name: '', password: '', confirm_password: '', role: 'user' };
+    userCreateForm = { email: '', name: '', password: '', confirm_password: '', role: 'user', avatar_image_id: null, avatar_url: null };
     showUserCreateModal = true;
   }
 
   function openEditUserModal(user: UserDetail): void {
     editingUser = user;
-    userEditForm = { name: user.name ?? '', role: user.role, password: '', confirm_password: '' };
+    userEditForm = { name: user.name ?? '', role: user.role, password: '', confirm_password: '', avatar_image_id: undefined, avatar_url: user.avatar_url ?? null };
     showUserEditModal = true;
   }
 
@@ -2798,7 +2793,8 @@
         email: userCreateForm.email,
         name: userCreateForm.name || undefined,
         password: userCreateForm.password,
-        role: userCreateForm.role
+        role: userCreateForm.role,
+        avatar_image_id: userCreateForm.avatar_image_id
       });
       showUserCreateModal = false;
       await loadUsers();
@@ -2829,7 +2825,8 @@
       await api.users.update(editingUser.email, {
         name: userEditForm.name || undefined,
         role: userEditForm.role,
-        password: userEditForm.password || undefined
+        password: userEditForm.password || undefined,
+        ...(userEditForm.avatar_image_id === undefined ? {} : { avatar_image_id: userEditForm.avatar_image_id })
       });
       showUserEditModal = false;
       editingUser = null;
@@ -2842,6 +2839,8 @@
       busy = false;
     }
   }
+
+  let deletingUserEmail = $state<string | null>(null);
 
   async function toggleUserActive(user: UserDetail): Promise<void> {
     if (user.is_active) {
@@ -2876,21 +2875,14 @@
     }
   }
 
-  async function deleteUser(user: UserDetail): Promise<void> {
-    const confirmed = await confirmAction({
-      title: 'Delete user permanently?',
-      message: `This will permanently delete ${user.email} and all their data (conversations, agents, tasks). This cannot be undone.`,
-      confirmLabel: 'Delete permanently',
-      variant: 'danger'
-    });
-    if (!confirmed) return;
+
+  async function saveAccountAvatar(imageId: string | null): Promise<void> {
     busy = true;
     try {
-      await api.users.remove(user.email);
-      await loadUsers();
-      addToast('User deleted.', 'success');
+      auth.updateUser(await api.auth.updateProfile({ avatar_image_id: imageId }));
+      addToast(imageId ? 'Avatar updated.' : 'Avatar removed.', 'success');
     } catch (caughtError) {
-      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to delete user');
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to update avatar');
     } finally {
       busy = false;
     }
@@ -2956,19 +2948,6 @@
   onMount(() => {
     const cleanup = installBeforeUnloadGuard(isDirty);
     void loadSettings();
-    const unsubscribeWs = wsClient.subscribe((event) => {
-      if (event.type !== 'mcp_oauth_status_changed') {
-        return;
-      }
-      const status = event.status as MCPOAuthStatus;
-      mcpOAuthStatuses = { ...mcpOAuthStatuses, [event.server_id]: status };
-      if (status.connected) {
-        const nextStarts = { ...mcpOAuthStarts };
-        delete nextStarts[event.server_id];
-        mcpOAuthStarts = nextStarts;
-      }
-    });
-
     // Same-tab tap on Settings: reset to the default sub-tab
     // and scroll the content shell to the top. The bottom tab bar has
     // already navigated to `/settings` (bare path) so the `?tab=` query
@@ -2984,7 +2963,6 @@
     return () => {
       cleanup();
       unsubTabReset();
-      unsubscribeWs();
     };
   });
 
@@ -3034,7 +3012,7 @@
 
   $effect(() => {
     if (activeTab !== 'executors' || !executorMonitorVisible || !executorRefreshPending
-      || executorRefreshInFlight || savingExecutorIds.length > 0 || toolUpdateQueues.size > 0) return;
+      || executorRefreshInFlight || savingExecutorIds.length > 0 || executorDraftSavingId !== null) return;
     untrack(() => { void refreshExecutorsOnly(); });
   });
 
@@ -3785,12 +3763,21 @@
         </div>
         </Card>
     {:else if activeTab === 'secrets'}
-      <div class="grid gap-5 lg:grid-cols-[360px_minmax(0,1fr)]">
-        <Card class="p-5">
-          <div class="space-y-4">
-            <p class="text-sm leading-6 text-muted">
-              Encrypted secrets for tool execution sandboxes and LLM provider credentials.
-            </p>
+      {#snippet storedFormFooter(label: string, onSave: () => void, onCancel: () => void)}
+        <div class="flex justify-end gap-2">
+          <Button variant="secondary" size="sm" disabled={busy} onclick={onCancel}>Cancel</Button>
+          <Button size="sm" disabled={busy} onclick={onSave}>{busy ? 'Saving…' : label}</Button>
+        </div>
+      {/snippet}
+      {#if secretDialogOpen}
+        {#snippet secretDialogHeader()}
+          <h2 class="text-lg font-semibold text-strong">New secret</h2>
+          <p class="mt-1 text-sm text-muted">The value is write-only. Saving a name that already exists in the same scope replaces its value.</p>
+        {/snippet}
+        {#snippet secretDialogFooter()}{@render storedFormFooter('Save secret', saveSecret, () => secretDialogOpen = false)}{/snippet}
+        <BlockingDialog label="New secret" panelClass="max-w-lg" bodyClass="space-y-4 [&>label]:block" onClose={() => secretDialogOpen = false}
+          dismissible={!busy} backdropDismissible={JSON.stringify(secretForm) === storedFormBaseline}
+          header={secretDialogHeader} footer={secretDialogFooter}>
             <label class="space-y-2 text-sm font-medium text-foreground">
               <span>Name <span class="text-danger">*</span></span>
               <Input bind:value={secretForm.name} placeholder="openai_api_key" />
@@ -3824,29 +3811,46 @@
               <span>Description</span>
               <Input bind:value={secretForm.description} placeholder="What this secret is for" />
             </label>
-            <Button class="w-full justify-center" onclick={saveSecret} disabled={busy}>Save secret</Button>
+            {#if storedFormError}<p class="text-sm text-danger" role="alert">{storedFormError}</p>{/if}
+        </BlockingDialog>
+      {/if}
+
+      <Card class="space-y-4 p-5">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="text-lg font-semibold text-strong">Secrets</h2>
+            <p class="mt-1 text-sm text-muted">Encrypted values for tool sandboxes and LLM provider keys. Values are never shown again after saving.</p>
           </div>
-        </Card>
-        <Card class="p-5">
-          <div class="space-y-3">
-            {#each secrets as secret}
-              <div class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
-                <div>
-                  <p class="font-medium text-strong">{secret.name}</p>
-                  <p class="text-xs text-muted">{secret.scope}{secret.agent_id ? ` · ${secret.agent_id}` : ''}</p>
+          <Button size="sm" onclick={openSecretDialog}>New secret</Button>
+        </div>
+        {#if secrets.length === 0}
+          <p class="rounded-2xl border border-dashed border-separator px-4 py-6 text-center text-sm text-muted">No secrets yet.</p>
+        {:else}
+          <ul class="space-y-2">
+            {#each secrets as secret (`${secret.scope}:${secret.agent_id ?? ''}:${secret.name}`)}
+              <li class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
+                <div class="min-w-0">
+                  <p class="truncate font-mono text-sm text-strong">{secret.name}</p>
+                  <p class="truncate text-xs text-muted">{secret.scope}{secret.agent_id ? ` · ${secret.agent_id}` : ''}{secret.description ? ` · ${secret.description}` : ''}</p>
                 </div>
-                <Button size="sm" variant="danger" onclick={() => deleteSecret(secret)} disabled={busy}>Delete</Button>
-              </div>
+                <Button size="icon" variant="danger" title="Delete secret" aria-label={`Delete secret ${secret.name}`} onclick={() => deleteSecret(secret)} disabled={busy}>
+                  <Trash2 class="h-4 w-4" aria-hidden="true" />
+                </Button>
+              </li>
             {/each}
-          </div>
-        </Card>
-      </div>
-      <div class="mt-5 grid gap-5 lg:grid-cols-[360px_minmax(0,1fr)]">
-        <Card class="p-5">
-          <div class="space-y-4">
-            <p class="text-sm leading-6 text-muted">
-              Structured credentials for agents and browser automation. Payload and metadata are stored separately from LLM context.
-            </p>
+          </ul>
+        {/if}
+      </Card>
+
+      {#if credentialDialogOpen}
+        {#snippet credentialDialogHeader()}
+          <h2 class="text-lg font-semibold text-strong">New credential</h2>
+          <p class="mt-1 text-sm text-muted">Payload and metadata are stored separately from LLM context. Saving an existing ID replaces it.</p>
+        {/snippet}
+        {#snippet credentialDialogFooter()}{@render storedFormFooter('Save credential', saveCredential, () => credentialDialogOpen = false)}{/snippet}
+        <BlockingDialog label="New credential" panelClass="max-w-2xl" bodyClass="space-y-4 [&>label]:block" onClose={() => credentialDialogOpen = false}
+          dismissible={!busy} backdropDismissible={JSON.stringify(credentialForm) === storedFormBaseline}
+          header={credentialDialogHeader} footer={credentialDialogFooter}>
             <label class="space-y-2 text-sm font-medium text-foreground">
               <span>Credential ID <span class="text-danger">*</span></span>
               <Input bind:value={credentialForm.credential_id} placeholder="github_work" />
@@ -3902,23 +3906,36 @@
               <span>Description</span>
               <Input bind:value={credentialForm.description} placeholder="What this credential is for" />
             </label>
-            <Button class="w-full justify-center" onclick={saveCredential} disabled={busy}>Save credential</Button>
+            {#if storedFormError}<p class="text-sm text-danger" role="alert">{storedFormError}</p>{/if}
+        </BlockingDialog>
+      {/if}
+
+      <Card class="mt-5 space-y-4 p-5">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="text-lg font-semibold text-strong">Credentials</h2>
+            <p class="mt-1 text-sm text-muted">Structured logins, tokens and browser auth state for agents and browser automation.</p>
           </div>
-        </Card>
-        <Card class="p-5">
-          <div class="space-y-3">
-            {#each credentials as credential}
-              <div class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
-                <div>
-                  <p class="font-medium text-strong">{credential.label}</p>
-                  <p class="text-xs text-muted">{credential.credential_id} · {credential.kind} · {credential.status}</p>
+          <Button size="sm" onclick={openCredentialDialog}>New credential</Button>
+        </div>
+        {#if credentials.length === 0}
+          <p class="rounded-2xl border border-dashed border-separator px-4 py-6 text-center text-sm text-muted">No credentials yet.</p>
+        {:else}
+          <ul class="space-y-2">
+            {#each credentials as credential (credential.credential_id)}
+              <li class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
+                <div class="min-w-0">
+                  <p class="truncate font-medium text-strong">{credential.label}</p>
+                  <p class="truncate text-xs text-muted">{credential.credential_id} · {credential.kind} · {credential.status}</p>
                 </div>
-                <Button size="sm" variant="danger" onclick={() => deleteCredential(credential)} disabled={busy}>Delete</Button>
-              </div>
+                <Button size="icon" variant="danger" title="Delete credential" aria-label={`Delete credential ${credential.label}`} onclick={() => deleteCredential(credential)} disabled={busy}>
+                  <Trash2 class="h-4 w-4" aria-hidden="true" />
+                </Button>
+              </li>
             {/each}
-          </div>
-        </Card>
-      </div>
+          </ul>
+        {/if}
+      </Card>
     {:else if activeTab === 'notifications'}
       {#if isNativeHost()}
         <NativeNotificationSettings />
@@ -4528,12 +4545,29 @@
         {/if}
 
         {#each executorConfigs.filter((executor) => executor.executor_id === selectedExecutorId) as source (source.executor_id)}
-           {@const exec = observedExecutor(source)}
-           {@const toolGroups = [...new Set(executorTools.map(t => t.category))].sort()}
+           {@const exec = applyExecutorDraft(observedExecutor(source), executorDrafts[source.executor_id])}
+           {@const draftDirty = executorDraftDirty(source)}
+           {@const execTools = executorNativeToolCatalog(exec, executorTools)}
+           {@const toolGroups = [...new Set(execTools.map(t => t.category))].sort()}
            {@const canManage = canManageExecutor(exec)}
            {@const unavailable = executorUnavailable(exec)}
            {@const canConfigure = canManage && !unavailable}
-            <BlockingDialog label={`Executor: ${exec.name}`} panelClass="max-w-5xl" bodyClass="space-y-5" onClose={closeExecutor} dismissible={!executorIdentitySaving && !isExecutorSaving(exec.executor_id)} backdropDismissible={!((showExecutorForm && JSON.stringify(executorForm) !== executorIdentityBaseline) || executorInferenceDirty)}>
+           {@const draftConflict = executorDraftConflicts[source.executor_id] ?? null}
+           {@const draftSaving = executorDraftSavingId === source.executor_id}
+           {#snippet executorDraftBar()}
+             <div class="flex flex-wrap items-center justify-between gap-3" data-testid="executor-draft-bar">
+               {#if draftConflict}
+                 <p class="text-sm text-danger" role="alert">{draftConflict}</p>
+               {:else}
+                 <p class="text-sm text-secondary">Unsaved tool or runtime changes. Saving applies them in one update and reconfigures the executor once.</p>
+               {/if}
+               <div class="flex gap-2">
+                 <Button size="sm" variant="secondary" disabled={draftSaving} onclick={() => discardExecutorDraft(source.executor_id)}>Discard</Button>
+                 <Button size="sm" disabled={draftSaving || !!draftConflict || !draftDirty} onclick={() => saveExecutorDraft(source)}>{draftSaving ? 'Saving…' : 'Save'}</Button>
+               </div>
+             </div>
+           {/snippet}
+            <BlockingDialog label={`Executor: ${exec.name}`} panelClass="max-w-5xl" bodyClass="space-y-5" onClose={closeExecutor} dismissible={!executorIdentitySaving && !isExecutorSaving(exec.executor_id) && !draftSaving} backdropDismissible={!((showExecutorForm && JSON.stringify(executorForm) !== executorIdentityBaseline) || executorInferenceDirty || draftDirty)} footer={draftDirty || draftConflict ? executorDraftBar : undefined}>
             {#snippet header()}
               <div class="flex items-start justify-between gap-4">
                 <div class="min-w-0">
@@ -4613,7 +4647,8 @@
             {/if}
             <div hidden={executorDetailTab !== 'inference'}>
               {#if !unavailable && exec.executor_type === 'websocket'}
-                <LocalInferenceSettings executor={exec} editable={canManage}
+                <!-- Inference saves separately; never let it carry unsaved draft fields. -->
+                <LocalInferenceSettings executor={observedExecutor(source)} editable={canManage}
                   saving={isExecutorSaving(exec.executor_id)}
                   onSave={(config) => saveExecutorLocalInference(exec.executor_id, config)}
                   onDirtyChange={(dirty) => executorInferenceDirty = dirty} />
@@ -4641,21 +4676,15 @@
             <!-- Quick presets -->
             <div class="flex flex-wrap gap-2">
               <span class="text-xs text-muted self-center">Presets:</span>
-              <Button variant="secondary" size="sm" onclick={async () => {
-                const readOnly = executorTools.filter(t => t.read_only).map(t => t.name);
-                await api.executor.update(exec.executor_id, { enabled_tools: readOnly, enabled_tool_groups: [] });
-                await refreshPageState();
-                addToast('Enabled read-only tools.', 'success');
+              <Button variant="secondary" size="sm" onclick={() => {
+                const readOnly = execTools.filter(t => t.read_only).map(t => t.name);
+                stageExecutorChange(exec, { enabled_tools: readOnly, enabled_tool_groups: [] });
               }}>Read-only tools</Button>
-              <Button variant="secondary" size="sm" onclick={async () => {
-                await api.executor.update(exec.executor_id, { enabled_tools: ['*'], enabled_tool_groups: [] });
-                await refreshPageState();
-                addToast('Enabled all tools.', 'success');
+              <Button variant="secondary" size="sm" onclick={() => {
+                stageExecutorChange(exec, { enabled_tools: ['*'], enabled_tool_groups: [] });
               }}>All tools</Button>
-              <Button variant="secondary" size="sm" onclick={async () => {
-                await api.executor.update(exec.executor_id, { enabled_tools: [], enabled_tool_groups: [] });
-                await refreshPageState();
-                addToast('Disabled all tools.', 'success');
+              <Button variant="secondary" size="sm" onclick={() => {
+                stageExecutorChange(exec, { enabled_tools: [], enabled_tool_groups: [] });
               }}>None</Button>
             </div>
 
@@ -4665,20 +4694,10 @@
               <div class="mt-2 flex flex-wrap gap-2">
                 {#each toolGroups as group}
                   {@const enabled = (exec.enabled_tool_groups || []).includes(group) || (exec.enabled_tools || []).includes('*')}
-                  {@const groupToolCount = executorTools.filter(t => t.category === group).length}
+                  {@const groupToolCount = execTools.filter(t => t.category === group).length}
                   <button
                     class="px-3 py-1.5 rounded-lg text-sm border transition-colors {enabled ? 'bg-success-subtle border-success-border text-success' : 'bg-surface border-control-border text-muted hover:border-control-border'}"
-                    onclick={async () => {
-                      const groups = [...(exec.enabled_tool_groups || [])];
-                      if (enabled && groups.includes(group)) {
-                        groups.splice(groups.indexOf(group), 1);
-                      } else if (!enabled) {
-                        groups.push(group);
-                      }
-                      const tools = (exec.enabled_tools || []).filter((t: string) => t !== '*');
-                      await api.executor.update(exec.executor_id, { enabled_tool_groups: groups, enabled_tools: tools });
-                      await refreshPageState();
-                    }}
+                    onclick={() => stageExecutorChange(exec, toggleExecutorToolGroup(exec, execTools, group))}
                   >
                     {group} ({groupToolCount})
                   </button>
@@ -4704,7 +4723,7 @@
                 </Button>
               </div>
               <div class="mt-2 hidden grid-cols-2 md:grid md:grid-cols-3 lg:grid-cols-4 gap-1.5">
-                {#each executorTools as tool}
+                {#each execTools as tool}
                   {@const enabledByGroup = (exec.enabled_tool_groups || []).includes(tool.category)}
                   {@const enabledByName = (exec.enabled_tools || []).includes(tool.name) || (exec.enabled_tools || []).includes('*')}
                   {@const enabled = enabledByGroup || enabledByName}
@@ -4714,18 +4733,11 @@
                     class="px-2.5 py-1.5 rounded text-xs text-left border transition-colors {guarded ? 'border-warning-border bg-warning-subtle text-warning' : enabled ? 'bg-success-subtle border-success-border text-success' : 'bg-surface border-control-border text-quiet hover:border-control-border'}"
                     aria-disabled={guarded}
                     title="{tool.description} ({tool.category}){enabledByGroup ? ' — enabled via group' : ''}{guarded ? ` — ${guard.reason}` : ''}"
-                    onclick={async () => {
-                      if (enabledByGroup) return;
-                      if (guarded) return;
-                      const tools = [...(exec.enabled_tools || [])].filter((t: string) => t !== '*');
-                      if (enabledByName) {
-                        const idx = tools.indexOf(tool.name);
-                        if (idx >= 0) tools.splice(idx, 1);
-                      } else {
-                        tools.push(tool.name);
-                      }
-                      await api.executor.update(exec.executor_id, { enabled_tools: tools });
-                      await refreshPageState();
+                    onclick={() => {
+                      if (enabledByGroup || guarded) return;
+                      stageExecutorChange(exec, {
+                        enabled_tools: toggleExecutorTool(exec.enabled_tools || [], execTools.map((item) => item.name), tool.name)
+                      });
                     }}
                   >
                     <span class="font-mono">{tool.name}</span>
@@ -4748,7 +4760,28 @@
 
             {/if}
             {#if executorDetailTab === 'runtime'}
-            <p class="text-sm text-muted">Runtime changes apply immediately and may reinitialize tools.</p>
+            <p class="text-sm text-muted">Changes stay local until you save. Saving reinitializes the executor's tools once.</p>
+            <!-- Python program runtime (python_execute / python_kernel_*) -->
+            <Card class="space-y-2 px-4 py-3">
+              <label class="flex items-center gap-2 text-sm text-secondary">
+                <input type="checkbox" checked={programRuntimeHostEnabled(exec)}
+                  data-testid="executor-program-runtime-toggle"
+                  class="rounded border-control-border bg-raised text-success focus:ring-success/30"
+                  onchange={(e) => {
+                    const runtime = (exec.config || {}).program_runtime;
+                    const current = runtime && typeof runtime === 'object' && !Array.isArray(runtime) ? runtime : {};
+                    stageExecutorChange(exec, {
+                      config: { ...(exec.config || {}), program_runtime: { ...current, host_enabled: e.currentTarget.checked } }
+                    });
+                  }}
+                />
+                Python program runtime (python_execute)
+              </label>
+              <p class="text-xs text-warning">
+                The Python kernel runs as the executor's host user with that user's full access to files, credentials and network.
+                Tool calls made from Python still go through the agent's tool permissions and Intaris.
+              </p>
+            </Card>
             <!-- LSP Diagnostics settings -->
             {@const lspConfig = exec.config || {}}
             {@const lspEnabled = lspConfig.lsp_enabled !== false}
@@ -4767,9 +4800,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), lsp_enabled: checked };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
-                        addToast(`LSP ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Enabled
@@ -4780,9 +4811,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), lsp_auto_install: checked };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
-                        addToast(`Auto-install ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                      Auto-install servers
@@ -4793,9 +4822,7 @@
                        onchange={async (e) => {
                          const checked = e.currentTarget.checked;
                          const cfg = { ...(exec.config || {}), lsp_python_type_diagnostics: checked };
-                         await api.executor.update(exec.executor_id, { config: cfg });
-                         await refreshPageState();
-                         addToast(`Python type diagnostics ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                         stageExecutorChange(exec, { config: cfg });
                        }}
                      />
                      Python type diagnostics (pyright)
@@ -4810,8 +4837,7 @@
                         const val = parseInt(e.currentTarget.value, 10);
                         if (isNaN(val)) return;
                         const cfg = { ...(exec.config || {}), lsp_diagnostics_timeout_ms: val };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -4823,8 +4849,7 @@
                         const val = parseInt(e.currentTarget.value, 10);
                         if (isNaN(val)) return;
                         const cfg = { ...(exec.config || {}), lsp_idle_timeout_seconds: val };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -4836,8 +4861,7 @@
                         const val = parseInt(e.currentTarget.value, 10);
                         if (isNaN(val)) return;
                         const cfg = { ...(exec.config || {}), lsp_max_concurrent_servers: val };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -4868,9 +4892,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), officecli: { ...officeConfig, enabled: checked } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
-                        addToast(`Office document tools ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Enabled
@@ -4881,9 +4903,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), officecli: { ...officeConfig, auto_install: checked } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
-                        addToast(`OfficeCLI auto-install ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Auto-install certified OfficeCLI
@@ -4895,8 +4915,7 @@
                     <Input value={officeVersion} disabled={!officeEnabled}
                       onchange={async (e) => {
                         const cfg = { ...(exec.config || {}), officecli: { ...officeConfig, version: e.currentTarget.value.trim() || 'v1.0.102' } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     <span class="block text-xs text-quiet">Only certified Cognis versions expose office tools.</span>
@@ -4911,8 +4930,7 @@
                         if (value) next.binary_path = value;
                         else delete next.binary_path;
                         const cfg = { ...(exec.config || {}), officecli: next };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -4926,8 +4944,7 @@
                         if (value) next.cache_dir = value;
                         else delete next.cache_dir;
                         const cfg = { ...(exec.config || {}), officecli: next };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -4990,9 +5007,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, enabled: checked } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
-                        addToast(`Browser automation ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Enabled
@@ -5003,9 +5018,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, auto_install: checked } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
-                        addToast(`Browser auto-install ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Auto-install Playwright browser
@@ -5016,8 +5029,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, persistent_profiles_enabled: checked } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Enable persistent local profiles
@@ -5033,9 +5045,7 @@
                         const value = e.currentTarget.value as 'playwright' | 'patchright';
                         const next: Record<string, unknown> = { ...browserConfig, runtime: value };
                         const cfg = { ...(exec.config || {}), browser: next };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
-                        addToast(`Browser runtime set to ${value}.`, 'success');
+                        stageExecutorChange(exec, { config: cfg });
                       }}>
                       <option value="playwright">Playwright (default)</option>
                       <option value="patchright">Patchright (anti-detect)</option>
@@ -5051,8 +5061,7 @@
                       disabled={!browserEnabled}
                       onchange={async (e) => {
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, engine: e.currentTarget.value } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}>
                       <option value="chromium">Chromium</option>
                       <option value="firefox">Firefox</option>
@@ -5066,8 +5075,7 @@
                       onchange={async (e) => {
                         const value = e.currentTarget.value.trim();
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, channel: value || undefined } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     <span class="block text-xs text-quiet">Use chrome, msedge, chrome-beta, etc. only when that system browser is already installed. Leave empty for bundled Chromium.</span>
@@ -5080,8 +5088,7 @@
                         const val = parseInt(e.currentTarget.value, 10);
                         if (isNaN(val)) return;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, max_sessions: val } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -5093,8 +5100,7 @@
                         const val = parseInt(e.currentTarget.value, 10);
                         if (isNaN(val)) return;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, idle_timeout_seconds: val } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -5105,8 +5111,7 @@
                       onchange={async (e) => {
                         const value = e.currentTarget.value as 'ephemeral' | 'persistent_local';
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, profile_mode_default: value } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}>
                       <option value="persistent_local">Persistent local</option>
                       <option value="ephemeral">Ephemeral</option>
@@ -5121,8 +5126,7 @@
                       onchange={async (e) => {
                         const value = e.currentTarget.value.trim();
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, profile_base_dir: value || undefined } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -5131,8 +5135,7 @@
                     <Input value={String(browserConfig.locale ?? 'en-US')}
                       onchange={async (e) => {
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, locale: e.currentTarget.value || 'en-US' } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -5143,8 +5146,7 @@
                       onchange={async (e) => {
                         const value = e.currentTarget.value.trim();
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, timezone_id: value || undefined } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -5158,8 +5160,7 @@
                         const val = parseInt(e.currentTarget.value, 10);
                         if (isNaN(val)) return;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, viewport_width: val } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -5171,8 +5172,7 @@
                         const val = parseInt(e.currentTarget.value, 10);
                         if (isNaN(val)) return;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, viewport_height: val } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                   </label>
@@ -5183,8 +5183,7 @@
                     onchange={async (e) => {
                       const checked = e.currentTarget.checked;
                       const cfg = { ...(exec.config || {}), browser: { ...browserConfig, headed_allowed: checked } };
-                      await api.executor.update(exec.executor_id, { config: cfg });
-                      await refreshPageState();
+                      stageExecutorChange(exec, { config: cfg });
                     }}
                   />
                   Allow headed mode on this executor
@@ -5195,8 +5194,7 @@
                     onchange={async (e) => {
                       const checked = e.currentTarget.checked;
                       const cfg = { ...(exec.config || {}), browser: { ...browserConfig, xvfb_auto: checked } };
-                      await api.executor.update(exec.executor_id, { config: cfg });
-                      await refreshPageState();
+                      stageExecutorChange(exec, { config: cfg });
                     }}
                   />
                   Auto-start Xvfb for headed Linux browser launches without DISPLAY
@@ -5207,8 +5205,7 @@
                     onchange={async (e) => {
                       const checked = e.currentTarget.checked;
                       const cfg = { ...(exec.config || {}), browser: { ...browserConfig, realistic_launch: checked } };
-                      await api.executor.update(exec.executor_id, { config: cfg });
-                      await refreshPageState();
+                      stageExecutorChange(exec, { config: cfg });
                     }}
                   />
                   Use realistic launch defaults (persistent profile friendly desktop viewport and reduced automation signals)
@@ -5224,9 +5221,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, stealth_enabled: checked } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
-                        addToast(`Browser stealth ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Enable playwright-stealth evasions for new contexts
@@ -5237,8 +5232,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, realistic_user_agent: checked } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Send a realistic Chrome desktop user agent (avoids HeadlessChrome leak)
@@ -5251,8 +5245,7 @@
                         onchange={async (e) => {
                           const value = e.currentTarget.value.trim();
                           const cfg = { ...(exec.config || {}), browser: { ...browserConfig, default_timezone_id: value || undefined } };
-                          await api.executor.update(exec.executor_id, { config: cfg });
-                          await refreshPageState();
+                          stageExecutorChange(exec, { config: cfg });
                         }}
                       />
                     </label>
@@ -5263,8 +5256,7 @@
                         onchange={async (e) => {
                           const value = e.currentTarget.value.trim();
                           const cfg = { ...(exec.config || {}), browser: { ...browserConfig, default_accept_language: value || 'en-US,en;q=0.9' } };
-                          await api.executor.update(exec.executor_id, { config: cfg });
-                          await refreshPageState();
+                          stageExecutorChange(exec, { config: cfg });
                         }}
                       />
                     </label>
@@ -5276,8 +5268,7 @@
                       onchange={async (e) => {
                         const items = e.currentTarget.value.split(',').map((entry) => entry.trim()).filter(Boolean);
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, stealth_evasions: items.length ? items : undefined } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     <span class="block text-xs text-quiet">
@@ -5298,9 +5289,7 @@
                         onchange={async (e) => {
                           const value = e.currentTarget.value as 'accept' | 'reject' | 'off';
                           const cfg = { ...(exec.config || {}), browser: { ...browserConfig, auto_consent: value } };
-                          await api.executor.update(exec.executor_id, { config: cfg });
-                          await refreshPageState();
-                          addToast(`Cookie consent set to ${value}.`, 'success');
+                          stageExecutorChange(exec, { config: cfg });
                         }}>
                         <option value="accept">Accept all (faster page render)</option>
                         <option value="reject">Reject all (privacy-first)</option>
@@ -5316,8 +5305,7 @@
                           const val = parseInt(e.currentTarget.value, 10);
                           if (isNaN(val)) return;
                           const cfg = { ...(exec.config || {}), browser: { ...browserConfig, auto_consent_delay_ms: val } };
-                          await api.executor.update(exec.executor_id, { config: cfg });
-                          await refreshPageState();
+                          stageExecutorChange(exec, { config: cfg });
                         }}
                       />
                     </label>
@@ -5328,8 +5316,7 @@
                         onchange={async (e) => {
                           const items = e.currentTarget.value.split(',').map((entry) => entry.trim()).filter(Boolean);
                           const cfg = { ...(exec.config || {}), browser: { ...browserConfig, auto_consent_disabled_domains: items.length ? items : undefined } };
-                          await api.executor.update(exec.executor_id, { config: cfg });
-                          await refreshPageState();
+                          stageExecutorChange(exec, { config: cfg });
                         }}
                       />
                     </label>
@@ -5341,8 +5328,7 @@
                         onchange={async (e) => {
                           const checked = e.currentTarget.checked;
                           const cfg = { ...(exec.config || {}), browser: { ...browserConfig, humanize_input: checked } };
-                          await api.executor.update(exec.executor_id, { config: cfg });
-                          await refreshPageState();
+                          stageExecutorChange(exec, { config: cfg });
                         }}
                       />
                       Humanize click and type (Bezier mouse paths + jittered key intervals)
@@ -5355,8 +5341,7 @@
                         onchange={async (e) => {
                           const value = e.currentTarget.value as 'off' | 'low' | 'medium' | 'high';
                           const cfg = { ...(exec.config || {}), browser: { ...browserConfig, humanize_intensity: value } };
-                          await api.executor.update(exec.executor_id, { config: cfg });
-                          await refreshPageState();
+                          stageExecutorChange(exec, { config: cfg });
                         }}>
                         <option value="off">off (passthrough)</option>
                         <option value="low">low (~150 ms overhead)</option>
@@ -5371,8 +5356,7 @@
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
                         const cfg = { ...(exec.config || {}), browser: { ...browserConfig, fingerprint_hardening: checked } };
-                        await api.executor.update(exec.executor_id, { config: cfg });
-                        await refreshPageState();
+                        stageExecutorChange(exec, { config: cfg });
                       }}
                     />
                     Inject AudioContext / Battery / viewport-jitter fingerprint hardening
@@ -5405,9 +5389,7 @@
                           direct_enabled: checked,
                         },
                       };
-                      await api.executor.update(exec.executor_id, { config: cfg });
-                      await refreshPageState();
-                      addToast(`Signal direct mode ${checked ? 'enabled' : 'disabled'}.`, 'success');
+                      stageExecutorChange(exec, { config: cfg });
                     }}
                   />
                   Enable Signal direct JSON-RPC on this executor
@@ -5427,9 +5409,7 @@
                           command: value || 'signal-cli',
                         },
                       };
-                      await api.executor.update(exec.executor_id, { config: cfg });
-                      await refreshPageState();
-                      addToast('Signal command updated.', 'success');
+                      stageExecutorChange(exec, { config: cfg });
                     }}
                   />
                   <p class="text-xs text-quiet">
@@ -5444,39 +5424,25 @@
             <!-- MCP Server Assignment -->
             {#if mcpServerConfigs.length > 0}
               {@const assignedIds = ((exec.config || {}).mcp_server_ids || []) as string[]}
-              <details class="group">
-                <summary class="cursor-pointer text-xs uppercase tracking-wider text-muted hover:text-secondary select-none">
-                  MCP Servers
-                  <span class="ml-1 text-quiet">({assignedIds.length} assigned)</span>
-                </summary>
+              <div>
+                <span class="text-xs uppercase tracking-wider text-muted">
+                  MCP servers
+                  <span class="ml-1 normal-case tracking-normal text-quiet">({assignedIds.length} assigned)</span>
+                </span>
                 <div class="mt-2 flex flex-wrap gap-2">
                   {#each mcpServerConfigs as srv}
                     {@const assigned = assignedIds.includes(srv.server_id)}
                     <button
                       class="px-3 py-1.5 rounded-lg text-sm border transition-colors {assigned ? 'bg-success-subtle border-success-border text-success' : 'bg-surface border-control-border text-muted hover:border-control-border'}"
                       title="{srv.description || srv.name} ({srv.transport})"
-                      disabled={isExecutorSaving(exec.executor_id)}
-                      onclick={async () => {
+                      onclick={() => {
                         const ids = [...assignedIds];
                         if (assigned) {
                           ids.splice(ids.indexOf(srv.server_id), 1);
                         } else {
                           ids.push(srv.server_id);
                         }
-                        const cfg = { ...(exec.config || {}), mcp_server_ids: ids };
-                        setExecutorSaving(exec.executor_id, true);
-                        try {
-                          await api.executor.update(exec.executor_id, { config: cfg });
-                          await refreshPageState();
-                          addToast(
-                            `${assigned ? 'Removed' : 'Assigned'} MCP server ${srv.name}.`,
-                            'success'
-                          );
-                        } catch (caughtError) {
-                          error = asApiError(caughtError).message;
-                        } finally {
-                          setExecutorSaving(exec.executor_id, false);
-                        }
+                        stageExecutorChange(exec, { config: { ...(exec.config || {}), mcp_server_ids: ids } });
                       }}
                     >
                       {srv.name}
@@ -5484,7 +5450,7 @@
                     </button>
                   {/each}
                 </div>
-              </details>
+              </div>
             {/if}
             {/if}
             {:else if unavailable}
@@ -5616,205 +5582,7 @@
     {:else if activeTab === 'tools'}
       <div class="space-y-5">
         {#if isAdmin}
-          <Card class="p-5 space-y-4">
-            <div>
-              <p class="text-xs uppercase tracking-[0.25em] text-muted">Step Profiles</p>
-              <h2 class="mt-1 text-lg font-semibold text-strong">Preset management</h2>
-              <p class="mt-2 text-sm text-muted">
-                These presets are used by workflows and direct chat tool exposure. Edits here change the runtime defaults globally.
-              </p>
-            </div>
-
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <p class="text-sm text-muted">Seeded profiles can be overridden and reset. Custom profiles can be created for new workflow shapes.</p>
-              <Button variant="secondary" size="sm" onclick={() => { creatingStepProfile = !creatingStepProfile; }}>New preset</Button>
-            </div>
-
-            {#if creatingStepProfile}
-              <div class="rounded-2xl border border-separator bg-canvas/60 p-4 space-y-4">
-                <div class="grid gap-4 md:grid-cols-3">
-                  <label class="space-y-1 text-sm text-foreground">
-                    <span>ID</span>
-                    <Input bind:value={newStepProfileForm.profile_id} placeholder="custom:office-lite" />
-                  </label>
-                  <label class="space-y-1 text-sm text-foreground">
-                    <span>Name</span>
-                    <Input bind:value={newStepProfileForm.name} placeholder="Office Lite" />
-                  </label>
-                  <label class="space-y-1 text-sm text-foreground">
-                    <span>Mode</span>
-                    <select class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" bind:value={newStepProfileForm.mode}>
-                      <option value="soft">Soft</option>
-                      <option value="hard">Hard</option>
-                    </select>
-                  </label>
-                </div>
-                <div class="flex items-center gap-2">
-                  <Button variant="primary" size="sm" disabled={isStepProfileSaving('__new__')} onclick={createStepProfile}>Create preset</Button>
-                  <Button variant="ghost" size="sm" onclick={() => { creatingStepProfile = false; newStepProfileForm = { profile_id: '', name: '', mode: 'soft' }; }}>Cancel</Button>
-                </div>
-              </div>
-            {/if}
-
-            <div class="space-y-4">
-              {#each stepProfileForms as profile}
-                <details
-                  class="rounded-2xl border border-separator bg-canvas/60 p-4"
-                  open={openStepProfileIds.includes(profile.profile_id)}
-                  ontoggle={(event) => {
-                    const target = event.currentTarget as HTMLDetailsElement;
-                    const isOpen = target.open;
-                    openStepProfileIds = isOpen
-                      ? [...new Set([...openStepProfileIds, profile.profile_id])]
-                      : openStepProfileIds.filter((value) => value !== profile.profile_id);
-                  }}
-                >
-                  <summary class="cursor-pointer list-none">
-                    <div class="flex flex-wrap items-start justify-between gap-3">
-                      <div>
-                        <div class="flex flex-wrap items-center gap-2">
-                          <p class="font-medium text-strong">{profile.name}</p>
-                          <span class="rounded-full border border-control-border bg-surface px-2 py-0.5 text-xs text-secondary">{profile.mode}</span>
-                          <span class="rounded-full border border-control-border bg-surface px-2 py-0.5 text-xs text-secondary">{profile.matrix.length} groups</span>
-                          {#if profile.is_custom}
-                            <span class="rounded-full border border-accent/30 bg-accent-subtle px-2 py-0.5 text-xs text-accent">custom</span>
-                          {:else if profile.has_override}
-                            <span class="rounded-full border border-accent/30 bg-accent-subtle px-2 py-0.5 text-xs text-accent">customized</span>
-                          {/if}
-                        </div>
-                        <p class="mt-1 text-xs text-quiet">{profile.profile_id}</p>
-                      </div>
-                    </div>
-                  </summary>
-
-                  <div class="mt-4 space-y-4">
-                    <div class="flex flex-wrap gap-2 justify-end">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={isStepProfileSaving(profile.profile_id)}
-                        onclick={() => resetStepProfilePreset(profile.profile_id)}
-                      >{profile.is_custom ? 'Delete preset' : 'Reset to default'}</Button>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        disabled={isStepProfileSaving(profile.profile_id)}
-                        onclick={() => saveStepProfile(profile.profile_id)}
-                      >Save preset</Button>
-                    </div>
-
-                    <div class="grid gap-4 md:grid-cols-3">
-                    <label class="space-y-1 text-sm text-foreground">
-                      <span>Name</span>
-                      <Input
-                        value={profile.name}
-                        onchange={(event) => updateStepProfileForm(profile.profile_id, (current) => ({ ...current, name: event.currentTarget.value }))}
-                      />
-                    </label>
-                    <label class="space-y-1 text-sm text-foreground">
-                      <span>Mode</span>
-                      <select
-                        class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground"
-                        value={profile.mode}
-                        onchange={(event) => updateStepProfileForm(profile.profile_id, (current) => ({ ...current, mode: (event.currentTarget.value === 'hard' ? 'hard' : 'soft') }))}
-                      >
-                        <option value="soft">Soft</option>
-                        <option value="hard">Hard</option>
-                      </select>
-                    </label>
-                    <label class="flex items-center gap-3 rounded-xl border border-separator bg-canvas/60 px-3 py-2 text-sm text-foreground">
-                      <input
-                        type="checkbox"
-                        checked={profile.allowToolSearch}
-                        class="h-4 w-4 rounded border-control-border bg-canvas"
-                        onchange={(event) => updateStepProfileForm(profile.profile_id, (current) => ({ ...current, allowToolSearch: event.currentTarget.checked }))}
-                      />
-                      <span>Allow tool search</span>
-                    </label>
-                    </div>
-
-                    <div class="rounded-2xl border border-separator bg-canvas/60 p-4">
-                    <div class="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <p class="text-sm font-medium text-foreground">Capability matrix</p>
-                        <p class="mt-1 text-xs text-muted">Rows are tool groups. Columns define the capabilities this preset exposes or allows.</p>
-                      </div>
-                      {#if availableStepProfileCategories(profile).length > 0}
-                        <select
-                          class="rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground"
-                          onchange={(event) => {
-                            const target = event.currentTarget as HTMLSelectElement;
-                            const category = target.value;
-                            if (!category) return;
-                            addSettingsStepProfileCategory(profile.profile_id, category);
-                            target.value = '';
-                          }}
-                        >
-                          <option value="">Add group…</option>
-                          {#each availableStepProfileCategories(profile) as category}
-                            <option value={category}>{category}</option>
-                          {/each}
-                        </select>
-                      {/if}
-                    </div>
-                    <div class="mt-3 overflow-x-auto">
-                      <table class="min-w-full border-separate border-spacing-y-2 text-sm text-foreground">
-                        <thead>
-                          <tr class="text-left text-xs uppercase tracking-[0.2em] text-quiet">
-                            <th class="px-3 py-2">Group</th>
-                            {#each STEP_PROFILE_CAPABILITIES as capability}
-                              <th class="px-3 py-2">{capability}</th>
-                            {/each}
-                            <th class="px-3 py-2"></th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {#each profile.matrix as row}
-                            <tr class="rounded-xl border border-separator bg-canvas/70">
-                              <td class="px-3 py-2 font-medium">{row.category}</td>
-                              {#each STEP_PROFILE_CAPABILITIES as capability}
-                                <td class="px-3 py-2">
-                                  <input
-                                    type="checkbox"
-                                    checked={row.capabilities.includes(capability)}
-                                    class="h-4 w-4 rounded border-control-border bg-canvas"
-                                    onchange={() => toggleSettingsStepProfileCapability(profile.profile_id, row.category, capability)}
-                                  />
-                                </td>
-                              {/each}
-                              <td class="px-3 py-2 text-right">
-                                <button type="button" class="text-xs text-muted hover:text-danger" onclick={() => removeSettingsStepProfileCategory(profile.profile_id, row.category)}>Remove</button>
-                              </td>
-                            </tr>
-                          {/each}
-                        </tbody>
-                      </table>
-                    </div>
-                    </div>
-
-                    <div class="grid gap-4 md:grid-cols-2">
-                    <label class="space-y-1 text-sm text-foreground">
-                      <span>Explicit include</span>
-                      <Input
-                        value={profile.includeText}
-                        placeholder="tool_name, mcp:server:tool"
-                        onchange={(event) => updateStepProfileForm(profile.profile_id, (current) => ({ ...current, includeText: event.currentTarget.value }))}
-                      />
-                    </label>
-                    <label class="space-y-1 text-sm text-foreground">
-                      <span>Explicit exclude</span>
-                      <Input
-                        value={profile.excludeText}
-                        placeholder="tool_name, mcp:server:tool"
-                        onchange={(event) => updateStepProfileForm(profile.profile_id, (current) => ({ ...current, excludeText: event.currentTarget.value }))}
-                      />
-                    </label>
-                    </div>
-                  </div>
-                </details>
-              {/each}
-            </div>
-          </Card>
+          <StepProfilesSettings bind:dirty={stepProfilesDirty} />
         {/if}
 
         <div class="flex items-center justify-between">
@@ -5825,16 +5593,26 @@
               {isAdmin ? 'Configure private or shared MCP servers, then assign them to executors.' : 'Configure your private MCP servers, then assign them to your executors.'} Agents inherit MCP tools from their executor.
             </p>
           </div>
-          <Button variant="primary" size="sm" onclick={() => {
-            mcpForm = createEmptyMcpForm();
-            editingMcpServer = null;
-            showMcpForm = true;
-          }}>New MCP server</Button>
+          <Button variant="primary" size="sm" onclick={() => openMcpForm(null)}>New MCP server</Button>
         </div>
 
         {#if showMcpForm}
-          <Card class="p-5 space-y-4">
-            <h3 class="text-lg font-medium text-strong">{editingMcpServer ? 'Edit MCP Server' : 'New MCP Server'}</h3>
+          {#snippet mcpFormHeader()}
+            <h3 class="text-lg font-semibold text-strong">{editingMcpServer ? 'Edit MCP server' : 'New MCP server'}</h3>
+          {/snippet}
+          {#snippet mcpFormFooter()}
+            <div class="flex justify-end gap-2">
+              <Button variant="secondary" size="sm" disabled={mcpFormSaving} onclick={() => showMcpForm = false}>Cancel</Button>
+              <Button variant="primary" size="sm" disabled={mcpFormSaving || !mcpForm.name.trim() || (mcpForm.transport === 'stdio' && !!validateStdioCommand(mcpForm.command))} onclick={saveMcpForm}>
+                {mcpFormSaving ? 'Saving…' : editingMcpServer ? 'Save' : 'Create'}
+              </Button>
+            </div>
+          {/snippet}
+          <BlockingDialog label={editingMcpServer ? 'Edit MCP server' : 'New MCP server'} panelClass="max-w-3xl" bodyClass="space-y-4"
+            onClose={() => showMcpForm = false}
+            dismissible={!mcpFormSaving}
+            backdropDismissible={JSON.stringify([mcpForm, mcpFormExecutorIds]) === mcpFormBaseline}
+            header={mcpFormHeader} footer={mcpFormFooter}>
             <div class="grid gap-4 md:grid-cols-2">
               <label class="space-y-1 text-sm text-foreground">
                 <span>Name</span>
@@ -5966,21 +5744,22 @@
                           <option value="auto">Auto</option>
                           <option value="controller_public">Controller public callback</option>
                           <option value="executor_loopback">Executor loopback callback</option>
+                          <option value="loopback_manual">Localhost redirect, paste back</option>
                         </select>
                         <span class="block text-xs text-quiet">
-                          Executor loopback starts a temporary 127.0.0.1 callback listener on the selected executor.
+                          Auto uses the public callback and switches to a localhost redirect when the provider rejects it. For localhost redirects you paste the final browser address back into Cognis.
                         </span>
                       </label>
                       <label class="space-y-1 text-sm text-foreground">
                         <span>OAuth executor</span>
                         <select bind:value={mcpForm.oauthExecutorId} disabled={mcpForm.oauthCallbackMode !== 'executor_loopback' && mcpForm.oauthCallbackMode !== 'auto'} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground disabled:opacity-60">
-                          <option value="">{defaultOAuthExecutorLabel()}</option>
+                          <option value="">{mcpForm.oauthCallbackMode === 'auto' ? 'None' : defaultOAuthExecutorLabel()}</option>
                           {#each executorConfigs.filter((executor) => executor.executor_type !== 'in_process') as executor}
                             <option value={executor.executor_id}>{executor.name || executor.executor_id}</option>
                           {/each}
                         </select>
                         <span class="block text-xs text-quiet">
-                          Configure this when a provider only accepts loopback redirect URIs.
+                          A browser on this executor completes localhost authorization automatically.
                         </span>
                       </label>
                       <label class="space-y-1 text-sm text-foreground">
@@ -6011,56 +5790,43 @@
               <span>Description</span>
               <Input bind:value={mcpForm.description} placeholder="Optional description" />
             </label>
-            <div class="flex gap-2 justify-end">
-              <Button variant="secondary" size="sm" onclick={() => showMcpForm = false}>Cancel</Button>
-              <Button variant="primary" size="sm" disabled={!mcpForm.name.trim() || (mcpForm.transport === 'stdio' && !!validateStdioCommand(mcpForm.command))} onclick={async () => {
-                const args = mcpForm.args.split('\n').flatMap(s => s.trim().split(/\s+/)).filter(Boolean);
-                const env = serializeMcpEntries(mcpForm.envVars);
-                const headers = serializeMcpEntries(mcpForm.headers);
-                try {
-                  if (editingMcpServer) {
-                    await api.tools.updateMcpServer(editingMcpServer.server_id, {
-                      name: mcpForm.name,
-                      transport: mcpForm.transport,
-                      command: mcpForm.transport === 'stdio' ? mcpForm.command : null,
-                      url: mcpForm.transport !== 'stdio' ? mcpForm.url : null,
-                      args: mcpForm.transport === 'stdio' ? args : [],
-                      env: mcpForm.transport === 'stdio' ? env : {},
-                      headers: mcpForm.transport !== 'stdio' ? headers : {},
-                      auth_config: mcpForm.transport !== 'stdio' ? mcpAuthConfigFromForm() : { type: 'none' },
-                      timeout_seconds: mcpForm.timeout_seconds,
-                      description: mcpForm.description || null,
-                      shared: isAdmin ? mcpForm.shared : false,
-                    });
-                  } else {
-                    await api.tools.createMcpServer({
-                      name: mcpForm.name,
-                      transport: mcpForm.transport,
-                      command: mcpForm.transport === 'stdio' ? mcpForm.command : undefined,
-                      url: mcpForm.transport !== 'stdio' ? mcpForm.url : undefined,
-                      args: mcpForm.transport === 'stdio' ? args : [],
-                      env: mcpForm.transport === 'stdio' ? env : {},
-                      headers: mcpForm.transport !== 'stdio' ? headers : {},
-                      auth_config: mcpForm.transport !== 'stdio' ? mcpAuthConfigFromForm() : { type: 'none' },
-                      timeout_seconds: mcpForm.timeout_seconds,
-                      description: mcpForm.description || undefined,
-                      shared: isAdmin ? mcpForm.shared : false,
-                    });
-                  }
-                  showMcpForm = false;
-                  await refreshPageState();
-                  addToast(editingMcpServer ? 'MCP server updated.' : 'MCP server created.', 'success');
-                } catch (e) { error = asApiError(e).message; }
-              }}>{editingMcpServer ? 'Update' : 'Create'}</Button>
-            </div>
-          </Card>
+            <fieldset class="space-y-2">
+              <legend class="text-sm font-medium text-foreground">Executors</legend>
+              <p class="text-xs text-muted">Agents get this server's tools only on the executors selected here.</p>
+              <McpExecutorChecklist executors={executorConfigs} bind:selected={mcpFormExecutorIds}
+                blocker={(executor) => mcpAssignmentBlocker(executor, isAdmin && mcpForm.shared)} disabled={mcpFormSaving} />
+            </fieldset>
+          </BlockingDialog>
         {/if}
 
-        {#each mcpServerConfigs as srv}
+        {#if assigningMcpServer}
+          {@const server = assigningMcpServer}
+          {#snippet mcpAssignmentHeader()}
+            <h3 class="text-lg font-semibold text-strong">Executors for {server.name}</h3>
+            <p class="mt-1 text-sm text-muted">Agents get this server's tools only on the selected executors.</p>
+          {/snippet}
+          {#snippet mcpAssignmentFooter()}
+            <div class="flex justify-end gap-2">
+              <Button variant="secondary" size="sm" disabled={mcpAssignmentSaving} onclick={() => assigningMcpServer = null}>Cancel</Button>
+              <Button variant="primary" size="sm" disabled={mcpAssignmentSaving} onclick={saveMcpAssignment}>{mcpAssignmentSaving ? 'Saving…' : 'Save'}</Button>
+            </div>
+          {/snippet}
+          <BlockingDialog label={`Executors for ${server.name}`} panelClass="max-w-lg"
+            onClose={() => assigningMcpServer = null}
+            dismissible={!mcpAssignmentSaving}
+            backdropDismissible={JSON.stringify([...mcpAssignmentIds].sort()) === JSON.stringify(mcpServerExecutorIds(executorConfigs, server.server_id).sort())}
+            header={mcpAssignmentHeader} footer={mcpAssignmentFooter}>
+            <McpExecutorChecklist executors={executorConfigs} bind:selected={mcpAssignmentIds}
+              blocker={(executor) => mcpAssignmentBlocker(executor, server.shared)} disabled={mcpAssignmentSaving} />
+          </BlockingDialog>
+        {/if}
+
+        {#each mcpServerConfigs as srv (srv.server_id)}
           {@const canManageMcp = canManageMcpServer(srv)}
+          {@const assignedExecutorNames = mcpServerExecutorNames(srv.server_id)}
           <Card class="p-5 space-y-3">
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-3">
+            <div class="flex items-start justify-between gap-3">
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
                 <h3 class="text-lg font-medium text-strong">{srv.name}</h3>
                 <span class="px-2 py-0.5 bg-inset text-secondary text-xs font-mono rounded">{srv.transport}</span>
                 <span class="px-2 py-0.5 rounded text-xs {srv.status === 'active' ? 'bg-success-subtle text-success' : 'bg-inset text-muted'}">{srv.status}</span>
@@ -6068,26 +5834,32 @@
                   <span class="px-2 py-0.5 bg-cyan-subtle text-cyan-tone text-xs rounded">shared</span>
                 {/if}
               </div>
-              <div class="flex gap-2">
+              <div class="flex shrink-0 gap-2">
                 {#if canManageMcp}
-                <Button variant="secondary" size="sm" onclick={() => {
-                  editingMcpServer = srv;
-                  mcpForm = mcpFormFromServer(srv);
-                  showMcpForm = true;
-                }}>Edit</Button>
-                <Button variant="danger" size="sm" onclick={async () => {
-                  const confirmed = await confirmAction({ title: 'Delete MCP server', message: `Delete "${srv.name}"? This cannot be undone.` });
-                  if (confirmed) {
-                    try {
-                      await api.tools.deleteMcpServer(srv.server_id);
-                      await refreshPageState();
-                      addToast('MCP server deleted.', 'success');
-                    } catch (e) { error = asApiError(e).message; }
-                  }
-                }}>Delete</Button>
+                  <Button variant="secondary" size="icon" title="Edit MCP server" aria-label={`Edit ${srv.name}`} onclick={() => openMcpForm(srv)}>
+                    <Pencil class="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                {/if}
+                <Button variant="secondary" size="icon" title="Assign to executors" aria-label={`Assign ${srv.name} to executors`} onclick={() => openMcpAssignment(srv)}>
+                  <Server class="h-4 w-4" aria-hidden="true" />
+                </Button>
+                {#if canManageMcp}
+                  <Button variant="danger" size="icon" title="Delete MCP server" aria-label={`Delete ${srv.name}`} onclick={() => deleteMcpServer(srv)}>
+                    <Trash2 class="h-4 w-4" aria-hidden="true" />
+                  </Button>
                 {/if}
               </div>
             </div>
+            {#if assignedExecutorNames.length > 0}
+              <p class="text-sm text-secondary" data-testid="mcp-server-executors">
+                Executors: {assignedExecutorNames.join(', ')}
+              </p>
+            {:else}
+              <p class="flex flex-wrap items-center gap-x-2 text-sm text-warning" data-testid="mcp-server-executors">
+                Not assigned to any executor, so agents cannot use its tools.
+                <Button variant="link" size="inline" onclick={() => openMcpAssignment(srv)}>Assign executors</Button>
+              </p>
+            {/if}
             {#if srv.transport === 'stdio' && srv.command}
               <p class="text-xs text-muted font-mono">{srv.command} {(srv.args || []).join(' ')}</p>
             {:else if srv.url}
@@ -6097,45 +5869,16 @@
               <p class="text-sm text-muted">{srv.description}</p>
             {/if}
             {#if srv.auth_config?.type === 'oauth2'}
-              {@const oauthStatus = mcpOAuthStatuses[srv.server_id]}
-              {@const oauthStart = mcpOAuthStarts[srv.server_id]}
-              <div class={`rounded-2xl border px-4 py-3 text-sm ${oauthBarClasses(oauthStatus)}`}>
-                <div class="flex flex-wrap items-center justify-between gap-3">
-                  <div class="min-w-0 flex-1">
-                    <p class="font-medium">OAuth authorization</p>
-                    <p class={`text-xs ${oauthMutedTextClasses(oauthStatus)}`}>
-                      {formatMcpOAuthStatus(oauthStatus)}
-                    </p>
-                    {#if oauthStart}
-                      <div class="mt-3 space-y-2">
-                        {#if oauthStart.instructions}
-                          <p class={`text-xs ${oauthMutedTextClasses(oauthStatus)}`}>{oauthStart.instructions}</p>
-                        {/if}
-                  <div class="rounded-xl border border-separator bg-inset/70 p-3">
-                          <p class="mb-1 text-[11px] uppercase tracking-[0.18em] text-muted">
-                            Authorization URL{oauthStart.copied ? ' · copied to clipboard' : ''}
-                          </p>
-                          <p class="break-all font-mono text-xs text-foreground">{oauthStart.authorizationUrl}</p>
-                        </div>
-                      </div>
-                    {/if}
-                  </div>
-                  <div class="flex gap-2">
-                    <Button variant="secondary" size="sm" onclick={() => refreshMcpOAuthStatus(srv.server_id)}>Check</Button>
-                    <Button variant="primary" size="sm" onclick={() => startMcpOAuth(srv)}>Authorize</Button>
-                    {#if oauthStatus?.connected || oauthStatus?.authorized}
-                      <Button variant="secondary" size="sm" onclick={() => disconnectMcpOAuth(srv)}>Disconnect</Button>
-                    {/if}
-                  </div>
-                </div>
-              </div>
+              {#key srv.server_id}
+                <McpOAuthPanel serverId={srv.server_id} />
+              {/key}
             {/if}
             {#if srv.invalid_reason}
               <p class="text-sm text-accent">{srv.invalid_reason}</p>
             {/if}
             <div class="text-xs text-quiet font-mono">ID: {srv.server_id}</div>
             {#if !canManageMcp}
-              <p class="text-xs text-quiet">This shared MCP server is available to assign to your executors, but only an administrator can edit it.</p>
+              <p class="text-xs text-quiet">Only an administrator can edit this shared MCP server. You can assign it to your executors.</p>
             {/if}
           </Card>
         {/each}
@@ -6188,12 +5931,13 @@
 
             {#each userList as user}
               {@const isSelf = user.email === auth.getSnapshot().user?.email}
-              <div class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3 {!user.is_active ? 'opacity-60' : ''}">
+              <div class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
+                <AgentAvatar name={user.name || user.email} avatarUrl={user.avatar_url} class="h-10 w-10 rounded-full" />
                 <div class="min-w-0 flex-1">
                   <div class="flex items-center gap-2">
-                    <p class="font-medium text-strong truncate">{user.email}</p>
+                    <p class="font-medium truncate {user.is_active ? 'text-strong' : 'text-quiet'}">{user.email}</p>
                     {#if !user.is_active}
-                      <span class="rounded-full border border-danger-border bg-danger-subtle px-2 py-0.5 text-xs text-danger">disabled</span>
+                      <Badge class="text-quiet">disabled</Badge>
                     {/if}
                     {#if isSelf}
                       <span class="rounded-full border border-success-border bg-success-subtle px-2 py-0.5 text-xs text-success">you</span>
@@ -6215,7 +5959,9 @@
                     <Button size="sm" variant={user.is_active ? 'danger' : 'secondary'} onclick={() => toggleUserActive(user)} disabled={busy}>
                       {user.is_active ? 'Disable' : 'Enable'}
                     </Button>
-                    <Button size="sm" variant="danger" onclick={() => deleteUser(user)} disabled={busy}>Delete</Button>
+                    {#if !user.is_active}
+                      <Button size="sm" variant="danger" onclick={() => (deletingUserEmail = user.email)} disabled={busy}>Delete user data</Button>
+                    {/if}
                   {/if}
                 </div>
               </div>
@@ -6234,6 +5980,10 @@
               <h2 class="mt-1 text-lg font-semibold text-strong">{auth.getSnapshot().user?.name ?? auth.getSnapshot().user?.email}</h2>
               <p class="text-sm text-muted">{auth.getSnapshot().user?.email}</p>
             </div>
+            {#if $auth.user?.role !== 'viewer'}
+              <AvatarField name={$auth.user?.name || $auth.user?.email || ''} avatarUrl={$auth.user?.avatar_url ?? null} disabled={busy}
+                onChange={(imageId) => saveAccountAvatar(imageId)} onError={(message) => addToast(message, 'error', 4_000, 'Unable to upload avatar')} />
+            {/if}
             <label class="space-y-2 text-sm font-medium text-foreground">
               <span>Display name</span>
               <Input bind:value={accountNameForm} oninput={() => (accountNameDirty = true)} placeholder="Your name" />
@@ -6298,12 +6048,14 @@
      Opens when the "Configure (N)" button under Individual tools is tapped.
      Re-uses the same per-tool toggle logic as the desktop grid. -->
 {#if toolPickerExecutorId}
-  {@const exec = executorConfigs.find((e) => e.executor_id === toolPickerExecutorId)}
+  {@const pickerSource = executorConfigs.find((e) => e.executor_id === toolPickerExecutorId)}
+  {@const exec = pickerSource ? applyExecutorDraft(pickerSource, executorDrafts[pickerSource.executor_id]) : undefined}
    {#if exec && canManageExecutor(exec) && !executorUnavailable(exec)}
     {@const query = toolPickerQuery.trim().toLowerCase()}
+    {@const execTools = executorNativeToolCatalog(exec, executorTools)}
     {@const filteredTools = query
-      ? executorTools.filter((t) => t.name.toLowerCase().includes(query) || (t.description ?? '').toLowerCase().includes(query) || t.category.toLowerCase().includes(query))
-      : executorTools}
+      ? execTools.filter((t) => t.name.toLowerCase().includes(query) || (t.description ?? '').toLowerCase().includes(query) || t.category.toLowerCase().includes(query))
+      : execTools}
     <BlockingDialog onClose={() => (toolPickerExecutorId = null)} label={`Configure tools for ${exec.name}`} panelClass="max-w-lg">
       {#snippet header()}
         <div class="space-y-3">
@@ -6330,21 +6082,10 @@
             class="w-full rounded-xl border px-3 py-3 text-left transition-colors {guarded ? 'border-warning-border bg-warning-subtle text-warning' : enabled ? 'bg-success-subtle border-success-border text-success' : 'bg-surface border-control-border text-secondary hover:border-control-border'}"
             title={guarded ? guard.reason ?? 'This tool is not ready on this executor.' : undefined}
             onclick={() => {
-              if (enabledByGroup) return;
-              if (guarded) return;
-              // Compute the target list from the latest state: pending queue
-              // if one is in flight, otherwise the current executor snapshot.
-              // This prevents rapid taps from clobbering each other.
-              const pending = toolUpdateQueues.get(exec.executor_id)?.pending;
-              const base = pending ?? (exec.enabled_tools || []);
-              const tools = [...base].filter((t: string) => t !== '*');
-              const idx = tools.indexOf(tool.name);
-              if (idx >= 0) {
-                tools.splice(idx, 1);
-              } else {
-                tools.push(tool.name);
-              }
-              void queueExecutorToolUpdate(exec.executor_id, tools);
+              if (enabledByGroup || guarded) return;
+              stageExecutorChange(exec, {
+                enabled_tools: toggleExecutorTool(exec.enabled_tools || [], execTools.map((item) => item.name), tool.name)
+              });
             }}
           >
             <div class="flex items-center justify-between gap-3">
@@ -6427,7 +6168,7 @@
 
 <!-- User create modal -->
 {#if showUserCreateModal}
-  <BlockingDialog label="Create user" onClose={() => (showUserCreateModal = false)} titleId="user-create-title" dismissible={!busy} backdropDismissible={!userCreateForm.email && !userCreateForm.name && !userCreateForm.password && !userCreateForm.confirm_password && userCreateForm.role === 'user'}>
+  <BlockingDialog label="Create user" onClose={() => (showUserCreateModal = false)} titleId="user-create-title" dismissible={!busy} backdropDismissible={!userCreateForm.email && !userCreateForm.name && !userCreateForm.password && !userCreateForm.confirm_password && userCreateForm.role === 'user' && !userCreateForm.avatar_image_id}>
     {#snippet header()}
       <div class="flex items-start justify-between gap-3">
         <div>
@@ -6440,6 +6181,9 @@
 
     {#snippet children()}
       <div class="space-y-4">
+        <AvatarField name={userCreateForm.name || userCreateForm.email} avatarUrl={userCreateForm.avatar_url} disabled={busy} bind:pending={userAvatarPending}
+          onChange={(imageId, url) => { userCreateForm.avatar_image_id = imageId; userCreateForm.avatar_url = url; }}
+          onError={(message) => addToast(message, 'error', 4_000, 'Unable to upload avatar')} />
         <label class="space-y-2 text-sm font-medium text-foreground">
           <span>Email</span>
           <Input bind:value={userCreateForm.email} type="email" placeholder="user@example.com" />
@@ -6471,15 +6215,19 @@
     {#snippet footer()}
       <div class="flex justify-end gap-2">
         <Button variant="secondary" onclick={() => (showUserCreateModal = false)}>Cancel</Button>
-        <Button onclick={createUserSubmit} disabled={busy || !userCreateForm.email.trim() || userCreateForm.password.length < 8 || userCreateForm.password !== userCreateForm.confirm_password}>Create user</Button>
+        <Button onclick={createUserSubmit} disabled={busy || userAvatarPending || !userCreateForm.email.trim() || userCreateForm.password.length < 8 || userCreateForm.password !== userCreateForm.confirm_password}>Create user</Button>
       </div>
     {/snippet}
   </BlockingDialog>
 {/if}
 
+{#if deletingUserEmail}
+  <DeleteUserDataDialog email={deletingUserEmail} onClose={() => (deletingUserEmail = null)} onDeleted={() => void loadUsers()} />
+{/if}
+
 <!-- User edit modal -->
 {#if showUserEditModal && editingUser}
-  <BlockingDialog label="Edit user" onClose={() => { showUserEditModal = false; editingUser = null; }} titleId="user-edit-title" dismissible={!busy} backdropDismissible={userEditForm.name === (editingUser.name ?? '') && userEditForm.role === editingUser.role && !userEditForm.password && !userEditForm.confirm_password}>
+  <BlockingDialog label="Edit user" onClose={() => { showUserEditModal = false; editingUser = null; }} titleId="user-edit-title" dismissible={!busy} backdropDismissible={userEditForm.name === (editingUser.name ?? '') && userEditForm.role === editingUser.role && !userEditForm.password && !userEditForm.confirm_password && userEditForm.avatar_image_id === undefined}>
     {#snippet header()}
       <div class="flex items-start justify-between gap-3">
         <div>
@@ -6493,6 +6241,9 @@
 
     {#snippet children()}
       <div class="space-y-4">
+        <AvatarField name={userEditForm.name || editingUser?.email || ''} avatarUrl={userEditForm.avatar_url} disabled={busy} bind:pending={userAvatarPending}
+          onChange={(imageId, url) => { userEditForm.avatar_image_id = imageId; userEditForm.avatar_url = url; }}
+          onError={(message) => addToast(message, 'error', 4_000, 'Unable to upload avatar')} />
         <label class="space-y-2 text-sm font-medium text-foreground">
           <span>Name</span>
           <Input bind:value={userEditForm.name} placeholder="Display name" />
@@ -6522,7 +6273,7 @@
     {#snippet footer()}
       <div class="flex justify-end gap-2">
         <Button variant="secondary" onclick={() => { showUserEditModal = false; editingUser = null; }}>Cancel</Button>
-        <Button onclick={updateUserSubmit} disabled={busy}>Save changes</Button>
+        <Button onclick={updateUserSubmit} disabled={busy || userAvatarPending}>Save changes</Button>
       </div>
     {/snippet}
   </BlockingDialog>

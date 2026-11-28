@@ -17,7 +17,7 @@ import contextlib
 import hashlib
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -28,10 +28,12 @@ from cognis.core.agent_profiles import (
     resolve_conversation_agent_profile,
 )
 from cognis.core.chat_modes import CHAT_MODE_CONTEXT_KEY, ChatMode, chat_mode_system_message
-from cognis.core.compaction import CompactionModelContext
+from cognis.core.compaction import live_compaction_instruction
+from cognis.core.detached_inference import detached_summary_request, prepare_detached_inference
 from cognis.core.events import Event, EventType
+from cognis.core.inference_preparation import AuxiliaryInference
 from cognis.core.legacy_approvals import escalation_call_id, resolve_legacy_approval
-from cognis.core.long_lived_chat import is_channel_context_type
+from cognis.core.long_lived_chat import is_channel_context_type, is_long_lived_chat_context
 from cognis.core.notifications import NotificationType
 from cognis.core.project_access import (
     ProjectAssignmentError,
@@ -81,10 +83,14 @@ _EXACT_SYSTEM_SLASH_COMMANDS = frozenset(
         "/lsp",
         "/help",
         "/yolo",
+        "/btw",
+        "/goal",
+        "/loop",
     }
 )
 _PREFIX_SYSTEM_SLASH_COMMANDS = frozenset(
     {
+        "/loop",
         "/handoff",
         "/fork",
         "/model",
@@ -107,6 +113,8 @@ _PREFIX_SYSTEM_SLASH_COMMANDS = frozenset(
         "/stop",
         "/cancel",
         "/benchmark",
+        "/btw",
+        "/goal",
     }
 )
 
@@ -116,6 +124,17 @@ def normalize_slash_command_message(value: str) -> str:
     if not stripped.startswith("/"):
         return stripped
     return f"/{stripped[1:].lstrip()}"
+
+
+def is_side_thread_command(value: str) -> bool:
+    """Return whether a message is ``/btw``, which never touches the main session."""
+    stripped = normalize_slash_command_message(value)
+    return stripped == "/btw" or stripped.startswith("/btw ")
+
+
+def side_thread_question(value: str) -> str:
+    """Return the question of a ``/btw`` message."""
+    return normalize_slash_command_message(value)[len("/btw") :].strip()
 
 
 def is_system_slash_command_message(value: str) -> bool:
@@ -128,6 +147,30 @@ def is_system_slash_command_message(value: str) -> bool:
         normalized == command or normalized.startswith(f"{command} ")
         for command in _PREFIX_SYSTEM_SLASH_COMMANDS
     )
+
+
+async def _merge_current_context_data(
+    db_session: Any,
+    conversation_id: str,
+    *,
+    set_values: dict[str, Any] | None = None,
+    remove: Iterable[str] = (),
+) -> None:
+    """Change only the given ``context_data`` keys on the row-locked current record."""
+
+    from cognis.store.queries import (
+        get_conversation_for_update,
+        update_conversation_context_data,
+    )
+
+    row = await get_conversation_for_update(db_session, conversation_id)
+    if row is None:
+        return
+    data = dict(row.context_data or {})
+    for key in remove:
+        data.pop(key, None)
+    data.update(set_values or {})
+    await update_conversation_context_data(db_session, conversation_id, context_data=data)
 
 
 def _without_execution_paths(platform_data: dict[str, Any] | None) -> dict[str, Any]:
@@ -244,6 +287,13 @@ _SLASH_COMMAND_METADATA: tuple[_SlashCommandMetadata, ...] = (
     _SlashCommandMetadata("/handoff", "Prepare a handoff for another conversation or agent", True),
     _SlashCommandMetadata("/summarize", "Alias for /compact"),
     _SlashCommandMetadata("/fork", "Fork conversation; add text to start the fork", True),
+    _SlashCommandMetadata("/btw", "Ask a private side question about this chat", True),
+    _SlashCommandMetadata(
+        "/goal", "Keep working until a condition is met (status, clear, resume)", True
+    ),
+    _SlashCommandMetadata(
+        "/loop", "Repeat a prompt in this chat: /loop [30m] <prompt>, list, stop, run", True, True
+    ),
     _SlashCommandMetadata("/task", "Create a background task", True),
     _SlashCommandMetadata("/research", "Start a research task", True),
     _SlashCommandMetadata("/implement", "Start an implementation task", True),
@@ -371,8 +421,12 @@ class CommandDispatcher:
         skill_runtime_factory: Any | None = None,
         artifact_store: Any | None = None,
         hook_runtime: Any | None = None,
+        side_thread_service: Any | None = None,
+        goal_service: Any | None = None,
+        conversation_drivers: Any | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._conversation_drivers = conversation_drivers
         self._session_manager = session_manager
         self._session_cache = session_cache
         self._compaction_strategy = compaction_strategy
@@ -385,10 +439,79 @@ class CommandDispatcher:
         self._skill_runtime_factory = skill_runtime_factory
         self._artifact_store = artifact_store
         self._hook_runtime = hook_runtime
+        self._side_thread_service = side_thread_service
+        self._goal_service = goal_service
 
     @property
     def _task_queue(self) -> Any | None:
         return getattr(self._turn_scheduler, "_task_queue", None)
+
+    async def _handle_btw(
+        self, question: str, *, conversation: Any, user_email: str, surface: bool
+    ) -> CommandResult:
+        from cognis.core.side_threads import SideThreadError
+
+        if not surface:
+            return CommandResult(type="error", text="/btw is available in the web and app chat.")
+        if not question:
+            return CommandResult(type="error", text="Usage: /btw <question>")
+        if self._side_thread_service is None:
+            return CommandResult(type="error", text="Side threads are unavailable.")
+        try:
+            view = await self._side_thread_service.create(
+                user_email=user_email,
+                conversation_id=conversation.conversation_id,
+                kind="btw",
+                question=question,
+            )
+        except SideThreadError as exc:
+            # The HTTP command route surfaces the status (429 limit, 409 busy).
+            return CommandResult(
+                type="error",
+                text=exc.message,
+                data={"code": exc.code, "http_status": exc.status},
+            )
+        # Only the id is durable in the command receipt; transports hydrate the view.
+        return CommandResult(type="side_thread_started", data={"thread_id": view.thread_id})
+
+    async def _handle_goal(
+        self, argument: str, *, conversation: Any, user_email: str
+    ) -> CommandResult:
+        from cognis.core.conversation_goal import GoalError, goal_subtitle, parse_goal_arguments
+
+        if self._goal_service is None or self._turn_scheduler is None:
+            return CommandResult(type="error", text="Goals are unavailable.")
+        conversation_id = conversation.conversation_id
+        try:
+            if not argument:
+                goal = await self._goal_service.get(conversation_id, user_email)
+                if goal is None:
+                    text = "No goal is set. Use /goal <condition> [--max N] to set one."
+                else:
+                    text = f"Goal ({goal.status}): {goal.condition}\n{goal_subtitle(goal)}"
+                return CommandResult(type="system_message", text=text)
+            if argument == "clear":
+                removed = await self._goal_service.clear(conversation_id, user_email)
+                return CommandResult(
+                    type="system_message",
+                    text="Goal cleared." if removed else "No goal is set.",
+                )
+            if argument == "resume":
+                goal = await self._goal_service.resume(conversation_id, user_email)
+                return CommandResult(
+                    type="system_message",
+                    text=f"Goal resumed: {goal.condition}\n{goal_subtitle(goal)}",
+                )
+            condition, max_turns = parse_goal_arguments(argument)
+            goal, replaced = await self._goal_service.set_goal(
+                conversation_id, user_email, condition=condition, max_turns=max_turns
+            )
+        except GoalError as exc:
+            return CommandResult(type="error", text=str(exc))
+        text = f"Goal set (up to {goal.max_turns} turns): {goal.condition}"
+        if replaced is not None:
+            text += f"\nReplaced the previous goal: {replaced.condition}"
+        return CommandResult(type="system_message", text=text, data={"command": "/goal"})
 
     async def _handle_hook(
         self, selector: str, conversation: Any, session: Any, user_email: str, busy: bool
@@ -424,6 +547,137 @@ class CommandDispatcher:
             )
         except HookError as exc:
             return CommandResult(type="error", text=str(exc))
+
+    async def _handle_loop(
+        self, argument: str, *, conversation: Any, user_email: str
+    ) -> CommandResult:
+        """Handle ``/loop``: create, list, stop, or run loops of this conversation."""
+        from cognis.core.conversation_drivers import (
+            LoopError,
+            describe_cadence,
+            parse_loop_command,
+        )
+        from cognis.core.followups import format_loop_duration
+
+        drivers = self._conversation_drivers
+        if drivers is None:
+            return CommandResult(type="error", text="Loops are unavailable.")
+        conversation_id = conversation.conversation_id
+
+        def when(value: Any) -> str:
+            return value.strftime("%Y-%m-%d %H:%M UTC") if value is not None else "-"
+
+        def line(view: Any) -> str:
+            limit = f"/{view.max_iterations}" if view.max_iterations else ""
+            if view.status == "failed":
+                state = "failed"
+            elif view.running:
+                state = "running"
+            elif view.deferred:
+                state = "waiting for the chat"
+            else:
+                state = f"next {when(view.next_fire_at)}"
+            prompt = view.prompt if len(view.prompt) <= 80 else view.prompt[:77] + "..."
+            return (
+                f"- `{view.driver_id}` {describe_cadence(view)} · #{view.iterations}{limit} · "
+                f"{state} — {prompt}"
+            )
+
+        async def resolve(target: str | None, verb: str) -> str:
+            if target is not None:
+                return target
+            loops = await drivers.list_loops(conversation_id, user_email)
+            if len(loops) == 1:
+                return str(loops[0].driver_id)
+            if not loops:
+                raise LoopError("No loops in this chat.")
+            raise LoopError(f"Several loops run here; use /loop {verb} <id>.")
+
+        try:
+            command = parse_loop_command(argument)
+            if command.action == "list":
+                loops = await drivers.list_loops(conversation_id, user_email)
+                if not loops:
+                    return CommandResult(
+                        type="system_message",
+                        text="No loops in this chat. Start one with /loop [30m] <prompt>.",
+                    )
+                return CommandResult(
+                    type="system_message",
+                    text="\n".join(["Loops:", *(line(view) for view in loops)]),
+                )
+            if command.action == "stop":
+                if command.target == "all":
+                    stopped = await drivers.stop_all(conversation_id, user_email)
+                    return CommandResult(
+                        type="system_message",
+                        text=f"Stopped {len(stopped)} loop{'s' if len(stopped) != 1 else ''}.",
+                    )
+                view = await drivers.stop(await resolve(command.target, "stop"), user_email)
+                return CommandResult(type="system_message", text=f"Stopped {view.driver_id}.")
+            if command.action == "run":
+                view = await drivers.run_now(await resolve(command.target, "run"), user_email)
+                return CommandResult(
+                    type="system_message",
+                    text=f"{view.driver_id} runs now, or as soon as the chat is idle.",
+                )
+            assert command.prompt is not None
+            view = await drivers.create_loop(
+                conversation_id=conversation_id,
+                owner_email=user_email,
+                prompt=command.prompt,
+                interval_seconds=command.interval_seconds,
+                expires_in_seconds=command.expires_in_seconds,
+                max_iterations=command.max_iterations,
+            )
+        except LoopError as exc:
+            return CommandResult(type="error", text=exc.message, data={"code": exc.code})
+        cadence = describe_cadence(view)
+        if view.trigger == "interval" and view.effective_interval_seconds != view.interval_seconds:
+            cadence = (
+                f"every {format_loop_duration(view.interval_seconds)} "
+                f"(runs {format_loop_duration(view.effective_interval_seconds)} after each "
+                "iteration ends, inside the prompt cache)"
+            )
+        limit = f" · max {view.max_iterations} iterations" if view.max_iterations else ""
+        return CommandResult(
+            type="system_message",
+            text=(
+                f"Started {view.driver_id}: {cadence}{limit} · expires {when(view.expires_at)}. "
+                f"The first iteration runs now. Stop it with /loop stop {view.driver_id}."
+            ),
+            data={"loop_id": view.driver_id},
+        )
+
+    async def _suggest_loops(
+        self, conversation: Any, user_email: str, partial: str, *, limit: int
+    ) -> list[SlashCommandSuggestion]:
+        """Suggest ``/loop`` subcommands and this chat's loop ids."""
+        options: list[tuple[str, str]] = [
+            ("30m ", "Repeat a prompt every 30 minutes"),
+            ("stop", "Stop this chat's loop"),
+            ("stop all", "Stop every loop in this chat"),
+            ("run", "Run this chat's loop now"),
+        ]
+        if self._conversation_drivers is not None:
+            for view in await self._conversation_drivers.list_loops(
+                conversation.conversation_id, user_email
+            ):
+                summary = view.prompt if len(view.prompt) <= 60 else view.prompt[:57] + "..."
+                options.append((f"stop {view.driver_id}", f"Stop: {summary}"))
+                options.append((f"run {view.driver_id}", f"Run now: {summary}"))
+        return [
+            SlashCommandSuggestion(
+                kind="parameter",
+                command="/loop",
+                value=value.strip(),
+                label=value.strip(),
+                description=description,
+                insert_text=f"/loop {value}",
+            )
+            for value, description in options
+            if not partial or value.startswith(partial)
+        ][:limit]
 
     def _agent_loop(self) -> Any | None:
         return getattr(self._turn_scheduler, "_agent_loop", None)
@@ -527,6 +781,8 @@ class CommandDispatcher:
             return _suggest_commands(partial, limit=bounded_limit, hidden=hidden)
         if command not in _PARAMETER_SUGGESTION_COMMANDS:
             return []
+        if command == "/loop":
+            return await self._suggest_loops(conversation, user_email, partial, limit=bounded_limit)
         if command != "/hook" and partial and any(char.isspace() for char in partial.strip()):
             return []
         if command == "/hook":
@@ -954,12 +1210,25 @@ class CommandDispatcher:
         has_busy_turn: bool | None = None,
         runtime_plan: RuntimeSelectionPlan | None = None,
         admission_lock_held: bool = False,
+        side_thread_surface: bool = False,
     ) -> CommandResult | None:
-        """Dispatch a slash command. Returns None if not a command."""
+        """Dispatch a slash command. Returns None if not a command.
+
+        ``side_thread_surface`` is set only by transports that render side
+        thread cards (web and app chat through the Chat v2 command route).
+        """
         stripped = normalize_slash_command_message(command)
         if not stripped.startswith("/"):
             return None
         has_busy_turn = has_active_turn if has_busy_turn is None else has_busy_turn
+        if is_side_thread_command(stripped):
+            # Never takes the turn admission lock: it runs beside a busy turn.
+            return await self._handle_btw(
+                side_thread_question(stripped),
+                conversation=conversation,
+                user_email=user_email,
+                surface=side_thread_surface,
+            )
         if stripped == "/handoff" or stripped.startswith("/handoff "):
             if self._handoff_service is None:
                 result = CommandResult(type="error", text="Handoff is not available.")
@@ -980,6 +1249,24 @@ class CommandDispatcher:
                         stripped[5:].strip(), conversation, session, user_email, has_busy_turn
                     )
             return self._mark_command_result(result, "/hook")
+        if stripped == "/goal" or stripped.startswith("/goal "):
+            return self._mark_command_result(
+                await self._handle_goal(
+                    stripped.removeprefix("/goal").strip(),
+                    conversation=conversation,
+                    user_email=user_email,
+                ),
+                "/goal",
+            )
+        if stripped == "/loop" or stripped.startswith("/loop "):
+            return self._mark_command_result(
+                await self._handle_loop(
+                    stripped[len("/loop") :].strip(),
+                    conversation=conversation,
+                    user_email=user_email,
+                ),
+                "/loop",
+            )
         if stripped == "/recap":
             if self._recap_service is None:
                 return CommandResult(type="error", text="Recap is unavailable.")
@@ -1264,51 +1551,6 @@ class CommandDispatcher:
     # Command handlers
     # ------------------------------------------------------------------
 
-    async def _compaction_model_context(
-        self,
-        session: SessionModel,
-        agent: AgentDefinition,
-        user_email: str | None,
-    ) -> CompactionModelContext:
-        selection = resolve_runtime_selection(agent, session)
-        explicit_model = selection.model
-        provider_id = selection.provider_id
-        reasoning_effort = selection.reasoning_effort
-        if explicit_model:
-            return CompactionModelContext(
-                model=explicit_model,
-                provider_id=provider_id,
-                reasoning_effort=reasoning_effort,
-            )
-        if self._providers is None or getattr(self._providers, "llm", None) is None:
-            return CompactionModelContext(
-                model=explicit_model,
-                provider_id=provider_id,
-                reasoning_effort=reasoning_effort,
-            )
-        try:
-            resolved_model, resolved_provider = await self._providers.llm.resolve_model_target(
-                explicit_provider_id=provider_id,
-                task_type="default",
-                acting_user_email=user_email,
-            )
-            return CompactionModelContext(
-                model=resolved_model,
-                provider_id=getattr(resolved_provider, "provider_id", provider_id),
-                reasoning_effort=reasoning_effort,
-            )
-        except Exception:
-            logger.debug(
-                "Failed to resolve manual compaction same-session model context",
-                extra={"extra_data": {"session_id": session.session_id}},
-                exc_info=True,
-            )
-            return CompactionModelContext(
-                model=explicit_model,
-                provider_id=provider_id,
-                reasoning_effort=reasoning_effort,
-            )
-
     async def _handle_compact(
         self,
         conversation: ConversationModel,
@@ -1343,12 +1585,44 @@ class CommandDispatcher:
                     session=session,
                 )
                 try:
-                    model_context = await self._compaction_model_context(session, agent, user_email)
-                    model_context.compaction_id = compaction_id
+                    agent_loop = self._agent_loop()
+                    runtime_factory = self._skill_runtime_factory
+                    instruction = live_compaction_instruction(
+                        trigger="manual",
+                        long_lived_chat=is_long_lived_chat_context(
+                            getattr(conversation, "context", None)
+                        ),
+                    )
+
+                    # Between turns there is no live request: the conversation's
+                    # request is prepared the way its next turn would send it.
+                    async def prepare(
+                        agent_loop: Any = agent_loop,
+                        runtime_factory: Any = runtime_factory,
+                        conversation: ConversationModel = conversation,
+                        session: SessionModel = session,
+                        agent: AgentDefinition = agent,
+                        instruction: str = instruction,
+                    ) -> AuxiliaryInference:
+                        if agent_loop is None or runtime_factory is None:
+                            raise RuntimeError("Compaction needs the agent loop and step runtime")
+                        return await prepare_detached_inference(
+                            agent_loop=agent_loop,
+                            runtime_factory=runtime_factory,
+                            conversation=conversation,
+                            session=session,
+                            agent=agent,
+                            snapshot=await self._session_cache.acquire_context_snapshot(session),
+                            instruction=instruction,
+                        )
+
                     compaction_result = await self._compaction_strategy.compact(
                         session,
+                        prepare_summary_request=detached_summary_request(
+                            providers=self._providers, prepare=prepare, session=session
+                        ),
                         trigger="manual",
-                        model_context=model_context,
+                        compaction_id=compaction_id,
                     )
                 except asyncio.CancelledError:
                     try:
@@ -1827,14 +2101,14 @@ class CommandDispatcher:
         if self._session_factory is None:
             return
 
-        from cognis.store.queries import update_conversation_context_data
-
         async with self._session_factory() as db_session:
             try:
-                await update_conversation_context_data(
+                # Remove only these keys from the current row; the command's
+                # snapshot may predate other context changes (for example /goal).
+                await _merge_current_context_data(
                     db_session,
                     conversation.conversation_id,
-                    context_data=updated_platform_data,
+                    remove=_EXECUTION_PATH_CONTEXT_KEYS,
                 )
                 await db_session.commit()
             except Exception:
@@ -1965,14 +2239,14 @@ class CommandDispatcher:
         conversation.context.platform_data = updated_platform_data
 
         if self._session_factory is not None:
-            from cognis.store.queries import update_conversation_context_data
-
             async with self._session_factory() as db_session:
                 try:
-                    await update_conversation_context_data(
+                    # Change only the chat-mode key on the current row.
+                    await _merge_current_context_data(
                         db_session,
                         conversation.conversation_id,
-                        context_data=updated_platform_data,
+                        set_values={} if mode == "default" else {CHAT_MODE_CONTEXT_KEY: mode},
+                        remove=(CHAT_MODE_CONTEXT_KEY,) if mode == "default" else (),
                     )
                     await db_session.commit()
                 except Exception:
@@ -2342,70 +2616,30 @@ class CommandDispatcher:
 
         effective_prompt_budget = usage.get("effective_prompt_budget")
         if isinstance(effective_prompt_budget, int):
-            lines.append(f"Effective prompt budget: {effective_prompt_budget:,} tokens")
+            lines.append(f"Prompt budget: {effective_prompt_budget:,} tokens")
 
-        loop_pressure_threshold = usage.get("loop_pressure_threshold")
-        if isinstance(loop_pressure_threshold, int):
-            lines.append(f"Loop pressure threshold: {loop_pressure_threshold:,} tokens")
-
-        projection_policy = usage.get("projection_policy")
+        projection_policy = usage.get("context_projection_policy")
+        trigger_tokens = None
         if isinstance(projection_policy, dict):
-            phase = projection_policy.get("phase")
-            pressure_mode = projection_policy.get("pressure_mode")
-            if isinstance(phase, str) and isinstance(pressure_mode, str):
-                lines.append(f"Projection policy: {phase} / {pressure_mode}")
-            steady_target = projection_policy.get("steady_target_tokens")
-            burst_target = projection_policy.get("burst_target_tokens")
-            hard_prompt = projection_policy.get("hard_prompt_tokens")
-            if all(isinstance(value, int) for value in (steady_target, burst_target, hard_prompt)):
+            trigger_tokens = projection_policy.get("trigger_tokens")
+            cross_turn_target = projection_policy.get("cross_turn_target_tokens")
+            within_turn_target = projection_policy.get("within_turn_target_tokens")
+            if all(
+                isinstance(value, int)
+                for value in (trigger_tokens, cross_turn_target, within_turn_target)
+            ):
                 lines.append(
-                    "Projection prompt targets: "
-                    f"{steady_target:,} steady, {burst_target:,} burst, {hard_prompt:,} hard"
+                    f"Context projection: at {trigger_tokens:,} tokens, down to "
+                    f"{cross_turn_target:,} at turn start or {within_turn_target:,} within a turn"
                 )
-            cross_tool_budget = projection_policy.get("cross_turn_tool_budget_tokens")
-            within_tool_budget = projection_policy.get("within_turn_tool_budget_tokens")
-            if all(isinstance(value, int) for value in (cross_tool_budget, within_tool_budget)):
-                lines.append(
-                    "Projection tool budgets: "
-                    f"{cross_tool_budget:,} cross-turn, {within_tool_budget:,} within-turn tokens"
-                )
-            preserve_groups = projection_policy.get("preserve_recent_tool_groups")
-            preserve_bytes = projection_policy.get("preserve_recent_tool_bytes")
-            historical_bytes = projection_policy.get("max_historical_tool_result_bytes")
-            projection_parts: list[str] = []
-            if isinstance(preserve_groups, int):
-                projection_parts.append(f"{preserve_groups} recent groups")
-            if isinstance(preserve_bytes, int):
-                projection_parts.append(f"{preserve_bytes:,} recent bytes")
-            if isinstance(historical_bytes, int):
-                projection_parts.append(f"{historical_bytes:,} historical bytes")
-            if projection_parts:
-                lines.append(f"Projection retention: {', '.join(projection_parts)}")
-
-        compaction_threshold = usage.get("compaction_threshold")
-        if not isinstance(compaction_threshold, int | float):
-            compaction_threshold = getattr(self._compaction_strategy, "compaction_threshold", None)
-        if isinstance(compaction_threshold, int | float):
-            lines.append(f"Compaction threshold: {int(compaction_threshold * 100)}%")
 
         prompt_tokens = usage.get("prompt_tokens")
         if isinstance(prompt_tokens, int):
             status = "healthy"
-            if (
-                isinstance(loop_pressure_threshold, int)
-                and prompt_tokens >= loop_pressure_threshold
-            ):
-                status = "hard pressure exceeded - next turn should compact before model call"
-            elif (
-                isinstance(effective_prompt_budget, int)
-                and isinstance(compaction_threshold, int | float)
-                and prompt_tokens >= int(effective_prompt_budget * float(compaction_threshold))
-            ):
-                status = "compaction recommended"
-            elif (
-                isinstance(effective_prompt_budget, int) and prompt_tokens > effective_prompt_budget
-            ):
+            if isinstance(effective_prompt_budget, int) and prompt_tokens > effective_prompt_budget:
                 status = "prompt budget exceeded"
+            elif isinstance(trigger_tokens, int) and prompt_tokens >= trigger_tokens:
+                status = "at the projection trigger - the next request projects history or compacts"
             lines.append(f"Context status: {status}")
 
         self._append_last_llm_usage_lines(lines, usage.get("last_llm_usage"))
@@ -3581,7 +3815,9 @@ class CommandDispatcher:
             lines.append(f"  State: {active_target.state.value}")
             if active_target.description:
                 lines.append(f"  Description: {active_target.description}")
-            tool_count = len(active_target.observed_tool_names) or len(active_target.enabled_tools)
+            tool_count = len(active_target.observed_tool_names or ()) or len(
+                active_target.enabled_tools
+            )
             lines.append(f"  Tools available: {tool_count}")
         elif active_id:
             lines.append(f"Active executor: {active_id} (not in current assigned pool)")
@@ -3923,6 +4159,11 @@ class CommandDispatcher:
 
         stopped_anything = False
 
+        if self._goal_service is not None:
+            # Before cancelling: a stop must also hold back the next goal turn
+            # when it lands between turns, while the evaluator runs.
+            await self._goal_service.pause_for_stop(conversation_id)
+
         if self._turn_scheduler is not None:
             stopped_anything = await self._turn_scheduler.cancel_turn(conversation_id)
 
@@ -4003,6 +4244,10 @@ Available commands:
   /compact           Compact conversation history
   /summarize         Alias for /compact
   /fork [message]    Fork this conversation; optionally start the fork with message
+  /goal <condition> [--max N]  Keep working until the condition is met
+  /goal [clear|resume]         Show, clear, or resume this chat's goal
+  /loop [30m] <text> Repeat a prompt in this chat (self-paced without interval)
+  /loop [stop|run] [id|all]  List, stop, or run this chat's loops
   /task <text>       Create a background workflow task
   /research <text>   Create a background research task
   /implement <text>  Create a background implementation task

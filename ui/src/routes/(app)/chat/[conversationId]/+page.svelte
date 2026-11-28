@@ -45,6 +45,8 @@ import X from 'lucide-svelte/icons/x';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import ActivityAvatar from '$lib/components/ActivityAvatar.svelte';
   import AttentionActionDialog from '$lib/components/attention/AttentionActionDialog.svelte';
+  import UsageScopeControl from '$lib/components/inspector/UsageScopeControl.svelte';
+  import { usageActor, usageTarget, type UsageInclusion } from '$lib/components/inspector/conversation-usage';
   import DeferredView from '$lib/components/DeferredView.svelte';
   import AgentQuickProfileSwitcher from '$lib/components/chat/AgentQuickProfileSwitcher.svelte';
   import RateLimitProviderSwitch from '$lib/components/chat/RateLimitProviderSwitch.svelte';
@@ -59,7 +61,6 @@ import X from 'lucide-svelte/icons/x';
   import { findTarget } from '$lib/find';
   import SidebarConversationRow from '$lib/components/chat/SidebarConversationRow.svelte';
   import ConversationInfoDrawer from '$lib/components/ConversationInfoDrawer.svelte';
-  import TimelineDiagnosticExport from '$lib/components/chat/TimelineDiagnosticExport.svelte';
    import InspectorOverview from '$lib/components/inspector/LazyInspectorOverview.svelte';
   import CredentialRequestForm from '$lib/components/CredentialRequestForm.svelte';
   import EscalationPrompt from '$lib/components/EscalationPrompt.svelte';
@@ -68,23 +69,29 @@ import X from 'lucide-svelte/icons/x';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { appContactBindingId, shouldReplaceAgentSidebarConversation } from '$lib/app-contacts';
   import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
-  import { parseStoredMultiFilter } from '$lib/chat-page';
+  import {
+    DOCUMENT_CHAT_CHANNEL,
+    TASKS_CHANNEL,
+    channelDisplayLabel,
+    initialSelectedChannels,
+    parseStoredMultiFilter,
+  } from '$lib/chat-page';
+  import { isDocumentChat } from '$lib/managed-channel';
   import ProviderUnavailableNotices from '$lib/components/ProviderUnavailableNotices.svelte';
   import ChatV2TimelineList from '$lib/components/chat-v2/ChatV2TimelineList.svelte';
   import ChatV2TimelineItemRenderer from '$lib/components/chat-v2/ChatV2TimelineItemRenderer.svelte';
   import ChatV2Composer from '$lib/components/chat-v2/ChatV2Composer.svelte';
   import ConversationProjectControl from '$lib/components/projects/ConversationProjectControl.svelte';
-  import SharedInspectorTabs from '$lib/components/inspector/SharedInspectorTabs.svelte';
-  import ConversationUsagePanel from '$lib/components/inspector/ConversationUsagePanel.svelte';
+  import InspectorTabStrip from '$lib/components/inspector/InspectorTabStrip.svelte';
+  import { loadInspectorPanels, peekInspectorPanels, prefetchInspectorPanels } from '$lib/components/inspector/inspector-panels-loader';
   import ManagedConversationControls from '$lib/components/ManagedConversationControls.svelte';
   import SessionDetailsButton from '$lib/components/session/SessionDetailsButton.svelte';
-  import SessionDetailsContent from '$lib/components/session/SessionDetailsContent.svelte';
   import { conversationYoloEnabled, sessionYoloEnabled } from '$lib/yolo-mode';
   import LazyWorkView from '$lib/components/work/LazyWorkView.svelte';
   import type { WorkInitialFocus } from '$lib/work/workFocus';
   import TimelineOngoingWorkDrawer from '$lib/components/timeline/TimelineOngoingWorkDrawer.svelte';
   import TimelineViewport from '$lib/components/timeline/TimelineViewport.svelte';
-  import TodoProgressPopover from '$lib/components/TodoProgressPopover.svelte';
+  import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
@@ -165,7 +172,6 @@ import X from 'lucide-svelte/icons/x';
       mobileConversationStatusLabel,
       initialConversationFiltersOpen,
     mergeConversationRowPatch,
-    mergeSidebarBackgroundWork,
     mergeSidebarConversationRows,
     removeSidebarConversationRow,
     getNextHistoryAfterSeq,
@@ -274,11 +280,13 @@ import X from 'lucide-svelte/icons/x';
     timelineReadingScrollTop, timelinePagingDirection, type TimelineReadingAnchor,
   } from '$lib/timeline-reading-anchor';
   import { auth } from '$lib/stores/auth';
+  import { backgroundWork as backgroundWorkStore, publishBackgroundWork } from '$lib/stores/backgroundWork';
   import { confirmAction } from '$lib/stores/confirm';
   import { mobileNavOpen as mobileNavOpenStore, requestOpenMobileNav } from '$lib/stores/mobileNav';
   import {
     INSPECTOR_MIN_WIDTH,
     conversationInfoDrawer,
+    restoredInspectorPanelTab,
   } from '$lib/stores/conversationInfo.svelte';
   import { registerOverlay } from '$lib/stores/overlays';
   import { invalidateWorkScope } from '$lib/work/workViewState';
@@ -312,7 +320,7 @@ import X from 'lucide-svelte/icons/x';
   } from '$lib/notifications';
   import { buildLinkedServiceUrl, openUrlInNewTab } from '$lib/config';
   import { providerNoticeOwnsSocketError } from '$lib/provider-notices';
-  import { workspaceHealth } from '$lib/system';
+  import { usageAnalyticsEnabled, workspaceHealth } from '$lib/system';
   import {
     cleanSearchSnippet,
     findLocalChatMatches,
@@ -339,18 +347,18 @@ import X from 'lucide-svelte/icons/x';
       shouldAwaitCanonicalUserMessage,
       shouldRenderOptimisticUserMessage
     } from '$lib/chat-v2/oversized-message';
-  import { forkAssistantMessageContext, type ForkAssistantMessage } from '$lib/chat-message-actions';
+  import { failedUserMessageActionsContext, forkAssistantMessageContext, type FailedUserMessageActions, type ForkAssistantMessage } from '$lib/chat-message-actions';
    import { conversationTimelineScope, sessionTimelineScope, type ActivityOverviewResponse, type TimelineScope, type WorkCategory, type WorkstreamRef } from '$lib/chat-v2/types';
   import { createMemoryChatV2Outbox, createIndexedDbChatV2Outbox, type OutboxEntry } from '$lib/chat-v2/outbox';
    import { DocumentDrafts } from '$lib/offline/document-drafts';
    import { documentCoordination } from '$lib/document-coordination';
-    import { ComposerSubmission } from '$lib/chat-v2/composer-submission';
+    import { AttachmentPreparationError, ComposerSubmission, hasSendableInput, partitionExcluded, unsendableAttachments } from '$lib/chat-v2/composer-submission';
     import { conversationComposer } from '$lib/chat-v2/conversation-composer';
     import { COMPOSER_FEEDBACK_EVENT, type ComposerFeedbackDetail } from '$lib/feedback/staging';
     import { sameSubmissionInput } from '$lib/chat-v2/submission-input';
     import { hydrateComposer, emptyComposerInput, selectLegacyInput, canSelectRecovery, type RecoveryScope, type LegacyComposerInput } from '$lib/chat-v2/composer-hydration';
     import LegacyComposerRecovery from '$lib/components/chat-v2/LegacyComposerRecovery.svelte';
-    import { drainConversationOutbox, projectAdmissionFailure, sendOutboxEntry } from '$lib/chat-v2/outbox-send';
+      import { drainConversationOutbox, projectAdmissionFailure, sendOutboxEntry, updateFailedOutboxEntry, type FailedOutboxAction } from '$lib/chat-v2/outbox-send';
    const pageDataOwner = typeof window === 'undefined' ? null : documentCoordination().storageName('offline-cache');
   const liveComposer = typeof window === 'undefined' ? null : conversationComposer();
   const composerDrafts = liveComposer?.drafts ?? new DocumentDrafts();
@@ -359,15 +367,13 @@ import X from 'lucide-svelte/icons/x';
     isRetryableSendError,
     mergeFailedSendIntoDraft,
   } from '$lib/chat-v2/outbox-retry';
-  import {
-    attachmentUploads,
-    isLocalAttachment,
-    toServerAttachment,
-  } from '$lib/chat-v2/attachment-uploads';
+  import { attachmentUploads } from '$lib/chat-v2/attachment-uploads';
   import { allDraftAttachmentLists } from '$lib/chat-v2/unsent-recovery';
   import { isOfflineError, offlineCache } from '$lib/offline/cache';
   import { recordPerf } from '$lib/perf-log';
   import { ChatV2Store } from '$lib/chat-v2/store.svelte';
+  import { SideThreadHub } from '$lib/side-threads/hub.svelte';
+  import { provideSideThreads } from '$lib/side-threads/context';
   import { acquireTimeline, recoverTimeline, TimelineOwnershipError, peekTimeline, type TimelineController } from '$lib/chat-v2/timeline-controller.svelte';
   import { ConversationPreloadScheduler } from '$lib/chat-v2/preload-scheduler';
   import {
@@ -380,7 +386,7 @@ import X from 'lucide-svelte/icons/x';
   import { selectFailedTurnRecovery } from '$lib/chat-v2/recovery';
   import RecoveryBanner from '$lib/components/RecoveryBanner.svelte';
   import type { ChatRealtimeFrame, ChatSnapshot, TimelineItem as ChatV2TimelineItem } from '$lib/chat-v2/types';
-  import { incompleteTodos, visibleTodos as activeVisibleTodos } from '$lib/todos';
+  import { visibleTodos as activeVisibleTodos } from '$lib/todos';
   import {
     activeRootSessionLineageIds,
     backgroundWorkItemIsRunning,
@@ -428,7 +434,7 @@ import X from 'lucide-svelte/icons/x';
     isTerminalSessionStatus,
     updateRuntimeActiveSessions,
   } from '$lib/session-status';
-     import type { ActiveThinkingSnapshot, Agent, AgentDirectChat, AttachmentRef, AttentionActionDetail, AttentionActionSummary, BackgroundWorkItem, BackgroundWorkProjection, CognisWebSocketEvent, ContextUsage, Conversation, ConversationSearchMatch, ConversationStateEnvelope, ConversationTodoItem, Escalation, GenerationPerformanceSnapshot, MessageEvent, Notification, Project, QueuedMessage, QuestionSetAnswer, QuestionSetQuestion, QuestionSetReply, ResourceVisibility, Session, SidebarProjection } from '$lib/types/api';
+     import type { ActiveThinkingSnapshot, Agent, AgentDirectChat, AttachmentRef, AttentionActionDetail, AttentionActionSummary, BackgroundWorkItem, CognisWebSocketEvent, ContextUsage, Conversation, ConversationSearchMatch, ConversationStateEnvelope, ConversationTodoItem, Escalation, GenerationPerformanceSnapshot, MessageEvent, Notification, Project, QueuedMessage, QuestionSetAnswer, QuestionSetQuestion, QuestionSetReply, ResourceVisibility, Session, SidebarProjection } from '$lib/types/api';
   import { wsClient } from '$lib/ws/client';
   import { connectivity, isConnectivityError, onConnectivityRestored } from '$lib/connectivity';
   import { isNonFatalWebSocketBackpressureError } from '$lib/ws/errors';
@@ -500,11 +506,14 @@ import X from 'lucide-svelte/icons/x';
   let lastChatSearchConversationId = '';
   let agents = $state<Agent[]>([]);
   let agentDirectChats = $state<AgentDirectChat[]>([]);
-  let backgroundWork = $state<BackgroundWorkProjection>({
-    items: [],
-    active_count: 0,
-    truncated: false,
-    generated_at: new Date(0).toISOString(),
+  // One owner-wide copy shared with every other surface, so it survives route
+  // changes the way cached conversation rows do.
+  const backgroundWork = $derived($backgroundWorkStore);
+  // Work reads change it without a sidebar read; keep the sidebar copies,
+  // including the device copy written when the page is hidden, current.
+  $effect(() => {
+    if (!backgroundWork.generated_at) return;
+    untrack(() => rememberSidebarProjection());
   });
   let sidebarProjectionLoaded = $state(false);
   let sidebarProjectionFailed = $state(false);
@@ -566,6 +575,14 @@ import X from 'lucide-svelte/icons/x';
     const commentWorkspace = new CommentWorkspace(() => !!currentConversation && !isReadOnly(currentConversation));
     const commentState = commentWorkspace.state;
     provideCommentWorkspace(commentWorkspace);
+    const sideThreads = new SideThreadHub();
+    provideSideThreads(sideThreads);
+    $effect(() => {
+      const id = currentConversation?.conversation_id ?? null;
+      const writable = !!currentConversation && !isReadOnly(currentConversation);
+      untrack(() => sideThreads.bind(id, writable));
+    });
+    onDestroy(() => sideThreads.dispose());
     $effect(() => { commentWorkspace.reset(conversationIdFromRoute() ?? ''); });
     onMount(() => documentCoordination().onInvalidated(() => commentWorkspace.dispose()));
     onDestroy(() => commentWorkspace.dispose());
@@ -666,6 +683,51 @@ import X from 'lucide-svelte/icons/x';
   let selectedSidebarAttentionOrigin = $state<HTMLElement | null>(null);
   let headerInfoOpen = $derived(conversationInfoDrawer.open);
   let headerInfoMode = $derived(conversationInfoDrawer.mode);
+  // The inspector's usage and session panels are not on the chat's first paint; they load when
+  // it opens. Its tab strip renders at once.
+  let inspectorPanels = $state.raw(peekInspectorPanels());
+  let inspectorPanelsError = $state(false);
+  /** The Usage scope; it lives as long as the Usage section, like the panel's own did. */
+  let usageInclusion = $state<UsageInclusion>('direct');
+  function resetUsageScopeOnUnmount(_section: HTMLElement) {
+    return { destroy() { usageInclusion = 'direct'; } };
+  }
+  // The panel area shows its loading text only when the chunk takes longer than a glance.
+  let inspectorPanelsSlow = $state(false);
+  // An inspector restored open on a panel tab needs its chunk for its first frames: start it
+  // now, beside the chat bootstrap. The inspector still restores at once, so the chat layout
+  // never changes when the chunk arrives. A `view=work` deep link opens Work and needs no panel.
+  if (typeof window !== 'undefined'
+    && page.url.searchParams.get('view') !== 'work'
+    && restoredInspectorPanelTab(conversationInspectorFits(window.innerWidth))) {
+    prefetchInspectorPanels();
+  }
+  // Otherwise fetch the panels once the chat is idle, so a first open is immediate too.
+  onMount(() => {
+    const prefetch = () => { prefetchInspectorPanels(); };
+    // Safari has no requestIdleCallback; a short delay after first paint serves the same end.
+    const idle = typeof requestIdleCallback === 'function';
+    const handle = idle ? requestIdleCallback(prefetch, { timeout: 5000 }) : window.setTimeout(prefetch, 2000);
+    return () => { if (idle) cancelIdleCallback(handle); else clearTimeout(handle); };
+  });
+  $effect(() => {
+    // Only the Usage and Session tabs show a panel; other tabs leave it to the idle prefetch.
+    // A `view=work` link switches a restored tab to Work once the conversation loads (the deep
+    // link effect below, which then reruns this one), so wait for it.
+    const workLinkPending = page.url.searchParams.get('view') === 'work'
+      && (!currentConversation || deepLinkConsumedFor !== currentConversation.conversation_id);
+    if (!headerInfoOpen || (headerInfoMode !== 'usage' && headerInfoMode !== 'session') || workLinkPending
+      || inspectorPanels) return;
+    inspectorPanelsError = false;
+    inspectorPanelsSlow = false;
+    const slow = window.setTimeout(() => { inspectorPanelsSlow = true; }, 400);
+    // Joins a prefetch in flight; its failure shows here and a later open retries.
+    loadInspectorPanels().then(
+      (panels) => { inspectorPanels = panels; },
+      () => { inspectorPanelsError = true; },
+    ).finally(() => clearTimeout(slow));
+    return () => clearTimeout(slow);
+  });
   let headerInfoTrigger: HTMLElement | null = null;
   let headerInfoConversationId: string | null = null;
   let focusedSessionId = $state<string | null>(null);
@@ -825,11 +887,13 @@ import X from 'lucide-svelte/icons/x';
   let recoveringTimelineOwner = $state(false);
   let timelineOwnerRecovery: AbortController | null = null;
   let timelineLoadAbort = new AbortController();
+  let initialTimelineLoad: AbortController | null = null;
   let pageAlive = true;
   onDestroy(() => {
     pageAlive = false;
     timelineViewportStates.invalidate();
     timelineLoadAbort.abort();
+    initialTimelineLoad?.abort();
     timelineOwnerRecovery?.abort();
     stopTimelineOwnership?.();
     stopTimelineMembership?.();
@@ -1829,6 +1893,13 @@ import X from 'lucide-svelte/icons/x';
               chatV2Store.applySend(dispatched.response);
             }
           },
+          // `entry` is the row re-read after the failure was recorded, so it
+          // carries the per-attachment failure state for "Send without failed".
+          onFailed: (entry) => {
+            if (!isCurrent()) return;
+            chatV2Store.markOptimisticUserFailed(entry.client_message_id, entry.attachments);
+            applyChatV2StateToTimeline();
+          },
         });
         sentAny = result.sentAny;
         retryRemaining = result.retryRemaining;
@@ -1866,8 +1937,9 @@ import X from 'lucide-svelte/icons/x';
   async function showPendingOutboxMessages(conversationId: string): Promise<void> {
     let entries: OutboxEntry[];
     try {
+      // A preparing reservation was never confirmed; its input is still in the composer.
       entries = (await chatV2Outbox.list(conversationId))
-        .filter((entry) => entry.status !== 'acked')
+        .filter((entry) => entry.status !== 'acked' && entry.status !== 'preparing')
         .sort((a, b) => a.created_at.localeCompare(b.created_at));
     } catch {
       return;
@@ -1880,15 +1952,19 @@ import X from 'lucide-svelte/icons/x';
     );
     let changed = false;
     for (const entry of entries) {
-      if (visibleClientIds.has(entry.client_message_id)) continue;
-      chatV2Store.addOptimisticUser({
-        content: entry.content,
-        attachments: entry.attachments,
-        clientMessageId: entry.client_message_id,
-        chatMode: entry.chat_mode ?? undefined,
-      });
-      if (entry.retryable === false) chatV2Store.markOptimisticUserFailed(entry.client_message_id);
-      changed = true;
+      if (!visibleClientIds.has(entry.client_message_id)) {
+        chatV2Store.addOptimisticUser({
+          content: entry.content,
+          attachments: entry.attachments,
+          clientMessageId: entry.client_message_id,
+          chatMode: entry.chat_mode ?? undefined,
+        });
+        changed = true;
+      }
+      if (entry.status === 'failed' || entry.retryable === false) {
+        chatV2Store.markOptimisticUserFailed(entry.client_message_id, entry.attachments);
+        changed = true;
+      }
     }
     if (changed) applyChatV2StateToTimeline();
   }
@@ -2009,6 +2085,10 @@ import X from 'lucide-svelte/icons/x';
         return;
       }
     }
+    if (response.result_type === 'side_thread_started') {
+      await sideThreads.startBtw(data.thread as import('$lib/side-threads/types').SideThread);
+      return;
+    }
     if (response.result_type === 'recap' || response.result_type === 'handoff') {
       scheduleChatV2CanonicalRecovery(response.conversation_id, { immediate: true });
       return;
@@ -2121,6 +2201,36 @@ import X from 'lucide-svelte/icons/x';
     }
   };
   setContext(forkAssistantMessageContext, forkAssistantMessage);
+
+  setContext<FailedUserMessageActions>(failedUserMessageActionsContext, {
+    enabled: (id) => composerAlive && chatV2OwnsActiveConversation()
+      && chatV2Store.snapshot.admissionPlacements[id]?.status === 'failed',
+    retry: (id) => changeFailedUserMessage(id, 'retry'),
+    discard: (id) => changeFailedUserMessage(id, 'discard'),
+    sendWithoutFailed: (id) => changeFailedUserMessage(id, 'send_without_failed'),
+  });
+
+  async function changeFailedUserMessage(clientMessageId: string, action: FailedOutboxAction): Promise<void> {
+    const conversationId = conversationIdFromRoute();
+    const generation = conversationLoadRequestId;
+    if (!conversationId || !composerAlive || !chatV2OwnsActiveConversation(conversationId)) return;
+    const entries = await chatV2Outbox.list(conversationId);
+    const isCurrent = () => composerAlive && !isStaleConversationLoad(generation)
+      && chatV2OwnsActiveConversation(conversationId);
+    if (!isCurrent()) return;
+    const entry = entries.find((candidate) => candidate.client_message_id === clientMessageId);
+    if (!entry) return;
+    const result = await updateFailedOutboxEntry(chatV2Outbox, entry, action);
+    if (!isCurrent()) return;
+    if (!result) return;
+    if (action === 'discard') {
+      chatV2Store.discardFailedUserMessage(clientMessageId);
+      applyChatV2StateToTimeline();
+      await timelineController?.persist();
+    } else {
+      await drainChatV2Outbox(conversationId);
+    }
+  }
 
   let sessionInfo = $state<SessionInfoData | null>(null);
   let sessionInfoLoading = $state(false);
@@ -2269,26 +2379,6 @@ import X from 'lucide-svelte/icons/x';
     return CONTEXT_DONUT_CIRCUMFERENCE * (1 - percentage / 100);
   }
 
-  function contextUsageTooltip(usage: ContextUsage | null): string {
-    if (!usage) return 'Context usage is not available yet.';
-    const policy = usage.projection_policy;
-    const lines = [
-      `Prompt usage: ${formatTokenCount(usage.prompt_tokens)} / ${formatTokenCount(usage.max_context_tokens)} tokens (${formatPercent(contextWindowUsagePercentage(usage))})`,
-      usage.agent_id ? `Agent: ${usage.agent_id}` : null,
-      contextUsageProfileLabel(usage) ? `Agent profile: ${contextUsageProfileLabel(usage)}` : null,
-      `Model: ${usage.model}`,
-      usage.reasoning_effort ? `Reasoning effort: ${usage.reasoning_effort}` : null,
-      usage.max_input_tokens ? `Max input: ${formatTokenCount(usage.max_input_tokens)} tokens` : null,
-      (usage.available_prompt_tokens ?? usage.effective_prompt_budget) ? `Effective prompt budget: ${formatTokenCount(usage.available_prompt_tokens ?? usage.effective_prompt_budget)} tokens` : null,
-      usage.loop_pressure_threshold ? `Loop pressure threshold: ${formatTokenCount(usage.loop_pressure_threshold)} tokens` : null,
-      policy?.phase ? `Projection phase: ${policy.phase}` : null,
-      policy?.pressure_mode ? `Projection mode: ${policy.pressure_mode}` : null,
-      policy?.steady_target_tokens ? `Steady target: ${formatTokenCount(policy.steady_target_tokens)} tokens` : null,
-      policy?.burst_target_tokens ? `Within-turn burst target: ${formatTokenCount(policy.burst_target_tokens)} tokens` : null
-    ].filter(Boolean);
-    return lines.join('\n');
-  }
-
   function contextUsageProfileLabel(usage: ContextUsage | null): string | null {
     if (!usage?.agent_profile_id) return null;
     if (usage.agent_profile_synthetic || usage.agent_profile_id === 'default') return null;
@@ -2299,6 +2389,24 @@ import X from 'lucide-svelte/icons/x';
     const profileId = currentConversation?.agent_profile_id;
     if (profileId) return profileId;
     return contextUsageProfileLabel(activeContextUsage());
+  }
+
+  function activeRuntimeModel(): ReturnType<typeof runtimeModelPresentation> {
+    const sessionId = focusedSessionId ?? currentConversation?.active_session_id ?? null;
+    return runtimeModelPresentation(
+      activeContextUsage(),
+      latestRuntimeSelection && latestRuntimeSelection.sessionId === sessionId ? latestRuntimeSelection.selection : null,
+    );
+  }
+
+  function runtimeProfileDetails(runtime: ReturnType<typeof runtimeModelPresentation>): string {
+    return [
+      `Profile: ${activeAgentProfileLabel() ?? 'default'}`,
+      runtime.providerId ? `Provider: ${runtime.providerId}` : null,
+      runtime.model ? `Model: ${runtime.model}` : null,
+      runtime.effort ? `Thinking: ${runtime.effort}` : null,
+      runtime.model ? (runtime.selected ? 'Selected for next message' : 'Last measured model') : null,
+    ].filter(Boolean).join('\n');
   }
 
   function activeContextUsage(): ContextUsage | null {
@@ -2380,18 +2488,12 @@ import X from 'lucide-svelte/icons/x';
   function contextMetricDescription(label: string): string {
     const descriptions: Record<string, string> = {
       Prompt: 'Tokens currently projected into this model request. High values increase latency/cost and can reduce model focus; if this stays high, split the work or compact the session.',
-      'Provider window': 'Total context window reported by the selected model. Larger windows are safety margin, not a goal to fill.',
+      'Context window': 'Effective context window: the selected model window, or the lower context window limit set on the agent or runtime profile. All budgets below derive from it. Larger windows are safety margin, not a goal to fill.',
       'Max input': 'Hard prompt/input cap reported by the selected model. Some providers expose a larger total context window but a smaller input limit.',
-      'Effective prompt budget': 'Prompt room after applying input caps and reserving output tokens. Near-full usage raises overflow risk.',
-      'Loop pressure': 'Threshold where projection should adapt before a hard stop. Crossing it repeatedly means the turn is too broad or tool output is too large.',
-      'Projection phase': 'within_turn keeps active evidence richer; cross_turn replays older context conservatively.',
-      'Projection mode': 'normal, pressure, or critical projection selected for the latest call. Pressure/critical means Cognis is shrinking tool evidence to stay safe.',
-      'Steady target': 'Preferred prompt size for quality and cost. Running far above it is allowed temporarily but can make answers slower and less focused.',
-      'Within-turn burst': 'Temporary larger budget for active evidence in the current turn. If this fills, split the task or recover only specific tool details.',
-      'Hard target': 'Selected upper prompt budget before Cognis must shrink more or stop. Near this value, manual compaction or a new conversation may help.',
-      'Cross-turn tools': 'Budget for replaying older tool output. Older details remain recoverable by call_id instead of being kept raw in every prompt.',
-      'Within-turn tools': 'Budget for active turn tool evidence to avoid repeated recovery calls. High pressure here means the current turn is tool-output heavy.',
-      'Recent tool groups': 'Completed tool groups protected before older results become placeholders. More groups preserve continuity but cost more context.'
+      'Prompt budget': 'Prompt room after applying input caps and reserving output tokens. A request never exceeds it.',
+      'Projection trigger': 'At this size (85% of the prompt budget) Cognis clears the oldest tool results into recoverable placeholders. If that is not enough, it compacts the session.',
+      'Turn-start target': 'Size a projection aims for at the start of a turn or when the provider cache has expired (25% of the prompt budget).',
+      'Within-turn target': 'Size a projection aims for between model calls of one turn (35% of the prompt budget). It is higher so the evidence of the current task stays verbatim.'
     };
     return descriptions[label] ?? '';
   }
@@ -2409,34 +2511,10 @@ import X from 'lucide-svelte/icons/x';
     return clampPercent((value / maximum) * 100);
   }
 
-  function contextMetricBarColor(label: string, percent: number): string {
-    if (label === 'Steady target') {
-      if (percent > 130) return 'bg-danger';
-      if (percent > 110) return 'bg-danger/80';
-      if (percent > 85) return 'bg-warning';
-      return 'bg-success';
-    }
-    if (label === 'Within-turn burst') {
-      if (percent > 100) return 'bg-danger';
-      if (percent > 95) return 'bg-danger/80';
-      if (percent > 80) return 'bg-warning';
-      return 'bg-success';
-    }
-    if (label === 'Hard target') {
-      if (percent > 100) return 'bg-danger';
-      if (percent > 95) return 'bg-danger/80';
-      if (percent > 85) return 'bg-warning';
-      return 'bg-success';
-    }
-    if (label === 'Effective prompt budget' || label === 'Loop pressure') {
-      if (percent > 98) return 'bg-danger';
-      if (percent > 90) return 'bg-danger/80';
-      if (percent > 75) return 'bg-warning';
-      return 'bg-success';
-    }
-    if (percent > 95) return 'bg-danger';
-    if (percent > 85) return 'bg-danger/80';
-    if (percent > 65) return 'bg-warning';
+  function contextMetricBarColor(percent: number): string {
+    if (percent >= 100) return 'bg-danger';
+    if (percent > 90) return 'bg-danger/80';
+    if (percent > 75) return 'bg-warning';
     return 'bg-success';
   }
 
@@ -2447,7 +2525,7 @@ import X from 'lucide-svelte/icons/x';
     percent: number;
     color: string;
   }> {
-    const policy = usage.projection_policy;
+    const policy = usage.context_projection_policy;
     const effectiveBudget = usage.available_prompt_tokens ?? usage.effective_prompt_budget;
     const bars = [
       {
@@ -2457,66 +2535,26 @@ import X from 'lucide-svelte/icons/x';
         percent: clampPercent(contextWindowUsagePercentage(usage))
       },
       {
-        label: 'Effective prompt budget',
+        label: 'Prompt budget',
         value: `${formatTokenCount(usage.prompt_tokens)} / ${formatTokenCount(effectiveBudget)}`,
-        description: contextMetricDescription('Effective prompt budget'),
+        description: contextMetricDescription('Prompt budget'),
         percent: contextMetricPercent(usage.prompt_tokens, effectiveBudget)
       },
       {
-        label: 'Loop pressure',
-        value: `${formatTokenCount(usage.prompt_tokens)} / ${formatTokenCount(usage.loop_pressure_threshold)}`,
-        description: contextMetricDescription('Loop pressure'),
-        percent: contextMetricPercent(usage.prompt_tokens, usage.loop_pressure_threshold)
-      },
-      {
-        label: 'Steady target',
-        value: `${formatTokenCount(usage.prompt_tokens)} / ${formatTokenCount(policy?.steady_target_tokens)}`,
-        description: contextMetricDescription('Steady target'),
-        percent: contextMetricPercent(usage.prompt_tokens, policy?.steady_target_tokens)
-      },
-      {
-        label: 'Within-turn burst',
-        value: `${formatTokenCount(usage.prompt_tokens)} / ${formatTokenCount(policy?.burst_target_tokens)}`,
-        description: contextMetricDescription('Within-turn burst'),
-        percent: contextMetricPercent(usage.prompt_tokens, policy?.burst_target_tokens)
-      },
-      {
-        label: 'Hard target',
-        value: `${formatTokenCount(usage.prompt_tokens)} / ${formatTokenCount(policy?.hard_prompt_tokens)}`,
-        description: contextMetricDescription('Hard target'),
-        percent: contextMetricPercent(usage.prompt_tokens, policy?.hard_prompt_tokens)
+        label: 'Projection trigger',
+        value: `${formatTokenCount(usage.prompt_tokens)} / ${formatTokenCount(policy?.trigger_tokens)}`,
+        description: contextMetricDescription('Projection trigger'),
+        percent: contextMetricPercent(usage.prompt_tokens, policy?.trigger_tokens)
       }
     ];
-    return bars.map((bar) => ({ ...bar, color: contextMetricBarColor(bar.label, bar.percent) }));
+    return bars.map((bar) => ({ ...bar, color: contextMetricBarColor(bar.percent) }));
   }
 
   function contextBudgetChips(usage: ContextUsage): Array<{ label: string; value: string; description: string }> {
-    const policy = usage.projection_policy;
+    const policy = usage.context_projection_policy;
     return [
-      contextMetric('Projection phase', policy?.phase ?? 'n/a'),
-      contextMetric('Projection mode', policy?.pressure_mode ?? 'n/a'),
-      contextMetric('Cross-turn tools', formatTokenCount(policy?.cross_turn_tool_budget_tokens)),
-      contextMetric('Within-turn tools', formatTokenCount(policy?.within_turn_tool_budget_tokens)),
-      contextMetric('Recent tool groups', formatTokenCount(policy?.preserved_recent_tool_groups))
-    ];
-  }
-
-  function contextMetrics(usage: ContextUsage): Array<{ label: string; value: string; description: string }> {
-    const policy = usage.projection_policy;
-    return [
-      contextMetric('Prompt', formatTokenCount(usage.prompt_tokens)),
-      contextMetric('Provider window', formatTokenCount(usage.max_context_tokens)),
-      contextMetric('Max input', usage.max_input_tokens ? formatTokenCount(usage.max_input_tokens) : 'n/a'),
-      contextMetric('Effective prompt budget', formatTokenCount(usage.available_prompt_tokens ?? usage.effective_prompt_budget)),
-      contextMetric('Loop pressure', formatTokenCount(usage.loop_pressure_threshold)),
-      contextMetric('Projection phase', policy?.phase ?? 'n/a'),
-      contextMetric('Projection mode', policy?.pressure_mode ?? 'n/a'),
-      contextMetric('Steady target', formatTokenCount(policy?.steady_target_tokens)),
-      contextMetric('Within-turn burst', formatTokenCount(policy?.burst_target_tokens)),
-      contextMetric('Hard target', formatTokenCount(policy?.hard_prompt_tokens)),
-      contextMetric('Cross-turn tools', formatTokenCount(policy?.cross_turn_tool_budget_tokens)),
-      contextMetric('Within-turn tools', formatTokenCount(policy?.within_turn_tool_budget_tokens)),
-      contextMetric('Recent tool groups', formatTokenCount(policy?.preserved_recent_tool_groups))
+      contextMetric('Turn-start target', formatTokenCount(policy?.cross_turn_target_tokens)),
+      contextMetric('Within-turn target', formatTokenCount(policy?.within_turn_target_tokens))
     ];
   }
 
@@ -2959,22 +2997,6 @@ import X from 'lucide-svelte/icons/x';
     conversationInfoDrawer.setOpen(true);
   }
 
-  function toggleContextInfo(event?: MouseEvent): void {
-    if (headerInfoOpen && headerInfoMode === 'context') {
-      closeHeaderInfo();
-      return;
-    }
-    headerInfoTrigger = event?.currentTarget instanceof HTMLElement
-      ? event.currentTarget
-      : document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    conversationInfoDrawer.mode = 'overview';
-    conversationInfoDrawer.setOpen(true);
-    if (!sessionInfo) {
-      void loadSessionInfo();
-    }
-    loadVisibleActivityOverview();
-  }
-
   function closeHeaderInfo(restoreFocus = true): void {
     cancelActivityOverviewDemand();
     conversationInfoDrawer.close();
@@ -3319,6 +3341,8 @@ import X from 'lucide-svelte/icons/x';
     if (conversation.is_readonly_for_caller) return true;
     if (conversation.status !== 'active') return true;
     if (isManagedConversation(conversation)) return true;
+    // Readers chat in the document; the owner's chat app shows the exchange as audit.
+    if (isDocumentChat(conversation)) return true;
     if (!isWebConversation(conversation)) return true;
     return false;
   }
@@ -3803,9 +3827,7 @@ import X from 'lucide-svelte/icons/x';
     }
     return [];
   });
-  let activeChatTodos = $derived.by(() => incompleteTodos(chatTodos));
   let visibleChatProgressTodos = $derived(activeVisibleTodos(chatTodos));
-  let shouldShowChatTodoProgress = $derived(turnInProgress && visibleChatProgressTodos.length > 0);
   let projectedConversationWork = $derived.by(() => (
     directChildBackgroundWork(backgroundWork.items, activeSessionLineage)
   ));
@@ -3842,11 +3864,6 @@ import X from 'lucide-svelte/icons/x';
       void resyncSidebarData('background-command-started', { force: true });
     }
   });
-  let chatTodoCounts = $derived.by(() => ({
-    inProgress: activeChatTodos.filter((todo) => todo.status === 'in_progress').length,
-    pending: activeChatTodos.filter((todo) => todo.status === 'pending').length,
-  }));
-
   function conversationHasActiveBackgroundWork(conversationId: string): boolean {
     return backgroundWork.items.some((item) => (
       item.controller_conversation_id === conversationId
@@ -4597,6 +4614,7 @@ import X from 'lucide-svelte/icons/x';
         || persisted.conversation?.conversation_id !== conversationId
       ) return false;
       const { chatV2State: _legacy, ...metadata } = persisted as ConversationViewCacheEntry & { chatV2State?: unknown };
+      normalizeCachedAvatarFields(metadata.conversation);
       touchConversationViewCache(conversationId, metadata);
       return true;
     } finally {
@@ -5065,23 +5083,49 @@ import X from 'lucide-svelte/icons/x';
         context_types: availableChannelTypes,
         sidebar_revision: sidebarRevisionAdmission.authoritativeRestCursor,
         sync_timestamp: lastSidebarSyncTimestamp,
-        background_work: backgroundWork,
+        background_work: {
+          items: backgroundWork.items,
+          active_count: backgroundWork.active_count,
+          truncated: backgroundWork.truncated,
+          generated_at: backgroundWork.generated_at,
+        },
+        // Replaying this copy must not claim commands no complete read listed.
+        background_work_changed: backgroundWork.commands_checked,
       },
       SIDEBAR_PROJECTION_CACHE_LIMIT,
     );
-    const snapshot = sidebarProjectionCache.get(key);
-    if (snapshot) {
-      try {
-        // Device copy for cold start/offline. Drop the revision so a stale
-        // copy can never advance revision admission past the server.
-        void offlineCache.put('sidebar', key, JSON.parse(JSON.stringify({
-          ...snapshot,
-          sidebar_revision: null,
-        })), pageDataOwner);
-      } catch {
-        // Non-serializable or quota issue: device cache is best effort.
-      }
+    // The device copy only serves cold start and offline, and the sidebar
+    // changes many times a minute while agents work. Write a scope's first
+    // copy right away, then only when the page is hidden or left.
+    if (sidebarDeviceCopiesWritten.has(key)) {
+      sidebarDeviceCopiesPending.add(key);
+      return;
     }
+    sidebarDeviceCopiesWritten.add(key);
+    writeSidebarDeviceCopy(key);
+  }
+
+  const sidebarDeviceCopiesWritten = new Set<string>();
+  const sidebarDeviceCopiesPending = new Set<string>();
+
+  function writeSidebarDeviceCopy(key: string): void {
+    const snapshot = sidebarProjectionCache.get(key);
+    if (!snapshot) return;
+    try {
+      // Drop the revision so a stale copy can never advance revision
+      // admission past the server.
+      void offlineCache.put('sidebar', key, JSON.parse(JSON.stringify({
+        ...snapshot,
+        sidebar_revision: null,
+      })), pageDataOwner);
+    } catch {
+      // Non-serializable or quota issue: device cache is best effort.
+    }
+  }
+
+  function flushSidebarDeviceCopies(): void {
+    for (const key of sidebarDeviceCopiesPending) writeSidebarDeviceCopy(key);
+    sidebarDeviceCopiesPending.clear();
   }
 
   function updateWaitingCaches(
@@ -5125,7 +5169,9 @@ import X from 'lucide-svelte/icons/x';
       mergeAgentDirectChats(incomingDirectChats);
     }
     if (reset || projection.context_types.length > 0) applyAvailableChannelTypes(projection.context_types);
-    backgroundWork = mergeSidebarBackgroundWork(backgroundWork, projection);
+    publishBackgroundWork(projection.background_work, {
+      commandsComplete: projection.background_work_changed !== false,
+    });
     mergeConversationList(overlaySidebarRows(
       projection.conversations.items, reset ? conversations.filter(
         item => conversationMatchesSidebarProjectionFilter(item, currentSidebarProjectionFilter()),
@@ -5161,6 +5207,23 @@ import X from 'lucide-svelte/icons/x';
   const SIDEBAR_DEVICE_HYDRATE_BUDGET_MS = 800;
   let sidebarDeviceHydration: Promise<boolean> | null = null;
 
+  function normalizeCachedAvatarFields(row: {
+    avatar_url?: string | null;
+    agent_avatar_url?: string | null;
+    project_avatar_url?: string | null;
+  }): void {
+    for (const field of ['avatar_url', 'agent_avatar_url', 'project_avatar_url'] as const) {
+      const url = row[field];
+      if (!url || !/^\/api\/v1\/images\/img_[a-z0-9_-]+(?=[?#]|$)/i.test(url)) continue;
+      const hashAt = url.indexOf('#');
+      const base = hashAt === -1 ? url : url.slice(0, hashAt);
+      const queryAt = base.indexOf('?');
+      if (queryAt !== -1 && new URLSearchParams(base.slice(queryAt + 1)).has('size')) continue;
+      const separator = queryAt === -1 ? '?' : base.endsWith('?') || base.endsWith('&') ? '' : '&';
+      row[field] = `${base}${separator}size=256${hashAt === -1 ? '' : url.slice(hashAt)}`;
+    }
+  }
+
   /**
    * Paint the device-cached sidebar on cold start. Independent of network
    * refresh epochs (reconnect/invalidation resyncs must not cancel it) and
@@ -5176,9 +5239,20 @@ import X from 'lucide-svelte/icons/x';
       const email = auth.getSnapshot().user?.email;
       if (email && !offlineCache.currentOwner) await offlineCache.setOwner(pageDataOwner);
       const persisted = await offlineCache.get<SidebarProjection>('sidebar', key, pageDataOwner);
-      if (!persisted || sidebarNetworkProjectionApplied || key !== sidebarProjectionCacheKey()) {
-        return false;
+      if (!persisted || key !== sidebarProjectionCacheKey()) return false;
+      // The store keeps whichever evidence is newer, so the device copy can
+      // still fill in work a newer but incomplete read did not list.
+      publishBackgroundWork(persisted.background_work, {
+        commandsComplete: persisted.background_work_changed !== false,
+      });
+      if (sidebarNetworkProjectionApplied) return false;
+      for (const agent of persisted.agents ?? []) normalizeCachedAvatarFields(agent);
+      for (const item of persisted.agent_direct_chats ?? []) {
+        normalizeCachedAvatarFields(item.agent);
+        normalizeCachedAvatarFields(item.conversation);
       }
+      for (const row of persisted.conversations?.items ?? []) normalizeCachedAvatarFields(row);
+      for (const row of persisted.waiting_conversations ?? []) normalizeCachedAvatarFields(row);
       const reset = true;
       agents = persisted.agents ?? [];
       agentDirectChats = persisted.agent_direct_chats ?? [];
@@ -5206,6 +5280,8 @@ import X from 'lucide-svelte/icons/x';
 
   function applyAvailableChannelTypes(contextTypes: string[]): void {
     const types = new Set(contextTypes.map((contextType) => contextType.toLowerCase()));
+    types.add(DOCUMENT_CHAT_CHANNEL);
+    types.add(TASKS_CHANNEL);
     for (const selectedChannel of selectedChannels) {
       types.add(selectedChannel.toLowerCase());
     }
@@ -5457,6 +5533,7 @@ import X from 'lucide-svelte/icons/x';
 
     function beginConversationLoad(routeConversationId?: string): number {
       if (routeConversationId) {
+        initialTimelineLoad?.abort();
         olderMessagesAbortController?.abort();
         olderMessagesAbortController = null;
         loadingOlderMessages = false;
@@ -7044,11 +7121,6 @@ import X from 'lucide-svelte/icons/x';
     return availableChannelTypes;
   }
 
-  function channelDisplayLabel(channel: string): string {
-    if (channel === 'agent_work' || channel === 'managed_agent_conversation') return 'Agent work';
-    return channel.charAt(0).toUpperCase() + channel.slice(1);
-  }
-
   function selectedChannelFilterLabel(): string {
     if (selectedChannels.length === 0) return 'All channels';
     const labels = selectedChannels.map(channelDisplayLabel);
@@ -7080,7 +7152,15 @@ import X from 'lucide-svelte/icons/x';
   function restoreSelectedChannel(): void {
     if (typeof window === 'undefined') return;
     const stored = window.localStorage.getItem(CHAT_STORAGE_KEYS.selectedChannel);
-    selectedChannels = stored === null ? ['web'] : parseStoredMultiFilter(stored);
+    selectedChannels = initialSelectedChannels(stored, page.url.searchParams.get('status'));
+    // Store the migrated selection (a retired Task chat entry becomes Tasks); a
+    // legacy ?status=task link changes only this view, not the saved choice.
+    if (stored !== null) {
+      window.localStorage.setItem(
+        CHAT_STORAGE_KEYS.selectedChannel,
+        JSON.stringify(initialSelectedChannels(stored, null)),
+      );
+    }
   }
 
   async function toggleSelectedChannel(channel: string): Promise<void> {
@@ -7329,6 +7409,8 @@ import X from 'lucide-svelte/icons/x';
       reloadHistory?: boolean;
       resubscribe?: boolean;
       preserveScroll?: boolean;
+      detailAlreadyLoaded?: boolean;
+      initialSnapshot?: Promise<PromiseSettledResult<{ snapshot: ChatSnapshot | null }>>;
     } = {},
   ): Promise<void> {
     const reloadSessions = options.reloadSessions ?? true;
@@ -7350,7 +7432,9 @@ import X from 'lucide-svelte/icons/x';
     const initialLoadPolicy = conversationInitialLoadPolicy(currentConversation);
     const [conversationResult, sessionResult, chatV2SnapshotResult] = await Promise.all([
       settleWithTimeout(
-        reloadSessions ? api.conversations.detail(conversationId, { includeState: false }) : Promise.resolve(null),
+        reloadSessions && !options.detailAlreadyLoaded
+          ? api.conversations.detail(conversationId, { includeState: false })
+          : Promise.resolve(null),
         CONVERSATION_SUBLOAD_TIMEOUT_MS,
         'Conversation detail',
       ),
@@ -7361,7 +7445,7 @@ import X from 'lucide-svelte/icons/x';
         CONVERSATION_SUBLOAD_TIMEOUT_MS,
         'Conversation sessions',
       ),
-      settleWithTimeout(
+      options.initialSnapshot ?? settleWithTimeout(
         reloadHistory
           ? bindTimeline(conversationId).load({ signal: timelineLoadAbort.signal }).then(snapshot => ({ snapshot }))
           : Promise.resolve(null),
@@ -7763,6 +7847,7 @@ import X from 'lucide-svelte/icons/x';
       // Navigation still supersedes explicit verification while the identity
       // panel owns rendering; do not revive an obsolete route after it settles.
       ++conversationLoadRequestId;
+      initialTimelineLoad?.abort();
       timelineOwnerRecovery?.abort();
       return;
     }
@@ -8059,26 +8144,50 @@ import X from 'lucide-svelte/icons/x';
 
     clearConversationViewState();
 
+    const initialTimeline = initialTimelineLoad = new AbortController();
+    let releaseInitialTimeline: (() => void) | undefined;
     try {
+      const { controller, release } = acquireTimeline(conversationTimelineScope(conversationId));
+      releaseInitialTimeline = release;
+      const initialSnapshot = settleWithTimeout(
+        controller.load({ signal: initialTimeline.signal })
+          .then(snapshot => ({ snapshot })),
+        CONVERSATION_SUBLOAD_TIMEOUT_MS,
+        'Chat snapshot',
+      );
       const conversation = await api.conversations.detail(conversationId, { includeState: false });
-      if (isStaleConversationLoad(requestId)) {
+      if (isStaleConversationLoad(requestId) || !controller.current) {
         return;
       }
 
       const desiredStatusFilter = conversationStatusFilterForConversation(conversation, selectedConversationStatus);
-      if (selectedConversationStatus !== desiredStatusFilter) {
+      const statusChanged = selectedConversationStatus !== desiredStatusFilter;
+      if (statusChanged) {
         selectedConversationStatus = desiredStatusFilter;
-        await replaceConversationStatusUrl(desiredStatusFilter);
-        await loadConversationPage(true);
-        if (isStaleConversationLoad(requestId)) {
-          return;
-        }
       }
-      if (isAgentDirectConversation(conversation)) {
-        await clearSelectedAgentFilterForDirectChat();
-        if (isStaleConversationLoad(requestId)) {
-          return;
-        }
+      const agentFilterCleared = isAgentDirectConversation(conversation) && clearSelectedAgentFilter();
+      if (agentFilterCleared) resetConversationSearchResults();
+      if (statusChanged || agentFilterCleared) {
+        const sidebarScope = sidebarProjectionCacheKey();
+        const pushSequence = sidebarRevisionAdmission.pushSequence;
+        void (async () => {
+          if (statusChanged) await replaceConversationStatusUrl(desiredStatusFilter);
+          if (isStaleConversationLoad(requestId) || sidebarScope !== sidebarProjectionCacheKey()) return;
+          await loadConversationPage(true);
+          const opened = currentConversation;
+          if (isStaleConversationLoad(requestId) || sidebarScope !== sidebarProjectionCacheKey()
+            || opened?.conversation_id !== conversationId) return;
+          // A reset can drop a deep-linked row outside its first page. Do
+          // not reinsert it over a newer live update or removal.
+          if (sidebarRevisionAdmission.pushedSince(pushSequence).has(conversationId)) return;
+          if (!conversations.some(row => row.conversation_id === conversationId)
+            && shouldInsertDirectlyLoadedConversation(opened, currentSidebarProjectionFilter())) {
+            mergeConversationList([opened]);
+          }
+          if (!agentDirectChats.some(item => item.conversation.conversation_id === conversationId)) {
+            patchAgentDirectChat(opened);
+          }
+        })().catch(reportError);
       }
 
        if (appContactBindingId(conversation)) {
@@ -8093,6 +8202,7 @@ import X from 'lucide-svelte/icons/x';
          void api.conversations.markRead(conversationId).catch(() => {});
          return;
        }
+       bindTimeline(conversationId);
        activeConversationId = conversationId;
        setCanonicalTimelineAuthority(conversationId, requestId, 'loading');
        currentConversation = conversation;
@@ -8121,6 +8231,8 @@ import X from 'lucide-svelte/icons/x';
              reloadSessions: true,
              reloadHistory: true,
              resubscribe: true,
+              detailAlreadyLoaded: true,
+             initialSnapshot,
            }),
           );
           if (!isStaleConversationLoad(requestId) && !historyError) {
@@ -8185,6 +8297,9 @@ import X from 'lucide-svelte/icons/x';
       sessionIds.clear();
       conversationSubloadsLoading = false;
     } finally {
+      initialTimeline.abort();
+      if (initialTimelineLoad === initialTimeline) initialTimelineLoad = null;
+      releaseInitialTimeline?.();
       if (!isStaleConversationLoad(requestId)) {
         if (!appContactBindingId(currentConversation)) {
           await settleTimelineViewportTransition(conversationId, requestId);
@@ -8654,14 +8769,48 @@ import X from 'lucide-svelte/icons/x';
   async function handleSend(): Promise<void> {
     if (quickProfileBusy || composerAdmissionBusy) return;
     composerAdmissionBusy = true;
+    const sendConversationId = conversationIdFromRoute();
     try {
-      await prepareAndSendMessage();
+      // Attachments the user agreed to send without. They stay in the draft
+      // and composer; only the outgoing message leaves them out.
+      let exclude = new Set<string>();
+      // Slash commands take no attachments; they never ask to send without any.
+      const isCommand = normalizeChatComposerInput({ content: composer.trim() }).kind === 'command';
+      let candidates = isCommand ? [] : unsendableAttachments(composerAttachments);
+      while (true) {
+        if (candidates.length > 0) {
+          const next = new Set([...exclude, ...candidates.map((ref) => ref.artifact_id)]);
+          if (!hasSendableInput({ text: composer, attachments: composerAttachments, feedback: includedFeedback }, next)) {
+            addToast('Retry or remove the attachments that cannot be sent.', 'error');
+            return;
+          }
+          const count = candidates.length;
+          const confirmed = await confirmAction({
+            title: `Send without ${count} attachment${count === 1 ? '' : 's'}?`,
+            message: `${candidates.map((ref) => ref.filename).join(', ')} cannot be sent. `
+              + 'They stay in the composer so you can retry or remove them.',
+            confirmLabel: 'Send without them',
+            variant: 'primary',
+          });
+          if (!confirmed || conversationIdFromRoute() !== sendConversationId) return;
+          exclude = next;
+        }
+        const failed = await prepareAndSendMessage(exclude);
+        if (!failed || conversationIdFromRoute() !== sendConversationId) return;
+        candidates = failed.filter((ref) => !exclude.has(ref.artifact_id));
+        if (candidates.length === 0) return;
+      }
     } finally {
       composerAdmissionBusy = false;
     }
   }
 
-  async function prepareAndSendMessage(): Promise<void> {
+  /**
+   * Send the composer, leaving out `exclude` (artifact ids). Returns the
+   * attachments that could not be prepared, so the caller can offer to send
+   * without them; the input is kept in that case.
+   */
+  async function prepareAndSendMessage(exclude: ReadonlySet<string> = new Set()): Promise<AttachmentRef[] | void> {
     let content = composer.trim();
     if ((!content && composerAttachments.length === 0 && !includedFeedback) || !currentConversation || isReadOnly(currentConversation)) return;
     const sendConversationId = currentConversation.conversation_id;
@@ -8679,7 +8828,11 @@ import X from 'lucide-svelte/icons/x';
       || submittedView.draftKey !== DRAFT_PREFIX + sendConversationId) return;
     const submissionLease = documentCoordination().capture();
     const submittedChatMode = submittedView.chat_mode;
-    const composerAttachmentsSnapshot = submittedView.attachments.filter((item) => !item.voice_recording);
+    // The reservation keeps every candidate; `exclude` applies only when this
+    // send activates it, so a later send without that consent includes them.
+    const reservedAttachments = submittedView.attachments.filter((item) => !item.voice_recording);
+    const { outgoing: outgoingAttachments, held: heldAttachments } = partitionExcluded(submittedView.attachments, exclude);
+    const composerAttachmentsSnapshot = outgoingAttachments.filter((item) => !item.voice_recording);
 
     // STT-first: transcribe any voice recordings, replace the composer body
     // with (or append to) the transcript, and drop the audio from the
@@ -8735,7 +8888,8 @@ import X from 'lucide-svelte/icons/x';
     const isStepInputReply =
       !isSlashCommand && !submittedView.feedback && (pendingDirectQuestion !== null || pendingStepTool !== null);
 
-    if (isStepInputReply && composerAttachments.length > 0) {
+    // Held attachments the user agreed to send without do not count.
+    if (isStepInputReply && outgoingAttachments.length > 0) {
       addToast('Attachments are not supported for clarification responses.', 'error');
       return;
     }
@@ -8775,7 +8929,7 @@ import X from 'lucide-svelte/icons/x';
       preparedEntry = {
         client_txn_id: clientMessageId, client_message_id: clientMessageId,
         conversation_id: sendConversationId, content: normalizedComposerInput.content,
-        attachments: composerAttachmentsSnapshot, chat_mode: optimisticTurnMode,
+        attachments: reservedAttachments, chat_mode: optimisticTurnMode,
         feedback: submittedView.feedback,
         status: 'pending', created_at: createdAt, updated_at: createdAt,
       };
@@ -8785,11 +8939,15 @@ import X from 'lucide-svelte/icons/x';
         submission = new ComposerSubmission(submittedView, preparedEntry, submissionLease);
         preparedEntry = await submission.prepare(composerDrafts, chatV2Outbox, () => {
           if (submission?.matchesInput(composerView())) flushPendingDraft();
-        });
+        }, exclude);
         clientMessageId = preparedEntry.client_message_id;
       } catch (persistenceError) {
         preparingComposer = false;
-        if (!submission || submission.isCurrentView(composerView())) addToast(asApiError(persistenceError).message, 'error');
+        const current = !submission || submission.isCurrentView(composerView());
+        if (current && persistenceError instanceof AttachmentPreparationError) {
+          return persistenceError.failed.map((item) => item.ref);
+        }
+        if (current) addToast(asApiError(persistenceError).message, 'error');
         return;
       }
     }
@@ -8807,10 +8965,12 @@ import X from 'lucide-svelte/icons/x';
           if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
           draftSaveTimer = null;
            composer = '';
-           composerAttachments = [];
+           composerAttachments = heldAttachments;
             composerInputMode = null;
             includedFeedback = null;
           composerRevision++;
+          // Held chips are new input: the consumed revision cannot carry them.
+          if (heldAttachments.length > 0) composerInputRevision = crypto.randomUUID();
           for (const recording of voiceRecordings) {
             if (recording.blob_url) URL.revokeObjectURL(recording.blob_url);
           }
@@ -8821,6 +8981,7 @@ import X from 'lucide-svelte/icons/x';
         // cleanup must not prevent its admission or restore a second copy.
         reportError(cleanupError);
       } finally { preparingComposer = false; }
+      if (consumedNormal && heldAttachments.length > 0 && currentDraftKey) writeDraft(currentDraftKey, composer);
     }
 
     if (
@@ -8883,10 +9044,15 @@ import X from 'lucide-svelte/icons/x';
         liveComposer?.consumed(sendConversationId, submittedView.input_revision);
         if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
         draftSaveTimer = null;
+        // A slash command takes no attachments: every chip stays for the next message.
+        const keptAttachments = isSlashCommand ? submittedView.attachments : heldAttachments;
         composer = '';
-        composerAttachments = [];
+        composerAttachments = keptAttachments;
         composerRevision++;
+        // Kept chips are new input: the consumed revision cannot carry them.
+        if (keptAttachments.length > 0) composerInputRevision = crypto.randomUUID();
         clearedDirectRevision = composerInputRevision;
+        if (keptAttachments.length > 0 && currentDraftKey) writeDraft(currentDraftKey, composer);
       } else consumedDirect = false;
     }
     // Clear the native value synchronously and let Svelte flush the
@@ -8981,6 +9147,7 @@ import X from 'lucide-svelte/icons/x';
       }
       return;
     }
+    sideThreads.noteNormalMessageSent();
     const clientTxnId = preparedEntry!.client_txn_id;
     const effectiveClientMessageId = clientMessageId ?? clientTxnId;
     const outboxStored = true;
@@ -9042,7 +9209,7 @@ import X from 'lucide-svelte/icons/x';
       assertCurrent();
       // Keep the durable optimistic row visible, but make admission failure
       // explicit instead of leaving it indefinitely in the sending state.
-      chatV2Store.markOptimisticUserFailed(effectiveClientMessageId);
+      chatV2Store.markOptimisticUserFailed(effectiveClientMessageId, queued?.attachments);
       if (durablyQueued && retryable) {
         addToast('Message saved. It will be sent automatically when the connection recovers.', 'info', 4000);
       } else {
@@ -9075,9 +9242,13 @@ import X from 'lucide-svelte/icons/x';
 
   // Show picked files immediately and upload them in the background. Sending
   // does not wait for uploads; the outbox resolves them before admission.
-  async function uploadFiles(files: File[]): Promise<void> {
+  function uploadFiles(files: File[]): void {
     if (files.length === 0) return;
-    const staged = files.map((file) => attachmentUploads.stage(file));
+    const { staged, overCap, maxAttachments } = attachmentUploads.stageFiles(files, composerAttachments.length);
+    if (overCap > 0) {
+      addToast(`A message can carry up to ${maxAttachments} attachments; ${overCap} not added.`, 'error');
+    }
+    if (staged.length === 0) return;
     composerAttachments = [...composerAttachments, ...staged];
     editComposerInput();
   }
@@ -9096,17 +9267,6 @@ import X from 'lucide-svelte/icons/x';
 
   function retryComposerAttachment(attachment: AttachmentRef): void {
     if (attachment.local_id) attachmentUploads.retry(attachment.local_id);
-  }
-
-  /**
-   * Finish background uploads for an outbox entry and persist the server
-   * references so a later retry does not upload the files again.
-   */
-  async function resolveOutboxAttachments(entry: OutboxEntry): Promise<AttachmentRef[]> {
-    if (!entry.attachments.some(isLocalAttachment)) return entry.attachments.map(toServerAttachment);
-    const resolved = await attachmentUploads.resolveAll(entry.attachments);
-    await chatV2Outbox.update(entry.client_txn_id, { attachments: resolved }).catch(() => undefined);
-    return resolved;
   }
 
   function uniqueNewPastedFiles(files: File[]): File[] {
@@ -9565,6 +9725,13 @@ import X from 'lucide-svelte/icons/x';
       scheduleTreeRefresh();
     }
     if (event.type === 'work_invalidated') {
+      // Conversation-scoped invalidations announce projected Work content for
+      // one conversation; sidebar rows change only with owner-wide ones. The
+      // shared background-work store reads running work for both.
+      if (event.work_scope_key !== '*') {
+        void waitingReconciliation.request(sidebarProjectionCacheKey());
+        return;
+      }
       if (!sidebarRevisionAdmission.observeInvalidation(event.revision)) return;
       scheduleSidebarReconciliation('work-invalidation');
     } else if (
@@ -10419,18 +10586,25 @@ import X from 'lucide-svelte/icons/x';
     const target = projects.find((project) => project.project_id === projectId) ?? null;
     const targetShared = target
       && (target.is_shared_with_me || (target.grants ?? []).some((grant) => !grant.revoked_at));
-    // A chat without a project becomes shared when it is added to one.
+    const conversationId = currentConversation.conversation_id;
+    // A chat without a project becomes shared when it is added to one. Use the
+    // in-app dialog: the native app's web view answers window.confirm with "no".
     if (
       targetShared
       && (!currentConversation.project_id || currentConversation.visibility !== 'private')
-      && typeof window !== 'undefined'
-      && !window.confirm(`"${target?.name}" is shared. Project members will be able to read this chat. Continue?`)
+      && !(await confirmAction({
+        title: `Share with ${target.name}?`,
+        message: `"${target.name}" is shared. Project members will be able to read this chat.`,
+        confirmLabel: 'Move and share',
+        variant: 'primary',
+      }))
     ) {
       return;
     }
+    if (currentConversation?.conversation_id !== conversationId) return;
     projectChangeBusy = true;
     try {
-      const updated = await api.conversations.update(currentConversation.conversation_id, { project_id: projectId });
+      const updated = await api.conversations.update(conversationId, { project_id: projectId });
       patchCurrentConversation(updated);
       addToast(target ? `Moved to ${target.name}.` : 'Removed from project.', 'success');
     } catch (caughtError) {
@@ -10451,6 +10625,22 @@ import X from 'lucide-svelte/icons/x';
       addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to change visibility');
     } finally {
       projectChangeBusy = false;
+    }
+  }
+
+  let stepProfileChangeBusy = $state(false);
+
+  async function changeConversationStepProfile(stepProfileId: string | null): Promise<void> {
+    if (!currentConversation) return;
+    stepProfileChangeBusy = true;
+    try {
+      const updated = await api.conversations.update(currentConversation.conversation_id, { step_profile_id: stepProfileId });
+      patchCurrentConversation(updated);
+      addToast('Tool profile applies from the next message.', 'success');
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to change the tool profile');
+    } finally {
+      stepProfileChangeBusy = false;
     }
   }
 
@@ -11077,6 +11267,8 @@ import X from 'lucide-svelte/icons/x';
     }
     const loaded = hydrated.input.text;
     composerAttachments = hydrated.input.attachments;
+    // Restored chips may belong to an upload this page no longer holds.
+    void attachmentUploads.recover(hydrated.input.attachments).catch(() => undefined);
     composerInputRevision = hydrated.input.input_revision;
     composerInputMode = hydrated.input.chat_mode;
     includedFeedback = hydrated.input.feedback ?? null;
@@ -11137,7 +11329,17 @@ import X from 'lucide-svelte/icons/x';
     if (!composerLegacyRecovery) untrack(() => liveComposer?.update(key.slice(DRAFT_PREFIX.length), captured));
   });
 
+  $effect(() => {
+    if (!composerLegacyRecovery) return;
+    // Recovery edits are deliberately kept out of the normal autosave path.
+    const blockReload = (event: Event) => event.preventDefault();
+    window.addEventListener('cognis:before-chunk-reload', blockReload);
+    return () => window.removeEventListener('cognis:before-chunk-reload', blockReload);
+  });
+
   onMount(() => {
+    // Load the advertised upload limits before the first pick needs them.
+    void attachmentUploads.limits();
     browserVisible = document.visibilityState === 'visible' && hostAllowsObservation();
     const handleTaskControlEscape = (event: KeyboardEvent): void => {
       if (!isTaskControlMode || event.key !== 'Escape') return;
@@ -11168,9 +11370,13 @@ import X from 'lucide-svelte/icons/x';
       } else {
         flushPendingDraft();
         saveCurrentConversationView();
+        flushSidebarDeviceCopies();
       }
     };
-    pageHideHandler = () => flushPendingDraft();
+    pageHideHandler = () => {
+      flushPendingDraft();
+      flushSidebarDeviceCopies();
+    };
     focusHandler = () => {
       syncServiceWorkerActiveConversation();
       void refreshConversationView('focus');
@@ -11276,6 +11482,7 @@ import X from 'lucide-svelte/icons/x';
       // Flush a final draft write on unmount so the sessionStorage
       // value reflects the last in-memory state.
       if (currentDraftKey) writeDraft(currentDraftKey, composer);
+      flushSidebarDeviceCopies();
       stopEscalationCountdown();
       stopNotificationRefreshPolling();
       stopHistorySectionDayTimer();
@@ -11318,53 +11525,86 @@ import X from 'lucide-svelte/icons/x';
   });
 </script>
 
-{#snippet conversationMetadata(location: 'header' | 'sidebar')}
+{#snippet agentIdentity(location: 'header' | 'sidebar')}
   {#if currentConversation}
     {@const agent = conversationAgentForDisplay(currentConversation)}
-    {@const usage = activeContextUsage()}
-    {@const modelBadge = runtimeModelPresentation(usage,
-      latestRuntimeSelection && latestRuntimeSelection.sessionId === (focusedSessionId ?? currentConversation.active_session_id)
-        ? latestRuntimeSelection.selection : null)}
+    <div class="relative min-w-0 max-w-full">
+      <Button variant="ghost" size="inline" class="max-w-full gap-1.5 rounded-lg px-1 py-0.5 text-muted hover:bg-surface-hover"
+        onclick={() => { showAgentProfile = showAgentProfile === location ? null : location; }}>
+        <AgentAvatar name={agent.display_name ?? agent.name} avatarUrl={agent.avatar_url ?? null} class="h-5 w-5" />
+        <span class="truncate">{agent.display_name ?? agent.name}</span>
+      </Button>
+      {#if showAgentProfile === location}
+        <DeferredView load={() => import('$lib/components/AgentProfilePopover.svelte')}
+          label="Loading agent profile…" onCancel={() => { showAgentProfile = null; }}>
+          {#snippet children(loaded)}
+            <loaded.default {agent} onClose={() => { showAgentProfile = null; }} />
+          {/snippet}
+        </DeferredView>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet stepProfileControl()}
+  {#if currentConversation}
+    <!-- Lazy: the control is not on the chat critical path (bundle budget). -->
+    {#await import('$lib/components/ConversationStepProfileControl.svelte') then { default: ConversationStepProfileControl }}
+      <ConversationStepProfileControl conversation={currentConversation} busy={stepProfileChangeBusy}
+        onchange={(stepProfileId) => void changeConversationStepProfile(stepProfileId)} />
+    {/await}
+  {/if}
+{/snippet}
+
+<!-- Header: identity plus the few facts that change how the chat behaves. Details live in the sidebar. -->
+{#snippet conversationHeaderMetadata()}
+  {#if currentConversation}
+    {@const runtime = activeRuntimeModel()}
+    {@const profileLabel = activeAgentProfileLabel() ?? runtime.model}
     <div class="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted" data-testid="conversation-metadata">
-      <div class="relative min-w-0 max-w-full">
-        <button type="button" class="flex max-w-full items-center gap-1.5 rounded-lg px-1 py-0.5 hover:bg-surface-hover" onclick={() => { showAgentProfile = showAgentProfile === location ? null : location; }}>
-          <AgentAvatar name={agent.display_name ?? agent.name} avatarUrl={agent.avatar_url ?? null} class="h-5 w-5" />
-          <span class="truncate">{agent.display_name ?? agent.name}</span>
-        </button>
-        {#if showAgentProfile === location}
-          <DeferredView load={() => import('$lib/components/AgentProfilePopover.svelte')}
-            label="Loading agent profile…" onCancel={() => { showAgentProfile = null; }}>
-            {#snippet children(loaded)}
-              <loaded.default {agent} onClose={() => { showAgentProfile = null; }} />
-            {/snippet}
-          </DeferredView>
-        {/if}
-      </div>
-      {#if currentConversation.active_session_id}
-        <button class="flex items-center gap-1 font-mono text-xs text-quiet hover:text-secondary" onclick={copySessionId} type="button" title="Copy full session ID">
-          {currentConversation.active_session_id.slice(0, 12)}
-          {#if sessionIdCopied}<Check class="h-3 w-3 text-success" />{:else}<Copy class="h-3 w-3" />{/if}
-        </button>
-      {/if}
-      {#if activeAgentProfileLabel()}
-        <span class="max-w-full truncate rounded-full border border-blue-border bg-blue-subtle px-2 py-0.5 text-[10px] text-blue-tone" title="Agent profile">profile {activeAgentProfileLabel()}</span>
-      {/if}
-      {#if modelBadge.model}
-        <span class="max-w-full truncate rounded-full border border-control-border bg-raised/60 px-2 py-0.5 text-[10px]" title={modelBadge.selected ? 'Selected for next message' : 'Last measured model'}>{modelBadge.model}</span>
-        {#if modelBadge.effort}<span class="rounded-full border border-control-border px-2 py-0.5 text-[10px]" title="Thinking effort">thinking {modelBadge.effort}</span>{/if}
-      {/if}
-      {#if conversationTaskId(currentConversation)}
-        <a href="/tasks/{conversationTaskId(currentConversation)}" class="rounded-full border border-control-border px-2 py-0.5 text-[10px] uppercase tracking-widest text-accent hover:text-accent-hover">{contextTypeBadge(currentConversation)}</a>
-      {:else}
-        <span class="rounded-full border border-control-border px-2 py-0.5 text-[10px] uppercase tracking-widest">{contextTypeBadge(currentConversation)}</span>
+      {@render agentIdentity('header')}
+      {#if profileLabel}
+        <Tooltip text={runtimeProfileDetails(runtime)} placement="bottom">
+          <Button variant="link" size="inline" aria-label={`Agent profile ${profileLabel}`} onclick={(event) => { if (!headerInfoOpen) toggleHeaderInfo(event); }}
+            data-testid="chat-header-profile">
+            <Badge class="max-w-[14rem] truncate border-blue-border bg-blue-subtle py-0.5 text-blue-tone">{profileLabel}</Badge>
+          </Button>
+        </Tooltip>
       {/if}
       <ConversationProjectControl
-        conversation={currentConversation} {projects} busy={projectChangeBusy}
+        conversation={currentConversation} {projects} busy={projectChangeBusy} compact
         onchangeProject={(projectId) => void changeConversationProject(projectId)}
         onchangeVisibility={(visibility) => void changeConversationVisibility(visibility)}
       />
-      {#if backingSessionBadge}<span class="rounded-full border border-control-border px-2 py-0.5 text-[10px]" title="Backing sessions">{backingSessionBadge}</span>{/if}
+      {#if currentConversation.step_profile_id}
+        {@render stepProfileControl()}
+      {/if}
     </div>
+  {/if}
+{/snippet}
+
+{#snippet conversationSidebarMetadata()}
+  {#if currentConversation}
+    {@const conversation = currentConversation}
+    <!-- Lazy: sidebar details are not on the chat critical path (bundle budget). -->
+    {#await import('$lib/components/ConversationDetails.svelte') then { default: ConversationDetails }}
+      <ConversationDetails
+        sessionId={conversation.active_session_id} {sessionIdCopied}
+        backingSessions={backingSessionBadge} profileLabel={activeAgentProfileLabel()}
+        runtime={activeRuntimeModel()} channelLabel={contextTypeBadge(conversation)}
+        taskId={conversationTaskId(conversation)} oncopySessionId={() => void copySessionId()}
+      >
+        {#snippet identity()}{@render agentIdentity('sidebar')}{/snippet}
+        {#snippet project()}
+          <ConversationProjectControl
+            {conversation} {projects} busy={projectChangeBusy}
+            onchangeProject={(projectId) => void changeConversationProject(projectId)}
+            onchangeVisibility={(visibility) => void changeConversationVisibility(visibility)}
+          />
+        {/snippet}
+        {#snippet tools()}{@render stepProfileControl()}{/snippet}
+      </ConversationDetails>
+    {/await}
   {/if}
 {/snippet}
 
@@ -11660,11 +11900,10 @@ import X from 'lucide-svelte/icons/x';
               <input type="checkbox" bind:checked={includeSharedChats} onchange={() => void handleProjectFilterChange()} />
               Shared with me
             </label>
-            <div class="grid grid-cols-4 gap-1.5 sm:gap-2">
+            <div class="grid grid-cols-3 gap-1.5 sm:gap-2">
               <Button size="sm" variant={selectedConversationStatus === 'active' ? 'primary' : 'secondary'} onclick={() => void setConversationStatusFilter('active')}>Active</Button>
               <Button size="sm" variant={selectedConversationStatus === 'starred' ? 'primary' : 'secondary'} onclick={() => void setConversationStatusFilter('starred')}>Starred</Button>
               <Button size="sm" variant={selectedConversationStatus === 'archived' ? 'primary' : 'secondary'} onclick={() => void setConversationStatusFilter('archived')}>Archived</Button>
-              <Button size="sm" variant={selectedConversationStatus === 'task' ? 'primary' : 'secondary'} onclick={() => void setConversationStatusFilter('task')}>Task</Button>
             </div>
           {/if}
         {/if}
@@ -12113,34 +12352,7 @@ import X from 'lucide-svelte/icons/x';
 
             <!-- Sub-header info row -->
             <div class="chat-header-meta mt-1.5 hidden items-center justify-between gap-3 text-sm text-muted sm:flex">
-              {@render conversationMetadata('header')}
-              {#if activeContextUsage() && !isStandalonePwa}
-                {@const usage = activeContextUsage()}
-                <button
-                  class={`relative ml-auto hidden h-8 w-8 shrink-0 items-center justify-center rounded-full border bg-surface/70 transition hover:border-accent hover:bg-surface-hover sm:inline-flex ${headerInfoOpen && headerInfoMode === 'context' ? 'border-accent' : 'border-control-border'}`}
-                  title={contextUsageTooltip(usage)}
-                  aria-label={headerInfoOpen && headerInfoMode === 'context' ? 'Close context usage details' : 'Open context usage details'}
-                  aria-expanded={headerInfoOpen && headerInfoMode === 'context'}
-                  aria-controls="conversation-info-drawer"
-                  onclick={toggleContextInfo}
-                  type="button"
-                >
-                  <svg class="absolute inset-1 -rotate-90" viewBox="0 0 36 36" aria-hidden="true">
-                    <circle cx="18" cy="18" r={CONTEXT_DONUT_RADIUS} fill="none" stroke="rgb(var(--color-muted) / 0.35)" stroke-width="3" />
-                    <circle
-                      cx="18"
-                      cy="18"
-                      r={CONTEXT_DONUT_RADIUS}
-                      fill="none"
-                      stroke={contextUsageStroke(usage)}
-                      stroke-linecap="round"
-                      stroke-width="3"
-                      stroke-dasharray={CONTEXT_DONUT_CIRCUMFERENCE}
-                      stroke-dashoffset={contextDonutDashOffset(usage ? contextWindowUsagePercentage(usage) : null)}
-                    />
-                  </svg>
-                </button>
-              {/if}
+              {@render conversationHeaderMetadata()}
             </div>
 
           </div>
@@ -12257,20 +12469,17 @@ import X from 'lucide-svelte/icons/x';
            {#snippet header()}
                <div class="min-w-0 flex-1">
                  <h2 id="conversation-info-heading" class="sr-only">Conversation inspector</h2>
-                  <SharedInspectorTabs
-                    scope={inspectorScope ?? conversationTimelineScope(currentConversation!.conversation_id)}
-                    sessionId={focusedSessionId ?? currentConversation!.active_session_id ?? ''}
+                   <div class="bg-transparent" data-testid="shared-inspector-tabs"><InspectorTabStrip
                     activeTab={headerInfoMode === 'context' ? 'overview' : headerInfoMode}
-                    headerOnly
                     idPrefix="conversation-info"
                     testIdPrefix="conversation-info"
                     onChange={(id) => {
                       if (id !== 'overview') cancelActivityOverviewDemand();
                       conversationInfoDrawer.mode = id;
                       if (id === 'session' && !sessionInfo) void loadSessionInfo();
-                      if (id === 'overview') loadVisibleActivityOverview();
-                    }}
-                  />
+                       if (id === 'overview') loadVisibleActivityOverview();
+                     }}
+                   /></div>
                </div>
            {/snippet}
            <div
@@ -12287,7 +12496,7 @@ import X from 'lucide-svelte/icons/x';
              {:else}
              <section class="mb-4 min-w-0 border-b border-separator pb-4" aria-label="Conversation details" data-testid="conversation-sidebar-metadata">
              <h3 class="mb-2 text-xs font-semibold uppercase tracking-widest text-quiet">Conversation</h3>
-             {@render conversationMetadata('sidebar')}
+             {@render conversationSidebarMetadata()}
              </section>
              {/if}
            {#if focusedSessionId}
@@ -12333,10 +12542,22 @@ import X from 'lucide-svelte/icons/x';
                 <p class="text-xs text-quiet">Loading activity overview…</p>
               {/if}
             {:else if headerInfoMode === 'usage'}
-              <ConversationUsagePanel
-                scope={inspectorScope ?? conversationTimelineScope(currentConversation.conversation_id)}
-                visible={headerInfoOpen}
-              />
+              <!-- The page owns the panel frame and scope switch, so neither moves or resets
+                   while the panel body loads. -->
+              {@const usageScope = inspectorScope ?? conversationTimelineScope(currentConversation.conversation_id)}
+              <section class="usage-panel min-w-0 space-y-4 text-sm" aria-label="Usage accounting" use:resetUsageScopeOnUnmount>
+                {#if !$usageAnalyticsEnabled}
+                <p class="text-secondary">Usage analytics is disabled in Cognis Settings.</p>
+                {:else}
+                <UsageScopeControl target={usageTarget(usageScope)} bind:inclusion={usageInclusion} />
+                {#if inspectorPanels}
+                {@const ConversationUsagePanel = inspectorPanels.ConversationUsagePanel}
+                <ConversationUsagePanel scope={usageScope} visible={headerInfoOpen} frame={false} inclusion={usageInclusion} />
+                {:else if !usageActor($auth)}<p class="text-secondary">Usage requires a verified online sign-in.</p>
+                {:else if inspectorPanelsError}<p role="alert" class="text-danger">Could not load usage. Close and reopen the inspector to try again.</p>
+                {:else if inspectorPanelsSlow}<p role="status" class="text-quiet" data-testid="usage-panel-pending">Loading usage…</p>{/if}
+                {/if}
+              </section>
             {:else if headerInfoMode === 'work'}
                   <LazyWorkView
                   scope={inspectorScope ?? conversationTimelineScope(currentConversation.conversation_id)}
@@ -12361,7 +12582,12 @@ import X from 'lucide-svelte/icons/x';
             {@const loadedSessionInfo = sessionInfo!}
             {@const panelContextUsage = mergeContextUsage(activeContextUsage(), loadedSessionInfo.context_usage ?? null)!}
             {@const narrativeText = sessionNarrativeText(sessionInfo)}
-            {#if true}
+            {#if !inspectorPanels}
+              {#if inspectorPanelsError}<p role="alert" class="text-xs text-danger">Could not load session details. Close and reopen the inspector to try again.</p>
+              {:else if inspectorPanelsSlow}<p role="status" class="text-xs text-quiet" data-testid="session-panel-pending">Loading session details…</p>{/if}
+            {:else if true}
+              {@const TimelineDiagnosticExport = inspectorPanels.TimelineDiagnosticExport}
+              {@const SessionDetailsContent = inspectorPanels.SessionDetailsContent}
               {#snippet timelineDiagnosticsFooter()}
                 <TimelineDiagnosticExport clientState={chatV2Store.snapshot} visibleItems={chatV2Store.visibleItems} />
               {/snippet}
@@ -12495,7 +12721,6 @@ import X from 'lucide-svelte/icons/x';
               </div>
             {/if}
             {#if panelContextUsage}
-              {@const policy = panelContextUsage.projection_policy}
               <div class="mt-4 rounded-2xl border border-separator bg-inset/50 p-3">
                 <div class="mb-3 flex items-center gap-3">
                   <svg class="h-12 w-12 shrink-0 -rotate-90" viewBox="0 0 36 36" aria-hidden="true">
@@ -12926,6 +13151,11 @@ import X from 'lucide-svelte/icons/x';
             {/if}
 
         </TimelineViewport>
+        {#if sideThreads.store?.openPanelId}
+          <DeferredView load={() => import('$lib/components/side-threads/SideThreadPanelHost.svelte')} label="">
+            {#snippet children(loaded)}<loaded.default />{/snippet}
+          </DeferredView>
+        {/if}
 
         <div bind:this={footerChromeEl} class="shrink-0 space-y-3">
           <!--

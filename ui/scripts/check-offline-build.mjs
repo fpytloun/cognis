@@ -11,7 +11,12 @@ if (!entry?.isEntry || !entry.file || !styles.length || styles.some(style => !st
 if (Object.values(manifest).filter(item => item.file?.endsWith('.js')).length !== 1) {
   throw new Error('Offline publication bundle must contain exactly one JavaScript file');
 }
-let bytes = (await readFile(path.join(directory, entry.file))).byteLength;
+const script = await readFile(path.join(directory, entry.file));
+// Offline publications show custom blocks' fallbacks; the frame and its bridge must not ship.
+if (script.includes('/api/v1/deliverables/custom-frame') || script.includes('cognis-custom/1')) {
+  throw new Error('Offline publication bundle must not include the custom block frame');
+}
+let bytes = script.byteLength;
 for (const file of styles) {
   const css = await readFile(path.join(directory, file), 'utf8');
   if ([...css.matchAll(/url\(([^)]+)\)/g)].some(match => !/^['"]?data:/.test(match[1]))) {

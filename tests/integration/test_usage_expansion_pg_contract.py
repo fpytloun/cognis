@@ -10,7 +10,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-from cognis.core.usage.access import AuthorizedUsageScope, UsageInvocation
+from cognis.core.usage.access import AuthorizedUsageScope
 from cognis.core.usage.query_models import UsageSummaryRequest
 from cognis.store.models import Base
 from cognis.store.usage.models import USAGE_TABLE_NAMES
@@ -105,7 +105,6 @@ def test_actual_membership_statement_compiles_without_connecting(
         mode="personal",
         project_id=None,
         consumer=pg_cases.ACTOR,
-        invocation=None,
     )
     statement = sa.select(membership(query.items, query.inclusion, scope))
     assert str(statement.compile(dialect=postgresql.dialect()))
@@ -144,7 +143,6 @@ def test_fixture_uses_actual_schema_owner_and_public_constructor_arguments() -> 
             "create_session",
         )
     }
-    owners["UsageInvocation"] = UsageInvocation
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             owner = owners.get(node.func.id)

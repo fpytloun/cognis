@@ -8,6 +8,42 @@ type AdmissionWindow = typeof window & {
   };
 };
 
+for (const surface of ['full-surface', 'scoped-surface']) {
+  test(`failed unsent messages can be retried and deleted in ${surface}`, async ({ page }, testInfo) => {
+    await page.goto('/history.html?rejected-send');
+    const host = page.getByTestId(surface);
+    const retryMessage = host.locator('article').filter({ hasText: 'Retained rejected attachment' });
+    const discardMessage = host.locator('article').filter({ hasText: 'Discard this rejected message' });
+    const retry = retryMessage.getByRole('button', { name: 'Retry sending message' });
+    await retry.scrollIntoViewIfNeeded();
+    await expect(retry).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath('failed-send-actions.png') });
+    await retry.click();
+    await expect(retry).toHaveCount(0);
+    const retried = await page.evaluate(() => (
+      window as typeof window & { historyFixture: { retriedMessages: unknown[] } }
+    ).historyFixture.retriedMessages);
+    expect(retried).toEqual([{
+      txn: 'retry-send',
+      body: {
+        client_message_id: 'message-retry-send', content: 'Retained rejected attachment',
+        attachments: [{
+          artifact_id: 'att_rejected_input', kind: 'file', mime_type: 'text/plain',
+          filename: 'notes.txt', size_bytes: 123,
+        }],
+      },
+    }]);
+    const discard = discardMessage.getByRole('button', { name: 'Delete unsent message' });
+    await discard.scrollIntoViewIfNeeded();
+    await discard.click();
+    await expect(discardMessage).toHaveCount(0);
+    await expect(host.getByText('Retained rejected attachment', { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(host.getByText('Retained rejected attachment', { exact: true })).toHaveCount(1);
+    await expect(host.getByText('Discard this rejected message', { exact: true })).toHaveCount(0);
+  });
+}
+
 test('a failed accepted input is retained, labelled and bounded by its canonical successor', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route('**/*', route => {

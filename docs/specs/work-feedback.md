@@ -364,6 +364,24 @@ execution/packet authorization and existing reply transaction/idempotency
 boundary. No executor dispatch, new persistence, external side effect, lock,
 or retry owner is introduced; turn cancellation remains scheduler-owned.
 
+A reply with `resolve=false` asks the author a question, and authors often
+answer in chat. A later direct turn of the same conversation therefore exposes
+`comment_reply` when, at turn start, the conversation has an open, visible
+thread that this agent already replied to and that the owner sent in a packet
+admitted to one of the conversation's direct turns. The decision is turn-owned
+like the packet case, so resolving the last question does not remove the tool
+mid-turn. Schema exposure is separate from authorization: once a packet was
+admitted to a direct turn of the current Intaris session, every later turn of
+that session keeps all three comment schemas, so the provider prompt cache is
+not rewritten per turn. Session rotation starts without them. The service
+re-derives the same set per call and accepts only those threads, after the
+sender's source disclosure check. A retry of the call that already closed such
+a thread (same creation key, or a reply-less resolve) returns the existing
+outcome without writing. Packet read/record tools and the one
+completion reminder stay limited to the turn that received the packet. Tasks
+and delegated children never inherit follow-ups. This reads existing metadata
+only and adds no persistence, lock or retry owner.
+
 Reuse artifact/deliverable authoring for revisions, adding explicit feedback causality metadata rather than inventing a second document-write path. Propagate submission identity to explicitly dispatched child work. The server validates links and records actual producing execution; agent prose alone cannot mark work successful or attach unrelated results.
 
 ### API shape

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { api } from '$lib/api/client';
+  import { signedArtifactUrl } from '$lib/attachments/signed-urls';
   import DocumentCommentCount from '$lib/components/DocumentCommentCount.svelte';
   import DeferredPrivateView from '$lib/components/ui/DeferredPrivateView.svelte';
   import { imageLightbox } from '$lib/components/ui/private-view-definitions';
@@ -28,8 +28,8 @@
     if (urls[id]) return Promise.resolve();
     const existing = pending.get(id);
     if (existing) return existing;
-    const request = api.artifacts.signedUrl(id, 3600, 'download')
-      .then((result) => { if (alive) urls = { ...urls, [id]: result.url }; })
+    const request = signedArtifactUrl(id, 3600, 'download')
+      .then((url) => { if (alive) urls = { ...urls, [id]: url }; })
       .catch(() => { /* the tile stays a placeholder; opening it retries */ })
       .finally(() => { pending.delete(id); });
     pending.set(id, request);

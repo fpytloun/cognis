@@ -10,7 +10,10 @@ import logging
 import os
 import platform
 import sqlite3
+import ssl
+import sys
 import threading
+import traceback
 import uuid
 from builtins import BaseExceptionGroup
 from collections import OrderedDict
@@ -47,6 +50,7 @@ from cognis.executor.usage_observer import (
 )
 from cognis.executor_transport import (
     CHUNKED_JSON_PROTOCOL,
+    EXECUTOR_WS_MAX_MESSAGE_BYTES,
     JSONMessageReceiver,
     JSONMessageSender,
 )
@@ -59,9 +63,13 @@ from cognis.models.local_models import (
     OllamaRuntimeModelRequest,
     OllamaRuntimeStartRequest,
 )
-from cognis.models.program import PROGRAM_APPROVAL_RESULT_GRACE_SECONDS
+from cognis.models.program import (
+    PROGRAM_APPROVAL_RESULT_GRACE_SECONDS,
+    PROGRAM_FULL_RESULTS_PROTOCOL,
+)
 from cognis.models.runtime_capabilities import RuntimeCapabilityReport
 from cognis.models.tool import (
+    BACKGROUND_SHELL_STOP_PROTOCOL,
     MCP_CREDENTIAL_BINDING_PROTOCOL,
     ExecutorConfig,
     MCPServerConfig,
@@ -71,6 +79,7 @@ from cognis.models.tool import (
     ToolSource,
 )
 from cognis.providers.circuit_breaker import CircuitBreakerError
+from cognis.providers.llm.stt_segments import STT_SEGMENTS_PROTOCOL
 from cognis.providers.llm.terminal import LLMStreamTerminal, response_incomplete_details
 from cognis.tools.executor.browser.handlers import build_manager_from_config
 from cognis.tools.executor.browser.manager import (
@@ -105,6 +114,7 @@ from cognis.tools.executor.shell import (
     list_background_shell_statuses,
     notify_pending_background_shell_completions,
     set_background_shell_completion_callback,
+    stop_background_shell_for_user,
 )
 from cognis.tools.registry import ToolBackgroundControl, ToolBackgroundRequestOutcome
 
@@ -322,6 +332,7 @@ class _EventLoopWatchdog:
         clock: Callable[[], float] = monotonic,
     ) -> None:
         self._loop = loop
+        self._loop_thread_id = threading.get_ident()
         self._interval_seconds = interval_seconds
         self._timeout_seconds = timeout_seconds
         self._exit_process = exit_process
@@ -356,9 +367,22 @@ class _EventLoopWatchdog:
         with self._ack_lock:
             elapsed = self._clock() - self._last_ack
         if elapsed > self._timeout_seconds:
+            frame = sys._current_frames().get(self._loop_thread_id)
+            stack: list[dict[str, str | int]] = []
+            while frame is not None and len(stack) < 64:
+                stack.append(
+                    {
+                        "file": frame.f_code.co_filename,
+                        "line": frame.f_lineno,
+                        "function": frame.f_code.co_name,
+                    }
+                )
+                frame = frame.f_back
             logger.critical(
-                "Executor event loop unresponsive for %.1fs; forcing process restart",
+                "Executor event loop unresponsive for %.1fs; forcing process restart; "
+                "event_loop_stack=%s",
                 elapsed,
+                json.dumps(stack),
             )
             self._exit_process(70)
             return False
@@ -503,6 +527,11 @@ def _same_turn_tool_call_identity(params: dict[str, Any]) -> tuple[tuple[str, st
             "turn_id": turn_id,
             "tool_name": tool_name,
             "arguments": params.get("arguments", {}),
+            **(
+                {"executor_retry_attempt": runtime_metadata["executor_retry_attempt"]}
+                if tool_name == "bash" and runtime_metadata.get("executor_retry_attempt", 0) > 0
+                else {}
+            ),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -715,7 +744,8 @@ class ExecutorRunner:
             logger.info("Executor shutting down, cleaning up resources")
             durable_tool_tasks = tuple(self._durable_tool_tasks.values())
             for task in durable_tool_tasks:
-                task.cancel()
+                if not task.cancelling():
+                    task.cancel("executor_shutdown")
             if durable_tool_tasks:
                 await asyncio.gather(*durable_tool_tasks, return_exceptions=True)
             self._durable_tool_tasks.clear()
@@ -769,6 +799,8 @@ class ExecutorRunner:
             if self._ollama_runtime_handler is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._ollama_runtime_handler.close()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._resource_collector.aclose()
             watchdog.stop()
             logger.info("Executor shutdown complete")
 
@@ -796,11 +828,18 @@ class ExecutorRunner:
             self._tool_handlers = {}
             self._configured_tool_definitions = []
 
+        connect_options: dict[str, Any] = {}
+        if urlsplit(url).scheme == "wss":
+            # Loading the CA store reads files, so keep it off the loop. Each
+            # connection reloads it so a rotated CA bundle applies on reconnect.
+            connect_options["ssl"] = await asyncio.to_thread(ssl.create_default_context)
+
         logger.info("Connecting to controller at %s", url)
         async with websockets.connect(
             url,
+            **connect_options,
             compression="deflate",
-            max_size=32 * 1024 * 1024,
+            max_size=EXECUTOR_WS_MAX_MESSAGE_BYTES,
             ping_interval=_WS_PING_INTERVAL_SECONDS,
             ping_timeout=_WS_PING_TIMEOUT_SECONDS,
         ) as ws:
@@ -809,6 +848,7 @@ class ExecutorRunner:
             try:
                 logger.info("WebSocket connected, sending executor.ready")
                 resource_snapshot = await self._refresh_resource_snapshot(force=True)
+                capability_report = await self._current_capability_report()
                 ready_id = uuid.uuid4().hex
                 await self._send_ws(
                     ws,
@@ -816,7 +856,9 @@ class ExecutorRunner:
                         {
                             "jsonrpc": "2.0",
                             "method": "executor.ready",
-                            "params": self._build_ready_params(resource_snapshot),
+                            "params": self._build_ready_params(
+                                resource_snapshot, capability_report
+                            ),
                             "id": ready_id,
                         }
                     ),
@@ -842,12 +884,15 @@ class ExecutorRunner:
                 return
 
             # Only our accepted registration ends the previous failure streak.
+            # The controller assigns the executor identity from the token; the
+            # standalone CLI runs with a placeholder id, so it is not compared.
             registration = response.get("result")
             if (
                 isinstance(registration, dict)
                 and response.get("id") == ready_id
                 and registration.get("status") == "registered"
-                and registration.get("executor_id") == self.config.executor_id
+                and isinstance(registration.get("executor_id"), str)
+                and registration["executor_id"]
             ):
                 self._current_ws = ws
                 self._reconnect_delay = _RECONNECT_BASE
@@ -1024,6 +1069,10 @@ class ExecutorRunner:
                     else:
                         result = msg.get("result")
                         program_future.set_result(result if isinstance(result, dict) else {})
+                        del result
+                # A nested program result can be tens of MiB. The waiting program
+                # owns it now; this loop must not pin it until the next frame.
+                del msg, program_future
                 continue
             replay_owner = False
             replay_call_id = ""
@@ -1538,6 +1587,12 @@ class ExecutorRunner:
                     **({"owner_ws": ws} if replay_owner else {}),
                     msg_id=msg_id,
                 )
+            elif method == "shell.background_stop":
+                self._create_background_handler_task(
+                    self._handle_background_shell_stop(ws, msg_id, params),
+                    "shell.background_stop",
+                    msg_id=msg_id,
+                )
             elif method == "oauth.loopback_start":
                 self._create_background_handler_task(
                     self._handle_oauth_loopback_start(ws, msg_id, params),
@@ -1953,14 +2008,18 @@ class ExecutorRunner:
             )
         else:
             web_defs = []
-        # Build or reuse the BrowserManager eagerly so every tool call shares
-        # the same persistent manager rather than allocating a new one per call.
         browser_config_dict = browser_config if isinstance(browser_config, dict) else {}
-        new_browser_manager = _build_browser_manager(browser_config_dict)
 
         # Store web runtime metadata for handler context
         runtime_state = "degraded" if mcp_warnings else "active"
         try:
+            # Build the BrowserManager eagerly so every tool call shares one
+            # persistent manager. Construction scans the profile directory for
+            # stale locks, so it runs off the event loop; it stays inside this
+            # block so cancellation rolls back the staged MCP clients.
+            new_browser_manager = await asyncio.to_thread(
+                _build_browser_manager, browser_config_dict
+            )
             effective_lsp_config = resolve_lsp_runtime_config(
                 config if isinstance(config, dict) else {}
             )
@@ -2079,6 +2138,10 @@ class ExecutorRunner:
                 if name in allowed_native or name in allowed_web
             }
             self._tool_handlers[INTERNAL_PROJECT_CONTEXT_PROBE_TOOL] = handle_project_context_probe
+            from cognis.data_sql import INTERNAL_DATA_SQL_TOOL
+            from cognis.tools.executor.data_sql import handle_data_sql
+
+            self._tool_handlers[INTERNAL_DATA_SQL_TOOL] = handle_data_sql
             for tool in discovered_tools:
                 if tool.source.server_name is not None:
                     self._tool_handlers[tool.name] = self._build_mcp_handler(tool)
@@ -2105,10 +2168,13 @@ class ExecutorRunner:
             if self._ollama_runtime_handler is None:
                 from cognis.executor.ollama_runtime import OllamaRuntimeHandler
 
-                self._ollama_runtime_handler = OllamaRuntimeHandler(ollama_config)
+                # Its HTTP client loads the TLS CA bundle; build it off the loop.
+                ollama_handler = await asyncio.to_thread(OllamaRuntimeHandler, ollama_config)
+                self._ollama_runtime_handler = ollama_handler
             else:
-                await self._ollama_runtime_handler.reconfigure(ollama_config)
-            self._runtime_metadata["ollama_runtime"] = self._ollama_runtime_handler.capability()
+                ollama_handler = self._ollama_runtime_handler
+                await ollama_handler.reconfigure(ollama_config)
+            self._runtime_metadata["ollama_runtime"] = ollama_handler.capability()
             self._local_inference_enabled = (
                 inference_config.local_inference_enabled and component_available("inference")
             )
@@ -2181,7 +2247,9 @@ class ExecutorRunner:
         self._config_version = requested_version
         self._configured = True
         self._runtime_state = runtime_state
-        self._capability_report = collect_runtime_capabilities(
+        # The probe runs `--version` subprocesses and PATH lookups.
+        self._capability_report = await asyncio.to_thread(
+            collect_runtime_capabilities,
             desired_tools=enabled_tools if isinstance(enabled_tools, list) else [],
             observed_tools=self._configured_tool_definitions,
             browser_config=browser_config_dict,
@@ -2342,10 +2410,7 @@ class ExecutorRunner:
                         }
                     )
                     if report is not None
-                    else collect_runtime_capabilities(
-                        observed_tools=self._configured_tool_definitions,
-                        runtime_metadata=self._runtime_metadata,
-                    )
+                    else await self._current_capability_report()
                 )
                 self._runtime_metadata["observed_capabilities"] = (
                     self._capability_report.model_dump(mode="json")
@@ -2720,6 +2785,27 @@ class ExecutorRunner:
         )
         await self._send_rpc_result(ws, msg_id, {"shells": statuses})
 
+    async def _handle_background_shell_stop(
+        self, ws: Any, msg_id: str | None, params: dict[str, Any]
+    ) -> None:
+        shell_id = params.get("shell_id")
+        conversation_id = params.get("conversation_id")
+        incarnation = params.get("incarnation")
+        if not all(
+            isinstance(value, str) and value for value in (shell_id, conversation_id, incarnation)
+        ):
+            await self._send_rpc_error(
+                ws, msg_id, -32602, "shell_id, conversation_id and incarnation are required"
+            )
+            return
+        result = await stop_background_shell_for_user(
+            self._runtime_metadata,
+            shell_id=str(shell_id),
+            conversation_id=str(conversation_id),
+            incarnation=str(incarnation),
+        )
+        await self._send_rpc_result(ws, msg_id, result)
+
     async def _handle_file_digest(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
     ) -> None:
@@ -2740,6 +2826,28 @@ class ExecutorRunner:
         try:
             result = await prepare_skill_assets(params)
         except (ValueError, KeyError, TypeError, OSError) as exc:
+            # Exception text can contain asset content or paths; retain locations only.
+            logger.error(
+                "Skill asset preparation failed",
+                extra={
+                    "extra_data": {
+                        "executor_id": self.config.executor_id,
+                        "rpc_id": msg_id,
+                        "skill_id": params.get("skill_id"),
+                        "version_id": params.get("version_id"),
+                        "error_type": type(exc).__name__,
+                        "errno": exc.errno if isinstance(exc, OSError) else None,
+                        "frames": [
+                            {
+                                "module": frame.f_globals.get("__name__"),
+                                "function": frame.f_code.co_name,
+                                "line": line,
+                            }
+                            for frame, line in traceback.walk_tb(exc.__traceback__)
+                        ],
+                    }
+                },
+            )
             await self._send_rpc_error(
                 ws,
                 msg_id,
@@ -2961,8 +3069,23 @@ class ExecutorRunner:
                 terminal_state = "failed" if result.is_error else "completed"
         except TimeoutError:
             result = ToolResult(output="Tool execution timed out.", is_error=True)
-        except asyncio.CancelledError:
-            result = ToolResult(output="Tool execution cancelled.", is_error=True)
+        except asyncio.CancelledError as exc:
+            result = ToolResult(
+                output="Tool execution cancelled.",
+                is_error=True,
+                metadata=(
+                    {
+                        "code": "executor_shutdown",
+                        "execution_interrupted": True,
+                        "executor_id": self.config.executor_id,
+                        "delivery_state": "accepted_unknown",
+                        "same_executor_only": True,
+                        "transport": {"executor_instance_id": self.executor_instance_id},
+                    }
+                    if exc.args == ("executor_shutdown",)
+                    else {"code": "tool_execution_cancelled"}
+                ),
+            )
             terminal_state = "cancelled"
         except MCPClientError as exc:
             authorization_required = exc.authorization_required
@@ -3090,11 +3213,10 @@ class ExecutorRunner:
                 closed += await manager.mark_owner_terminal(owner)
             if isinstance(retainer, BrowserManagerCleanupRetainer):
                 closed += await retainer.mark_owner_terminal(owner)
-            for scope_id in {
-                owner.execution_scope_id,
-                owner.session_id,
-                owner.conversation_id,
-            }:
+            # A terminal descendant session shares its parent's conversation and
+            # therefore its conversation-scoped Python kernel; ending the child
+            # must not make the parent's kernel permanently terminal.
+            for scope_id in {owner.execution_scope_id, owner.session_id}:
                 if scope_id:
                     result = await self._program_runtime.terminate_scope(
                         scope_id, reason="conversation_terminal"
@@ -3543,16 +3665,24 @@ class ExecutorRunner:
                 prompt=params.get("prompt"),
                 language=params.get("language"),
                 usage_binding=observer.binding if observer is not None else None,
+                segments=params.get("segments") is True,
             )
             if observer is not None:
                 result = observer.attach(result)
             await self._send_rpc_result(ws, msg_id, result)
         except Exception as exc:
-            if observer is not None:
-                from cognis.providers.llm.errors import build_mid_stream_error_chunk
+            from cognis.providers.llm.errors import build_mid_stream_error_chunk
+            from cognis.providers.llm.stt_segments import transcription_failure_details
 
+            chunk = build_mid_stream_error_chunk(exc)
+            details = transcription_failure_details(exc)
+            if details:
+                # Delivery evidence lets the controller tell a safe resend apart
+                # from a request the provider may already have billed.
+                chunk["response_error"]["details"] = details
+            if observer is not None or details:
                 await self._send_rpc_result(
-                    ws, msg_id, observer.attach(build_mid_stream_error_chunk(exc))
+                    ws, msg_id, observer.attach(chunk) if observer is not None else chunk
                 )
                 return
             await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
@@ -3952,17 +4082,30 @@ class ExecutorRunner:
             "recent_terminal": [dict(record) for record in self._terminal_call_records.values()],
         }
 
-    def _build_ready_params(self, resource_snapshot: dict[str, Any] | None) -> dict[str, Any]:
-        capability_report = self._capability_report or collect_runtime_capabilities(
+    async def _current_capability_report(self) -> RuntimeCapabilityReport:
+        if self._capability_report is not None:
+            return self._capability_report
+        # The probe runs `--version` subprocesses and PATH lookups.
+        return await asyncio.to_thread(
+            collect_runtime_capabilities,
             observed_tools=self._configured_tool_definitions,
             lsp_enabled=True,
             runtime_metadata=self._runtime_metadata,
         )
+
+    def _build_ready_params(
+        self,
+        resource_snapshot: dict[str, Any] | None,
+        capability_report: RuntimeCapabilityReport,
+    ) -> dict[str, Any]:
         return {
             "message_transport": CHUNKED_JSON_PROTOCOL,
             "durable_tool_receipts": self._call_journal is not None,
             "binary_transfer_protocol": "http-binary-v1",
             "mcp_credential_binding_protocol": MCP_CREDENTIAL_BINDING_PROTOCOL,
+            "program_result_protocol": PROGRAM_FULL_RESULTS_PROTOCOL,
+            "background_shell_stop_protocol": BACKGROUND_SHELL_STOP_PROTOCOL,
+            "stt_protocol": STT_SEGMENTS_PROTOCOL,
             "token": self.config.controller_token,
             "environment": _build_environment_payload(),
             "platform": _build_platform_payload(),
@@ -4378,8 +4521,11 @@ class ExecutorRunner:
             elif not code and not error:
                 body = "MCP OAuth callback is missing code or error."
             else:
-                status = "200 OK"
-                body = "MCP OAuth callback received. You can close this window."
+                if error:
+                    body = f"MCP authorization failed: {error_description or error}"
+                else:
+                    status = "200 OK"
+                    body = "MCP OAuth callback received. You can close this window."
                 notify_payload = {
                     "listener_id": listener_id,
                     "redirect_uri": redirect_uri,

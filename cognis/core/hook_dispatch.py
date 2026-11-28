@@ -73,6 +73,7 @@ class HookDispatchJournal:
         session_id: str,
         turn_id: str,
         dispatch_state: str,
+        executor_retry_attempt: int = 0,
     ) -> None:
         async with self.fence.session_factory() as db:
             run = await lock_run(db, self.fence.run_id)
@@ -87,6 +88,11 @@ class HookDispatchJournal:
                     "executor_id": executor_id,
                     "executor_instance_id": executor_instance_id,
                     "dispatch_state": dispatch_state,
+                    **(
+                        {"executor_retry_attempt": executor_retry_attempt}
+                        if executor_retry_attempt
+                        else {}
+                    ),
                 },
             }
             run.handoff = {**run.handoff, "tool_dispatch": refs}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -39,9 +39,11 @@ from cognis.api.models import (
 )
 from cognis.core.anchored_output import markdown_heading_anchors
 from cognis.core.event_timestamps import history_event_timestamp
+from cognis.core.image_variants import avatar_image_url
 from cognis.core.managed_conversations import project_managed_conversation_state
 from cognis.core.project_access import normalize_project_role, project_assignment_refusal
 from cognis.core.questions import user_visible_workflow_state
+from cognis.core.untrusted_content import strip_tool_result_framing
 from cognis.logging import get_logger
 from cognis.models.agent import strip_retired_execution_settings
 from cognis.models.conversation_state import ConversationStateEnvelope
@@ -136,6 +138,10 @@ def conversation_to_response(
     has_unread = last_message_at is not None and (
         last_read_at is None or last_message_at > last_read_at
     )
+    if platform_data.get("kind") == "document_chat":
+        # Another reader's document chat is the owner's audit, never unread for them.
+        binding = platform_data.get("document_chat") or {}
+        has_unread = has_unread and binding.get("reader_key") == f"user:{row.user_email}"
     managed_projection = (
         project_managed_conversation_state(
             managed_link,
@@ -149,6 +155,7 @@ def conversation_to_response(
         user_email=row.user_email,
         agent_id=row.agent_id,
         agent_profile_id=getattr(row, "agent_profile_id", None),
+        step_profile_id=getattr(row, "step_profile_id", None),
         project_id=getattr(row, "project_id", None),
         visibility=str(getattr(row, "visibility", None) or "private"),
         is_readonly_for_caller=viewer_email is not None and viewer_email != row.user_email,
@@ -366,7 +373,7 @@ def agent_to_response(row: Any) -> AgentResponse:
         ),
         personality_sync_checked_at=checked_at if isinstance(checked_at, datetime) else None,
         avatar_url=(
-            f"/api/v1/images/{row.avatar_image_id}"
+            avatar_image_url(row.avatar_image_id)
             if getattr(row, "avatar_image_id", None)
             else getattr(row, "avatar_url", None)
         ),
@@ -391,6 +398,12 @@ def agent_to_response(row: Any) -> AgentResponse:
     )
 
 
+def user_avatar_url(user: Any) -> str | None:
+    """Immutable image URL of a user's current avatar."""
+    image_id = getattr(user, "avatar_image_id", None)
+    return avatar_image_url(image_id) if image_id else None
+
+
 def project_agent_to_response(
     assignment: Any, agent: Any, *, viewer_email: str | None = None
 ) -> ProjectAgentResponse:
@@ -401,7 +414,7 @@ def project_agent_to_response(
         agent_display_name=getattr(agent, "display_name", None),
         agent_description=getattr(agent, "description", None),
         agent_avatar_url=(
-            f"/api/v1/images/{agent.avatar_image_id}"
+            avatar_image_url(agent.avatar_image_id)
             if getattr(agent, "avatar_image_id", None)
             else getattr(agent, "avatar_url", None)
         ),
@@ -431,8 +444,9 @@ def project_source_to_response(row: Any) -> ProjectSourceResponse:
     )
 
 
-def project_grant_to_response(row: Any) -> ProjectGrantResponse:
+def project_grant_to_response(row: Any, *, disabled: Collection[str] = ()) -> ProjectGrantResponse:
     return ProjectGrantResponse(
+        grantee_disabled=row.grantee_user_email in disabled,
         grant_id=row.grant_id,
         project_id=row.project_id,
         grantee_type=row.grantee_type,
@@ -454,6 +468,7 @@ def project_to_response(
     active_schedule_count: int = 0,
     grants: list[Any] | None = None,
     agents: list[ProjectAgentResponse] | None = None,
+    disabled: Collection[str] = (),
 ) -> ProjectResponse:
     from cognis.core.project_identity import project_color
 
@@ -461,13 +476,14 @@ def project_to_response(
         color=project_color(row.project_id, getattr(row, "metadata_json", None)),
         project_id=row.project_id,
         owner_email=row.owner_email,
+        owner_disabled=row.owner_email in disabled,
         name=row.name,
         description=row.description,
         instructions=row.instructions,
         default_workflow_id=row.default_workflow_id,
         avatar_image_id=getattr(row, "avatar_image_id", None),
         avatar_url=(
-            f"/api/v1/images/{row.avatar_image_id}"
+            avatar_image_url(row.avatar_image_id)
             if getattr(row, "avatar_image_id", None)
             else getattr(row, "avatar_url", None)
         ),
@@ -476,7 +492,7 @@ def project_to_response(
         sources=[project_source_to_response(source) for source in sources or []],
         workflow_ids=workflow_ids or [],
         active_schedule_count=active_schedule_count,
-        grants=[project_grant_to_response(grant) for grant in grants or []],
+        grants=[project_grant_to_response(grant, disabled=disabled) for grant in grants or []],
         agents=agents or [],
         is_shared_with_me=bool(getattr(row, "is_shared_with_me", False)),
         shared_by_email=getattr(row, "shared_by_email", None),
@@ -570,6 +586,7 @@ def task_to_response(task: TaskModel) -> TaskResponse:
         allow_silent_completion=task.completion_delivery.allow_silent_completion,
         on_finish_instructions=task.completion_delivery.on_finish_instructions,
         interaction_mode_override=task.interaction_mode_override,
+        step_profile_id=task.step_profile_id,
         escalation_timeout_seconds=task.escalation_timeout_seconds,
         session_policy=task.session_policy,
         workflow_id=task.workflow_id,
@@ -622,11 +639,12 @@ def dependency_to_response(row: Any) -> DependencyResponse:
     return DependencyResponse(task_id=row.task_id, depends_on=row.depends_on, required=row.required)
 
 
-def task_comment_to_response(row: Any) -> TaskCommentResponse:
+def task_comment_to_response(row: Any, *, disabled: Collection[str] = ()) -> TaskCommentResponse:
     return TaskCommentResponse(
         comment_id=row.comment_id,
         task_id=row.task_id,
         author_email=row.author_email,
+        author_disabled=row.author_email in disabled,
         body=row.body,
         intent=row.intent,
         noop=row.noop,
@@ -649,9 +667,11 @@ def deliverable_to_response(
 ) -> DeliverableResponse:
     """Serialize a deliverable row; ``lineage`` adds latest-revision facts."""
 
+    from cognis.core.deliverable_icon import deliverable_icon
     from cognis.models.deliverable import rich_payload_for_projection
 
     rich_payload = _coerce_dict_or_none(getattr(row, "rich_payload", None))
+    render_metadata = _coerce_dict_or_none(getattr(row, "render_metadata", None)) or {}
     return DeliverableResponse(
         author_email=getattr(row, "author_email", None),
         author_agent_id=getattr(row, "author_agent_id", None),
@@ -683,13 +703,22 @@ def deliverable_to_response(
         if include_rich_payload
         else rich_payload_for_projection(rich_payload),
         validation_warnings=getattr(row, "validation_warnings", None) or [],
-        render_metadata=_coerce_dict_or_none(getattr(row, "render_metadata", None)) or {},
+        render_metadata=render_metadata,
         export_metadata=_coerce_dict_or_none(getattr(row, "export_metadata", None)) or {},
+        icon=deliverable_icon(row.deliverable_id, render_metadata.get("viewer_identity")),
         status=row.status,
         evaluator_feedback=getattr(row, "evaluator_feedback", None),
         created_at=getattr(row, "created_at", None),
         updated_at=getattr(row, "updated_at", None),
     )
+
+
+def _step_output_for_display(value: Any) -> dict[str, Any] | None:
+    """Step output with a failed tool's model-facing result framing removed."""
+    output = _coerce_dict_or_none(value)
+    if output is not None and isinstance(output.get("error"), str):
+        output = {**output, "error": strip_tool_result_framing(output["error"])}
+    return output
 
 
 def step_run_to_response(
@@ -718,7 +747,7 @@ def step_run_to_response(
         intaris_session_id=row.intaris_session_id,
         deliverable_id=getattr(row, "deliverable_id", None),
         require_deliverable=getattr(row, "require_deliverable", None),
-        output=_coerce_dict_or_none(row.output),
+        output=_step_output_for_display(row.output),
         evaluation=_coerce_dict_or_none(row.evaluation),
         runtime_info=_coerce_dict_or_none(getattr(row, "runtime_info", None)),
         deliverables=deliverables or [],

@@ -132,7 +132,12 @@ async def _assert_surfaces(factory, actor, ref, *, allowed, user_email=OWNER):
         result = await _tool(factory, actor, surface, {"artifact_id": ref}, user_email=user_email)
         assert result.is_error is not allowed, (surface, ref, result.output)
         if not allowed:
-            assert result.output == f"Artifact not found: {ref}"
+            if user_email == OWNER:
+                # The person can see their own content, so the denial is explicit.
+                assert result.output.startswith("Access denied: "), result.output
+                assert ref in result.output
+            else:
+                assert result.output == f"Artifact not found: {ref}"
             assert not result.attachments
             assert not result.metadata
 
@@ -449,7 +454,7 @@ async def test_latest_revision_requires_its_own_provenance(task_continuation_db,
             factory, parent, "artifact_get_content", {"artifact_id": revisions[0], "latest": True}
         )
         assert result.is_error
-        assert result.output == f"Artifact not found: {revisions[0]}"
+        assert result.output.startswith(f"Access denied: {revisions[-1]} "), result.output
         assert not result.metadata
         await _assert_surfaces(factory, parent, revisions[-1], allowed=False)
 
@@ -471,14 +476,8 @@ async def test_descendant_output_grants_do_not_bypass_project_scope(task_continu
             row.project_id = "project-worker"
         await db.commit()
 
-    # The user owns both projects and the parent agent is assigned to both,
-    # but work in one project's context cannot read the other project's output.
-    for ref in (artifacts[-1], deliverables[-1]):
-        await _assert_surfaces(factory, parent, ref, allowed=False)
-    async with factory() as db:
-        conversation = await db.get(Conversation, parent.conversation_id)
-        conversation.project_id = "project-worker"
-        await db.commit()
+    # The user owns both projects and the parent agent is assigned to both, so it
+    # reads the worker project's documents from work in the other project too.
     for ref in (artifacts[-1], deliverables[-1]):
         await _assert_surfaces(factory, parent, ref, allowed=True)
     async with factory() as db:
@@ -488,6 +487,14 @@ async def test_descendant_output_grants_do_not_bypass_project_scope(task_continu
                 ProjectAgentRow.agent_id == parent.agent_id,
             )
         )
+        await db.commit()
+    # Without that assignment, a descendant output grant does not reach into
+    # another project from this work.
+    for ref in (artifacts[-1], deliverables[-1]):
+        await _assert_surfaces(factory, parent, ref, allowed=False)
+    async with factory() as db:
+        conversation = await db.get(Conversation, parent.conversation_id)
+        conversation.project_id = "project-worker"
         await db.commit()
     # Removing assignment must not remove access to specific retained outputs.
     for ref in (artifacts[-1], deliverables[-1]):
@@ -651,9 +658,9 @@ async def test_output_read_access_does_not_authorize_project_revisions(task_cont
         {"filename": "result.txt", "content": "Not authorized", "supersedes": artifacts[-1]},
     )
     assert revised.is_error
-    assert revised.metadata["reason"] == "supersedes_not_found"
+    assert revised.metadata["reason"] == "supersedes_access_denied"
     async with factory() as db:
-        with pytest.raises(DeliverableRevisionError, match="not found or is not accessible"):
+        with pytest.raises(DeliverableRevisionError, match="has no revise access to it"):
             await authorize_supersedes_target(
                 db,
                 deliverables[-1],

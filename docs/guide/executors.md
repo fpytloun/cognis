@@ -60,6 +60,15 @@ Upgrade both controller and executor to enable durable receipts. Older executors
 retain same-process reconnect recovery; their mutations cannot be safely
 recovered across process replacement.
 
+### Event-loop watchdog
+
+The standalone executor exits with code 70 when its event loop stops scheduling
+for more than 45 seconds. Its service supervisor restarts the process; this is
+different from a WebSocket reconnect within the same process. The critical log
+includes a bounded `event_loop_stack` with file names, line numbers, and function
+names, but no source lines, local variables, tool arguments, or results. Use this
+stack to identify blocking work instead of increasing the watchdog timeout.
+
 ![Controller and executor split](../assets/images/cognis-controller-executor-split.svg)
 
 Executor browser settings and tools now appear in separate tabs.
@@ -150,23 +159,28 @@ Executors can also be used to:
 ## Program runtime (PTC)
 
 `python_execute`, `python_kernel_status`, and `python_kernel_reset` run on the
-selected executor. Their availability is controlled by the executor's configured
-identity and `config.program_runtime`:
+selected executor. They are **enabled by default** on every executor, including
+host executors such as a laptop or a workstation, and new executors also start
+with all tools enabled (`enabled_tools: ["*"]`). The executor configuration can
+switch them off:
 
-- A configured executor with `labels.cognis_runtime_profile == "pod"` is
-  eligible by default.
-- `config.program_runtime.enabled: false` disables PTC even for a pod-profile
-  executor.
-- Every other profile—including a WebSocket executor that is not labelled
-  `pod`, or an unknown executor type—requires
-  `config.program_runtime.host_enabled: true`.
+- `config.program_runtime.enabled: false` disables PTC on any executor,
+  including one labelled `labels.cognis_runtime_profile == "pod"`.
+- `config.program_runtime.host_enabled: false` disables PTC on an executor that
+  is not labelled `pod`.
+- A malformed `program_runtime` value (not an object) disables PTC.
 
-`host_enabled` is an explicit host-execution opt-in; it does not override
-`enabled: false`. A WebSocket connection is not itself a pod identity, and a
-profile label is a configuration assertion, not a sandbox. Verify the actual
-execution boundary before applying the `pod` label. The kernel runs as the
-executor's user: it can access that user's files, credentials, mounts, and
-network, and launch processes permitted to that identity.
+In the UI, use **Settings → Executors → (executor) → Python program runtime**
+and save. Agents still need the tools in their own tool configuration; the
+executor setting is a second gate, not a grant.
+
+Treat the default as a real permission: the kernel is not a sandbox. It runs as
+the executor's user, can access that user's files, credentials, mounts, and
+network, and can launch any process that identity may launch. That is the same
+power as `bash` on that executor. Nested Cognis tool calls made from Python
+still go through the agent's tool inventory, `deny_tools`, and Intaris
+evaluation and approval. A profile label is a configuration assertion, not a
+sandbox; verify the actual execution boundary before applying the `pod` label.
 
 After configuration changes, inspect the selected executor's effective tool
 inventory. If the PTC tools are absent, first check the executor identity,
@@ -186,7 +200,12 @@ unchanged.
 On the same executor, interactive kernels are scoped to the conversation (or
 its session when no conversation ID exists). Python variables are volatile: an
 executor restart, kernel loss, or idle reclamation can discard them. Idle
-kernels are reaped after 30 minutes; each executor caps its live kernels at 64.
+kernels are reaped after 60 minutes (`COGNIS_PTC_IDLE_TTL_SECONDS`); each
+executor keeps at most 32 live kernels (`COGNIS_PTC_MAX_KERNELS`) and, when the
+cap is reached, discards the least recently used idle kernel with
+`state_lost_reason: "capacity_evicted"`. A call without `expected_generation`
+starts a fresh kernel when none is live; a live kernel requires its current
+generation.
 The executor's recovery ledger records state metadata, not a restorable Python heap.
 `COGNIS_PTC_STATE_PATH` still selects the ledger file for a standalone runtime.
 When the controller owns multiple in-process runtimes, that path is the base
@@ -300,11 +319,38 @@ ambiguous transport failure. Those retries reuse a stable logical call ID. The
 executor keeps a bounded, short-lived in-memory cache of terminal results and
 rejects reuse of the same ID with a different payload.
 
-The cache does not contain stream chunks or mutating calls. Tool execution and
-streaming inference are never replayed after an `accepted_unknown` or partial
-outcome. Restarting the executor loses the unary result cache, so a controller
-that cannot recover a cached result must continue to treat the prior outcome as
-ambiguous rather than claiming that it did or did not execute.
+The cache does not contain stream chunks or mutating calls. Streaming inference
+is never replayed after a partial outcome. Tool execution first reconciles its
+original receipt; retained results are reused rather than executing again.
+An unreconciled mutation remains ambiguous unless its bash call explicitly
+permits safe repetition.
+
+#### Retryable bash commands
+
+`bash` accepts an optional `retryable` boolean:
+
+- `true` permits recovery replay after an unknown outcome or executor-shutdown
+  interruption. Use it only when repetition after partial execution, including
+  overlap with the original execution, is safe.
+- `false` forbids replay when the previous execution may have run.
+- Omitted or `null` invokes `routes/classifier` only when recovery needs a replay
+  decision. Its only data input is the command text, never the previous result,
+  working directory, environment, or conversation. Only a conservative read-only
+  verdict with at least 95% probability permits replay; mutating or opaque
+  commands and unavailable or invalid decisions do not permit it.
+
+For example, `bash(command="git status --short", retryable=true)` explicitly
+allows a fresh observation after interruption. This parameter does not make a
+command read-only, bypass authorization, or retry ordinary command failures.
+Explicit cancellation does not trigger replay. Affirmative proof that a call
+was never sent still permits ordinary dispatch recovery.
+
+Recovery stays on the same assigned executor and permits at most two bash
+replays. Each replay has a distinct receipt identity while retaining the
+original canonical tool-call identity. The attempt is persisted before sending,
+so a task takeover reconciles that attempt instead of resetting the replay
+budget. Shutdown interruption is distinguished from requested cancellation;
+legacy cancellation receipts without that distinction are not reinterpreted.
 
 See [High availability](high-availability.md) for
 controller ownership, selector failover, and StatefulSet identity guidance.
@@ -824,6 +870,11 @@ access token before sending executor configuration. The executor never receives
 refresh tokens or OAuth transaction state. If connection, list, or tool calls
 return 401/403, Cognis reports a structured MCP authentication error and keeps
 the executor process isolated from that provider failure.
+
+If an OAuth server assigned to a WebSocket executor needs authorization, Cognis
+skips that server and keeps the other tools available. Start or resume
+authorization in **Settings → Tools**. Executor configuration does not replace
+an authorization attempt already in progress.
 
 ## Running as a systemd service
 

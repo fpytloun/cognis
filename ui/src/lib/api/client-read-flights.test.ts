@@ -201,3 +201,23 @@ it('still invalidates refresh-owned reads for access changes', async () => {
     client.disconnect();
   }
 });
+
+it('keeps pending metadata reads through read-only POSTs and reissues them after a mutation', async () => {
+  const { fetch, pending } = fixtureTransport();
+  const sidebar = api.conversations.sidebar();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+  const counts = api.library.commentCounts(['dlv_1']);
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  pending[1].resolve(new Response(JSON.stringify({ counts: {} }), {
+    status: 200, headers: { 'Content-Type': 'application/json' },
+  }));
+  await counts;
+  expect(pending[0].signal.aborted).toBe(false);
+
+  void api.library.favorite('deliverable', 'dlv_1', true).catch(() => null);
+  await vi.waitFor(() => expect(pending[0].signal.aborted).toBe(true));
+  const reissued = () => fetch.mock.calls.filter(([url]) => String(url).includes('/conversations/sidebar'));
+  await vi.waitFor(() => expect(reissued()).toHaveLength(2));
+  void sidebar.catch(() => null);
+});

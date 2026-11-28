@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
+from array import array
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -68,6 +70,37 @@ def _elevenlabs_stream_error(event: dict[str, Any]) -> LLMStreamProviderError:
             "category": categories.get(code, "other"),
             "code": code,
             "message": "ElevenLabs rejected speech synthesis",
+        },
+    )
+
+
+_SCRIBE_ERRORS = {
+    "auth_error": "invalid_request",
+    "quota_exceeded": "quota_exhausted",
+    "transcriber_error": "provider_5xx",
+    "input_error": "invalid_request",
+    "invalid_request": "invalid_request",
+    "error": "provider_5xx",
+    "commit_throttled": "invalid_request",
+    "unaccepted_terms": "invalid_request",
+    "rate_limited": "rate_limit",
+    "queue_overflow": "rate_limit",
+    "resource_exhausted": "provider_5xx",
+    "session_time_limit_exceeded": "invalid_request",
+    "chunk_size_exceeded": "invalid_request",
+    "insufficient_audio_activity": "invalid_request",
+}
+
+
+def _scribe_stream_error(kind: object) -> LLMStreamProviderError:
+    """Keep Scribe's documented error type; its error text may echo request data."""
+    code = kind if isinstance(kind, str) and kind in _SCRIBE_ERRORS else "speech_provider_error"
+    return LLMStreamProviderError(
+        "ElevenLabs rejected live transcription",
+        payload={
+            "category": _SCRIBE_ERRORS.get(code, "other"),
+            "code": code,
+            "message": "ElevenLabs rejected live transcription",
         },
     )
 
@@ -246,6 +279,73 @@ async def stream_synthesis(
         yield done
 
 
+class _PauseSegmenter:
+    """Place Scribe's serialized commits in speech pauses.
+
+    Each commit is transcribed independently, so a cut inside a word turns into
+    a truncated word plus an invented filler. Commit at the first pause after
+    ``MIN_SECONDS`` and cut hard only at ``MAX_SECONDS``, well before Eleven's
+    automatic ~36-second boundary.
+    """
+
+    MIN_SECONDS = 8
+    MAX_SECONDS = 28
+    WINDOW_SECONDS = 0.02
+    PAUSE_WINDOWS = 15  # 300 ms
+    QUIET_FLOOR = 150  # RMS of 16-bit samples, about -47 dBFS
+    QUIET_RATIO = 0.1  # relative to the loudest window heard so far
+    # Scribe closes the session on a commit with under 0.3 s of uncommitted audio
+    # (commit_throttled); a short final segment is padded with silence to this.
+    MIN_COMMIT_SECONDS = 0.5
+
+    def __init__(self, sample_rate: int) -> None:
+        self.window = int(sample_rate * self.WINDOW_SECONDS) * 2
+        self.min_commit_bytes = int(sample_rate * self.MIN_COMMIT_SECONDS) * 2
+        self.min_bytes = sample_rate * 2 * self.MIN_SECONDS
+        self.max_bytes = sample_rate * 2 * self.MAX_SECONDS
+        self.pending = b""
+        self.segment = 0
+        self.quiet = 0
+        self.peak = 0.0
+
+    def feed(self, frame: bytes) -> list[tuple[bytes, bool]]:
+        """Return chunks to send, each flagged when a commit must follow it."""
+        data = self.pending + frame
+        chunks: list[tuple[bytes, bool]] = []
+        start = offset = 0
+        while len(data) - offset >= self.window:
+            window = data[offset : offset + self.window]
+            offset += self.window
+            self.segment += self.window
+            samples = array("h", window)
+            rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+            self.peak = max(self.peak, rms)
+            quiet = rms <= max(self.QUIET_FLOOR, self.peak * self.QUIET_RATIO)
+            self.quiet = self.quiet + 1 if quiet else 0
+            pause = self.segment >= self.min_bytes and self.quiet >= self.PAUSE_WINDOWS
+            if pause or self.segment >= self.max_bytes:
+                chunks.append((data[start:offset], True))
+                start = offset
+                self.segment = self.quiet = 0
+            elif offset - start + self.window > MAX_SPEECH_FRAME_BYTES:
+                chunks.append((data[start:offset], False))
+                start = offset
+        if offset > start:
+            chunks.append((data[start:offset], False))
+        self.pending = data[offset:]
+        return chunks
+
+    def finish(self) -> bytes:
+        """Return the unanalysed tail; the caller sends it before the final commit."""
+        tail, self.pending = self.pending, b""
+        self.segment += len(tail)
+        if 0 < self.segment < self.min_commit_bytes:
+            padding = self.min_commit_bytes - self.segment
+            tail += bytes(padding)
+            self.segment += padding
+        return tail
+
+
 async def stream_transcription(
     audio: AsyncIterator[bytes],
     *,
@@ -264,7 +364,13 @@ async def stream_transcription(
     path = "speech-to-text/realtime" if eleven else "realtime"
     url, headers = _connection(provider_preset, request_kwargs, path, websocket=True)
     query = (
-        {"model_id": name, "audio_format": "pcm_16000", "commit_strategy": "manual"}
+        {
+            "model_id": name,
+            "audio_format": "pcm_16000",
+            "commit_strategy": "manual",
+            # Messages need the spoken content, not fillers and false starts.
+            "no_verbatim": "true",
+        }
         if eleven
         else {"intent": "transcription"}
     )
@@ -309,6 +415,8 @@ async def stream_transcription(
             event = json.loads(await socket.recv())
             kind = event.get("message_type") if eleven else event.get("type")
             if kind == "error" or event.get("error"):
+                if eleven:
+                    raise _scribe_stream_error(kind)
                 raise RuntimeError("Provider live transcription configuration failed")
             if kind == ("session_started" if eleven else "session.updated"):
                 break
@@ -332,41 +440,50 @@ async def stream_transcription(
         async def send_audio() -> None:
             total = 0
             sent_bytes = 0
-            segment_bytes = 0
-            segment_limit = capabilities.sample_rate * 2 * 16
+            # Serialize explicit Eleven commits in pauses; its protocol supplies
+            # no commit IDs, so provider-side segmentation cannot be attributed.
+            segmenter = _PauseSegmenter(capabilities.sample_rate) if eleven else None
+
+            async def send(chunk: bytes) -> None:
+                nonlocal sent_bytes
+                encoded = base64.b64encode(chunk).decode("ascii")
+                message = (
+                    {"message_type": "input_audio_chunk", "audio_base_64": encoded}
+                    if eleven
+                    else {"type": "input_audio_buffer.append", "audio": encoded}
+                )
+                await socket.send(json.dumps(message))
+                sent_bytes += len(chunk)
+                if attempt is not None:
+                    attempt.accumulator.report_extra(
+                        "input_audio_duration_ms",
+                        round(sent_bytes * 1000 / (capabilities.sample_rate * 2)),
+                        source="adapter",
+                        derived=True,
+                    )
+
             async for frame in audio:
                 if not frame or len(frame) % 2 or len(frame) > MAX_SPEECH_FRAME_BYTES:
                     raise ValueError("Invalid microphone PCM frame")
                 total += len(frame)
                 if total > MAX_SPEECH_INPUT_BYTES:
                     raise ValueError("Microphone input exceeds the speech limit")
-                while frame:
-                    # Serialize explicit commits well before Eleven's automatic
-                    # ~36-second boundary; its protocol supplies no commit IDs.
-                    count = min(len(frame), segment_limit - segment_bytes) if eleven else len(frame)
-                    encoded = base64.b64encode(frame[:count]).decode("ascii")
-                    frame = frame[count:]
-                    message = (
-                        {"message_type": "input_audio_chunk", "audio_base_64": encoded}
-                        if eleven
-                        else {"type": "input_audio_buffer.append", "audio": encoded}
-                    )
-                    await socket.send(json.dumps(message))
-                    sent_bytes += count
-                    if attempt is not None:
-                        attempt.accumulator.report_extra(
-                            "input_audio_duration_ms",
-                            round(sent_bytes * 1000 / (capabilities.sample_rate * 2)),
-                            source="adapter",
-                            derived=True,
-                        )
-                    segment_bytes += count
-                    if eleven and segment_bytes == segment_limit:
+                if segmenter is None:
+                    await send(frame)
+                    continue
+                for chunk, commit_after in segmenter.feed(frame):
+                    await send(chunk)
+                    if commit_after:
                         await commit()
-                        segment_bytes = 0
             if not total:
                 raise ValueError("No microphone audio was received")
-            if segment_bytes:
+            if segmenter is None:
+                await commit()
+                return
+            tail = segmenter.finish()
+            if tail:
+                await send(tail)
+            if segmenter.segment:
                 await commit()
 
         sender = asyncio.create_task(send_audio())
@@ -399,6 +516,8 @@ async def stream_transcription(
                     attempt.observe(event, generated=False)
                 kind = event.get("message_type") if eleven else event.get("type")
                 if kind == "error" or event.get("error"):
+                    if eleven:
+                        raise _scribe_stream_error(kind)
                     raise RuntimeError("Provider live transcription failed")
                 if kind == "input_audio_buffer.committed":
                     committed_item = str(event["item_id"])

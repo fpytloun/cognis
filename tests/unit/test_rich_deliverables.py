@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 from copy import deepcopy
 from typing import Any
 
@@ -14,7 +15,6 @@ from cognis.api.serializers import deliverable_to_response
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.models.deliverable import (
     DASHBOARD_PRESENTATION_DESCRIPTOR,
-    RICH_DELIVERABLE_MAX_BLOCKS,
     RICH_DELIVERABLE_MAX_BYTES,
     RICH_DELIVERABLE_MAX_DATASET_ROWS,
     RICH_DELIVERABLE_MAX_STRING_LENGTH,
@@ -365,18 +365,95 @@ def test_dashboard_contract_rejects_missing_data_block() -> None:
     assert exc_info.value.path == "$.blocks"
 
 
-def test_rich_payload_normalization_enforces_block_count_cap() -> None:
-    with pytest.raises(RichPayloadValidationError) as exc_info:
-        normalize_rich_payload(
-            {
-                "blocks": [
-                    {"type": "markdown", "content": f"block {index}"}
-                    for index in range(RICH_DELIVERABLE_MAX_BLOCKS + 1)
-                ]
-            }
-        )
+def _markdown_blocks(count: int) -> list[dict[str, Any]]:
+    return [{"type": "markdown", "content": f"block {index}"} for index in range(count)]
 
-    assert exc_info.value.reason == "rich_block_count_exceeded"
+
+def _pages(*blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "title": "Large dashboard",
+        "pages": [
+            {"id": f"p{index}", "title": f"Page {index}", "blocks": page_blocks}
+            for index, page_blocks in enumerate(blocks)
+        ],
+    }
+
+
+def _limit_error(payload: dict[str, Any]) -> RichPayloadValidationError:
+    with pytest.raises(RichPayloadValidationError) as exc_info:
+        normalize_rich_payload(payload)
+    return exc_info.value
+
+
+def test_rich_block_limit_is_80_per_page_and_512_per_document() -> None:
+    normalize_rich_payload({"blocks": _markdown_blocks(80)})
+    normalize_rich_payload(_pages(*[_markdown_blocks(80) for _ in range(6)]))
+
+    unpaged = _limit_error({"blocks": _markdown_blocks(81)})
+    assert (unpaged.reason, unpaged.path) == ("rich_block_count_exceeded", "$.blocks[80]")
+    page = _limit_error(_pages(_markdown_blocks(10), _markdown_blocks(81)))
+    assert (page.reason, page.path) == ("rich_block_count_exceeded", "$.pages[1].blocks[80]")
+    # Nested blocks count toward their page: a grid holding 80 blocks is 81.
+    nested = _limit_error(_pages([{"type": "grid", "blocks": _markdown_blocks(80)}], []))
+    assert nested.path == "$.pages[0].blocks[0].blocks[79]"
+    # Seven full pages pass every page limit but not the document limit (block 513).
+    document = _limit_error(_pages(*[_markdown_blocks(80) for _ in range(7)]))
+    assert (document.reason, document.path) == (
+        "rich_block_count_exceeded",
+        "$.pages[6].blocks[32]",
+    )
+    assert "512 blocks per document" in document.expected
+
+
+def test_rich_block_nesting_is_limited_to_64_levels() -> None:
+    def chain(depth: int) -> dict[str, Any]:
+        block: dict[str, Any] = {"type": "markdown", "content": "leaf"}
+        for _ in range(depth - 1):
+            block = {"type": "section", "title": "Level", "blocks": [block]}
+        return block
+
+    normalize_rich_payload({"blocks": [chain(64)]})
+    error = _limit_error({"blocks": [chain(65)]})
+    assert error.reason == "rich_block_depth_exceeded"
+    assert error.path == "$.blocks[0]" + ".blocks[0]" * 64
+    # Far deeper JSON fails as a validation error before any recursive walk.
+    assert _limit_error({"blocks": [chain(2000)]}).reason == "rich_payload_too_deep"
+
+
+def test_rich_sql_query_limit_is_80_per_page_and_512_per_document() -> None:
+    def metrics(count: int) -> list[dict[str, Any]]:
+        query = {"query": "SELECT 1 AS value"}
+        return [
+            {"type": "metric", "label": f"M{index}", "value": query, "delta": query}
+            for index in range(count)
+        ]
+
+    sources = {"data_sources": {"tx": {"artifact": "art_" + "0" * 32}}}
+    # 40 metrics with two SQL fields are 80 queries on 40 blocks.
+    normalize_rich_payload({**sources, "blocks": metrics(40)})
+    normalize_rich_payload({**sources, **_pages(*[metrics(40) for _ in range(6)])})
+
+    page = _limit_error({**sources, "blocks": metrics(41)})
+    assert (page.reason, page.path) == ("rich_query_count_exceeded", "$.blocks[40]")
+    # Six pages hold 480 queries; the 17th metric of a seventh page reaches query 514.
+    document = _limit_error({**sources, **_pages(*[metrics(40) for _ in range(7)])})
+    assert (document.reason, document.path) == (
+        "rich_query_count_exceeded",
+        "$.pages[6].blocks[16]",
+    )
+
+
+def test_rich_payload_limit_is_one_million_compact_utf8_bytes() -> None:
+    def payload(size: int) -> dict[str, Any]:
+        blocks = [{"type": "markdown", "content": "x" * 14_250} for _ in range(70)]
+        value = {"blocks": blocks}
+        missing = size - len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+        blocks[-1]["content"] += "x" * missing
+        assert len(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) == size
+        return value
+
+    normalize_rich_payload(payload(1_000_000))
+    assert _limit_error(payload(1_000_001)).reason == "rich_payload_too_large"
 
 
 def test_rich_payload_normalization_enforces_dataset_row_cap() -> None:

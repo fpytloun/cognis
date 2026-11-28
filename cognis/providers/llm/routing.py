@@ -13,6 +13,7 @@ CORE_ROUTES = (
     "compaction",
     "evaluator",
     "speech_to_text",
+    "recording_transcription",
     "text_to_speech",
     "audio_narrative",
     "image_generation",
@@ -53,6 +54,8 @@ def route_chain(role: str) -> tuple[str, ...]:
         return ("audio_narrative", "companion_lite")
     if role == "video_editing":
         return ("video_editing", "video_generation")
+    if role == "recording_transcription":
+        return ("recording_transcription", "speech_to_text")
     if role == "video_analysis":
         return ("video_analysis", "attachment_analysis")
     return (role,)

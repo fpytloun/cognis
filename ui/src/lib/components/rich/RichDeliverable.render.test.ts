@@ -1,10 +1,13 @@
 import { fireEvent, render as renderComponent, screen, within, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SUPPORTED_RICH_BLOCK_TYPES, type RichBlock } from '$lib/rich-deliverable';
 import { requireRichScenario } from '$lib/rich-scenarios/registry';
 import RichDeliverable from './RichDeliverable.svelte';
+import './RichChart.svelte';
+import './blocks/GalleryBlock.svelte';
+import './blocks/ProductComparisonBlock.svelte';
 import { installFind } from '$lib/find';
 
 const dailyPulseScenario = requireRichScenario('daily-pulse-v2');
@@ -22,6 +25,9 @@ function render(_: typeof RichDeliverable, props: { payload: unknown; surface?: 
   return renderComponent(RichDeliverable, { surface: 'standalone', ...props });
 }
 
+/** The contents layout follows the observed width one frame later, so the observer never feeds itself. */
+const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+
 class WideResizeObserver {
   constructor(private readonly callback: ResizeObserverCallback) {}
   observe() {
@@ -31,7 +37,9 @@ class WideResizeObserver {
   disconnect() {}
 }
 
-afterEach(() => vi.unstubAllGlobals());
+// Contents open collapsed; these tests exercise the open layout, as a reader who opened it on purpose.
+beforeEach(() => localStorage.setItem('cognis.document.panels.v2', JSON.stringify({ contents: true })));
+afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
 
 describe('RichDeliverable component rendering', () => {
   it('opens fullscreen document find from Close, then dismisses find before the fullscreen view', async () => {
@@ -43,7 +51,7 @@ describe('RichDeliverable component rendering', () => {
       render(RichDeliverable, { surface: 'embedded', title: 'Searchable report', payload: { blocks: [{ type: 'markdown', content: 'Visible document text.' }] } });
       await fireEvent.click(screen.getByRole('button', { name: 'Open fullscreen' }));
       const modal = await screen.findByRole('dialog', { name: 'Searchable report' });
-      const close = within(modal).getByRole('button', { name: /^Close$/ });
+      const close = await within(modal).findByRole('button', { name: /^Close$/ });
       close.focus();
       await fireEvent.keyDown(close, { key: 'f', metaKey: true });
       const field = await within(modal).findByRole('searchbox', { name: 'Find in document' });
@@ -99,7 +107,7 @@ describe('RichDeliverable component rendering', () => {
           ],
         },
       });
-      await tick();
+      await frame(); await tick();
       const document = container.querySelector('[data-testid="rich-deliverable-inline-document"]')!;
       expect(document).toHaveClass('inline-toc-sidebar');
 
@@ -180,7 +188,7 @@ describe('RichDeliverable component rendering', () => {
     [{ label: 'Atlas workspace' }, 'Atlas workspace', 'text'],
     [{ icon: { name: 'activity', alt: 'Activity workspace' } }, 'Activity workspace', 'icon'],
     [{ label: 'Atlas workspace', icon: { name: 'activity', alt: 'Activity workspace' } }, 'Atlas workspace', 'text'],
-  ])('renders a typed viewer identity %o', (viewerIdentity, expectedName, expectedKind) => {
+  ])('renders a typed viewer identity %o', async (viewerIdentity, expectedName, expectedKind) => {
     render(RichDeliverable, {
       title: 'Identity fixture',
       content: 'Fallback',
@@ -190,13 +198,34 @@ describe('RichDeliverable component rendering', () => {
       },
     });
 
-    const identity = screen.getByTestId('rich-viewer-identity');
+    // The toolbar loads after the first paint.
+    const identity = await screen.findByTestId('rich-viewer-identity');
     if (expectedKind === 'icon') {
       expect(within(identity).getByLabelText(expectedName)).toBeTruthy();
     } else {
       expect(identity).toHaveTextContent(expectedName);
     }
     expect(screen.queryByText('[object Object]')).toBeNull();
+  });
+
+  it('shows an image icon through the surface media route beside the title and in the identity', async () => {
+    render(RichDeliverable, {
+      title: 'Coffee Lab',
+      content: 'Fallback',
+      mediaUrlFor: (key: string) => `/api/v1/deliverables/dlv_1/media/${key}`,
+      payload: {
+        metadata: { viewer_identity: { icon: { key: 'media_aaaaaaaaaaaaaaaaaaaaaaaa', alt: 'Coffee cup' } } },
+        media_manifest: { media_aaaaaaaaaaaaaaaaaaaaaaaa: { mime_type: 'image/svg+xml' } },
+        blocks: [{ type: 'markdown', content: 'Body' }],
+      },
+    });
+    const identity = await screen.findByTestId('rich-viewer-identity');
+    const images = document.querySelectorAll<HTMLImageElement>('[data-testid="deliverable-icon-image"]');
+    expect(within(identity).getByTestId('deliverable-icon-image')).toBeTruthy();
+    for (const image of images) {
+      expect(image.getAttribute('src')).toBe('/api/v1/deliverables/dlv_1/media/media_aaaaaaaaaaaaaaaaaaaaaaaa?w=160');
+    }
+    expect(within(identity).getByTestId('deliverable-icon')).toHaveAttribute('data-icon-state', 'loading');
   });
 
   it('omits viewer identity chrome when metadata does not author it', () => {
@@ -235,7 +264,7 @@ describe('RichDeliverable component rendering', () => {
     expect(container.querySelector('.rich-kv-summary')).not.toBeNull();
   });
 
-  it('renders the pulse contract with one H1, neutral chrome, sources, and chart fallback', () => {
+  it('renders the pulse contract with one H1, neutral chrome, sources, and chart fallback', async () => {
     const { container } = render(RichDeliverable, {
       title: dailyPulseScenario.title,
       content: dailyPulseScenario.content,
@@ -256,7 +285,7 @@ describe('RichDeliverable component rendering', () => {
     expect(screen.getByLabelText('Aktuální čas 08:20')).toBeTruthy();
     expect(screen.getByLabelText('Todoist úkoly')).toHaveTextContent('Vybrat demonstrační popisek');
     expect(screen.getByText('Fiktivní den předvádí přípravu a jednu bodovou kontrolu.')).toBeTruthy();
-    expect(screen.getAllByText('Chart data table').length).toBeGreaterThan(0);
+    expect((await screen.findAllByText('Chart data table')).length).toBeGreaterThan(0);
     expect(screen.getAllByRole('link', { name: 'Syntetický průběh teplot' })).toSatisfy(
       (links: HTMLElement[]) => links.every((link) => link.getAttribute('href') === 'https://example.org/pulse/weather'),
     );
@@ -342,7 +371,7 @@ describe('RichDeliverable component rendering', () => {
     const privateCard = within(privateView.container).getByRole('img', { name: 'Private card media' });
     expect(privateCard).toHaveAttribute(
       'src',
-      'http://localhost:3000/api/v1/deliverables/dlv%2Fprivate/media/media_0123456789abcdef01234567',
+      'http://localhost:3000/api/v1/deliverables/dlv%2Fprivate/media/media_0123456789abcdef01234567?w=960',
     );
     expect(within(privateView.container).queryByRole('img', { name: 'Unknown media' })).toBeNull();
 
@@ -356,7 +385,7 @@ describe('RichDeliverable component rendering', () => {
     const publicFigure = within(publicView.container).getByRole('img', { name: 'Public figure media' });
     expect(publicFigure).toHaveAttribute(
       'src',
-      'http://localhost:3000/api/v1/deliverables/share/public-token/media/media_0123456789abcdef01234567',
+      'http://localhost:3000/api/v1/deliverables/share/public-token/media/media_0123456789abcdef01234567?w=1280',
     );
     expect(within(publicView.container).getByRole('link', { name: 'Media source' })).toHaveAttribute(
       'href',
@@ -416,7 +445,7 @@ describe('RichDeliverable component rendering', () => {
       expect(details?.querySelector('.rich-panel-context')?.contains(image)).toBe(true);
       expect(image).toHaveAttribute(
         'src',
-        `http://localhost:3000/api/v1/deliverables/dlv%2Fitem-media/media/${authorizedKey}`,
+        `http://localhost:3000/api/v1/deliverables/dlv%2Fitem-media/media/${authorizedKey}?w=1280`,
       );
       expect(image).not.toHaveAttribute('src', 'https://attacker.invalid/untrusted-image.png');
       expect(image).toHaveAttribute('loading', 'lazy');
@@ -440,7 +469,7 @@ describe('RichDeliverable component rendering', () => {
     },
   );
 
-  it('renders tabs, modal, and gallery item media through their normal child paths without duplicates', () => {
+  it('renders tabs, modal, and gallery item media through their normal child paths without duplicates', async () => {
     const mediaKey = 'media_0123456789abcdef01234567';
     const { container } = render(RichDeliverable, {
       content: 'Fallback',
@@ -479,6 +508,8 @@ describe('RichDeliverable component rendering', () => {
       },
     });
 
+    // Galleries load on demand.
+    await screen.findByRole('img', { name: 'Gallery item media' });
     for (const alt of ['Tab item media', 'Modal item media', 'Gallery item media']) {
       expect(within(container).getAllByRole('img', { name: alt, hidden: true })).toHaveLength(1);
     }
@@ -487,7 +518,7 @@ describe('RichDeliverable component rendering', () => {
     expect(screen.getByRole('img', { name: 'Modal item media', hidden: true })).not.toBeVisible();
   });
 
-  it('renders the visual fixture without falling back to unsupported blocks', () => {
+  it('renders the visual fixture without falling back to unsupported blocks', async () => {
     render(RichDeliverable, {
       payload: richDeliverableVisualFixture.payload,
       content: richDeliverableVisualFixture.content,
@@ -506,7 +537,7 @@ describe('RichDeliverable component rendering', () => {
     expect(screen.getByRole('heading', { name: 'Markdown fallback typography' })).toBeTruthy();
     expect(screen.getByRole('columnheader', { name: 'Parallel?' })).toBeTruthy();
     expect(screen.getByRole('cell', { name: 'parallel with B2' })).toBeTruthy();
-    expect(screen.getByText('Confidence')).toBeTruthy();
+    expect(await screen.findByText('Confidence')).toBeTruthy();
     expect(screen.getAllByText('Sources used').length).toBeGreaterThan(0);
     expect(screen.queryByText(/Unsupported block:/)).toBeNull();
     expect(screen.getByRole('button', { name: 'Open fullscreen' })).toBeTruthy();
@@ -558,6 +589,7 @@ describe('RichDeliverable component rendering', () => {
     expect(screen.getByRole('link', { name: 'Linked card' })).toHaveAttribute('href', 'https://example.org/card');
     expect(screen.getByRole('img', { name: 'Card media' })).toBeTruthy();
     expect(screen.getByText('Example')).toBeTruthy();
+    await screen.findByText('Safe icon');
     expect(document.querySelector('[data-rich-icon="activity"]')).toBeTruthy();
     expect(document.querySelector('[data-rich-icon="unknown_icon"]')).toBeNull();
     expect(screen.getByText('Summary remains visible')).toBeTruthy();
@@ -567,7 +599,7 @@ describe('RichDeliverable component rendering', () => {
     expect(screen.getByTestId('rich-chart-baseline')).toBeTruthy();
   });
 
-  it('renders card variant "visual" with media as a full-bleed background overlay', () => {
+  it('renders card variant "visual" with a cover image above the text', () => {
     render(RichDeliverable, {
       content: 'Fallback',
       payload: {
@@ -649,15 +681,16 @@ describe('RichDeliverable component rendering', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Open fullscreen' }));
     expect(screen.getByTestId('rich-deliverable-full-view')).toBeTruthy();
-    await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Close' }));
     expect(screen.queryByTestId('rich-deliverable-full-view')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Raw/debug' })).toBeNull();
     expect(screen.queryByTestId('rich-deliverable-raw')).toBeNull();
   });
 
-  it('dispatches every supported block type without using unsupported fallback', () => {
+  it('dispatches every supported block type without using unsupported fallback', async () => {
     const blockFor = (type: string): RichBlock => {
       const base = { type, title: `${type} title`, content: `${type} content` };
+      if (['select', 'date_range', 'toggle', 'search', 'segmented'].includes(type)) return { ...base, param: type };
       if (['section', 'stack', 'columns', 'grid', 'card_grid'].includes(type)) {
         return { ...base, blocks: [{ type: 'markdown', content: `${type} child` }] };
       }
@@ -682,12 +715,21 @@ describe('RichDeliverable component rendering', () => {
     };
     const supportedTypes = Array.from(SUPPORTED_RICH_BLOCK_TYPES) as string[];
     const blocks = supportedTypes.map(blockFor);
-    const { container } = render(RichDeliverable, { payload: { blocks }, content: 'Fallback text' });
+    const { container } = render(RichDeliverable, { payload: { blocks, params: {
+      select: { type: 'enum', options: ['A', 'B'], default: 'A' },
+      date_range: { type: 'date_range', default: ['2026-10-01', '2026-11-01'], max_span_days: 366 },
+      toggle: { type: 'boolean', default: true },
+      search: { type: 'text', max_length: 120, default: '' },
+      segmented: { type: 'enum', options: ['Day', 'Week'], default: 'Day' },
+    } }, content: 'Fallback text' });
+    await vi.dynamicImportSettled();
 
     expect(container.querySelector('[data-rich-block-type="unsupported"]')).toBeNull();
-    for (const type of supportedTypes) {
-      expect(container.querySelector(`[data-rich-block-type="${type}"]`)).toBeTruthy();
-    }
+    await waitFor(() => {
+      for (const type of supportedTypes) {
+        expect(container.querySelector(`[data-rich-block-type="${type}"]`), type).toBeTruthy();
+      }
+    });
   });
 
   it.each(['content', 'summary'] as const)(
@@ -705,7 +747,7 @@ describe('RichDeliverable component rendering', () => {
     },
   );
 
-  it('renders metric description from summary/dek aliases', () => {
+  it('renders metric description from summary/dek aliases', async () => {
     render(RichDeliverable, {
       payload: {
         blocks: [
@@ -720,7 +762,7 @@ describe('RichDeliverable component rendering', () => {
       content: 'Fallback text',
     });
 
-    expect(screen.getByText('Consumed faster than the weekly pace.')).toBeTruthy();
+    expect(await screen.findByText('Consumed faster than the weekly pace.')).toBeTruthy();
   });
 
   it('renders dashboard item description from summary/dek aliases', () => {
@@ -835,7 +877,7 @@ describe('RichDeliverable component rendering', () => {
     expect(grid.style.getPropertyValue('--rich-columns')).toBe('4');
   });
 
-  it('renders every canonical item-backed container through chat traversal', () => {
+  it('renders every canonical item-backed container through chat traversal', async () => {
     const types = ['tabs', 'accordion', 'modal', 'gallery'];
     render(RichDeliverable, {
       payload: {
@@ -852,6 +894,7 @@ describe('RichDeliverable component rendering', () => {
       content: 'Fallback text',
     });
 
+    await screen.findByText('gallery item marker');
     for (const type of types) {
       expect(screen.getByText(`${type} block marker`)).toBeTruthy();
       expect(screen.getByText(`${type} item marker`)).toBeTruthy();
@@ -1159,7 +1202,7 @@ describe('RichDeliverable component rendering', () => {
     };
     const first = render(RichDeliverable, { payload, content: 'Fallback', instanceId: 'same-deliverable' });
     const second = render(RichDeliverable, { payload, content: 'Fallback', instanceId: 'same-deliverable' });
-    await tick();
+    await frame(); await tick();
     const roots = Array.from(document.querySelectorAll<HTMLElement>('[data-rich-instance]'));
     const namespaces = roots.map((root) => root.dataset.richInstance);
     const ids = Array.from(document.querySelectorAll<HTMLElement>('[id]')).map((element) => element.id);
@@ -1193,7 +1236,7 @@ describe('RichDeliverable component rendering', () => {
     };
     const first = render(RichDeliverable, { payload, content: 'Fallback', instanceId: 'same-deliverable' });
     const second = render(RichDeliverable, { payload, content: 'Fallback', instanceId: 'same-deliverable' });
-    await tick();
+    await frame(); await tick();
     const roots = Array.from(document.querySelectorAll<HTMLElement>('[data-rich-instance]'));
     const secondToc = within(roots[1]).getByTestId('rich-deliverable-toc');
 
@@ -1264,7 +1307,7 @@ describe('RichDeliverable component rendering', () => {
       },
       content: 'Fallback',
     });
-    await tick();
+    await frame(); await tick();
     const desktopToc = container.querySelector('[data-testid="rich-deliverable-toc"] nav');
     const image = screen.getByRole('img', { name: 'Three-stage renderer pipeline' });
 
@@ -1295,7 +1338,7 @@ describe('RichDeliverable component rendering', () => {
       },
     });
 
-    await tick();
+    await frame(); await tick();
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
     expect(screen.queryByText('Outer publication title')).toBeNull();
     expect(screen.getAllByRole('navigation', { name: 'Table of contents' })).toHaveLength(1);

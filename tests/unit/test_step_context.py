@@ -194,6 +194,54 @@ def test_auxiliary_context_waits_for_parallel_tool_results(native: bool, notice:
     assert messages[3]["content"]
 
 
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_blocking_delegation_replays_like_the_live_tool_result(status: str) -> None:
+    """The live turn sends only the delegate tool result; replay must not add notices.
+
+    Extra delegation notices before the result rewrite the cached prompt
+    prefix on the next turn.
+    """
+    call = {"call_id": "delegate_1", "name": "delegate", "arguments": {}}
+    outcome = (
+        {"status": "completed", "result_content": "Child result"}
+        if status == "completed"
+        else {"status": "failed", "error": "Child failed"}
+    )
+    events = [
+        {"type": "user_message", "data": {"content": "Investigate"}},
+        {"type": "tool_call", "data": call},
+        {"type": "delegation", "data": {"status": "started", "call_id": "delegate_1"}},
+        {"type": "delegation", "data": {**outcome, "call_id": "delegate_1"}},
+        {"type": "tool_result", "data": {"call_id": "delegate_1", "result": "Child result"}},
+        {"type": "assistant_message", "data": {"content": "Done."}},
+    ]
+
+    messages = events_to_messages(events)
+
+    assert [(m["role"], m.get("content")) for m in messages] == [
+        ("user", "Investigate"),
+        ("assistant", None),
+        ("tool", "Child result"),
+        ("assistant", "Done."),
+    ]
+
+
+def test_background_delegation_completion_after_its_result_is_still_replayed() -> None:
+    events = [
+        {"type": "tool_call", "data": {"call_id": "delegate_1", "name": "delegate"}},
+        {"type": "tool_result", "data": {"call_id": "delegate_1", "result": "Started."}},
+        {
+            "type": "delegation",
+            "data": {"status": "completed", "call_id": "delegate_1", "result_content": "Late"},
+        },
+    ]
+
+    messages = events_to_messages(events)
+
+    assert [m["role"] for m in messages] == ["assistant", "tool", "system"]
+    assert "Late" in messages[-1]["content"]
+
+
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("boundary", [None, {"type": "user_message", "data": {"content": "Stop"}}])
 def test_audit_and_notice_do_not_invent_missing_results(
@@ -335,6 +383,30 @@ def test_file_input_capability_does_not_claim_native_audio_support() -> None:
 
     assert blocks == []
     assert unsupported == ["voice.m4a"]
+
+
+def test_video_is_never_sent_natively_in_chat_history() -> None:
+    # Video goes through artifact_read; a remote URL in history would be fetched on
+    # the event loop and resent on every turn.
+    video = {
+        "artifact_id": "art-video",
+        "kind": "video",
+        "mime_type": "video/quicktime",
+        "filename": "cats.mov",
+        "url": "https://artifacts.example/cats.mov",
+    }
+
+    # Generated videos are stored as generic files.
+    generated = {**video, "kind": "file", "mime_type": "video/mp4", "filename": "clip.mp4"}
+
+    for model_info in (
+        SimpleNamespace(supports_file_input=True, supports_video_input=False),
+        SimpleNamespace(supports_file_input=True, supports_video_input=True),
+    ):
+        assert _native_attachment_blocks([video, generated], model_info) == (
+            [],
+            ["cats.mov", "clip.mp4"],
+        )
 
 
 # ---------------------------------------------------------------------------

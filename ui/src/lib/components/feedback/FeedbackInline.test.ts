@@ -18,7 +18,7 @@ it.each([false, true])('preserves a cold-mounted diff target with native gutter 
     content_digest: 'f'.repeat(64), context: { kind: 'chat', conversation_id: crypto.randomUUID() },
     availability: 'available', permitted_locator_kinds: ['whole', 'diff'], lineage_id: null,
     revision: 1, latest_content_ref: null, title: 'Handler', format: 'diff', canonical_text: null,
-    capabilities: { read: true, comment: true, dispatch: true, moderate: false, disclose: false },
+    capabilities: { read: true, comment: true, act: false, dispatch: true, moderate: false, disclose: false },
   };
   const state = writable<FeedbackPresentationState>({ source, threads: [], selected: '', mode: 'view',
     candidate: null, draft: '', saving: false, pending_body: null, error: '', loading: false,
@@ -52,13 +52,29 @@ it.each([false, true])('preserves a cold-mounted diff target with native gutter 
     expect(control.style.maxHeight).toBe('20px');
   }
 });
+it.each([false, true])('reports loading comments in one place when the list is docked=%s', async (docked) => {
+  const state = writable<FeedbackPresentationState>({ source: null, threads: [], selected: '', mode: 'comment',
+    candidate: null, draft: '', saving: false, pending_body: null, error: '', loading: true,
+    next_cursor: null, open: true, view: 'threads' });
+  const session = new FeedbackPresenterSession();
+  const geometry = () => ({ space: 'client' as const, rects: [] });
+  const port: FeedbackPresentationPort = {
+    state, session, context: { kind: 'standalone' }, binding: () => null, accept: vi.fn(), setMode: vi.fn(),
+    setDraft: vi.fn(), discard: vi.fn(), save: vi.fn(), closeRail: vi.fn(), openRail: vi.fn(), select: vi.fn(),
+    geometry, expose: vi.fn(), reveal: vi.fn(), locate: vi.fn(), more: vi.fn(), reload: vi.fn(), reply: vi.fn(), edit: vi.fn(),
+  };
+  render(FeedbackInline, { port, docked });
+  await tick();
+  // The docked sidebar list shows its own loading state; only an undocked list needs the floating one.
+  expect(screen.queryAllByText('Loading comments…')).toHaveLength(docked ? 0 : 1);
+});
 it('gives a new target exclusive overlay ownership without clearing the saved thread or draft', async () => {
   const source: ResolvedFeedbackSource = {
     subject_id: crypto.randomUUID(), source_token: crypto.randomUUID(), source: { kind: 'document', content_ref: crypto.randomUUID() },
     content_digest: 'f'.repeat(64), context: { kind: 'standalone' }, availability: 'available',
     permitted_locator_kinds: ['whole', 'html'], lineage_id: null, revision: 1, latest_content_ref: null,
     title: 'Overlay source', format: 'html', canonical_text: null,
-    capabilities: { read: true, comment: true, dispatch: false, moderate: false, disclose: false },
+    capabilities: { read: true, comment: true, act: false, dispatch: false, moderate: false, disclose: false },
   };
   const thread: FeedbackThread = {
     thread_id: crypto.randomUUID(), subject_id: source.subject_id, version: 1, state: 'open', hidden: false, audience: 'internal',

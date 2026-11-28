@@ -1,4 +1,4 @@
-"""Shared context-budget helpers for prompt assembly and loop pressure."""
+"""Prompt budget derivation shared by context assembly, the context projection rule and the UI."""
 
 from __future__ import annotations
 
@@ -12,9 +12,6 @@ _PROMPT_SERIALIZATION_MARGIN_RATIO = 0.04
 _RESPONSES_PROMPT_SERIALIZATION_MARGIN_RATIO = 0.08
 _PROMPT_SERIALIZATION_MARGIN_FLOOR_TOKENS = 1_024
 _PROMPT_SERIALIZATION_MARGIN_CEILING_TOKENS = 32_768
-
-# Shared hard-pressure threshold for in-turn projection/compaction checks.
-LOOP_PRESSURE_THRESHOLD_RATIO = 0.95
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +82,22 @@ def requested_output_tokens(
     return 0
 
 
+def effective_context_window(
+    model_context_tokens: int | None,
+    context_window_limit: int | None,
+) -> int:
+    """Return the catalog context window capped by the configured agent/profile limit.
+
+    An unknown catalog window (zero) stays unknown: the limit only lowers a
+    known window and never raises it.
+    """
+
+    window = max(0, int(model_context_tokens or 0))
+    if isinstance(context_window_limit, int) and 0 < context_window_limit < window:
+        return context_window_limit
+    return window
+
+
 def resolve_context_budget(
     *,
     max_context_tokens: int,
@@ -92,16 +105,23 @@ def resolve_context_budget(
     agent_max_tokens: int | None,
     model_max_output_tokens: int | None,
     prompt_serialization_margin_ratio: float | None = None,
+    context_window_limit: int | None = None,
 ) -> ContextBudget:
     """Resolve model window, requested output ceiling, and prompt reserve.
 
     The provider may still receive the full requested output ceiling. This
     helper only decides how much prompt headroom the controller reserves when
-    assembling context and enforcing tool-loop pressure checks.
+    assembling context and applying the context projection rule.
+
+    ``context_window_limit`` makes the budget behave as if the catalog window
+    were that size. The catalog input ceiling is capped by the same effective
+    window so every derived limit shrinks with it.
     """
 
-    max_context_tokens = max(0, int(max_context_tokens or 0))
+    max_context_tokens = effective_context_window(max_context_tokens, context_window_limit)
     max_input_tokens = max(0, int(max_input_tokens or 0))
+    if context_window_limit and max_context_tokens > 0:
+        max_input_tokens = min(max_input_tokens, max_context_tokens) or max_context_tokens
     reserve_output_tokens = requested_output_tokens(agent_max_tokens, model_max_output_tokens)
     effective_reserve_output_tokens = reserve_output_tokens
     reserve_clamped = False

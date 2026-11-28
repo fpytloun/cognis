@@ -12,13 +12,15 @@ import unicodedata
 from collections import deque
 from datetime import datetime
 from typing import Any, Literal
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 import sqlalchemy as sa
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from cognis.core.deliverable_icon import DeliverableIcon, deliverable_icon
+from cognis.core.image_variants import AVATAR_DISPLAY_SIZE, avatar_image_url
 from cognis.core.project_identity import project_color
 from cognis.store.library_queries import (
     content_origin_clause,
@@ -46,6 +48,8 @@ MAX_PAGE = 40
 RELEVANCE_QUERY_LENGTH = 3
 DB_TIMEOUT_SECONDS = 10.0
 OPERATION_TIMEOUT_SECONDS = 15.0
+# A distinct alias so the icon join never collides with a deliverable branch subquery.
+IconRow = aliased(DeliverableRow)
 
 
 class InvalidPaletteCursor(ValueError):
@@ -65,6 +69,7 @@ class PaletteItem(BaseModel):
     project_avatar_url: str | None = None
     project_icon: str | None = None
     project_color: str | None = None
+    icon: DeliverableIcon | None = None
     origin: Literal["agent", "user", "other"] | None = None
     producer_name: str | None = None
     status: str | None
@@ -434,7 +439,9 @@ async def search(
             sa.case(
                 (
                     sa.and_(Agent.avatar_image_id.is_not(None), Agent.avatar_image_id != ""),
-                    sa.literal("/api/v1/images/") + Agent.avatar_image_id,
+                    sa.literal("/api/v1/images/")
+                    + Agent.avatar_image_id
+                    + sa.literal(f"?size={AVATAR_DISPLAY_SIZE}"),
                 ),
                 else_=Agent.avatar_url,
             ).label("agent_avatar_url"),
@@ -446,8 +453,13 @@ async def search(
             ProjectRow.avatar_url.label("_project_avatar_url"),
             ProjectRow.metadata_json["icon"].label("_project_icon"),
             ProjectRow.metadata_json["color"].label("_project_color"),
+            IconRow.render_metadata["viewer_identity"].label("_viewer_identity"),
         )
         .outerjoin(User, User.email == page.c.owner_email)
+        .outerjoin(
+            IconRow,
+            sa.and_(page.c.kind == "deliverable", IconRow.deliverable_id == page.c.id),
+        )
         .outerjoin(
             Agent,
             sa.and_(
@@ -497,13 +509,16 @@ async def search(
                 **{
                     key: value
                     for key, value in row.items()
-                    if key not in ("rank", "owner_email", "search_name")
+                    if key not in ("rank", "owner_email", "search_name", "_viewer_identity")
                     and not key.startswith("_project_")
                 },
+                icon=(
+                    deliverable_icon(row["id"], row["_viewer_identity"])
+                    if row["_viewer_identity"]
+                    else None
+                ),
                 project_avatar_url=(
-                    f"/api/v1/images/{quote(image_id, safe='')}"
-                    if image_id
-                    else row["_project_avatar_url"]
+                    avatar_image_url(image_id) if image_id else row["_project_avatar_url"]
                 ),
                 project_icon=icon if isinstance(icon, str) and len(icon) <= 64 else None,
                 project_color=(

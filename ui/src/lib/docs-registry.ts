@@ -38,6 +38,14 @@ export const embeddedDocsMeta: DocMeta[] = [
     relatedSlugs: ['settings', 'using-chat', 'configuring-providers', 'rich-deliverables']
   },
   {
+    slug: 'recordings',
+    title: 'Recordings',
+    description: 'Upload audio to Library, read transcripts with speakers, retry, share and delete recordings.',
+    category: 'workspace',
+    sourcePath: 'docs/guide/recordings.md',
+    relatedSlugs: ['speech', 'content-and-sharing', 'using-chat']
+  },
+  {
     slug: 'getting-started',
     title: 'Getting Started',
     description: 'Set up Mnemory, Intaris, Cognis, a provider, and your first agent.',
@@ -312,6 +320,7 @@ export const embeddedDocsMeta: DocMeta[] = [
 export const ONBOARDING_DOC_SLUGS = [
   'getting-started',
   'speech',
+  'recordings',
   'usage-accounting',
   'local-compose',
   'architecture',

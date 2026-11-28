@@ -80,6 +80,7 @@ class KnowledgebaseShareModel(BaseModel):
     grant_id: str
     user_email: str
     user_name: str | None = None
+    user_disabled: bool = False
     permission: Literal["view"] = "view"
     granted_at: datetime
     note: str | None = None

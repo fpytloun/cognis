@@ -28,8 +28,11 @@ VALID_MESSAGE_PROJECTION_POLICIES = frozenset(
     }
 )
 
+# Persisted sources of controller turn notices. Replay restores the source but
+# not live-only markers, so the source alone must select the same wire role.
 _TURN_CONTROLLER_AUDIT_SOURCES = frozenset(
     {
+        "follow_up_guidance",
         "follow_up_boundary",
         "current_turn_system_message",
     }

@@ -23,6 +23,11 @@ FLAVORS = {
 }
 
 
+_LOCATION_USAGE = (
+    "If you turn it on, Cognis adds your approximate location to a recording."
+)
+
+
 def package_flavor() -> str:
     """Legacy acceptance switch remains restricted; contradictory inputs fail closed."""
     explicit = os.environ.get("COGNIS_PACKAGE_FLAVOR")
@@ -131,6 +136,17 @@ def write_info(destination: Path, recorded: dict[str, object]) -> None:
         "CognisDistribution": value["distribution"],
         "CognisPackageFlavor": flavor,
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+        # WKWebView hides navigator.mediaDevices unless the host declares it.
+        "NSMicrophoneUsageDescription": "Cognis uses the microphone to record voice messages,"
+        " conversation mode and your voice in recordings.",
+        "NSAudioCaptureUsageDescription": "Cognis records the audio your Mac plays, such as the"
+        " other people in a call, when you start a recording.",
+        "NSCalendarsFullAccessUsageDescription": "If you turn it on, Cognis adds the current"
+        " calendar event and its attendees to a recording.",
+        # macOS reads the When-In-Use key for requestWhenInUseAuthorization and the
+        # generic key on older paths; both carry the same text.
+        "NSLocationUsageDescription": _LOCATION_USAGE,
+        "NSLocationWhenInUseUsageDescription": _LOCATION_USAGE,
         "SUEnableAutomaticChecks": False,
         "SUAutomaticallyUpdate": False,
         "SUAllowsAutomaticUpdates": True,

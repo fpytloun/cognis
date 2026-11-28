@@ -262,16 +262,30 @@ async def humanize_fill(
 
     rng = rng or random.Random()
     try:
-        await humanize_click(page, locator, intensity=intensity, rng=rng, click_count=3)
-    except Exception:
-        try:
-            await locator.click(click_count=3)
-        except Exception:
-            await locator.click()
-    await _sleep_ms(_jitter(rng, profile.fill_clear_dwell_ms))
-    try:
-        await page.keyboard.press("Delete")
+        await humanize_click(page, locator, intensity=intensity, rng=rng, click_count=1)
     except Exception:
         with contextlib.suppress(Exception):
-            await locator.fill("")
-    await humanize_type(page, locator, value, intensity=intensity, rng=rng)
+            await locator.click()
+
+    # Use the element's root so a shadow-DOM target can be checked directly.
+    has_focus = "el => el.getRootNode().activeElement === el"
+    if not await locator.evaluate(has_focus):
+        try:
+            await locator.focus()
+        except Exception as exc:
+            raise ValueError("browser_fill could not focus the target") from exc
+        if not await locator.evaluate(has_focus):
+            raise ValueError("browser_fill could not focus the target")
+
+    await locator.press("ControlOrMeta+a")
+    await _sleep_ms(_jitter(rng, profile.fill_clear_dwell_ms))
+    if not await locator.evaluate(has_focus):
+        raise ValueError("browser_fill target lost focus before clearing")
+    await locator.press("Delete")
+
+    # Do not click again before typing: an overlay may still intercept clicks.
+    for char in value:
+        if not await locator.evaluate(has_focus):
+            raise ValueError("browser_fill target lost focus before typing")
+        await locator.press_sequentially(char)
+        await _sleep_ms(_jitter(rng, profile.inter_key_ms))

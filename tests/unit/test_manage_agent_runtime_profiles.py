@@ -206,6 +206,74 @@ def test_runtime_profile_crud_clear_default_and_audit_sanitization(tmp_path: Pat
     asyncio.run(scenario())
 
 
+def test_context_window_limit_is_managed_on_agent_and_profiles(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        deps, _events = await _deps(tmp_path)
+        settings = await _action(
+            deps,
+            {
+                "action": "settings_update",
+                "agent_id": "target",
+                "settings": {"context_window_limit": 600_000},
+            },
+        )
+        assert settings["settings"]["llm_config"]["context_window_limit"] == 600_000  # type: ignore[index]
+        assert settings["settings"]["llm_config"]["provider_id"] == "provider-a"  # type: ignore[index]
+
+        created = await _action(
+            deps,
+            {
+                "action": "runtime_profiles_create",
+                "agent_id": "target",
+                "profile_id": "worker",
+                "profile": {"description": "Bounded work", "context_window_limit": 272_000},
+            },
+        )
+        assert created["profile"]["context_window_limit"] == 272_000  # type: ignore[index]
+        cleared = await _action(
+            deps,
+            {
+                "action": "runtime_profiles_update",
+                "agent_id": "target",
+                "profile_id": "worker",
+                "profile": {"context_window_limit": None},
+            },
+        )
+        assert cleared["profile"]["context_window_limit"] is None  # type: ignore[index]
+
+        with pytest.raises(AgentManagementError, match="context_window_limit"):
+            await _action(
+                deps,
+                {
+                    "action": "settings_update",
+                    "agent_id": "target",
+                    "settings": {"context_window_limit": 1_000},
+                },
+            )
+        with pytest.raises(AgentManagementError, match="context_window_limit"):
+            await _action(
+                deps,
+                {
+                    "action": "runtime_profiles_update",
+                    "agent_id": "target",
+                    "profile_id": "worker",
+                    "profile": {"context_window_limit": 1_000},
+                },
+            )
+
+        unset = await _action(
+            deps,
+            {
+                "action": "settings_update",
+                "agent_id": "target",
+                "settings": {"context_window_limit": None},
+            },
+        )
+        assert unset["settings"]["llm_config"]["context_window_limit"] is None  # type: ignore[index]
+
+    asyncio.run(scenario())
+
+
 def test_runtime_profile_validation_concurrency_and_authorization(tmp_path: Path) -> None:
     async def scenario() -> None:
         deps, _events = await _deps(tmp_path)

@@ -8,7 +8,6 @@ import type { DocumentLease } from '$lib/document-coordination';
 import { scopedTransaction } from '$lib/offline/scoped-idb';
 
 export interface StoredAttachmentBlob {
-  attempted?: boolean;
   local_id: string;
   /** File bytes until the upload succeeds; then dropped in favour of `result`. */
   blob?: Blob | null;
@@ -25,7 +24,10 @@ const DB_NAME = ATTACHMENT_UPLOADS_DB_NAME;
 const DB_VERSION = 1;
 const STORE = 'blobs';
 const TIMEOUT_MS = 5_000;
-/** Larger files upload only from memory; they cannot survive a reload. */
+/**
+ * Larger files are not stored here: they upload from memory only, and after
+ * a reload the user attaches them again. The outbox keeps their metadata.
+ */
 export const MAX_DURABLE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 /** Orphaned blobs (message deleted, upload long done) are pruned after this. */
 const BLOB_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;

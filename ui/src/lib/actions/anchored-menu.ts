@@ -9,6 +9,7 @@
  */
 export interface AnchoredMenuOptions {
   preferredSide?: 'above' | 'below';
+  align?: 'start' | 'end';
 }
 
 const MARGIN = 8;
@@ -19,6 +20,7 @@ export function anchoredMenu(node: HTMLElement, options: AnchoredMenuOptions = {
   const trigger = details?.querySelector('summary');
   if (!details || !trigger) return {};
   let preferredSide = options.preferredSide ?? 'below';
+  let align = options.align ?? 'end';
   const popover = typeof node.showPopover === 'function';
   if (popover) node.setAttribute('popover', 'manual');
   let frame = 0;
@@ -47,7 +49,7 @@ export function anchoredMenu(node: HTMLElement, options: AnchoredMenuOptions = {
     const height = Math.min(rect.height, space);
     node.style.maxHeight = `${space}px`;
     node.style.top = `${openAbove ? anchor.top - GAP - height : anchor.bottom + GAP}px`;
-    const left = Math.min(anchor.right - rect.width, width - MARGIN - rect.width);
+    const left = Math.min(align === 'start' ? anchor.left : anchor.right - rect.width, width - MARGIN - rect.width);
     node.style.left = `${Math.max(MARGIN, left)}px`;
   }
   const schedule = () => { if (!frame) frame = requestAnimationFrame(place); };
@@ -60,8 +62,9 @@ export function anchoredMenu(node: HTMLElement, options: AnchoredMenuOptions = {
     }
   }
   function choose(event: MouseEvent) {
-    const target = event.target as Element | null;
-    if (target?.closest('a[href], [aria-haspopup="dialog"], [data-menu-close]')) details!.open = false;
+    const control = (event.target as Element | null)?.closest('a[href], [aria-haspopup="dialog"], [data-menu-close]');
+    // A nested disclosure's summary opens its own panel inside this menu, so the menu stays open.
+    if (control && control.tagName !== 'SUMMARY') details!.open = false;
   }
   const resize = new ResizeObserver(schedule);
   resize.observe(node);
@@ -72,7 +75,11 @@ export function anchoredMenu(node: HTMLElement, options: AnchoredMenuOptions = {
   window.visualViewport?.addEventListener('resize', schedule);
   toggle();
   return {
-    update(next: AnchoredMenuOptions = {}) { preferredSide = next.preferredSide ?? 'below'; schedule(); },
+    update(next: AnchoredMenuOptions = {}) {
+      preferredSide = next.preferredSide ?? 'below';
+      align = next.align ?? 'end';
+      schedule();
+    },
     destroy() {
       cancelAnimationFrame(frame);
       resize.disconnect();

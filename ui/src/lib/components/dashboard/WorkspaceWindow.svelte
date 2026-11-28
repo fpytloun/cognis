@@ -1,12 +1,16 @@
 <script lang="ts">
-  import { onDestroy, onMount, type Snippet } from 'svelte';
+  import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
   import ExternalLink from 'lucide-svelte/icons/external-link';
+  import FileText from 'lucide-svelte/icons/file-text';
   import LayoutGrid from 'lucide-svelte/icons/layout-grid';
   import Minus from 'lucide-svelte/icons/minus';
   import PanelRightClose from 'lucide-svelte/icons/panel-right-close';
   import PanelRightOpen from 'lucide-svelte/icons/panel-right-open';
   import X from 'lucide-svelte/icons/x';
   import { keepInViewport } from '$lib/actions/keep-in-viewport';
+  import { workspaceWindowStatusLabel } from '$lib/dashboard/workspace-activity';
+  import DeliverableIcon from '$lib/components/DeliverableIcon.svelte';
+  import { provideHostedWindow } from '$lib/components/document/hosted-window';
 
   import {
     type WorkspaceInteraction,
@@ -23,7 +27,10 @@
     onSnapPreview,
     inspectorExpanded,
     inspectorControlsId,
+    inspectorName = 'conversation inspector',
     onToggleInspector,
+    parkWhenMinimized = false,
+    canPark = () => true,
     children,
   } = $props<{
     window: WorkspaceWindowState;
@@ -32,9 +39,34 @@
     onSnapPreview?: (target: WorkspaceSnapTarget | null) => void;
     inspectorExpanded?: boolean;
     inspectorControlsId?: string;
+    /** What the panel toggle opens and closes, for its label. */
+    inspectorName?: string;
     onToggleInspector?: () => void;
+    /** Unmount the body while minimized; the content must restore its own state. */
+    parkWhenMinimized?: boolean;
+    /** Asked when the park delay ends; false keeps the body for another delay. */
+    canPark?: () => boolean;
     children: Snippet;
   }>();
+
+  // A document window lends its title bar to the document's own controls.
+  // A window's key, and with it its kind, never changes.
+  const hostsDocument = untrack(() => window.kind === 'artifact' || window.kind === 'deliverable');
+  const hosted = hostsDocument ? provideHostedWindow() : null;
+  const controlsSlot = hosted?.slot;
+  const liveBadge = hosted?.badge;
+  const openLive = hosted?.openLive;
+  // Stale or failed data makes the closed panel's toggle the way to Live status, as the Details toggle does
+  // elsewhere; once the panel is open the same toggle closes it, the badge staying on it.
+  const opensLive = $derived(!!$liveBadge && !!$openLive && !inspectorExpanded);
+  const toggleLabel = $derived(
+    opensLive ? ($liveBadge === 'error' ? 'Data could not be loaded. Open live status' : 'Data is out of date. Open live status')
+      : inspectorExpanded ? `Close ${inspectorName}` : `Open ${inspectorName}`,
+  );
+  function toggleInspector(): void {
+    if (opensLive) $openLive?.();
+    else onToggleInspector?.();
+  }
 
   let interaction = $state.raw<{
     token: WorkspaceInteraction;
@@ -56,6 +88,17 @@
   let minimizationInitialized = false;
   let openingTimer: ReturnType<typeof setTimeout> | null = null;
   let restoreTimer: ReturnType<typeof setTimeout> | null = null;
+  let parkTimer: ReturnType<typeof setTimeout> | null = null;
+  // Quick dock switching keeps the live body (scroll, selection, open menus);
+  // a window left minimized longer releases it. A window restored minimized
+  // still mounts first, so its content can finish work such as an outbox drain
+  // before it parks.
+  const PARK_AFTER_MS = 30_000;
+  const NON_VALUE_INPUT_TYPES = new Set(['file', 'hidden', 'button', 'submit', 'reset', 'image']);
+  let parked = $state(false);
+  // Form fields the user changed; only their own component state holds the value.
+  let editedFields = new WeakSet<Element>();
+  let editedFieldList: WeakRef<Element>[] = [];
   const presets: Array<[WorkspacePreset, string]> = [
     ['center', 'Center / default'],
     ['left', 'Left 50%'],
@@ -80,6 +123,42 @@
     queueMicrotask(() => panelElement?.focus({ preventScroll: true }));
   });
 
+  function recordEdit(event: Event): void {
+    const field = event.target;
+    if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement)) return;
+    if (field instanceof HTMLInputElement && NON_VALUE_INPUT_TYPES.has(field.type)) return;
+    if (field.closest('[data-draft-persisted]') || editedFields.has(field)) return;
+    editedFields.add(field);
+    editedFieldList.push(new WeakRef(field));
+  }
+
+  /**
+   * A field the user changed holds input that would be lost on unmount while
+   * it is still shown and, for text, not empty. Submitted forms disappear or
+   * clear themselves; fields whose owner saves a draft opt out with
+   * `data-draft-persisted`.
+   */
+  function holdsUnsavedInput(): boolean {
+    editedFieldList = editedFieldList.filter((ref) => ref.deref()?.isConnected);
+    return editedFieldList.some((ref) => {
+      const field = ref.deref();
+      if (field instanceof HTMLInputElement && (field.type === 'checkbox' || field.type === 'radio')) return true;
+      return field instanceof HTMLSelectElement || (field as HTMLInputElement | HTMLTextAreaElement).value !== '';
+    });
+  }
+
+  function schedulePark(): void {
+    parkTimer = setTimeout(() => {
+      parkTimer = null;
+      if (!holdsUnsavedInput() && canPark()) {
+        parked = true;
+        editedFields = new WeakSet();
+        editedFieldList = [];
+      }
+      else schedulePark();
+    }, PARK_AFTER_MS);
+  }
+
   $effect(() => {
     const minimized = current.minimized;
     if (minimized) {
@@ -87,7 +166,13 @@
       restoring = false;
       if (restoreTimer) clearTimeout(restoreTimer);
       restoreTimer = null;
-    } else if (minimizationInitialized && previousMinimized) {
+      if (parkWhenMinimized && !parked && !parkTimer) schedulePark();
+    } else {
+      if (parkTimer) clearTimeout(parkTimer);
+      parkTimer = null;
+      parked = false;
+    }
+    if (!minimized && minimizationInitialized && previousMinimized) {
       restoring = true;
       if (restoreTimer) clearTimeout(restoreTimer);
       restoreTimer = setTimeout(() => {
@@ -110,6 +195,7 @@
     finishInteraction(false, true);
     if (openingTimer) clearTimeout(openingTimer);
     if (restoreTimer) clearTimeout(restoreTimer);
+    if (parkTimer) clearTimeout(parkTimer);
   });
 
   $effect(() => {
@@ -144,7 +230,7 @@
     if (
       kind === 'move'
       && event.target instanceof Element
-      && event.target.closest('button, a, details, summary, [role="menu"]')
+      && event.target.closest('button, a, details, summary, input, [role="menu"], [data-find-bar]')
     ) return;
     event.preventDefault();
     event.stopPropagation();
@@ -252,7 +338,7 @@
 >
   <header
     role="presentation"
-    class="app-keyboard-stable-header relative z-20 flex min-h-[40px] shrink-0 select-none items-center gap-1.5 border-b border-separator bg-chrome/95 material-chrome px-2.5"
+    class="window-title-bar app-keyboard-stable-header relative z-20 flex min-h-[40px] shrink-0 select-none items-center gap-1.5 border-b border-separator bg-chrome/95 material-chrome px-2.5"
     data-testid={`workspace-window-drag-${current.key}`}
     style="touch-action:none"
     onpointerdown={(event) => startInteraction(event, 'move')}
@@ -260,28 +346,39 @@
     onpointercancel={(event) => endInteraction(event, true)}
     onlostpointercapture={(event) => endInteraction(event, true)}
   >
+    {#if hostsDocument}
+      <span class="window-document-icon flex shrink-0">
+        <DeliverableIcon icon={current.icon ? { ...current.icon, alt: '' } : null}>
+          {#snippet fallback()}<FileText class="h-3.5 w-3.5 text-muted" aria-hidden="true" />{/snippet}
+        </DeliverableIcon>
+      </span>
+    {/if}
     <div class="min-w-0 flex-1">
       <h2 class="truncate text-sm font-semibold text-strong">{current.title}</h2>
-      {#if current.status}<p class="truncate text-[10px] uppercase tracking-wide text-muted">{current.status}</p>{/if}
+      {#if workspaceWindowStatusLabel(current)}<p class="truncate text-xs text-muted">{workspaceWindowStatusLabel(current)}</p>{/if}
     </div>
+    {#if controlsSlot}<div bind:this={$controlsSlot} class="window-controls-slot flex min-w-0 items-center" data-testid={`workspace-window-controls-${current.key}`}></div>{/if}
     {#if onToggleInspector}
       <button
         bind:this={inspectorToggleElement}
-        aria-label={inspectorExpanded ? 'Close conversation inspector' : 'Open conversation inspector'}
+        aria-label={toggleLabel}
         aria-expanded={inspectorExpanded}
         aria-controls={inspectorControlsId}
-        class={`workspace-control grid place-items-center rounded-lg text-secondary hover:bg-raised hover:text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
+        class={`workspace-control relative grid shrink-0 place-items-center rounded-lg text-secondary hover:bg-raised hover:text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
         data-testid={`workspace-window-inspector-${current.key}`}
         type="button"
-        title={inspectorExpanded ? 'Close conversation inspector' : 'Open conversation inspector'}
-        onclick={onToggleInspector}
+        title={toggleLabel}
+        data-badge={$liveBadge ?? undefined}
+        onclick={toggleInspector}
       >
         {#if inspectorExpanded}<PanelRightClose class="h-4 w-4" />{:else}<PanelRightOpen class="h-4 w-4" />{/if}
+        {#if $liveBadge}<i class="window-live-badge" aria-hidden="true"></i>{/if}
       </button>
     {/if}
     <a
       aria-label="Open full page"
-      class={`grid place-items-center rounded-lg text-secondary hover:bg-raised hover:text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
+      class:window-document-optional={hostsDocument}
+      class={`grid shrink-0 place-items-center rounded-lg text-secondary hover:bg-raised hover:text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
       data-testid={`workspace-window-external-${current.key}`}
       href={current.canonicalHref}
       title="Open full page"
@@ -296,6 +393,15 @@
         <LayoutGrid class="h-3.5 w-3.5" />
       </summary>
       <div class="absolute right-0 top-full z-10 mt-1 w-40 rounded-xl border border-control-border bg-surface p-1 shadow-xl" role="menu" use:keepInViewport>
+        {#if hostsDocument}
+          <!-- The title bar's own link gives way to the document controls in a narrow window; it moves here. -->
+          <a
+            class="window-narrow-only block w-full rounded-lg px-3 py-2 text-left text-sm text-foreground hover:bg-raised"
+            data-testid={`workspace-window-external-menu-${current.key}`}
+            href={current.canonicalHref}
+            role="menuitem"
+          >Open full page</a>
+        {/if}
         {#each presets as item}
           <button
             class="block w-full rounded-lg px-3 py-2 text-left text-sm text-foreground hover:bg-raised"
@@ -308,7 +414,7 @@
     </details>
     <button
       aria-label="Minimize"
-      class={`workspace-control grid place-items-center rounded-lg border border-warning-border bg-warning-subtle text-warning/80 hover:border-warning-border hover:bg-warning-subtle hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning/60 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
+      class={`workspace-control grid shrink-0 place-items-center rounded-lg border border-warning-border bg-warning-subtle text-warning/80 hover:border-warning-border hover:bg-warning-subtle hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning/60 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
       data-testid={`workspace-window-minimize-${current.key}`}
       type="button"
       title="Minimize"
@@ -316,7 +422,7 @@
     ><Minus class="h-4 w-4" /></button>
     <button
       aria-label="Close"
-      class={`workspace-control grid place-items-center rounded-lg border border-danger-border bg-danger-subtle text-danger/80 hover:border-danger-border hover:bg-danger-subtle hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/60 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
+      class={`workspace-control grid shrink-0 place-items-center rounded-lg border border-danger-border bg-danger-subtle text-danger/80 hover:border-danger-border hover:bg-danger-subtle hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/60 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
       data-testid={`workspace-window-close-${current.key}`}
       type="button"
       title="Close"
@@ -324,8 +430,8 @@
     ><X class="h-4 w-4" /></button>
   </header>
 
-  <div class="min-h-0 flex-1 overflow-hidden overscroll-contain" data-testid={`workspace-window-body-${current.key}`}>
-    {@render children()}
+  <div class="min-h-0 flex-1 overflow-hidden overscroll-contain" data-testid={`workspace-window-body-${current.key}`} oninput={recordEdit} onchange={recordEdit}>
+    {#if !(parkWhenMinimized && parked)}{@render children()}{/if}
   </div>
 
   <button
@@ -351,6 +457,28 @@
 </div>
 
 <style>
+  /* The title bar is the size container the document controls and the icon adapt to. */
+  .window-title-bar { container-type: inline-size; }
+  /* A window this narrow cannot hold the document controls, the window's buttons and the icon (a tablet's 40px
+     buttons need about 520px with gaps and padding): the title gives way first (it truncates to nothing), then
+     the icon and the window's "Open full page" button below. */
+  @container (max-width: 540px) {
+    .window-document-icon { display: none; }
+    /* "Open full page" gives its button to the document controls and moves into the layout menu. */
+    .window-document-optional { display: none; }
+  }
+  /* An open search takes the room the title leaves free; the title truncates first. */
+  .window-controls-slot:has(:global([data-find-open])) { flex: 1 1 auto; }
+  .window-live-badge {
+    position: absolute; top: 18%; right: 18%; width: .5rem; height: .5rem; border-radius: 9999px;
+    background: rgb(var(--color-warning)); box-shadow: 0 0 0 2px rgb(var(--color-surface));
+  }
+  [data-badge='error'] > .window-live-badge { background: rgb(var(--color-danger)); }
+  .window-narrow-only { display: none; }
+  @container (max-width: 540px) {
+    .window-narrow-only { display: block; }
+  }
+
   .workspace-window {
     opacity: 1;
     transform: translateY(0) scale(1);

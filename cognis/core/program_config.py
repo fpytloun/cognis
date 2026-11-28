@@ -13,7 +13,12 @@ PROGRAM_RUNTIME_PROFILE_LABEL = "cognis_runtime_profile"
 
 
 def program_runtime_executor_enabled(executor_config: dict[str, Any] | None) -> bool:
-    """Allow configured pod identities by default; require explicit opt-in otherwise."""
+    """Enable the program runtime unless the executor configuration opts out.
+
+    ``program_runtime.enabled: false`` disables it everywhere; host executors
+    (not labelled as pods) can also opt out with ``host_enabled: false``.
+    Missing configuration means enabled. Malformed configuration fails closed.
+    """
     if not isinstance(executor_config, dict):
         return False
     runtime_config = executor_config.get("config")
@@ -37,7 +42,7 @@ def program_runtime_executor_enabled(executor_config: dict[str, Any] | None) -> 
     )
     if is_configured_pod:
         return True
-    return program_runtime.get("host_enabled") is True
+    return program_runtime.get("host_enabled") is not False
 
 
 def program_tool_allowed(tool: ToolDefinition, enabled: bool) -> bool:

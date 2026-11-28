@@ -68,8 +68,9 @@
     else void onRefresh();
   });
   const useWindows = $derived(windowsEnabled && device !== 'phone');
+  const signedInEmail = $derived($auth.user?.email ?? null);
   $effect(() => {
-    if (!$auth.user || $auth.user.email !== userEmail) return;
+    if (!signedInEmail || signedInEmail !== userEmail) return;
     const owner = userEmail;
     const scope = projectId;
     return registerDashboardLauncher({
@@ -117,7 +118,10 @@
         ...summaries, [patch.conversation_id]: { ...summaries[patch.conversation_id], ...patch },
       };
       if (dashboardRealtimeLoads(event.type, 'reason' in event ? event.reason : undefined).includes('conversations')) {
-        for (const id of loadedChats) void refreshConversation(id);
+        // A targeted change refreshes only that open chat; others are not affected.
+        const target = 'conversation_id' in event && typeof event.conversation_id === 'string' ? event.conversation_id : null;
+        if (target) { if (loadedChats.has(target)) void refreshConversation(target); }
+        else for (const id of loadedChats) void refreshConversation(id);
       }
     });
     const refresh = () => { for (const id of loadedChats) void refreshConversation(id); };

@@ -6,6 +6,8 @@
 source: inline `payload` or immutable `payload_artifact`. The controller
 normalizes the payload and derives canonical Markdown for model-visible
 summaries, channels, compaction, notifications, accessibility, and exports.
+For the authoring rule for data-backed dashboards and routine source updates,
+see [Live artifact data](../guide/rich-deliverables.md#live-artifact-data).
 
 Rich payloads use a renderer-neutral, block-composed shape:
 
@@ -35,11 +37,28 @@ an optional `viewer_identity` for the opening header only:
 }
 ```
 
-`label` is plain trimmed text (1..64 characters). `icon` uses a registered
-semantic icon name and may include plain trimmed `alt`; an icon-only identity
-must provide `alt`. Identity is never inferred and a missing or null value
-renders no placeholder. It cannot contain URLs, placement, title, HTML, SVG,
-CSS, colors, or arbitrary icon source.
+`label` is plain trimmed text (1..64 characters). `icon` declares exactly one
+source: `name`, a registered semantic icon name, or `ref`, an image artifact
+the authoring agent may read (`{"ref": "art_…", "alt": "Coffee cup"}`, or a
+generated `img_…`). An image
+icon and an icon-only identity must provide `alt`. Image icons go through the
+media manifest like figure media: PNG, JPEG or WebP up to 2 MiB, or SVG up to
+64 KiB. The write replaces `ref` with a manifest `key`; a revision may reuse
+that key. SVG is stored as written but every read (viewer, share links,
+exports) returns an allowlist-sanitized copy without scripts, event handlers,
+styles, links, external references or foreign content, served as
+`image/svg+xml` with `nosniff` and a sandboxing CSP, and rendered only as
+`<img>`, never inlined. Identity is never inferred and a missing or null value
+renders no placeholder. It cannot contain URLs, placement, title, HTML, CSS or
+colors.
+
+The resolved icon is part of deliverable metadata, Library and search rows and
+revision summaries as `icon: {kind: "name" | "image", name?, url?, alt?}`; image
+URLs point at the revision's authorized media route. The icon marks the
+document in the Library, chat cards, the viewer header, the revision menu,
+search, and as the favicon and `og:image` of standalone and shared pages. A
+revision that omits `metadata.viewer_identity` inherits its predecessor's; an
+explicit `null` clears it.
 
 There is no primary `kind` or `template_hint`. Canonical writes reject unsupported block
 types and invalid child containers before persistence. The persisted `content`
@@ -173,6 +192,7 @@ interface CanonicalChart {
   stack?: boolean;      // default false
   legend_position?: LegendPosition; // default bottom
   palette_token?: PaletteToken;     // default default
+  series_colors?: Record<string, ChartColor>; // overrides document chart_colors
   source_ids?: string[]; // each value is a non-empty string
   source?: string | null;
   source_url?: string | null;
@@ -188,6 +208,21 @@ x-values must parse as dates/timestamps. `source_ids`, `source`, `source_url`, a
 `observed_at` carry
 the chart's provenance/freshness metadata; they are data, not a request to fetch or
 execute anything.
+
+Series colours are document-wide. `ChartColor` is a hue token (`red`, `orange`,
+`amber`, `yellow`, `lime`, `green`, `teal`, `cyan`, `sky`, `blue`, `indigo`, `violet`,
+`purple`, `pink`, `rose`, `slate`, `black`, `gray`, `white`) or `#rrggbb`; the
+document-level `chart_colors` and a chart's `series_colors` map series or donut
+category names to one. `cognis.rendering.chart_colors` owns the assignment: names
+are keyed case-, space- and diacritic-insensitively, pins come first, literal series
+of every page take palette slots (FNV-1a hash of the key modulo 36, probing by 13)
+in hash order, and each series that only live evaluation produced is assigned on its
+own around them, so its slot does not depend on the evaluated page or params. A
+chart that shows two series with one slot moves the later one for that chart only.
+The evaluation response returns the map as `series_colors` (`{key: slot | pin}`);
+the viewer maps slots and hue tokens to the active theme (`--chart-hue-*` in
+`rich-chart-hues.css`) and derives the same map from a payload it does not
+evaluate. Static exports use the same map with a fixed print palette.
 
 Point ordering is deterministic. Duplicate x-values within one series retain the last
 point. Category points retain author order; linear points sort numerically; time points

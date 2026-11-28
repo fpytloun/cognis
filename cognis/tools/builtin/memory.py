@@ -28,6 +28,12 @@ from cognis.providers.memory.mnemory import MnemoryHTTPStatusError
 logger = get_logger(__name__)
 
 _SOURCE = ToolSource(type="builtin")
+_INFER_DESCRIPTION = (
+    "True (default) extracts facts and deduplicates. False stores the memory as written "
+    "without extraction when the memory service allows it; assistant-role verbatim "
+    "storage must be enabled on the service. The result reports the mode used when "
+    "provided by the service. Long verbatim text may be stored in an attached artifact."
+)
 _MEMORY_REFERENCE_FIELDS = {
     "lineage_id",
     "memory_id",
@@ -201,7 +207,7 @@ MEMORY_ADD_TOOL = ToolDefinition(
             },
             "infer": {
                 "type": "boolean",
-                "description": "Extract facts and dedup (default true). False = store verbatim.",
+                "description": _INFER_DESCRIPTION,
             },
             "role": {
                 "type": "string",
@@ -238,6 +244,7 @@ MEMORY_ADD_BATCH_TOOL = ToolDefinition(
                         "memory_type": {"type": "string"},
                         "categories": {"type": "array", "items": {"type": "string"}},
                         "importance": {"type": "string"},
+                        "infer": {"type": "boolean", "description": _INFER_DESCRIPTION},
                         "role": {"type": "string"},
                         "ttl_days": {"type": "integer"},
                         "labels": {"type": "object"},
@@ -720,7 +727,10 @@ async def _canonical_records(
                         **{key: enrich(child) for key, child in value.items()},
                         "_cognis_alias_record": dict(by_id[memory_id]),
                     }
-                return dict(by_id[memory_id])
+                record = dict(by_id[memory_id])
+                if isinstance(value.get("infer"), bool):
+                    record["infer"] = value["infer"]
+                return record
             return {key: enrich(child) for key, child in value.items()}
         if isinstance(value, list):
             return [enrich(child) for child in value]

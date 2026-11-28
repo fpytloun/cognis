@@ -27,6 +27,7 @@ from cognis.store.queries import (
     bump_executor_reconfigure_generation,
     get_executor_row,
     normalize_executor_desired_config_version,
+    repair_executor_observed_tool_names,
     update_executor_runtime_state,
 )
 from cognis.tools.skills import resolve_skills_for_agent
@@ -142,6 +143,22 @@ def schedule_executor_mcp_retries(
                     )
                     capabilities.mcp_credential_bindings = executor_supports_mcp_credentials(
                         getattr(connection, "capabilities", None)
+                    )
+                    capabilities.program_full_results = (
+                        getattr(
+                            getattr(connection, "capabilities", None),
+                            "program_full_results",
+                            False,
+                        )
+                        is True
+                    )
+                    capabilities.background_shell_stop = (
+                        getattr(
+                            getattr(connection, "capabilities", None),
+                            "background_shell_stop",
+                            False,
+                        )
+                        is True
                     )
                     capabilities.tools = [str(tool["name"]) for tool in observed_tools]
                     runtime_metadata["capabilities"] = capabilities.model_dump(mode="json")
@@ -447,18 +464,16 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                 "degraded",
             }:
                 runtime_metadata = getattr(row, "runtime_metadata", None) or {}
-                observed_tool_names = _cached_observed_tool_names(runtime_metadata)
-                if observed_tool_names is None:
-                    # Compatibility for rows written before capabilities were
-                    # persisted in runtime metadata. The next fast-path write
-                    # stores the compact names and avoids future catalog loads.
+                # Stored beside the catalog, so unlike metadata copied at
+                # executor.ready they cannot lag it. Resuming writes no catalog:
+                # names a previous release cleared are stored again here, or
+                # every turn would keep reading this catalog.
+                names = getattr(row, "observed_tool_names", None)
+                if names is None:
                     async with app.state.session_factory() as session:
-                        legacy_row = await get_executor_row(session, executor_id)
-                    observed_tool_names = [
-                        str(tool.get("name", ""))
-                        for tool in list(getattr(legacy_row, "observed_tools", None) or [])
-                        if tool.get("name")
-                    ]
+                        names = await repair_executor_observed_tool_names(session, executor_id)
+                        await session.commit()
+                observed_tool_names = list(names or [])
                 local_inference_enabled = _fast_path_local_inference_enabled(
                     row,
                     runtime_metadata,
@@ -474,6 +489,22 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                     binary_transfers=(
                         getattr(
                             getattr(current_conn, "capabilities", None), "binary_transfers", False
+                        )
+                        is True
+                    ),
+                    program_full_results=(
+                        getattr(
+                            getattr(current_conn, "capabilities", None),
+                            "program_full_results",
+                            False,
+                        )
+                        is True
+                    ),
+                    background_shell_stop=(
+                        getattr(
+                            getattr(current_conn, "capabilities", None),
+                            "background_shell_stop",
+                            False,
                         )
                         is True
                     ),
@@ -660,6 +691,19 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                     caps_raw.get("binary_transfers") is True
                     and getattr(
                         getattr(current_conn, "capabilities", None), "binary_transfers", False
+                    )
+                    is True
+                ),
+                # Negotiated at executor.ready only, like durable_tool_receipts.
+                program_full_results=(
+                    getattr(
+                        getattr(current_conn, "capabilities", None), "program_full_results", False
+                    )
+                    is True
+                ),
+                background_shell_stop=(
+                    getattr(
+                        getattr(current_conn, "capabilities", None), "background_shell_stop", False
                     )
                     is True
                 ),
@@ -1526,16 +1570,6 @@ def _ollama_runtime_capability(value: Any) -> OllamaRuntimeCapability | None:
         return OllamaRuntimeCapability.model_validate(value)
     except Exception:
         return None
-
-
-def _cached_observed_tool_names(runtime_metadata: dict[str, Any]) -> list[str] | None:
-    capabilities = runtime_metadata.get("capabilities")
-    if not isinstance(capabilities, dict):
-        return None
-    tools = capabilities.get("tools")
-    if not isinstance(tools, list) or any(not isinstance(item, str) for item in tools):
-        return None
-    return list(tools)
 
 
 def _fast_path_local_inference_enabled(

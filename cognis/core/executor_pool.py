@@ -84,7 +84,10 @@ class ResolvedExecutorTarget:
     state: ExecutorAvailability
     enabled_tools: list[str] = field(default_factory=list)
     enabled_tool_groups: list[str] = field(default_factory=list)
-    observed_tools: list[dict[str, Any]] = field(default_factory=list)
+    # Names of the reported catalog (``executors.observed_tool_names``); ``None``
+    # until the executor reports a non-empty catalog. Routing and schema
+    # overlays never need the catalog itself.
+    observed_tool_names: frozenset[str] | None = None
     runtime_state: str = "offline"
     desired_config_version: int = 0
     applied_config_version: int = 0
@@ -97,18 +100,6 @@ class ResolvedExecutorTarget:
     @property
     def usable(self) -> bool:
         return is_state_usable(self.state)
-
-    @property
-    def observed_tool_names(self) -> set[str]:
-        names: set[str] = set()
-        for entry in self.observed_tools:
-            if isinstance(entry, dict):
-                name = entry.get("name") or entry.get("tool_name")
-                if isinstance(name, str) and name:
-                    names.add(name)
-            elif isinstance(entry, str):
-                names.add(entry)
-        return names
 
 
 @dataclass
@@ -191,7 +182,7 @@ async def refresh_executor_eligibility(
             is_primary=target.is_primary,
             selection_source=target.selection_source,
             description=target.description,
-            observed_tools=target.observed_tools,
+            observed_tool_names=target.observed_tool_names,
         )
 
     return ExecutorPool(
@@ -303,8 +294,8 @@ def _target_from_row(
     selection_source: str,
     description: str | None,
     state: ExecutorAvailability,
-    defer_observed_tools: bool = False,
 ) -> ResolvedExecutorTarget:
+    names = getattr(row, "observed_tool_names", None)
     return ResolvedExecutorTarget(
         executor_id=getattr(row, "executor_id", "") or "",
         executor_type=getattr(row, "executor_type", "") or "",
@@ -314,9 +305,7 @@ def _target_from_row(
         state=state,
         enabled_tools=list(getattr(row, "enabled_tools", []) or []),
         enabled_tool_groups=list(getattr(row, "enabled_tool_groups", []) or []),
-        observed_tools=(
-            [] if defer_observed_tools else list(getattr(row, "observed_tools", []) or [])
-        ),
+        observed_tool_names=frozenset(names) if names is not None else None,
         runtime_state=str(getattr(row, "runtime_state", "offline") or "offline"),
         desired_config_version=int(getattr(row, "desired_config_version", 0) or 0),
         applied_config_version=int(getattr(row, "applied_config_version", 0) or 0),
@@ -340,12 +329,17 @@ async def resolve_executor_pool(
     """Resolve the agent's primary + additional executor pool.
 
     Read eligible configurations once and partition into primary and additional
-    buckets. Explicit-only pools do not decode unrelated executors' tool schemas.
-    Primary membership wins on overlap.
-    Eligibility-only reads defer catalogs; refresh retains the turn-owned catalog.
+    buckets. Primary membership wins on overlap. Targets carry the stored tool
+    names; a catalog is read, and its names stored, only for a member whose
+    names were cleared. Eligibility-only reads (``defer_observed_tools``) skip
+    that; refresh retains the turn-owned names.
     """
 
-    from cognis.store.queries import list_executors
+    from cognis.store.queries import (
+        executor_ids_with_observed_tools,
+        list_executors,
+        repair_executor_observed_tool_names,
+    )
 
     execution = agent_execution or {}
     primary_explicit = execution.get("executor_id")
@@ -377,7 +371,7 @@ async def resolve_executor_pool(
             owner_email=executor_owner_email,
             include_shared=True,
             executor_ids=candidate_ids,
-            defer_observed_tools=defer_observed_tools,
+            defer_observed_tools=True,
         )
         rows_by_id = {row.executor_id: row for row in all_rows}
 
@@ -406,7 +400,6 @@ async def resolve_executor_pool(
                         selection_source="explicit",
                         description=None,
                         state=state,
-                        defer_observed_tools=defer_observed_tools,
                     )
                 )
                 seen_ids.add(row.executor_id)
@@ -430,7 +423,6 @@ async def resolve_executor_pool(
                         selection_source="selector",
                         description=None,
                         state=state,
-                        defer_observed_tools=defer_observed_tools,
                     )
                 )
                 seen_ids.add(row.executor_id)
@@ -468,7 +460,6 @@ async def resolve_executor_pool(
                         selection_source="additional_explicit",
                         description=description,
                         state=state,
-                        defer_observed_tools=defer_observed_tools,
                     )
                 )
                 seen_ids.add(row.executor_id)
@@ -489,12 +480,40 @@ async def resolve_executor_pool(
                             selection_source="additional_selector",
                             description=description,
                             state=state,
-                            defer_observed_tools=defer_observed_tools,
                         )
                     )
                     seen_ids.add(row.executor_id)
 
-    return ExecutorPool(primary=primary_targets, additional=additional_targets)
+        unnamed = [
+            target.executor_id
+            for target in [*primary_targets, *additional_targets]
+            if target.row is not None and target.observed_tool_names is None
+        ]
+        if defer_observed_tools or not unnamed:
+            return ExecutorPool(primary=primary_targets, additional=additional_targets)
+        # No stored names: nothing reported yet, or a catalog rewritten by a
+        # release that does not maintain them during a rolling upgrade. Only
+        # the latter has a catalog; store its names once so later turns, and
+        # turns while that executor stays offline, read the column again.
+        cleared = sorted(await executor_ids_with_observed_tools(session, unnamed))
+        repaired: dict[str, list[str] | None] = {}
+        for executor_id in cleared:
+            repaired[executor_id] = await repair_executor_observed_tool_names(
+                session, executor_id, owner_email=executor_owner_email, include_shared=True
+            )
+        if cleared:
+            await session.commit()
+
+    def with_names(target: ResolvedExecutorTarget) -> ResolvedExecutorTarget:
+        names = repaired.get(target.executor_id)
+        return (
+            replace(target, observed_tool_names=frozenset(names)) if names is not None else target
+        )
+
+    return ExecutorPool(
+        primary=[with_names(target) for target in primary_targets],
+        additional=[with_names(target) for target in additional_targets],
+    )
 
 
 def pick_initial_active(pool: ExecutorPool) -> ResolvedExecutorTarget | None:
@@ -547,7 +566,7 @@ def tool_observed_on(
     )
     if not is_tool_enabled(stub, target.enabled_tools, target.enabled_tool_groups):
         return False
-    if not target.observed_tools:
+    if target.observed_tool_names is None:
         # If we have no observation yet, be permissive when the tool is in
         # enabled_tools/enabled_tool_groups. The runtime list_tools call
         # will be the ultimate gate.

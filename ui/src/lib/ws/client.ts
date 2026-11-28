@@ -115,6 +115,7 @@ export class CognisWebSocketClient {
   private listeners = new Set<EventListener>();
   private subscriptions = new Map<string, ConversationSubscription>();
   private chatV2Subscriptions = new Map<string, ChatV2Subscription>();
+  private documentWatches = new Map<string, { deliverable_id: string; mode: 'follow' | 'pinned' }>();
   private queuedMessages: string[] = [];
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
@@ -154,6 +155,16 @@ export class CognisWebSocketClient {
       if (this.executorMonitorRefs === 0 && this.authenticated) {
         this.sendRaw({ type: 'executor_monitor_unsubscribe' });
       }
+    };
+  }
+
+  watchDocument(viewId: string, deliverableId: string, mode: 'follow' | 'pinned'): () => void {
+    const definition = { deliverable_id: deliverableId, mode };
+    this.documentWatches.set(viewId, definition);
+    if (this.authenticated) this.sendRaw({ type: 'watch_document', view_id: viewId, ...definition });
+    return () => {
+      this.documentWatches.delete(viewId);
+      if (this.authenticated) this.sendRaw({ type: 'unwatch_document', view_id: viewId });
     };
   }
 
@@ -662,6 +673,9 @@ export class CognisWebSocketClient {
         this.clearPongTimeout();
         this.state.set({ status: 'connected', attempts: 0, lastError: null, offline: false });
         this.startHeartbeat();
+        for (const [view_id, definition] of this.documentWatches) {
+          this.sendRaw({ type: 'watch_document', view_id, ...definition });
+        }
         if (this.executorMonitorRefs > 0) {
           this.sendRaw({ type: 'executor_monitor_subscribe' });
         }
@@ -689,7 +703,9 @@ export class CognisWebSocketClient {
       }
 
       if (
-        'conversation_id' in payload
+        // A side-thread delta's seq counts that thread's deltas, not the conversation's events.
+        payload.type !== 'side_thread_delta'
+        && 'conversation_id' in payload
         && typeof payload.conversation_id === 'string'
         && 'seq' in payload
         && typeof payload.seq === 'number'
@@ -740,6 +756,10 @@ export class CognisWebSocketClient {
         preserveRefreshOwned: payload.type === 'work_invalidated'
           || (payload.type === 'scope_invalidated' && payload.reason === 'sidebar_changed'),
       });
+    } else if (refreshOnly) {
+      // Not worth aborting, but reads that listeners start next must see the
+      // state this hint announces rather than join an older request.
+      metadataReadFlights.seal();
     }
     for (const listener of this.listeners) {
       listener(payload);

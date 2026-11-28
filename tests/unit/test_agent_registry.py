@@ -58,6 +58,10 @@ def test_system_research_agent_has_expanded_web_tools() -> None:
         "web_crawl",
         "web_map",
         "web_research",
+        "knowledgebase_list",
+        "knowledgebase_get",
+        "knowledgebase_search",
+        "knowledgebase_read_source_context",
     ]
     assert "Separate repo-local findings from external findings" in agent.system_prompt
     assert "web_research" in agent.system_prompt
@@ -70,7 +74,18 @@ def test_system_explore_agent_uses_real_listing_tool() -> None:
     agent = SYSTEM_AGENTS["system:explore"]
     tools = agent.tools or {}
 
-    assert tools.get("builtin_tools") == ["read", "grep", "glob", "lsp", "list_directory", "bash"]
+    assert tools.get("builtin_tools") == [
+        "read",
+        "grep",
+        "glob",
+        "lsp",
+        "list_directory",
+        "bash",
+        "knowledgebase_list",
+        "knowledgebase_get",
+        "knowledgebase_search",
+        "knowledgebase_read_source_context",
+    ]
 
 
 def test_specialist_outputs_keep_role_evidence_without_generic_report_forms() -> None:

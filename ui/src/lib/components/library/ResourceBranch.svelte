@@ -4,18 +4,29 @@
   import MessageSquare from 'lucide-svelte/icons/message-square';
   import ChevronRight from 'lucide-svelte/icons/chevron-right';
   import ListTodo from 'lucide-svelte/icons/list-todo';
+  import Button from '$lib/components/ui/Button.svelte';
   import ResourceRow from './ResourceRow.svelte';
   import ResourceBranch from './ResourceBranch.svelte';
   import type { LibraryFilters, LibraryGroup, LibraryItem } from '$lib/library';
+  import { foldsRuns, groupLabel, runLabel } from '$lib/library-runs';
 
-  let { filters, levels = [], onOpen }: { filters: LibraryFilters; levels?: ('project' | 'conversation')[]; onOpen?: (item: LibraryItem) => void } = $props();
+  type Level = 'project' | 'conversation' | 'run';
+  // `pageSize` makes a long list show its latest runs first; `total` is how many exist, for "Show N older".
+  let { filters, levels = [], onOpen, pageSize, total, datedItems = false }: {
+    filters: LibraryFilters; levels?: Level[]; onOpen?: (item: LibraryItem) => void;
+    pageSize?: number; total?: number; datedItems?: boolean;
+  } = $props();
+  const RUNS_SHOWN = 20;
   let items = $state<LibraryItem[]>([]);
   let groups = $state<LibraryGroup[]>([]);
   let expanded = $state<Set<string>>(new Set());
+  let collapsed = $state<Set<string>>(new Set());
   let loading = $state(false);
   let error = $state('');
   let cursor = $state<string | null>(null);
   let generation = 0;
+  // The plain "By project" view keeps its folders closed; trees open down to the matching files.
+  const searching = $derived(!!filters.q?.trim() && (levels.length > 1 || levels[0] === 'conversation' || levels[0] === 'run'));
   const storageKey = () => `cognis.library.folders:${JSON.stringify([filters, levels])}`;
   async function load(append = false) {
     const current = ++generation;
@@ -23,12 +34,14 @@
     error = '';
     try {
       if (levels.length) {
-        const result = await api.library.groups(filters, levels[0], append ? cursor ?? undefined : undefined);
+        const after = append ? cursor ?? undefined : undefined;
+        const result = pageSize ? await api.library.groups(filters, levels[0], after, pageSize) : await api.library.groups(filters, levels[0], after);
         if (current !== generation) return;
         groups = append ? [...groups, ...result.groups] : result.groups;
         cursor = result.next_cursor;
       } else {
-        const result = await api.library.list(filters, append ? cursor ?? undefined : undefined);
+        const after = append ? cursor ?? undefined : undefined;
+        const result = pageSize ? await api.library.list(filters, after, pageSize) : await api.library.list(filters, after);
         if (current !== generation) return;
         items = append ? [...items, ...result.items] : result.items;
         cursor = result.next_cursor;
@@ -45,6 +58,7 @@
     void key;
     items = [];
     groups = [];
+    collapsed = new Set();
     try {
       const saved: unknown = JSON.parse(sessionStorage.getItem(storageKey()) ?? '[]');
       expanded = new Set(Array.isArray(saved) ? saved.filter((id): id is string => typeof id === 'string') : []);
@@ -52,31 +66,51 @@
     void load();
     return () => { generation += 1; };
   });
+  // A search opens every loaded folder of a tree: each holds a match, and a page has at most 40 folders per level.
+  const isOpen = (id: string) => expanded.has(id) || (searching && !collapsed.has(id));
   function toggle(id: string) {
+    const open = isOpen(id);
     const next = new Set(expanded);
-    if (next.has(id)) next.delete(id); else next.add(id);
+    const hidden = new Set(collapsed);
+    if (open) { next.delete(id); hidden.add(id); } else { next.add(id); hidden.delete(id); }
     expanded = next;
+    collapsed = hidden;
     try { sessionStorage.setItem(storageKey(), JSON.stringify([...next])); } catch { /* Browsing remains available without storage. */ }
+  }
+  const loaded = $derived(levels.length ? groups.length : items.length);
+  const older = $derived(total && pageSize ? Math.min(Math.max(total - loaded, 0), pageSize) : 0);
+  const label = (group: LibraryGroup) => levels[0] === 'run' ? (group.at ? runLabel(group.at) : group.label) : groupLabel(group);
+  // Children of a folded schedule: the files directly when every run made exactly one, else its runs.
+  function childProps(group: LibraryGroup) {
+    if (levels[0] === 'conversation') {
+      const scoped = { ...filters, group_id: group.id };
+      if (!foldsRuns(group)) return { filters: scoped, levels: levels.slice(1) as Level[] };
+      return group.count === group.runs
+        ? { filters: scoped, levels: [] as Level[], pageSize: RUNS_SHOWN, total: group.count, datedItems: true }
+        : { filters: scoped, levels: ['run'] as Level[], pageSize: RUNS_SHOWN, total: group.runs ?? undefined };
+    }
+    return { filters: { ...filters, [levels[0] === 'run' ? 'source_id' : 'project_id']: group.id }, levels: levels.slice(1) as Level[] };
   }
 </script>
 
 <div class="min-w-0" aria-busy={loading}>
   {#each groups as group (group.id)}
+    {@const open = isOpen(group.id)}
     <div class="min-w-0 border-b border-separator/70">
-      <button type="button" class="flex min-h-14 w-full items-center gap-3 px-3 py-3 text-left hover:bg-raised/40 focus-visible:outline focus-visible:outline-accent sm:px-4" aria-expanded={expanded.has(group.id)} onclick={() => toggle(group.id)}>
-        <ChevronRight size={16} class={`shrink-0 text-quiet ${expanded.has(group.id) ? 'rotate-90' : ''}`} />
-        {#if levels[0] === 'project'}<Folder size={19} class="shrink-0 text-accent" />{:else if group.id.startsWith('task:')}<ListTodo size={18} class="shrink-0 text-muted" />{:else}<MessageSquare size={18} class="shrink-0 text-muted" />{/if}
-        <span class="min-w-0 flex-1 break-words text-sm font-medium text-foreground">{group.label}</span>
+      <Button variant="ghost" data-testid="library-folder" class="min-h-14 w-full justify-start gap-3 rounded-none px-3 py-3 text-left font-normal hover:bg-raised/40 sm:px-4 md:min-h-14 md:py-3" aria-expanded={open} onclick={() => toggle(group.id)}>
+        <ChevronRight size={16} class={`shrink-0 text-quiet ${open ? 'rotate-90' : ''}`} />
+        {#if levels[0] === 'project'}<Folder size={19} class="shrink-0 text-accent" />{:else if levels[0] === 'run' || group.kind === 'schedule' || group.kind === 'title'}<ListTodo size={18} class="shrink-0 text-muted" />{:else}<MessageSquare size={18} class="shrink-0 text-muted" />{/if}
+        <span class="min-w-0 flex-1 break-words text-sm font-medium text-foreground">{label(group)}</span>
         <span class="shrink-0 text-xs tabular-nums text-quiet">{group.count}</span>
-      </button>
-      {#if expanded.has(group.id)}
-        <div class="ml-4 min-w-0 border-l border-control-border/70 sm:ml-7">
-          <ResourceBranch filters={{ ...filters, [levels[0] === 'conversation' ? 'source_id' : 'project_id']: group.id }} levels={levels.slice(1)} {onOpen} />
+      </Button>
+      {#if open}
+        <div data-testid="library-branch" class="ml-4 min-w-0 border-l border-control-border/70 sm:ml-7">
+          <ResourceBranch {...childProps(group)} {onOpen} />
         </div>
       {/if}
     </div>
   {/each}
-  {#each items as item (item.id)}<ResourceRow {item} {onOpen} />{/each}
+  {#each items as item (item.id)}<ResourceRow {item} {onOpen} runStart={datedItems ? runLabel(item.run_at ?? item.created_at) : ''} />{/each}
   {#if error}
     <div role="alert" class="p-5 text-sm text-danger">{error} <button class="ml-2 underline" onclick={() => load(items.length > 0 || groups.length > 0)}>Retry</button></div>
   {:else if loading}
@@ -88,6 +122,6 @@
     </div>
   {/if}
   {#if cursor && !loading && !error}
-    <button type="button" class="min-h-12 w-full px-4 py-3 text-sm text-accent hover:bg-raised/40" onclick={() => load(true)}>Load more {levels.length ? 'folders' : 'resources'}</button>
+    <Button variant="ghost" class="min-h-12 w-full rounded-none px-4 py-3 text-accent hover:bg-raised/40" onclick={() => load(true)}>{older ? `Show ${older} older` : `Load more ${levels.length ? 'folders' : 'resources'}`}</Button>
   {/if}
 </div>

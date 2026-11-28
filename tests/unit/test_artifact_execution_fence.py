@@ -184,7 +184,7 @@ def _assert_stored_files(env, artifact_ids: set[str]) -> None:
 
 def _payload(result: ToolResult) -> dict:
     """Decode JSON within the router's normal untrusted-result wrapper."""
-    assert result.output.startswith('<tool_result trust="untrusted">\n')
+    assert result.output.startswith("<tool_result id=")
     return json.loads(result.output.splitlines()[1])
 
 

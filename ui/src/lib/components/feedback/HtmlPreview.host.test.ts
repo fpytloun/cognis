@@ -42,7 +42,7 @@ const source: ResolvedFeedbackSource = {
   context: { kind: 'chat', conversation_id: 'html-host-origin' },
   content_digest: 'a'.repeat(64), lineage_id: null, revision: 1, latest_content_ref: null,
   title: 'HTML host regression', format: 'html', availability: 'available',
-  capabilities: { read: true, comment: true, dispatch: false, moderate: false, disclose: false },
+  capabilities: { read: true, comment: true, act: false, dispatch: false, moderate: false, disclose: false },
   canonical_text: null, permitted_locator_kinds: ['whole', 'html'],
 };
 const viewport = { width_css_px: 640, height_css_px: 400, scroll_x_css_px: 0, scroll_y_css_px: 0, device_pixel_ratio: 1 };

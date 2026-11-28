@@ -1,0 +1,32 @@
+{
+  "type": "report",
+  "title": "Choose a bounded pilot before scaling",
+  "summary": "An illustrative capacity decision, not observed operational data.",
+  "actions": {"prepare": {"label": "Prepare the pilot", "confirm": true, "chat": "Prepare a bounded pilot plan with a named owner, baseline measurements and explicit rollback. Do not start or deploy the pilot."}},
+  "blocks": [
+    {"type": "hero", "eyebrow": "Illustrative decision report", "title": "Pilot first. Scale on evidence.", "subtitle": "A small trial answers the capacity question without committing the whole service."},
+    {"type": "dashboard", "blocks": [
+      {"type": "metric", "label": "Pilot duration", "value": "2 weeks", "icon": "calendar"},
+      {"type": "metric", "label": "Candidate workers", "value": "4", "icon": "activity"},
+      {"type": "metric", "label": "Decision gate", "value": "p95 < 500 ms", "icon": "check"}
+    ]},
+    {"type": "section", "title": "What the pilot must establish", "blocks": [
+      {"type": "markdown", "content": "The pilot tests whether additional workers reduce queue latency without moving the bottleneck to storage. Keep request mix and retry policy constant. Run the same workload on the current pool and the candidate pool, and retain the distribution rather than comparing averages alone.\n\nThe numbers below are a worked scenario, not measurements. Replace them with observed values before using this report to authorize a change. If tail latency improves but errors increase, the capacity hypothesis has not passed. The trial should remain reversible until both conditions hold."}
+    ]},
+    {"type": "chart", "title": "Worked scenario: queue latency under increasing concurrency", "spec_version": "cognis.chart.v1", "chart_type": "line", "series": [
+      {"label": "Current pool", "points": [{"x": "1", "y": 210}, {"x": "2", "y": 320}, {"x": "4", "y": 640}, {"x": "8", "y": 1100}]},
+      {"label": "Candidate pool", "points": [{"x": "1", "y": 200}, {"x": "2", "y": 240}, {"x": "4", "y": 330}, {"x": "8", "y": 470}]}
+    ], "x_axis": {"type": "category", "label": "Concurrent requests"}, "y_axis": {"type": "linear", "label": "p95 latency", "unit": "ms"}, "source": "Illustrative values authored for this example; not observed data."},
+    {"type": "table", "title": "Decision boundaries", "columns": [{"key": "condition", "label": "Condition"}, {"key": "response", "label": "Response"}], "rows": [
+      {"condition": "Latency and errors both improve", "response": "Expand one pool at a time"},
+      {"condition": "Latency improves; errors rise", "response": "Stop and inspect storage pressure"},
+      {"condition": "No material improvement", "response": "Retain the current pool"}
+    ]},
+    {"type": "steps", "title": "Run the experiment", "items": [
+      {"title": "Record the baseline", "content": "Capture request mix, queue latency and errors."},
+      {"title": "Run the bounded pilot", "content": "Change worker count only; keep rollback available."},
+      {"title": "Make the scaling decision", "content": "Compare distributions and document the outcome."}
+    ]},
+    {"type": "action", "title": "Decision", "content": "Prepare the two-week pilot, not a fleet-wide rollout. Name the owner before starting.", "run": "prepare"}
+  ]
+}

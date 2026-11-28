@@ -11,8 +11,14 @@
   import Download from 'lucide-svelte/icons/download';
   import ExternalLink from 'lucide-svelte/icons/external-link';
   import Search from 'lucide-svelte/icons/search';
+  import Library from 'lucide-svelte/icons/library';
+  import Play from 'lucide-svelte/icons/play';
+  import X from 'lucide-svelte/icons/x';
   import { canOpenDeliverableWindow, deliverableWindowUrl, openDeliverableWindow } from '$lib/deliverable-window';
   import { isCompactViewport } from '$lib/stores/viewport';
+  import { getActionsContext } from './actions';
+  const actionContext = getActionsContext();
+  const actionState = actionContext?.state;
 
   export let openFullView: (() => void) | undefined = undefined;
   export let onSearch: (() => void) | undefined = undefined;
@@ -32,9 +38,22 @@
   export let controlsId: string | undefined = undefined;
   export let toggleExpanded: () => void = () => {};
   export let extraActions: Snippet<[boolean?]> | undefined = undefined;
-  export let revisionControls: Snippet | undefined = undefined;
+  export let revisionControls: Snippet<[boolean?]> | undefined = undefined;
   export let audioControls: Snippet | undefined = undefined;
   export let menuActions: Snippet | undefined = undefined;
+  /** The document chat as a ⋯ row; a phone's capsule shows it instead of the Chat button (see DocumentToolbar). */
+  export let chatItem: Snippet | undefined = undefined;
+  /** The Details toggle, drawn immediately left of the close button. */
+  export let detailsToggle: Snippet | undefined = undefined;
+  /** Opens the document's details panel from the ⋯ menu; the row is a plain menu item like the others. */
+  export let onShowDetails: (() => void) | undefined = undefined;
+  export let onClose: (() => void) | undefined = undefined;
+  export let inLibrary = false;
+  /** In the floating document toolbar secondary actions always fold into ⋯, as on phones. */
+  export let toolbar = false;
+  $: compact = toolbar || $isCompactViewport;
+  // Declared actions, or runs this viewer can already see; inspect permission alone leaves nothing to open.
+  $: hasActions = Object.keys($actionState?.definitions ?? {}).length > 0 || ($actionState?.items.length ?? 0) > 0;
   let more: HTMLDetailsElement;
   let copyError = '';
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -94,7 +113,7 @@
 {/snippet}
 <nav data-find-actions class="chat-document-actions" aria-label="Document actions">
   {#if inlineDisclosure && collapsible}{@render collapseControl(true)}{/if}
-  {@render revisionControls?.()}
+  {#if !compact}{@render revisionControls?.(false)}{/if}
   {#if openFullView}
   <button class="document-icon-action" type="button" aria-label="Open fullscreen" title="Open fullscreen" on:click={openFullView}>
     <Maximize aria-hidden="true" />
@@ -102,7 +121,7 @@
   {/if}
   {@render audioControls?.()}
   <!-- On phones download and share move into ⋯ so the title keeps its room. -->
-  {#if !$isCompactViewport}
+  {#if !compact}
     {#if pdfUrl || htmlUrl || markdownUrl}<DownloadMenu {pdfUrl} {htmlUrl} {markdownUrl} />{/if}
     {#if internalUrl || createLink}<ShareMenu {internalUrl} {createLink} />{/if}
   {/if}
@@ -110,9 +129,16 @@
     <summary class="document-icon-action" aria-label="More document actions" title="More document actions">
       <Ellipsis aria-hidden="true" />
     </summary>
-    <div class="chat-document-menu" use:anchoredMenu={{ preferredSide: 'above' }}>
+    <div class="chat-document-menu" use:anchoredMenu={{ preferredSide: toolbar ? 'below' : 'above' }}>
+      {#if compact}{@render revisionControls?.(true)}{/if}
+      {#if actionContext && hasActions}
+        {#await import('$lib/components/ui/Button.svelte') then module}
+          <svelte:component this={module.default} variant="ghost" size="sm" onclick={() => run(() => actionContext.runtime?.open(true))}><Play aria-hidden="true" />Actions</svelte:component>
+        {/await}
+      {/if}
       {#if onSearch}{@render searchControl(true)}{/if}
-      {#if $isCompactViewport}
+      {@render chatItem?.()}
+      {#if compact}
         {#if pdfUrl}<a href={pdfUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />Download PDF</a>{/if}
         {#if htmlUrl}<a href={htmlUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />Download HTML</a>{/if}
         {#if markdownUrl}<a href={markdownUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />Download Markdown</a>{/if}
@@ -120,15 +146,26 @@
       {/if}
       <button type="button" disabled={copyDisabled} on:click={() => run(copyDocument)}><ViewerIcon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy document'}</button>
       {#if collapsible && !openFullView && !inlineDisclosure}{@render collapseControl(false)}{/if}
-      {#if internalUrl}<a href={internalUrl}>Open in Library ↗</a>{/if}
+      {#if internalUrl && !inLibrary}<a href={internalUrl}><Library aria-hidden="true" />Open in Library ↗</a>{/if}
       {#if canOpenWindow}
         <button type="button" on:click={() => run(() => openDeliverableWindow(internalUrl))}><ExternalLink aria-hidden="true" />Open in new window</button>
       {/if}
-      {#if standaloneUrl && !internalUrl}<a href={standaloneUrl} aria-label="Open standalone page" target="_blank" rel="noreferrer">Open standalone page ↗</a>{/if}
+      {#if standaloneUrl && !internalUrl}<a href={standaloneUrl} aria-label="Open standalone page" target="_blank" rel="noreferrer"><ExternalLink aria-hidden="true" />Open standalone page ↗</a>{/if}
       {@render extraActions?.(true)}
       {@render menuActions?.()}
+      {#if onShowDetails}
+        {#await Promise.all([import('$lib/components/ui/Button.svelte'), import('lucide-svelte/icons/info')]) then [module, icon]}
+          <svelte:component this={module.default} variant="ghost" size="sm" type="button" class="details-menu-item" onclick={() => run(onShowDetails)}><svelte:component this={icon.default} aria-hidden="true" />Show details</svelte:component>
+        {/await}
+      {/if}
     </div>
   </details>
+  {@render detailsToggle?.()}
+  {#if onClose}
+    {#await import('$lib/components/ui/Button.svelte') then module}
+      <svelte:component this={module.default} variant="ghost" size="icon" class="document-icon-action" type="button" aria-label="Close" title="Close" onclick={onClose}><X aria-hidden="true" /></svelte:component>
+    {/await}
+  {/if}
   <span class="sr-only" role="status">{copied ? 'Document copied' : ''}</span>
   {#if copyError}<span role="alert">{copyError}</span>{/if}
 </nav>
@@ -142,7 +179,7 @@
   summary::-webkit-details-marker { display: none; }
   .chat-document-menu { position: absolute; right: 0; bottom: calc(100% + .5rem); z-index: 30; width: max-content; min-width: 12rem; max-width: calc(100vw - 2rem); padding: .35rem; border: 1px solid var(--rich-line, rgb(var(--color-control-border))); border-radius: .75rem; background: var(--rich-surface-raised, rgb(var(--color-surface))); color: var(--rich-text, rgb(var(--color-foreground))); box-shadow: 0 8px 24px #0003; }
   .chat-document-menu :global(button), .chat-document-menu a { display: flex; align-items: center; justify-content: flex-start; gap: .5rem; width: 100%; min-height: 2.25rem; height: auto; padding: .4rem .6rem; border: 0; border-radius: .4rem; background: transparent; color: inherit; font: inherit; font-size: 13px; text-align: left; text-decoration: none; cursor: pointer; }
-  .chat-document-menu :global(button:hover), .chat-document-menu a:hover { background: var(--rich-control-active, rgb(var(--color-surface-hover))); }
+  @media (hover: hover) { .chat-document-menu :global(button:hover), .chat-document-menu a:hover { background: var(--rich-control-active, rgb(var(--color-surface-hover))); } }
   button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--rich-accent); outline-offset: 2px; }
   .chat-document-menu :global(select) { max-width: 100%; min-height: 2.25rem; padding: .4rem .6rem; }
   @media (pointer: coarse) {

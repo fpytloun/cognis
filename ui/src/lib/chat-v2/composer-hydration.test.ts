@@ -34,7 +34,7 @@ for (const mode of [null, 'default', 'plan', 'build'] as const) {
         conversation_id: 'conversation', content: hydrated.text, attachments: hydrated.attachments,
         chat_mode: hydrated.chat_mode, status: 'pending',
         created_at: '2026-10-20T00:00:00Z', updated_at: '2026-10-20T00:00:00Z',
-      }, lease, { prepare: async () => {} });
+      }, lease, { prepare: async () => [] });
       const original = await makeSubmission(`${from}conversation`, input).prepare(drafts, outbox);
       const opposite = from === 'cognis-chat-draft:' ? 'cognis:chat-v2-draft:' : 'cognis-chat-draft:';
       const reopened = new DocumentDrafts(), recovered = hydrateComposer(reopened, 'conversation');

@@ -12,7 +12,7 @@ from cognis.core.context_projection import (
     apply_projection_decisions,
     build_compacted_tool_result_placeholder,
     compact_tool_result,
-    project_messages,
+    project_tool_history,
     projection_decision_batches,
     projection_decisions_from_diff,
 )
@@ -148,7 +148,9 @@ def test_projection_keeps_all_call_result_slots_and_records_version_two() -> Non
         {"role": "user", "content": "continue"},
     ]
     original = deepcopy(messages)
-    projection = project_messages(messages, preserve_recent_completed_tool_groups=0)
+    projection = project_tool_history(
+        messages, required_savings_tokens=1, protected_recent_results=0
+    )
     decisions = projection_decisions_from_diff(messages, projection.messages)
     assert decisions == {
         CALL_ID: [{"operation": "compact_result", "rendering_policy_version": 2, "parameters": {}}]
@@ -177,7 +179,9 @@ def test_legacy_marker_is_not_reclassified_or_rewritten_as_version_two() -> None
     legacy = compact_tool_result(source, rendering_policy_version=1)
     decisions = projection_decisions_from_diff([call, source], [call, legacy])
     assert decisions[CALL_ID][0]["rendering_policy_version"] == 1
-    projected = project_messages([call, legacy], preserve_recent_completed_tool_groups=0)
+    projected = project_tool_history(
+        [call, legacy], required_savings_tokens=1, protected_recent_results=0
+    )
     assert projected.messages[1]["content"] == legacy["content"]
     assert projection_decisions_from_diff([call, source], projected.messages) == decisions
     # Old accepted in-memory markers have no explicit internal version.

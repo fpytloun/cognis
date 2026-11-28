@@ -15,12 +15,15 @@
     onSelect,
     part = 'all',
     menu = false,
+    accessorConversationId = '',
   }: {
     current: Deliverable;
     anchorId?: string;
     onSelect: (revision: DeliverableRevisionSummary) => void;
     part?: 'all' | 'notice' | 'switcher';
     menu?: boolean;
+    /** The chat a managed deliverable is read through; its icons need the same access. */
+    accessorConversationId?: string;
   } = $props();
 
   let summaries = new Map<string, DeliverableRevisionSummary>();
@@ -34,8 +37,9 @@
     summaries = new Map(result.revisions.map(revision => [revision.deliverable_id, revision]));
     return result.revisions.map(revision => ({
       id: revision.deliverable_id, revision: revision.revision, title: revision.title,
-      author_email: revision.author_email, author_agent_id: revision.author_agent_id,
+      author_email: revision.author_email, author_disabled: revision.author_disabled, author_agent_id: revision.author_agent_id,
       note: revision.task_id ? 'task output' : null, created_at: revision.created_at, is_latest: revision.is_latest,
+      icon: revision.icon ?? null,
     }));
   }
   function select(option: RevisionOption) {
@@ -54,7 +58,7 @@
   {#if menu}
     {#await switcher() then { default: RevisionSwitcher }}
     <RevisionSwitcher menu label={revisionLabel(current.revision, current.latest_revision)} currentId={current.deliverable_id}
-      load={loadRevisions} onSelect={select} testid="deliverable-revision" />
+      {accessorConversationId} load={loadRevisions} onSelect={select} testid="deliverable-revision" />
     {/await}
   {:else}
   <div class="revision-bar" class:revision-controls={part === 'switcher'} data-testid="deliverable-revision-bar" data-superseded={superseded ? 'true' : undefined}>
@@ -62,7 +66,7 @@
       {#if part !== 'notice'}
         {#await switcher() then { default: RevisionSwitcher }}
         <RevisionSwitcher label={revisionLabel(current.revision, current.latest_revision)} currentId={current.deliverable_id}
-          load={loadRevisions} onSelect={select} testid="deliverable-revision" />
+          {accessorConversationId} load={loadRevisions} onSelect={select} testid="deliverable-revision" />
         {/await}
       {/if}
       {#if showNotice && superseded}

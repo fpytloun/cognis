@@ -74,7 +74,7 @@ it.each([
   const source: ResolvedFeedbackSource = { subject_id: crypto.randomUUID(), source_token: crypto.randomUUID(),
     source: document, context, content_digest: 'a'.repeat(64), availability: 'available',
     permitted_locator_kinds: ['whole'], lineage_id: crypto.randomUUID(), revision: 1, latest_content_ref: null,
-    capabilities: { read: true, comment: true, moderate: true, dispatch: true, disclose: false },
+    capabilities: { read: true, comment: true, act: false, moderate: true, dispatch: true, disclose: false },
     title: 'Current document is not selected-source proof', format: 'plain', canonical_text: null };
   const rows: FeedbackStagedItem[] = threads.flatMap(value => value.entries.map(entry => ({ entry_id: entry.entry_id,
     entry_version_id: entry.entry_version_id, staging_version: 3, inclusion: 'prepared',

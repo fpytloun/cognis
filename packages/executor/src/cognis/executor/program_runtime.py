@@ -24,12 +24,16 @@ from typing import Any
 
 from jupyter_client.manager import AsyncKernelManager
 
+from cognis import json_codec
 from cognis.json_schema import offline_draft202012_validator
 from cognis.models.program import (
+    PROGRAM_INPUT_BUDGET_BYTES,
     ProgramExecutionRequest,
     ProgramResult,
     ProgramToolCall,
+    ProgramToolLookup,
     ProgramToolValue,
+    encode_program_value,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,21 +41,30 @@ logger = logging.getLogger(__name__)
 _DEFAULT_WALL_SECONDS = 120
 _MAX_WALL_SECONDS = 300
 _DEFAULT_CALLS = 50
+_MAX_CALLS = 200
 _DEFAULT_CONCURRENCY = 4
 _INLINE_PREVIEW_BYTES = 32 * 1024
-_DEFAULT_OUTPUT_BYTES = 1024 * 1024
-_MAX_CAPTURE_BYTES = 1024 * 1024
-_IDLE_TTL_SECONDS = 30 * 60
-_MAX_KERNELS = 64
+_MIB = 1024 * 1024
+# What returns to the model: the emitted value plus captured stdout/stderr.
+_DEFAULT_OUTPUT_BYTES = _MIB
+_MAX_OUTPUT_BYTES = _MIB
+_DEFAULT_IDLE_TTL_SECONDS = 60 * 60
+_DEFAULT_MAX_KERNELS = 32
 _MAX_PENDING_CHILD_CALLS = 8
 _INTERRUPT_GRACE_SECONDS = 2.0
-_MAX_IPC_MESSAGE_BYTES = 1024 * 1024
+# Slack for the JSON envelope of one kernel socket line around its payload.
+_IPC_ENVELOPE_BYTES = 64 * 1024
+# Kernel requests (calls, lookups, emit) stay small; an emit beyond the output
+# budget is reported by size instead of being sent.
+_MAX_KERNEL_REQUEST_BYTES = _MAX_OUTPUT_BYTES + _IPC_ENVELOPE_BYTES
+# One response line to the kernel carries at most one budgeted nested result.
+_MAX_KERNEL_RESPONSE_BYTES = PROGRAM_INPUT_BUDGET_BYTES + _IPC_ENVELOPE_BYTES
 _MAX_CHILD_REFERENCES = 128
 _TERMINAL_SCOPE_REASONS = frozenset(
     {"conversation_terminal", "task_terminal", "workflow_terminal", "scope_terminal"}
 )
 
-ToolCallHandler = Callable[[ProgramToolCall], Awaitable[ProgramToolValue]]
+ToolCallHandler = Callable[[ProgramToolCall | ProgramToolLookup], Awaitable[ProgramToolValue]]
 OutputCallback = Callable[[str, str], Awaitable[None]]
 
 
@@ -84,6 +97,7 @@ class _ExecutionState:
     completed: int = 0
     failed: int = 0
     output_bytes: int = 0
+    input_bytes: int = 0
     child_call_references: list[str] = field(default_factory=list)
     child_call_overflow: bool = False
     sequence_ids: dict[int, str] = field(default_factory=dict)
@@ -115,6 +129,31 @@ class _ExecutionState:
         else:
             self.child_call_overflow = True
 
+    def fail(self, error: ProgramRuntimeError) -> ProgramRuntimeError:
+        """Record ``error`` as the run's failure unless an earlier one caused it.
+
+        Later consequences such as tasks left pending at the cell boundary must
+        not replace the first failure. Unknown nested outcomes are assigned
+        directly and always take precedence.
+        """
+        if self.failed_error is None:
+            self.failed_error = error
+        return error
+
+    def output_budget_error(self) -> ProgramRuntimeError:
+        return ProgramRuntimeError(
+            "budget_exceeded",
+            f"Program output exceeded its {_size_label(self.output_budget)} output budget "
+            "(emitted value plus printed output).",
+        )
+
+    def input_budget_error(self) -> ProgramRuntimeError:
+        return ProgramRuntimeError(
+            "budget_exceeded",
+            f"Nested tool results exceeded the {_size_label(PROGRAM_INPUT_BUDGET_BYTES)} input budget "
+            "of this program run.",
+        )
+
 
 @dataclass(slots=True)
 class _KernelSession:
@@ -145,6 +184,15 @@ def _json_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def _size_label(size: int) -> str:
+    return f"{size // _MIB} MiB" if size % _MIB == 0 else f"{size}-byte"
+
+
+def _ipc_line(value: Any) -> bytes:
+    """Encode one kernel socket response as compact UTF-8 JSON, without its newline."""
+    return json_codec.encode(value)
+
+
 def _bootstrap_code(socket_path: str, token: str) -> str:
     """Install the small async API in the kernel namespace."""
     return f"""
@@ -163,7 +211,7 @@ _ptc_tools = {{}}
 _ptc_aliases = {{}}
 _ptc_inputs = {{}}
 _ptc_managed_tasks = set()
-_ptc_current = {{"program_id": "", "execution_id": "", "generation": 0}}
+_ptc_current = {{"program_id": "", "execution_id": "", "generation": 0, "output_bytes": 0}}
 
 class ToolExecutionError(RuntimeError):
     def __init__(self, value):
@@ -182,25 +230,39 @@ class ToolValue:
         self.recovery_reference = value.get("recovery_reference")
         self.is_error = value.get("is_error", False)
         self.outcome_certainty = value.get("outcome_certainty", "known")
+        self.trust = value.get("trust")
     def __repr__(self):
-        return f"ToolValue(format={{self.format!r}}, call_id={{self.call_id!r}}, truncated={{self.truncated!r}})"
+        return f"ToolValue(format={{self.format!r}}, call_id={{self.call_id!r}}, truncated={{self.truncated!r}}, trust={{self.trust!r}})"
+
+def _ptc_next_sequence():
+    global _ptc_sequence
+    _ptc_sequence += 1
+    return _ptc_sequence
 
 class _ToolStub:
     def __init__(self, descriptor):
         self.descriptor = descriptor
         self.__name__ = descriptor["alias"]
-        self.__doc__ = descriptor["description"]
-        self.__signature__ = _ptc_signature(descriptor["input_schema"])
+        self.__doc__ = descriptor.get("description", "")
+        self.__signature__ = _ptc_signature(descriptor.get("input_schema") or {{}})
     async def __call__(self, **arguments):
-        global _ptc_sequence
-        _ptc_sequence += 1
         return await _ptc_request({{
             "kind": "tool_call",
-            "sequence": _ptc_sequence,
+            "sequence": _ptc_next_sequence(),
             "tool_id": self.descriptor["tool_id"],
             "schema_hash": self.descriptor["schema_hash"],
             "arguments": arguments,
         }})
+
+class _LazyToolStub:
+    # Resolves its descriptor through the controller at call time, so a
+    # retained wrapper always uses the current execution's plan.
+    def __init__(self, key):
+        self._key = key
+        self.__name__ = key
+    async def __call__(self, **arguments):
+        descriptor = await cognis.tools.describe(self._key)
+        return await _ToolStub(descriptor)(**arguments)
 
 def _ptc_signature(schema):
     props = schema.get("properties", {{}})
@@ -214,7 +276,7 @@ def _ptc_signature(schema):
     return _ptc_inspect.Signature(parameters)
 
 async def _ptc_request(payload):
-    reader, writer = await _ptc_asyncio.open_unix_connection(_ptc_socket_path, limit={_MAX_IPC_MESSAGE_BYTES})
+    reader, writer = await _ptc_asyncio.open_unix_connection(_ptc_socket_path, limit={_MAX_KERNEL_RESPONSE_BYTES})
     try:
         message = {{
             "token": _ptc_token,
@@ -240,53 +302,64 @@ async def _ptc_request(payload):
         writer.close()
         await writer.wait_closed()
 
+_ptc_lookup_sequence = 0
+
+async def _ptc_lookup(operation, query, limit):
+    # Lookups are read-only and never deduplicated, so they use their own
+    # counter and leave tool-call sequences dense.
+    global _ptc_lookup_sequence
+    _ptc_lookup_sequence += 1
+    value = await _ptc_request({{
+        "kind": "tool_lookup",
+        "sequence": _ptc_lookup_sequence,
+        "operation": operation,
+        "query": query,
+        "limit": limit,
+    }})
+    return value.data
+
 class _ToolNamespace:
     async def search(self, query, limit=10):
-        text = str(query).casefold()
-        matches = [
-            descriptor
-            for descriptor in _ptc_aliases.values()
-            if text in descriptor["name"].casefold()
-            or text in descriptor["tool_id"].casefold()
-            or text in descriptor["alias"].casefold()
-            or text in descriptor["description"].casefold()
-        ]
-        def rank(descriptor):
-            identifiers = tuple(
-                descriptor[key].casefold() for key in ("tool_id", "name", "alias")
-            )
-            if text in identifiers:
-                return 0
-            if text in identifiers[1] or text in identifiers[2]:
-                return 1
-            return 2
-        matches.sort(key=rank)
-        return matches[:max(0, min(int(limit), 50))]
+        bounded = max(1, min(int(limit), 50))
+        # Summaries without schemas; describe() returns one full descriptor.
+        summaries = await _ptc_lookup("search", str(query), bounded) or []
+        return [dict(summary) for summary in summaries]
     async def describe(self, tool_id):
+        key = str(tool_id)
         for descriptor in _ptc_aliases.values():
-            if tool_id in (descriptor["tool_id"], descriptor["alias"], descriptor["name"]):
+            if key in (descriptor["tool_id"], descriptor["alias"], descriptor["name"]):
                 return dict(descriptor)
-        raise KeyError("Tool is not in this execution plan")
+        descriptor = await _ptc_lookup("describe", key, 1)
+        if not descriptor:
+            raise KeyError("Tool is not in this execution plan")
+        _ptc_aliases[descriptor["alias"]] = descriptor
+        return dict(descriptor)
     def load(self, descriptor):
+        if isinstance(descriptor, dict) and descriptor.get("tool_id") and descriptor.get("schema_hash"):
+            return _ToolStub(descriptor)
         tool_id = descriptor.get("tool_id") if isinstance(descriptor, dict) else descriptor
-        for item in _ptc_aliases.values():
-            if item["tool_id"] == tool_id:
-                return _ToolStub(item)
-        raise KeyError("Tool is not in this execution plan")
+        if not isinstance(tool_id, str) or not tool_id:
+            raise KeyError("Tool is not in this execution plan")
+        return _LazyToolStub(tool_id)
     def __getattr__(self, alias):
-        descriptor = _ptc_aliases.get(alias)
-        if descriptor is None:
+        if alias.startswith("_"):
             raise AttributeError(alias)
         stub = _ptc_tools.get(alias)
         if stub is None:
-            stub = _ToolStub(descriptor)
+            stub = _LazyToolStub(alias)
             _ptc_tools[alias] = stub
         return stub
 
 class _Cognis:
     tools = _ToolNamespace()
     async def emit(self, value):
-        await _ptc_request({{"kind": "emit", "value": value}})
+        # A value over the output budget is reported by size: it fails that
+        # budget instead of overrunning the bounded request channel.
+        size = len(_ptc_json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        if size > _ptc_current["output_bytes"]:
+            await _ptc_request({{"kind": "emit", "value_bytes": size}})
+        else:
+            await _ptc_request({{"kind": "emit", "value": value}})
     def create_task(self, coro, *, name=None):
         task = _ptc_asyncio.create_task(coro, name=name)
         _ptc_managed_tasks.add(task)
@@ -300,6 +373,32 @@ inputs = {{}}
 def _configured_state_ledger_path() -> Path:
     configured_path = os.environ.get("COGNIS_PTC_STATE_PATH")
     return Path(configured_path or str(Path.home() / ".cognis" / "program_runtime_state.json"))
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = int(raw)
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+async def _settle_under_lock(teardown: Awaitable[Any]) -> None:
+    """Finish kernel teardown before the caller can release the runtime lock.
+
+    A cancelled caller would otherwise unwind its lock while the kernel is marked
+    dead but still registered, letting terminate_scope or reset race the ledger.
+    """
+    task = asyncio.ensure_future(teardown)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(task)
+        raise
 
 
 def executor_state_ledger_path(executor_id: str) -> Path:
@@ -331,6 +430,10 @@ class ProgramRuntime:
         # A lost ledger must not make stale generation 1 requests valid again.
         # Keep the fallback within JavaScript's exact-integer range.
         self._initial_generation = secrets.randbelow(1 << 52) + 1
+        self._idle_ttl_seconds = _positive_int_env(
+            "COGNIS_PTC_IDLE_TTL_SECONDS", _DEFAULT_IDLE_TTL_SECONDS
+        )
+        self._max_kernels = _positive_int_env("COGNIS_PTC_MAX_KERNELS", _DEFAULT_MAX_KERNELS)
         self._load_state_ledger()
         self._lock = asyncio.Lock()
         self._closed = False
@@ -360,14 +463,6 @@ class ProgramRuntime:
                 offline_draft202012_validator(request.output_schema).check_schema(
                     request.output_schema
                 )
-            for descriptor in request.tools:
-                offline_draft202012_validator(descriptor.input_schema).check_schema(
-                    descriptor.input_schema
-                )
-                if descriptor.output_schema is not None:
-                    offline_draft202012_validator(descriptor.output_schema).check_schema(
-                        descriptor.output_schema
-                    )
             json.dumps(request.inputs, ensure_ascii=False, allow_nan=False)
         except Exception as exc:
             return self._failure(
@@ -376,25 +471,12 @@ class ProgramRuntime:
                 f"Program tool or output schema is invalid ({type(exc).__name__}).",
             )
         code_digest = hashlib.sha256(request.code.encode("utf-8")).hexdigest()
-        manifest = [item.model_dump(mode="json") for item in request.tools]
-        manifest_digest = hashlib.sha256(
-            json.dumps(
-                manifest,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        # The tool plan stays on the controller, which resolves and verifies every
+        # descriptor; the executor only echoes the plan digest.
+        manifest_digest = request.tool_manifest_digest
         if request.code_digest is not None and request.code_digest != code_digest:
             return self._failure(
                 request, "program_digest_mismatch", "Program digest does not match."
-            )
-        if (
-            request.tool_manifest_digest is not None
-            and request.tool_manifest_digest != manifest_digest
-        ):
-            return self._failure(
-                request, "tool_manifest_mismatch", "Program tool manifest does not match."
             )
         if request.mode == "workflow" and (
             request.program_digest is None
@@ -420,14 +502,12 @@ class ProgramRuntime:
         limits = request.limits
         wall_seconds = _bounded_limit(limits.wall_seconds, _DEFAULT_WALL_SECONDS, _MAX_WALL_SECONDS)
         output_budget = _bounded_limit(
-            limits.output_bytes, _DEFAULT_OUTPUT_BYTES, _MAX_CAPTURE_BYTES
+            limits.output_bytes, _DEFAULT_OUTPUT_BYTES, _MAX_OUTPUT_BYTES
         )
-        max_calls = _bounded_limit(limits.max_calls, _DEFAULT_CALLS, _DEFAULT_CALLS)
+        max_calls = _bounded_limit(limits.max_calls, _DEFAULT_CALLS, _MAX_CALLS)
         concurrency = _bounded_limit(limits.concurrency, _DEFAULT_CONCURRENCY, _DEFAULT_CONCURRENCY)
-        if any(not descriptor.read_only for descriptor in request.tools):
-            # Mutating child calls are serialized in v1. This bounds the
-            # reconciliation surface when a connection is interrupted.
-            concurrency = 1
+        # Mutating child calls are serialized by the controller, which owns the
+        # plan and admits at most one child at a time for a writable plan.
         self._known_generation(request.scope_id)
         session: _KernelSession | None = None
         reused = False
@@ -441,7 +521,7 @@ class ProgramRuntime:
         state_lost_reason: str | None = self._state_lost_reasons.get(request.scope_id)
         program_started = False
         try:
-            session, reused = await self._get_or_start_session(request)
+            session, reused, state_lost_reason = await self._get_or_start_session(request)
             async with session.lock:
                 if not session.alive:
                     raise ProgramRuntimeError("kernel_state_lost", "Kernel state was lost.")
@@ -455,22 +535,18 @@ class ProgramRuntime:
                 )
                 session.current = state
                 await self._serve_ipc(session, state)
-                descriptors = [item.model_dump(mode="json") for item in request.tools]
                 input_json = json.dumps(
                     request.inputs, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-                )
-                descriptors_json = json.dumps(
-                    descriptors, ensure_ascii=False, separators=(",", ":"), allow_nan=False
                 )
                 runtime_guide = self._render_runtime_guide(
                     request=request,
                     generation=session.generation,
-                    eligible_tools=descriptors,
                     limits={
                         "wall_seconds": wall_seconds,
                         "max_calls": max_calls,
                         "concurrency": concurrency,
                         "output_bytes": output_budget,
+                        "input_bytes": PROGRAM_INPUT_BUDGET_BYTES,
                     },
                 )
                 bind = (
@@ -480,6 +556,7 @@ class ProgramRuntime:
                             "program_id": request.program_id,
                             "execution_id": request.execution_id,
                             "generation": session.generation,
+                            "output_bytes": output_budget,
                         }
                     )
                     + "); "
@@ -487,10 +564,7 @@ class ProgramRuntime:
                     + repr(input_json)
                     + ")"
                     + "; "
-                    + "_ptc_aliases = {item['alias']: item for item in "
-                    + "_ptc_json.loads("
-                    + repr(descriptors_json)
-                    + ")}; "
+                    + "_ptc_aliases = {}; "
                     + "cognis.runtime_guide = "
                     + repr(runtime_guide)
                     + "; "
@@ -531,9 +605,7 @@ class ProgramRuntime:
                     )
                 captured_bytes = sum(len(item.encode("utf-8")) for item in stdout)
                 if state.output_bytes > output_budget:
-                    raise ProgramRuntimeError(
-                        "budget_exceeded", "Program output exceeded its configured byte budget."
-                    )
+                    raise state.output_budget_error()
                 if state.failed_error is not None:
                     raise state.failed_error
                 if state.uncertain:
@@ -777,23 +849,28 @@ class ProgramRuntime:
                 "state_ledger_unavailable",
                 "Program state recovery metadata is unavailable.",
             )
-        if self._state_lost_reasons.get(scope_id) in _TERMINAL_SCOPE_REASONS:
-            raise ProgramRuntimeError("scope_terminal", "A terminal program scope cannot be reset.")
-        session = self._sessions.get(scope_id)
-        if session is not None:
-            if session.generation != expected_generation:
+        async with self._lock:
+            # Loads a persisted terminal reason after an executor restart.
+            self._known_generation(scope_id)
+            if self._state_lost_reasons.get(scope_id) in _TERMINAL_SCOPE_REASONS:
+                raise ProgramRuntimeError(
+                    "scope_terminal", "A terminal program scope cannot be reset."
+                )
+            session = self._sessions.get(scope_id)
+            if session is not None:
+                if session.generation != expected_generation:
+                    raise ProgramRuntimeError("stale_generation", "Kernel generation is stale.")
+                if session.busy or session.current is not None:
+                    raise ProgramRuntimeError("kernel_busy", "An active program cannot be reset.")
+                await self._discard_session(session, reason="explicit_reset")
+            elif expected_generation != self._known_generation(scope_id):
                 raise ProgramRuntimeError("stale_generation", "Kernel generation is stale.")
-            if session.busy or session.current is not None:
-                raise ProgramRuntimeError("kernel_busy", "An active program cannot be reset.")
-            await self._discard_session(session, reason="explicit_reset")
-        elif expected_generation != self._known_generation(scope_id):
-            raise ProgramRuntimeError("stale_generation", "Kernel generation is stale.")
-        generation = (
-            self._generations[scope_id]
-            if session is not None
-            else max(expected_generation, self._known_generation(scope_id)) + 1
-        )
-        self._persist_scope(scope_id, generation, active=False, reason="explicit_reset")
+            generation = (
+                self._generations[scope_id]
+                if session is not None
+                else max(expected_generation, self._known_generation(scope_id)) + 1
+            )
+            self._persist_scope(scope_id, generation, active=False, reason="explicit_reset")
         return {
             "state": "reset",
             "kernel_generation": generation,
@@ -811,9 +888,12 @@ class ProgramRuntime:
 
     async def _get_or_start_session(
         self, request: ProgramExecutionRequest
-    ) -> tuple[_KernelSession, bool]:
-        await self._reap_idle()
+    ) -> tuple[_KernelSession, bool, str | None]:
+        """Reuse the live scope kernel or start one, returning why earlier state is gone."""
         async with self._lock:
+            # Reaping and eviction run under the lock so terminate_scope and reset
+            # never observe a half-discarded kernel or have their record overwritten.
+            await self._reap_idle()
             current = self._sessions.get(request.scope_id)
             if current is not None:
                 if request.expected_generation is None:
@@ -828,7 +908,7 @@ class ProgramRuntime:
                 if current.busy or current.current is not None:
                     raise ProgramRuntimeError("kernel_busy", "A program is already active.")
                 current.busy = True
-                return current, True
+                return current, True, None
             scope_record = self._ledger.get(self._scope_key(request.scope_id))
             if request.expected_generation is not None and scope_record is None:
                 raise ProgramRuntimeError(
@@ -844,11 +924,8 @@ class ProgramRuntime:
                     "scope_terminal",
                     "A terminal program scope cannot be executed.",
                 )
-            if request.expected_generation is None and scope_record is not None:
-                raise ProgramRuntimeError(
-                    "expected_generation_required",
-                    "Existing kernel state requires the current expected_generation.",
-                )
+            # Without a live kernel there is no state a caller could clobber, so a
+            # call without expected_generation starts fresh and reports the loss.
             if (
                 request.expected_generation is not None
                 and request.expected_generation != generation
@@ -857,12 +934,23 @@ class ProgramRuntime:
                     "stale_generation",
                     f"Kernel generation mismatch; expected {generation}.",
                 )
-            if len(self._sessions) >= _MAX_KERNELS:
-                raise ProgramRuntimeError(
-                    "kernel_capacity",
-                    "Executor program kernel capacity is exhausted.",
-                    retryable=True,
+            if len(self._sessions) >= self._max_kernels:
+                idle = [
+                    session
+                    for session in self._sessions.values()
+                    if not session.busy and session.current is None
+                ]
+                if not idle:
+                    raise ProgramRuntimeError(
+                        "kernel_capacity",
+                        "Executor program kernel capacity is exhausted.",
+                        retryable=True,
+                    )
+                least_recent = min(idle, key=lambda session: session.last_used)
+                await _settle_under_lock(
+                    self._discard_session(least_recent, reason="capacity_evicted")
                 )
+            state_lost_reason = self._state_lost_reasons.get(request.scope_id)
             self._persist_scope(request.scope_id, generation, active=True, reason=None)
             try:
                 session = await self._start_session(request.scope_id, generation)
@@ -874,7 +962,7 @@ class ProgramRuntime:
             session.busy = True
             self._sessions[request.scope_id] = session
             self._generations[request.scope_id] = generation
-            return session, False
+            return session, False, state_lost_reason
 
     async def _start_session(self, scope_id: str, generation: int) -> _KernelSession:
         manager = AsyncKernelManager(kernel_name="python3")
@@ -983,11 +1071,8 @@ class ProgramRuntime:
                         output.append(text)
                         if state is not None:
                             state.output_bytes += len(text.encode("utf-8"))
-                            if state.output_bytes > _MAX_CAPTURE_BYTES:
-                                raise ProgramRuntimeError(
-                                    "budget_exceeded",
-                                    "Program output capture exceeded its hard limit.",
-                                )
+                            if state.output_bytes > _MAX_OUTPUT_BYTES:
+                                raise state.output_budget_error()
                         if output_callback is not None:
                             with contextlib.suppress(Exception):
                                 stream = "stderr" if content.get("name") == "stderr" else "stdout"
@@ -1004,11 +1089,8 @@ class ProgramRuntime:
                         output.append(text)
                         if state is not None:
                             state.output_bytes += len(text.encode("utf-8"))
-                            if state.output_bytes > _MAX_CAPTURE_BYTES:
-                                raise ProgramRuntimeError(
-                                    "budget_exceeded",
-                                    "Program output capture exceeded its hard limit.",
-                                )
+                            if state.output_bytes > _MAX_OUTPUT_BYTES:
+                                raise state.output_budget_error()
                         if output_callback is not None:
                             with contextlib.suppress(Exception):
                                 await output_callback(text, "stdout")
@@ -1034,7 +1116,7 @@ class ProgramRuntime:
                 session.ipc_tasks.add(task)
             try:
                 raw = await reader.readline()
-                if not raw or len(raw) > _MAX_IPC_MESSAGE_BYTES:
+                if not raw or len(raw) > _MAX_KERNEL_REQUEST_BYTES:
                     raise ProgramRuntimeError("invalid_ipc", "Program request is too large.")
                 message = json.loads(raw)
                 if not isinstance(message, dict):
@@ -1045,11 +1127,8 @@ class ProgramRuntime:
                     raise ProgramRuntimeError(
                         "invalid_ipc", "Program request authentication failed."
                     )
-                response = await self._dispatch_ipc(state, message)
-                writer.write(
-                    json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    + b"\n"
-                )
+                line = await self._dispatch_ipc(state, message)
+                writer.writelines((line, b"\n"))
                 await writer.drain()
             except ProgramRuntimeError as exc:
                 response = {
@@ -1068,15 +1147,18 @@ class ProgramRuntime:
                     await writer.drain()
             except Exception as exc:
                 logger.warning(
-                    "Program IPC request failed",
+                    # The executor's text journal does not render extra_data.
+                    "Program IPC request failed: error_type=%s",
+                    type(exc).__name__,
                     extra={"extra_data": {"error_type": type(exc).__name__}},
                 )
+                reason = str(exc).strip()[:500] or "no detail"
                 with contextlib.suppress(Exception):
                     writer.write(
                         json.dumps(
                             {
                                 "is_error": True,
-                                "text": "Program tool call failed.",
+                                "text": f"Program tool call failed ({type(exc).__name__}): {reason}",
                                 "outcome_certainty": ("unknown" if state.uncertain else "known"),
                             },
                             separators=(",", ":"),
@@ -1103,13 +1185,12 @@ class ProgramRuntime:
             wall_seconds=10,
         )
         session.socket_server = await asyncio.start_unix_server(
-            accept, path=session.socket_path, limit=_MAX_IPC_MESSAGE_BYTES
+            accept, path=session.socket_path, limit=_MAX_KERNEL_REQUEST_BYTES
         )
         os.chmod(session.socket_path, 0o600)
 
-    async def _dispatch_ipc(
-        self, state: _ExecutionState, message: dict[str, Any]
-    ) -> dict[str, Any]:
+    async def _dispatch_ipc(self, state: _ExecutionState, message: dict[str, Any]) -> bytes:
+        """Handle one kernel request and return its encoded response line."""
         request = state.request
         if (
             message.get("program_id") != request.program_id
@@ -1122,30 +1203,56 @@ class ProgramRuntime:
             state.emit_count += 1
             if state.emit_count != 1:
                 raise ProgramRuntimeError("invalid_emit", "cognis.emit() may be called once.")
-            try:
-                emitted_bytes = _json_size(message.get("value"))
-                json.dumps(message.get("value"), allow_nan=False)
-            except (TypeError, ValueError) as exc:
-                raise ProgramRuntimeError(
-                    "invalid_emit", "cognis.emit() requires a JSON value."
-                ) from exc
+            if "value" in message:
+                try:
+                    emitted_bytes = _json_size(message["value"])
+                    json.dumps(message["value"], allow_nan=False)
+                except (TypeError, ValueError) as exc:
+                    raise ProgramRuntimeError(
+                        "invalid_emit", "cognis.emit() requires a JSON value."
+                    ) from exc
+            else:
+                # The kernel reports a value larger than the output budget by
+                # size only; anything else without a value is malformed.
+                reported = message.get("value_bytes")
+                if (
+                    isinstance(reported, bool)
+                    or not isinstance(reported, int)
+                    or reported <= state.output_budget
+                ):
+                    raise ProgramRuntimeError("invalid_ipc", "Invalid program emit request.")
+                emitted_bytes = reported
             state.output_bytes += emitted_bytes
             if state.output_bytes > state.output_budget:
-                state.failed_error = ProgramRuntimeError(
-                    "budget_exceeded", "Program result exceeded its configured byte budget."
-                )
-                raise state.failed_error
-            state.emitted = message.get("value")
-            return {"kind": "emit_ack"}
+                raise state.fail(state.output_budget_error())
+            state.emitted = message["value"]
+            return _ipc_line({"kind": "emit_ack"})
         if kind == "cell_tasks":
             count = message.get("count")
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                 raise ProgramRuntimeError("invalid_task_count", "Invalid program task count.")
             if count:
-                state.failed_error = ProgramRuntimeError(
-                    "detached_tasks", "Background tasks were stopped at the cell boundary."
+                state.fail(
+                    ProgramRuntimeError(
+                        "detached_tasks", "Background tasks were stopped at the cell boundary."
+                    )
                 )
-            return {"kind": "cell_tasks_ack"}
+            return _ipc_line({"kind": "cell_tasks_ack"})
+        if kind == "tool_lookup":
+            try:
+                lookup = ProgramToolLookup(
+                    program_id=request.program_id,
+                    execution_id=request.execution_id,
+                    kernel_generation=state.kernel_generation,
+                    sequence=message.get("sequence"),
+                    operation=message.get("operation"),
+                    query=message.get("query"),
+                    limit=message.get("limit", 10),
+                )
+            except ValueError as exc:
+                raise ProgramRuntimeError("invalid_ipc", "Invalid tool lookup request.") from exc
+            value = await state.handler(lookup)
+            return _ipc_line(value.model_dump(mode="json"))
         if kind != "tool_call":
             raise ProgramRuntimeError("invalid_ipc", "Unsupported program IPC operation.")
         if state.uncertain:
@@ -1159,27 +1266,11 @@ class ProgramRuntime:
             raise ProgramRuntimeError("invalid_sequence", "Invalid program call sequence.")
         tool_id = message.get("tool_id")
         schema_hash = message.get("schema_hash")
-        descriptor = next(
-            (
-                item
-                for item in request.tools
-                if item.tool_id == tool_id and item.schema_hash == schema_hash
-            ),
-            None,
-        )
-        if descriptor is None:
+        if not isinstance(tool_id, str) or not tool_id or not isinstance(schema_hash, str):
             raise ProgramRuntimeError("tool_not_in_plan", "Tool is not in this execution plan.")
         arguments = message.get("arguments")
         if not isinstance(arguments, dict):
             raise ProgramRuntimeError("invalid_arguments", "Tool arguments must be an object.")
-        failures = list(
-            offline_draft202012_validator(descriptor.input_schema).iter_errors(arguments)
-        )
-        if failures:
-            raise ProgramRuntimeError(
-                "invalid_arguments",
-                f"Tool arguments do not match the declared schema at {failures[0].json_path}.",
-            )
         fingerprint = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
         async with state.lock:
             previous = state.sequence_ids.get(sequence)
@@ -1231,8 +1322,8 @@ class ProgramRuntime:
                     execution_id=request.execution_id,
                     kernel_generation=state.kernel_generation,
                     sequence=sequence,
-                    tool_id=descriptor.tool_id,
-                    schema_hash=descriptor.schema_hash,
+                    tool_id=tool_id,
+                    schema_hash=schema_hash,
                     arguments=arguments,
                 )
                 task = asyncio.current_task()
@@ -1247,15 +1338,15 @@ class ProgramRuntime:
                         state.failed += 1
                     else:
                         state.completed += 1
-                    byte_count = len(value.text.encode("utf-8")) + _json_size(value.data)
-                    state.output_bytes += byte_count
-                    if state.output_bytes > state.output_budget:
-                        state.failed_error = ProgramRuntimeError(
-                            "budget_exceeded",
-                            "Program tool results exceeded their byte budget.",
-                        )
-                        raise state.failed_error
-                    return value.model_dump(mode="json")
+                    # The budget counts exactly the bytes the kernel receives.
+                    line = encode_program_value(value.model_dump(mode="json"))
+                    del value
+                    state.input_bytes += len(line)
+                    if state.input_bytes > PROGRAM_INPUT_BUDGET_BYTES:
+                        # The kept error's traceback must not pin the rejected result.
+                        del line
+                        raise state.fail(state.input_budget_error())
+                    return line
                 except asyncio.CancelledError:
                     state.failed += 1
                     state.uncertain = True
@@ -1367,12 +1458,14 @@ class ProgramRuntime:
             for session in self._sessions.values()
             if not session.busy
             and session.current is None
-            and now - session.last_used >= _IDLE_TTL_SECONDS
+            and now - session.last_used >= self._idle_ttl_seconds
         ]
         if expired:
-            await asyncio.gather(
-                *(self._discard_session(session, reason="idle_expired") for session in expired),
-                return_exceptions=True,
+            await _settle_under_lock(
+                asyncio.gather(
+                    *(self._discard_session(session, reason="idle_expired") for session in expired),
+                    return_exceptions=True,
+                )
             )
 
     def _scope_key(self, scope_id: str) -> str:
@@ -1522,7 +1615,6 @@ class ProgramRuntime:
         *,
         request: ProgramExecutionRequest,
         generation: int,
-        eligible_tools: list[dict[str, Any]],
         limits: dict[str, Any],
     ) -> str:
         from cognis.program_guidance import render_runtime_guide
@@ -1532,7 +1624,6 @@ class ProgramRuntime:
             executor_policy=request.executor_policy,
             imports=[],
             limits=limits,
-            eligible_tools=eligible_tools,
             discovery={
                 "enabled": True,
                 "methods": [
@@ -1541,6 +1632,7 @@ class ProgramRuntime:
                     "cognis.tools.load",
                 ],
                 "scope": "effective eligible tool plan",
+                "aliases": "cognis.tools.<alias> resolves through describe on first call",
             },
             exception_types=["ToolExecutionError"],
         )

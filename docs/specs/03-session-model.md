@@ -400,9 +400,9 @@ Conversation: "Help me refactor the auth system"
        current user/side question
 
 4. LLM call (streaming):
-   a. Derive the projection policy for the current model/context budget
-   b. Project the model-facing transcript, retrying `normal` → `pressure` →
-      `critical` modes before any hard context-pressure stop
+   a. Derive the projection policy from the current model's prompt budget
+   b. At 85% of the budget project old tool evidence to the within-turn target;
+      compact when the projection cannot bring the prompt below 85%
    c. Route to cloud provider or executor (local model)
    d. Stream tokens to client
 
@@ -454,53 +454,21 @@ token budget overrun identified in the review.
 
 ### Projection and Tool Output Strategy
 
-Projection owns model-facing budget pressure from tool outputs and runtime
-transcript shape. It is intentionally distinct from compaction:
+> **Superseded (2026-11).** The projection modes, steady/burst targets and
+> tool budgets this section used to describe were replaced by a single projection rule.
+> `docs/guide/context-management.md` is the authoritative description.
 
-- **Cross-turn projection** is conservative. Historical tool outputs are mostly
-  bounded previews or recoverable placeholders with `call_id`, size, anchor, and
-  recovery metadata.
-- **Within-turn projection** is more generous. Active evidence can borrow a
-  larger burst budget so the agent can finish the current reasoning path without
-  repeatedly recovering the same output.
-- Projection modes are `normal`, `pressure`, and `critical`. The agent loop
-  retries stricter projection before treating context pressure as a hard stop.
-- Fresh tool image blocks after the latest assistant tool batch remain available
-  until a subsequent assistant response. Text results remain prunable. This is
-  derived from canonical message order, so retries and cold/rotated replay need
-  no mutable delivery flag; existing hard-budget admission still applies.
-- New attachment placeholders use rendering policy 2 and recover through
-  `artifact_read` with canonical artifact IDs. Persisted policy-1 decisions
-  retain their original rendering. Neither policy changes artifact access.
-- Projection is not user-visible during normal operation. It is logged and
-  summarized in `/context` and `/info`; compaction remains the visible session
-  lifecycle event.
-
-The projection policy is derived from the model window and effective prompt
-budget. Large context models are treated as safety margin first, not as a reason
-to fill the entire prompt. Initial internal targets:
-
-| Model window | Steady target | Within-turn burst | Cross-turn tool budget | Within-turn tool budget |
-|--------------|---------------|-------------------|------------------------|-------------------------|
-| ~128K | ~90K-95K | ~105K-115K | ~8K-17K tokens | ~25K-45K tokens |
-| ~272K | ~180K | ~225K-245K | ~20K-35K tokens | ~70K-100K tokens |
-| ~400K | ~250K | ~330K-360K | ~30K-45K tokens | ~110K-150K tokens |
-| ~1M | ~300K-320K | ~450K-600K | ~40K-70K tokens | ~180K-250K tokens |
-
-The cache may remember recent projection decisions and prune hints, but cold
-rebuild from Intaris only needs to be semantically close and bounded. It does
-not need to reproduce a prior warm-cache projection byte-for-byte.
+One rule applies before every model request: at 85% of the prompt budget the
+oldest tool evidence is replaced by recoverable placeholders down to 25% (turn
+start, cold cache) or 35% (within a turn), keeping the 3 to 10 newest results.
+Automatic compaction runs only when the projection is exhausted (it leaves the prompt
+above three quarters of the way from its target to the trigger).
+Fresh tool images stay until the next assistant response; persisted
+rendering-policy decisions (including attachment policy 1) replay unchanged.
+Projection decisions are persisted as `context_projection` events so cold rebuilds
+reproduce the warm rendering byte for byte.
 
 ### Compaction Strategy
-
-Cross-turn assembly targets steady usage using compatible calibrated accounting.
-Normal then pressure projection preserve protected instructions and unrecoverable
-evidence. Assembly percentage recommendations do not authorize compaction.
-The pre-model gate owns automatic compaction after full model-facing projection
-fails the existing hard-policy or loop-pressure check. Post-turn compaction
-requires an actual unresolved projection snapshot, never an assembly-only hint.
-Projection policy is refreshed from the resolved model budget even on reuse;
-telemetry and enforcement must refer to that same selected policy.
 
 The agent loop owns each automatic compaction occurrence for the duration of
 the attempt. A zero-turn result is normalized to skipped before returning to
@@ -534,20 +502,38 @@ Two compaction paths:
   signed thinking blocks is within-turn only and is not replayed across the
   manual rotation boundary.
 
-- **Automatic pressure recovery**: When model-facing projection cannot satisfy
-  the existing hard boundaries, or provider-overflow recovery indicates
-  durable pressure, ``_auto_compact()`` compacts and the caller rotates the session,
+- **Emergency compaction**: When the context projection cannot bring the prompt below
+  the 85% trigger, or the provider reports a context overflow,
+  ``_auto_compact()`` compacts and the caller rotates the session,
   and emits a ``SESSION_COMPACTED`` event for client notification. LLM
   compaction has a bounded timeout (300 s); on timeout the mechanical fallback
   is called directly. On non-timeout failure, ``compact()`` already attempted
   its own retry and fallback internally, so ``_auto_compact`` returns ``None``
-  cleanly.
+  cleanly. Pressure left at the end of a turn is compacted by the next turn's
+  pre-model gate; there is no post-turn compaction.
 
-Guard: post-turn automatic compaction only fires when ``_finalize_step()`` succeeded
-(events recorded). This prevents data loss where the turn's events would be
-lost if compaction rotated away from the session before events were saved.
+**The summary request** is the conversation's own: ``LiveSummaryRequest`` sends
+the request the turn was about to send (same model, provider, tools, request
+options and cache markers) with one compaction instruction appended as the last
+user message, and uses the visible answer text. The transcript as last delivered
+is used when it fits the window, so the request extends the previous one byte
+for byte; otherwise the projected request. When that does not fit either, and
+after a provider context overflow, the transcript is projected again against 75%
+of the window; the request is then sent and a provider rejection fails the
+summary (mechanical fallback when enabled). The summary always uses the selected
+target's request, also when a fallback candidate served or overflowed.
+``/compact`` and the idle checkpoint prepare the conversation's request between
+turns through the handoff preparation (``core/detached_inference.py``).
+``CompactionStrategy.compact`` receives a preparer (``PrepareSummaryRequest``)
+and runs it inside the caller's lease and timeout, before splitting the history,
+so the prepared target and budget size the tail. A preparer raises
+``SummaryPreparationFailed`` for ordinary failures, which take the fallback
+policy; interruption and ownership errors propagate. Tool calls in the answer
+are never executed.
 
-**Compaction input assembly** uses a three-band strategy:
+**Text summary input** (``preview_summary_from_events``, used only by the
+``summarize_conversation`` tool, which reads a conversation from outside it)
+uses a three-band strategy on the compaction route:
 
 - **Head band** (20% of token budget): oldest events — captures original goal
   and task framing.
@@ -922,10 +908,9 @@ class SessionTimeoutPolicy:
 
 Session rotation happens for three reasons:
 
-1. **Compaction** (automatic hard-pressure recovery or manual ``/compact``):
-   automatic rotation runs when durable prompt pressure reaches the configured
-   hard-pressure band (currently about 92% of the selected model budget), while
-   manual ``/compact`` rotates immediately under the agent-loop session lock.
+1. **Compaction** (emergency compaction or manual ``/compact``):
+   automatic rotation runs when the context projection cannot bring the prompt below
+   85% of the prompt budget, while manual ``/compact`` rotates immediately under the agent-loop session lock.
    Uses ``rotate_session()`` with
    ``completion_reason="compacted"``.
 2. **User reset** (``/new`` or ``/reset`` in channel-bound context): user

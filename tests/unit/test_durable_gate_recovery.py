@@ -381,6 +381,33 @@ async def test_gate_ingress_uses_exact_pause_and_does_not_rewrite_workflow(gate_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested_action", "status", "message"),
+    [
+        ("revise(execute)", "retrying", "Retrying: resolved gate with 'revise(execute)'."),
+        ("continue", "continuing", "Gate resolved with 'continue'."),
+    ],
+)
+async def test_gate_resolution_reports_the_applied_decision(
+    gate_stack, requested_action, status, message
+):
+    stack = gate_stack
+    result = await resolve_task_pause_action(
+        task=await stack.load(),
+        requested_action=requested_action,
+        note="",
+        pause_waiter=stack.waiter,
+        notification_service=stack.service,
+        task_queue=None,
+        session_factory=stack.factory,
+        user_email="user@test.com",
+        notification_id="gate_recovery",
+    )
+    assert (await stack.service.get("gate_recovery")).resolution["decision"] == requested_action
+    assert (result["status"], result["message"]) == (status, message)
+
+
+@pytest.mark.asyncio
 async def test_cancellation_atomically_clears_gate_and_preserves_evidence(gate_stack):
     stack = gate_stack
     queue = TaskQueue(

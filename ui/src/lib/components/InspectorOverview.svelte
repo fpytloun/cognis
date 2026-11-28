@@ -8,6 +8,7 @@
   import { onDestroy } from 'svelte';
   import type { ActivityOverviewResponse, WorkCategory, WorkstreamRef } from '$lib/chat-v2/types';
   import type { ContextUsage } from '$lib/types/api';
+  import ContextUsageBar from './session/ContextUsageBar.svelte';
   import ActivityAvatar from './ActivityAvatar.svelte';
   import { displaySessionStatus } from '$lib/session-status';
   import { classifyActivityOverviewPresentation } from '$lib/work/activityOverviewState';
@@ -62,7 +63,6 @@
     : diagnosticsFreshness === 'updating' || diagnosticsFreshness === 'reconnecting'
       ? 'Not measured yet'
       : 'Unavailable');
-  const contextWidth = $derived(contextUsage ? `${Math.min(100, (contextUsage.prompt_tokens / contextUsage.max_context_tokens) * 100)}%` : '0%');
   const executionIdentityCurrent = $derived(
     !focusedSession
     || !['queued', 'running', 'waiting', 'recovering'].includes(focusedSession.execution_state ?? '')
@@ -147,12 +147,22 @@
   {/if}
   <section class="rounded-xl border border-separator bg-inset/30 p-3" data-testid="overview-context-window">
     <div class="mb-2 flex items-center justify-between text-[10px] uppercase tracking-wide text-quiet"><span>Context window</span><span>{contextLabel}</span></div>
-    <div class="h-2 overflow-hidden rounded-full bg-raised"><div class="h-full rounded-full bg-info transition-[width]" style:width={contextWidth}></div></div>
+    {#if contextUsage}
+      <ContextUsageBar usage={contextUsage} testId="overview-context-usage-bar" />
+    {:else}
+      <div class="h-2 overflow-hidden rounded-full bg-raised"></div>
+    {/if}
     <p class="mt-2 text-[10px] text-quiet" data-testid="overview-context-freshness">
       {contextStatus}
       {#if contextUsage?.measured_at} · Measured {new Date(contextUsage.measured_at).toLocaleTimeString()}{/if}
     </p>
   </section>
+  {#if overview.action_trigger}
+    {@const trigger = overview.action_trigger}
+    <p class="text-sm text-secondary">Triggered by {trigger.triggered_by.replace(/^user:/, '')} · {trigger.surface}
+      · <a class="text-accent underline" href={`/library/deliverable/${trigger.deliverable_id}`}>{trigger.action}</a>
+    </p>
+  {/if}
   <ActivityLifecycleStatus materialization={overview.materialization} onRetry={onRefresh} />
   {#if !presentation.hasContent}
     {#if !overview.materialization || overview.materialization.state === 'live'}

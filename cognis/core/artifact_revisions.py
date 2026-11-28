@@ -20,11 +20,15 @@ Transaction and side-effect contract for a write:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import mimetypes
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
+import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.artifacts.json_validation import JSONStreamValidator
@@ -34,8 +38,10 @@ from cognis.core.content_projects import (
     lock_document_scope,
     resolve_new_content_project_id,
 )
+from cognis.core.rich_composition import CompositionHint
 from cognis.models.deliverable import ArtifactRevisionError
-from cognis.store.models import ArtifactRecordRow, BinaryTransferRow
+from cognis.store.document_locks import lock_document_lineages
+from cognis.store.models import ArtifactRecordRow, BinaryTransferRow, BinaryTransferScopeRow
 from cognis.store.queries import (
     complete_artifact_revision_conflict,
     create_artifact_record,
@@ -46,6 +52,7 @@ from cognis.store.queries import (
 )
 
 logger = logging.getLogger(__name__)
+ARTIFACT_WRITE_MAX_BYTES = 1_000_000
 
 ARTIFACT_DOCUMENT_NAMESPACE = "artifacts"
 ArtifactWriteParticipant = Callable[[AsyncSession, str, bool], Awaitable[None]]
@@ -78,11 +85,12 @@ class ArtifactRevisionView:
     project_id: str | None
     author_email: str | None
     author_agent_id: str | None
+    composition_hints: list[CompositionHint] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return the stable JSON shape of the revision facts."""
 
-        return {
+        result: dict[str, Any] = {
             "artifact_id": self.artifact_id,
             "lineage_id": self.lineage_id,
             "revision": self.revision,
@@ -95,6 +103,14 @@ class ArtifactRevisionView:
             "author_email": self.author_email,
             "author_agent_id": self.author_agent_id,
         }
+        if self.artifact_id.startswith("dlv_"):
+            result.update(
+                deliverable_id=self.artifact_id,
+                supersedes_deliverable_id=self.supersedes_artifact_id,
+                latest_deliverable_id=self.latest_artifact_id,
+            )
+            result["composition_hints"] = self.composition_hints or []
+        return result
 
 
 def validate_document_content(content: bytes, mime_type: str) -> None:
@@ -137,11 +153,12 @@ async def revision_view(session: AsyncSession, row: ArtifactRecordRow) -> Artifa
 async def authorize_artifact_revision_target(
     session: AsyncSession, actor: ContentActor, artifact_id: str
 ) -> ArtifactRecordRow:
-    """Return a target the actor may revise, or raise ``supersedes_not_found``.
+    """Return a target the actor may revise, or raise a correctable error.
 
-    Agent access uses the current document write permissions. Human authors
-    must own the document and retain project write access. Deliverable records
-    are revised through ``write_deliverable``.
+    Agent access uses the current document write permissions; a denied target
+    the person can see raises ``supersedes_access_denied`` with the reason.
+    Human authors must own the document and retain project write access.
+    Deliverable records are revised through ``write_deliverable``.
     """
 
     target = await get_artifact_record(session, artifact_id)
@@ -161,8 +178,14 @@ async def authorize_artifact_revision_target(
         return target
     import sqlalchemy as sa
 
-    from cognis.core.artifact_access import content_read_predicate
+    from cognis.core.artifact_access import (
+        artifact_row_unavailable,
+        content_access_denial,
+        content_read_predicate,
+    )
 
+    if artifact_row_unavailable(target):
+        raise not_found
     predicate = await content_read_predicate(
         session,
         owner_email=actor.user_email,
@@ -174,6 +197,17 @@ async def authorize_artifact_revision_target(
     if not await session.scalar(
         sa.select(sa.literal(True)).where(ArtifactRecordRow.artifact_id == artifact_id, predicate)
     ):
+        denial = await content_access_denial(
+            session,
+            artifact_id,
+            user_email=actor.user_email,
+            agent_id=actor.agent_id,
+            conversation_id=actor.conversation_id,
+            session_id=actor.session_id,
+            access="write",
+        )
+        if denial is not None:
+            raise ArtifactRevisionError("supersedes_access_denied", denial)
         raise not_found
     return target
 
@@ -215,15 +249,115 @@ async def _write_project(
     return resolved
 
 
+async def inherit_artifact_revision_metadata(
+    session: AsyncSession,
+    actor: ContentActor,
+    supersedes: str,
+    *,
+    filename: str | None,
+    mime_type: str | None,
+    kind: str | None = None,
+) -> tuple[str, str, str]:
+    """Resolve omitted revision metadata before storing or uploading its bytes."""
+
+    target = await authorize_artifact_revision_target(session, actor, supersedes)
+    return filename or target.filename, mime_type or target.mime_type, kind or target.kind
+
+
+async def _stage_artifact_bytes(
+    store: Any,
+    actor: ContentActor,
+    namespace: str,
+    artifact_id: str,
+    filename: str,
+    mime_type: str,
+    content: bytes,
+) -> tuple[int, str]:
+    await store.async_save(
+        namespace, artifact_id, filename, content, mime_type, owner_email=actor.user_email
+    )
+    return len(content), hashlib.sha256(content).hexdigest()
+
+
+async def _discard_unpublished_bytes(
+    factory: Any,
+    store: Any,
+    namespace: str,
+    artifact_id: str,
+    *,
+    check_publication: bool,
+) -> None:
+    if check_publication:
+        # Never remove bytes that became durable before the commit acknowledgement was lost.
+        async with factory() as db:
+            if await get_artifact_record(db, artifact_id) is not None:
+                return
+    try:
+        await store.async_delete_object(namespace, artifact_id)
+    except Exception:
+        logger.warning(
+            "artifact revision cleanup failed",
+            extra={"extra_data": {"artifact_id": artifact_id}},
+            exc_info=True,
+        )
+
+
+async def _insert_artifact_revision(
+    session: AsyncSession,
+    *,
+    actor: ContentActor,
+    target: ArtifactRecordRow | None,
+    artifact_id: str,
+    namespace: str,
+    filename: str,
+    mime_type: str,
+    kind: str,
+    purpose: str,
+    size_bytes: int,
+    content_hash: str | None,
+    project_id: str | None = None,
+    source_tool_call_id: str | None = None,
+    source_anchor: str | None = None,
+) -> ArtifactRecordRow:
+    """Insert one revision under the caller's scope and lineage locks."""
+    lineage = await lock_artifact_revision_target(session, target.artifact_id) if target else None
+    return await create_artifact_record(
+        session,
+        artifact_id=artifact_id,
+        namespace=namespace,
+        object_id=artifact_id,
+        filename=filename,
+        owner_email=target.owner_email if target else actor.user_email,
+        owner_agent_id=target.owner_agent_id if target else actor.agent_id,
+        author_email=actor.user_email,
+        author_agent_id=None if actor.human else actor.agent_id,
+        purpose=purpose,
+        kind=kind,
+        mime_type=mime_type,
+        size_bytes=size_bytes,
+        status="attached",
+        content_hash=content_hash,
+        conversation_id=target.conversation_id if actor.human and target else actor.conversation_id,
+        session_id=target.session_id if actor.human and target else actor.session_id,
+        message_role="user" if actor.human else "assistant",
+        lineage_id=lineage.lineage_id if lineage else None,
+        revision=lineage.revision if lineage else 1,
+        supersedes_artifact_id=lineage.supersedes_artifact_id if lineage else None,
+        project_id=await _write_project(session, actor, project_id, target),
+        source_tool_call_id=source_tool_call_id,
+        source_anchor=source_anchor,
+    )
+
+
 async def write_artifact_document(
     *,
     session_factory: Any,
     artifact_store: Any,
     actor: ContentActor,
     content: bytes | None = None,
-    filename: str,
-    mime_type: str,
-    kind: str,
+    filename: str | None,
+    mime_type: str | None,
+    kind: str | None,
     purpose: str,
     supersedes: str | None = None,
     project_id: str | None = None,
@@ -232,15 +366,63 @@ async def write_artifact_document(
     staged: BinaryTransferRow | None = None,
     source_tool_call_id: str | None = None,
     transaction_participant: ArtifactWriteParticipant | None = None,
+    transaction_fence: DocumentWriteFence | None = None,
+    document_id: str | None = None,
 ) -> tuple[ArtifactRecordRow, ArtifactRevisionView]:
     """Persist a new artifact document or the next revision of one."""
 
+    from cognis.core.document_drafts import reject_draft_references
+
+    if supersedes and supersedes.startswith("art_"):
+        async with session_factory() as session:
+            filename, mime_type, kind = await inherit_artifact_revision_metadata(
+                session, actor, supersedes, filename=filename, mime_type=mime_type, kind=kind
+            )
+    filename = filename or (staged.filename if staged else "artifact")
+    mime_type = mime_type or (
+        staged.mime_type if staged else mimetypes.guess_type(filename)[0] or "text/plain"
+    )
+    kind = kind or "file"
+    if content is not None:
+        reject_draft_references(content)
+    elif staged is not None and staged.size_bytes:
+        tail = b""
+        async for chunk in artifact_store.async_read_range(
+            staged.namespace, staged.artifact_id, staged.filename, 0, staged.size_bytes - 1
+        ):
+            reject_draft_references(tail + chunk)
+            tail = chunk[-64:]
     if staged is None:
         if content is None:
             raise ValueError("Artifact content is required")
         validate_document_content(content, mime_type)
     else:
         filename, mime_type, namespace = staged.filename, staged.mime_type, staged.namespace
+    if (supersedes is not None and supersedes.startswith("dlv_")) or (
+        mime_type.split(";", 1)[0].strip().lower() == "application/vnd.cognis.rich+json"
+    ):
+        from cognis.core.deliverable_authoring import DeliverableAuthoringError
+        from cognis.core.deliverable_writes import write_deliverable_source
+        from cognis.models.deliverable import RichPayloadValidationError
+
+        try:
+            return await write_deliverable_source(
+                session_factory=session_factory,
+                artifact_store=artifact_store,
+                actor=actor,
+                content=content,
+                mime_type=mime_type,
+                supersedes=supersedes,
+                project_id=project_id,
+                staged=staged,
+                transaction_participant=transaction_participant,
+                agent_ids=agent_ids,
+                document_id=document_id,
+            )
+        except DeliverableAuthoringError as exc:
+            raise ArtifactRevisionError(exc.code, exc.message, path=exc.path) from exc
+        except RichPayloadValidationError as exc:
+            raise ArtifactRevisionError(exc.reason, str(exc), path=exc.path) from exc
     if staged is None:
         # Inline storage needs an early authorization check before writing bytes.
         # Native bytes are already staged: their transaction must reconcile the
@@ -249,7 +431,8 @@ async def write_artifact_document(
             target = None
             if supersedes is not None:
                 target = await authorize_artifact_revision_target(session, actor, supersedes)
-                await lock_artifact_revision_target(session, target.artifact_id)
+                if document_id is None:
+                    await lock_artifact_revision_target(session, target.artifact_id)
                 if (
                     agent_ids is not None
                     and not actor.human
@@ -265,21 +448,23 @@ async def write_artifact_document(
                 await validate_recipients(session, actor.user_email, agent_ids)
             await session.rollback()
 
-    artifact_id = staged.artifact_id if staged is not None else artifact_store.generate_id("art")
-    size_bytes = staged.size_bytes if staged is not None else len(content or b"")
-    content_hash = (
-        staged.sha256 if staged is not None else hashlib.sha256(content or b"").hexdigest()
+    artifact_id = document_id or (
+        staged.artifact_id if staged is not None else artifact_store.generate_id("art")
     )
+    content_hash: str | None
     if staged is None:
         assert content is not None
-        await artifact_store.async_save(
+        size_bytes, content_hash = await _stage_artifact_bytes(
+            artifact_store,
+            actor,
             namespace,
             artifact_id,
             filename,
-            content,
             mime_type,
-            owner_email=actor.user_email,
+            content,
         )
+    else:
+        size_bytes, content_hash = staged.size_bytes, staged.sha256
     try:
         async with session_factory() as session:
             try:
@@ -287,6 +472,12 @@ async def write_artifact_document(
                 # and re-resolve access and project under those locks so a
                 # concurrent sharing change cannot leave this revision behind.
                 await lock_document_scope(session, actor.conversation_id)
+                if transaction_fence is not None:
+                    await transaction_fence(session)
+                if document_id is not None:
+                    previous = await get_artifact_record(session, document_id)
+                    if previous is not None:
+                        return previous, await revision_view(session, previous)
                 if staged is not None:
                     from cognis.core.binary_transfers import lock_transfer_publication
 
@@ -306,48 +497,25 @@ async def write_artifact_document(
                 # Revalidate access before returning head-conflict details.
                 target = None
                 if supersedes:
-                    from cognis.store.document_locks import lock_document_lineages
-
                     preliminary = await get_artifact_record(session, supersedes)
                     if preliminary is not None:
                         await lock_document_lineages(
                             session, ArtifactRecordRow, [preliminary.lineage_id or supersedes]
                         )
                     target = await authorize_artifact_revision_target(session, actor, supersedes)
-                lineage = (
-                    await lock_artifact_revision_target(session, supersedes)
-                    if supersedes is not None
-                    else None
-                )
-                document_project_id = await _write_project(session, actor, project_id, target)
-                row = await create_artifact_record(
+                row = await _insert_artifact_revision(
                     session,
+                    actor=actor,
+                    target=target,
                     artifact_id=artifact_id,
                     namespace=namespace,
-                    object_id=artifact_id,
                     filename=filename,
-                    owner_email=target.owner_email if target else actor.user_email,
-                    owner_agent_id=target.owner_agent_id if target else actor.agent_id,
-                    author_email=actor.user_email,
-                    author_agent_id=None if actor.human else actor.agent_id,
                     purpose=purpose,
                     kind=kind,
                     mime_type=mime_type,
                     size_bytes=size_bytes,
-                    status="attached",
-                    expires_at=None,
                     content_hash=content_hash,
-                    conversation_id=target.conversation_id
-                    if actor.human and target
-                    else actor.conversation_id,
-                    session_id=target.session_id if actor.human and target else actor.session_id,
-                    message_role="user" if actor.human else "assistant",
-                    lineage_id=lineage.lineage_id if lineage is not None else None,
-                    revision=lineage.revision if lineage is not None else 1,
-                    supersedes_artifact_id=(
-                        lineage.supersedes_artifact_id if lineage is not None else None
-                    ),
-                    project_id=document_project_id,
+                    project_id=project_id,
                     source_tool_call_id=source_tool_call_id,
                 )
                 if agent_ids is not None:
@@ -369,14 +537,13 @@ async def write_artifact_document(
             # The transfer lifecycle owns unconsumed cleanup. Deleting here can
             # race a recovered publication or a lost commit acknowledgement.
             raise
-        try:
-            await artifact_store.async_delete_object(namespace, artifact_id)
-        except Exception:
-            logger.warning(
-                "artifact revision cleanup failed",
-                extra={"extra_data": {"artifact_id": artifact_id}},
-                exc_info=True,
-            )
+        await _discard_unpublished_bytes(
+            session_factory,
+            artifact_store,
+            namespace,
+            artifact_id,
+            check_publication=document_id is not None,
+        )
         raise
     return row, view
 
@@ -394,6 +561,200 @@ async def resolve_artifact_reference(
     """
 
     row = await get_artifact_record(session, artifact_id)
-    if row is None or not latest:
+    if not latest:
         return row
-    return await get_artifact_lineage_head(session, row.lineage_id or row.artifact_id)
+    return await get_artifact_lineage_head(
+        session, (row.lineage_id if row else None) or artifact_id
+    )
+
+
+def _batch_scope(actor: ContentActor, call_id: str) -> str:
+    from cognis.core.workflow_step_scope import canonical_digest
+
+    return "data_sql:" + canonical_digest(
+        [actor.user_email, actor.agent_id, actor.conversation_id, actor.session_id, call_id]
+    )
+
+
+async def artifact_batch_receipt(
+    session: AsyncSession, actor: ContentActor, call_id: str, digest: str
+) -> dict[str, ArtifactRecordRow] | None:
+    """Reconcile all outputs of one already committed SQL publication."""
+    scope_id = _batch_scope(actor, call_id)
+    receipt = await session.get(BinaryTransferScopeRow, scope_id)
+    if receipt is None:
+        return None
+    if receipt.token_hash != hashlib.sha256(f"{scope_id}:{digest}".encode()).hexdigest():
+        raise ArtifactRevisionError("sql_retry_mismatch", "This call has different arguments.")
+    if receipt.state == "sql_unchanged":
+        return {}
+    rows = await session.scalars(
+        sa.select(ArtifactRecordRow).where(
+            ArtifactRecordRow.author_email == actor.user_email,
+            ArtifactRecordRow.author_agent_id == actor.agent_id,
+            ArtifactRecordRow.conversation_id == actor.conversation_id,
+            ArtifactRecordRow.session_id == actor.session_id,
+            ArtifactRecordRow.source_tool_call_id == call_id,
+            ArtifactRecordRow.source_anchor.startswith("data_sql:"),
+        )
+    )
+    outputs = {}
+    for row in rows:
+        assert row.source_anchor is not None
+        _, bound, count, alias, *_ = row.source_anchor.split(":")
+        if bound != digest:
+            raise ArtifactRevisionError("sql_retry_mismatch", "This call has different arguments.")
+        outputs[alias] = row
+    if not outputs or any(
+        int((row.source_anchor or "").split(":")[2]) != len(outputs) for row in outputs.values()
+    ):
+        raise ArtifactRevisionError("sql_receipt_incomplete", "Publication receipt is incomplete.")
+    return outputs
+
+
+async def write_artifact_batch(
+    *,
+    session_factory: Any,
+    artifact_store: Any,
+    actor: ContentActor,
+    inputs: dict[str, ArtifactRecordRow],
+    outputs: dict[str, tuple[bytes | BinaryTransferRow, str, str]],
+    call_id: str,
+    digest: str,
+    check: Callable[[AsyncSession], Awaitable[dict[str, str]]],
+    fence: DocumentWriteFence | None = None,
+    session_ref: str | None = None,
+    session_commit: bool = False,
+) -> tuple[dict[str, ArtifactRecordRow], dict[str, str]]:
+    """Publish all SQL outputs or none; the caller supplies the authorized CAS vector."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    from cognis.core.binary_transfers import lock_transfer_publication
+
+    inline: dict[str, tuple[str, int, str]] = {}
+    commit_started = False
+    try:
+        for alias, (content, filename, mime) in outputs.items():
+            if isinstance(content, bytes):
+                validate_document_content(content, mime)
+                artifact_id = artifact_store.generate_id("art")
+                inline[alias] = (artifact_id, 0, "")
+                size, inline_hash = await _stage_artifact_bytes(
+                    artifact_store,
+                    actor,
+                    ARTIFACT_DOCUMENT_NAMESPACE,
+                    artifact_id,
+                    filename,
+                    mime,
+                    content,
+                )
+                inline[alias] = (artifact_id, size, inline_hash)
+        async with session_factory() as session:
+            # sql_* states are terminal receipts, not grants: transfer cleanup only
+            # handles active/finished/cancelled/expired. Insert first to serialize retries.
+            insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+            scope_id = _batch_scope(actor, call_id)
+            reservation = await session.scalar(
+                insert(BinaryTransferScopeRow)
+                .values(
+                    scope_id=scope_id,
+                    token_hash=hashlib.sha256(f"{scope_id}:{digest}".encode()).hexdigest(),
+                    owner_email=actor.user_email,
+                    agent_id=actor.agent_id,
+                    conversation_id=actor.conversation_id,
+                    session_id=actor.session_id or "",
+                    call_id=call_id,
+                    tool_name="data_sql",
+                    executor_id="controller",
+                    state="sql_published" if outputs else "sql_unchanged",
+                    expires_at=datetime.now(UTC),
+                )
+                .on_conflict_do_nothing(index_elements=[BinaryTransferScopeRow.scope_id])
+                .returning(BinaryTransferScopeRow.scope_id)
+            )
+            await lock_document_scope(session, actor.conversation_id)
+            if fence is not None:
+                await fence(session)
+            if reservation is None:
+                previous = await artifact_batch_receipt(session, actor, call_id, digest)
+                assert previous is not None
+                return previous, {}
+            session_receipt = None
+            if session_commit:
+                session_receipt = await session.get(
+                    BinaryTransferScopeRow, "sql-session:" + str(session_ref), with_for_update=True
+                )
+                if session_receipt is None or session_receipt.call_id != call_id:
+                    raise ArtifactRevisionError(
+                        "session_commit_pending", "SQL commit fence changed."
+                    )
+                expires_at = session_receipt.expires_at
+                if expires_at.replace(tzinfo=expires_at.tzinfo or UTC) <= datetime.now(UTC):
+                    raise ArtifactRevisionError("session_lost", "SQL commit fence expired.")
+            await lock_document_lineages(
+                session,
+                ArtifactRecordRow,
+                [row.lineage_id or row.artifact_id for row in inputs.values()],
+            )
+            conflicts = await check(session)
+            if conflicts:
+                return {}, conflicts
+            revisions = {}
+            for alias, (content, filename, mime) in sorted(outputs.items()):
+                target = inputs.get(alias)
+                if isinstance(content, BinaryTransferRow):
+                    upload = await lock_transfer_publication(
+                        session, content, owner_email=actor.user_email, session_id=actor.session_id
+                    )
+                    if upload.state == "consumed":
+                        raise ArtifactRevisionError(
+                            "sql_receipt_incomplete", "Upload was already published."
+                        )
+                    upload.state = "consumed"
+                    artifact_id, namespace = content.artifact_id, content.namespace
+                    filename, mime = content.filename, content.mime_type
+                    size, content_hash = content.size_bytes, content.sha256
+                else:
+                    artifact_id, size, content_hash = inline[alias]
+                    namespace = ARTIFACT_DOCUMENT_NAMESPACE
+                revisions[alias] = await _insert_artifact_revision(
+                    session,
+                    actor=actor,
+                    target=target,
+                    artifact_id=artifact_id,
+                    namespace=namespace,
+                    filename=filename,
+                    purpose=target.purpose if target else "artifact_write",
+                    kind=target.kind if target else "file",
+                    size_bytes=size,
+                    mime_type=mime,
+                    content_hash=content_hash,
+                    source_tool_call_id=call_id,
+                    source_anchor=f"data_sql:{digest}:{len(outputs)}:{alias}"
+                    + (f":{session_ref}" if session_ref else ""),
+                )
+            if session_receipt is not None:
+                session_receipt.state = "sql_session:" + json.dumps(
+                    {
+                        "bases": {
+                            name: revisions.get(name, row).artifact_id
+                            for name, row in inputs.items()
+                        },
+                        "resolved": call_id,
+                    }
+                )
+                session_receipt.call_id = ""
+            commit_started = True
+            await session.commit()
+            inline.clear()
+            return revisions, {}
+    finally:
+        for artifact_id, _, _ in inline.values():
+            await _discard_unpublished_bytes(
+                session_factory,
+                artifact_store,
+                ARTIFACT_DOCUMENT_NAMESPACE,
+                artifact_id,
+                check_publication=commit_started,
+            )

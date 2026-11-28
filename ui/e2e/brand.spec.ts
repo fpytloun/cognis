@@ -39,6 +39,10 @@ test('normal login, real component variants, sizing, and recovery', async ({ pag
   } finally {
     await gallery.close();
   }
+  const reloaded = page.waitForEvent('framenavigated', { predicate: frame => frame === page.mainFrame() });
+  await page.evaluate(() => window.dispatchEvent(new Event('vite:preloadError', { cancelable: true })));
+  await reloaded;
+  await page.waitForLoadState('domcontentloaded');
   await page.evaluate(() => window.dispatchEvent(new Event('vite:preloadError', { cancelable: true })));
   await expect(page.getByRole('heading', { name: 'Reload Cognis' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Reload app' })).toBeEnabled();

@@ -42,48 +42,7 @@ async def test_list_tool_output_anchors_returns_saved_anchors(store: ToolOutputS
 
 
 @pytest.mark.asyncio
-async def test_read_tool_output_critical_pressure_clamps_large_default_slice(
-    store: ToolOutputStore,
-) -> None:
-    content = "\n".join(f"line {index} {'x' * 120}" for index in range(1, 260))
-    await store.save("call_large", content)
-
-    result = await handle_tool_output_tool(
-        "read_tool_output",
-        {"call_id": "call_large"},
-        store,
-        pressure_mode="critical",
-    )
-
-    assert not result.is_error
-    assert len(result.output) <= 12_000
-    assert "Tool output recovery truncated under critical context pressure" in result.output
-    assert "Use offset/limit" in result.output
-
-
-@pytest.mark.asyncio
-async def test_read_tool_output_critical_pressure_honors_explicit_small_limit(
-    store: ToolOutputStore,
-) -> None:
-    content = "\n".join(f"line {index} {'x' * 120}" for index in range(1, 260))
-    await store.save("call_small", content)
-
-    result = await handle_tool_output_tool(
-        "read_tool_output",
-        {"call_id": "call_small", "limit": 5},
-        store,
-        pressure_mode="critical",
-    )
-
-    assert not result.is_error
-    assert "Tool output recovery truncated under critical context pressure" not in result.output
-    assert "1: line 1" in result.output
-    assert "5: line 5" in result.output
-    assert "6: line 6" not in result.output
-
-
-@pytest.mark.asyncio
-async def test_read_tool_output_normal_pressure_keeps_existing_large_slice(
+async def test_read_tool_output_returns_a_large_default_slice(
     store: ToolOutputStore,
 ) -> None:
     content = "\n".join(f"line {index} {'x' * 120}" for index in range(1, 260))
@@ -93,7 +52,6 @@ async def test_read_tool_output_normal_pressure_keeps_existing_large_slice(
         "read_tool_output",
         {"call_id": "call_normal"},
         store,
-        pressure_mode="normal",
     )
 
     assert not result.is_error
@@ -239,28 +197,3 @@ async def test_read_tool_output_anchor_reports_available_anchors(store: ToolOutp
     )
     assert result.is_error
     assert "Available anchors: result:1" in result.output
-
-
-@pytest.mark.asyncio
-async def test_read_tool_output_anchor_clamps_negative_context(store: ToolOutputStore) -> None:
-    await store.save(
-        "call_4",
-        "[[result:1]]\nFirst",
-        anchors=[
-            {
-                "anchor": "result:1",
-                "label": "First",
-                "kind": "search_result",
-                "start_line": 1,
-                "end_line": 2,
-            }
-        ],
-    )
-
-    result = await handle_tool_output_tool(
-        "read_tool_output_anchor",
-        {"call_id": "call_4", "anchor": "result:1", "before_lines": -5, "after_lines": -3},
-        store,
-    )
-    assert not result.is_error
-    assert "1: [[result:1]]" in result.output

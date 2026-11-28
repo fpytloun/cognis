@@ -68,7 +68,12 @@
 
   function uploadLabel(attachment: AttachmentRef): string {
     if (attachment.upload_state === 'failed') return 'Upload failed';
+    if (attachment.upload_state === 'queued') return 'Waiting to upload';
     return `Uploading ${uploadPercent(attachment)}%`;
+  }
+
+  function inProgress(attachment: AttachmentRef): boolean {
+    return attachment.upload_state === 'uploading' || attachment.upload_state === 'queued';
   }
 
   let playingId = $state<string | null>(null);
@@ -201,13 +206,13 @@
             src={attachment.url}
           />
           </button>
-          {#if attachment.upload_state === 'uploading'}
+          {#if inProgress(attachment)}
             <div
               class="pointer-events-none absolute inset-x-0 bottom-0 bg-scrim/70 px-1 py-0.5 text-center text-[10px] font-medium tabular-nums text-white"
               role="status"
               aria-label={uploadLabel(attachment)}
             >
-              {uploadPercent(attachment)}%
+              {attachment.upload_state === 'queued' ? 'Waiting' : `${uploadPercent(attachment)}%`}
               <div class="mt-0.5 h-0.5 w-full overflow-hidden rounded bg-white/25">
                 <div class="h-full bg-white transition-[width]" style={`width: ${uploadPercent(attachment)}%`}></div>
               </div>
@@ -217,10 +222,15 @@
               type="button"
               class="absolute inset-x-0 bottom-0 bg-danger-subtle py-0.5 text-[10px] font-medium text-danger"
               title={attachment.upload_error ?? 'Upload failed'}
+              aria-label={`Retry upload of ${attachment.filename}: ${attachment.upload_error ?? 'upload failed'}`}
               onclick={() => onretry?.(attachment)}
             >
               Retry
             </button>
+          {:else if attachment.upload_state === 'rejected'}
+            <span class="absolute inset-x-0 bottom-0 truncate bg-danger-subtle px-1 py-0.5 text-center text-xs font-medium text-danger" role="status" title={attachment.upload_error ?? 'Not uploaded'}>
+              {attachment.upload_error ?? 'Not uploaded'}
+            </span>
           {/if}
           <button
             aria-label={`Remove ${attachment.filename}`}
@@ -265,17 +275,20 @@
       {:else}
         <div class="flex items-center gap-2 rounded-full border border-control-border bg-inset/70 px-3 py-2 text-xs text-foreground">
           <button type="button" class="max-w-[220px] truncate text-left hover:underline disabled:no-underline" disabled={!canPreview(attachment)} aria-label={`Preview ${attachment.filename}`} onclick={() => void openPreview(attachment)}>{attachment.filename}</button>
-          {#if attachment.upload_state === 'uploading'}
-            <span class="tabular-nums text-info" role="status" aria-label={uploadLabel(attachment)}>{uploadPercent(attachment)}%</span>
+          {#if inProgress(attachment)}
+            <span class="tabular-nums text-info" role="status" aria-label={uploadLabel(attachment)}>{attachment.upload_state === 'queued' ? 'Waiting' : `${uploadPercent(attachment)}%`}</span>
           {:else if attachment.upload_state === 'failed'}
+            <span class="max-w-[200px] truncate text-danger" title={attachment.upload_error ?? 'Upload failed'}>{attachment.upload_error ?? 'Upload failed'}</span>
             <button
               type="button"
               class="font-medium text-danger hover:underline"
-              title={attachment.upload_error ?? 'Upload failed'}
+              aria-label={`Retry upload of ${attachment.filename}`}
               onclick={() => onretry?.(attachment)}
             >
               Retry
             </button>
+          {:else if attachment.upload_state === 'rejected'}
+            <span class="max-w-[220px] truncate text-danger" role="status" title={attachment.upload_error ?? 'Not uploaded'}>{attachment.upload_error ?? 'Not uploaded'}</span>
           {/if}
           <button
             aria-label={`Remove ${attachment.filename}`}

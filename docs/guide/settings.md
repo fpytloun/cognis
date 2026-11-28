@@ -21,6 +21,21 @@ report queue wait and execution duration. Correlate by `turn_id`/`session_id`;
 stage durations can overlap and must not be blindly summed. These server-side
 timings do not measure browser paint or replace provider TTFT measurements.
 
+`session.prior_thinking_projection_enabled` (default on) lets the first request
+of a turn leave out earlier turns' thinking when it projects context.
+`session.follow_up_context_replay_enabled` (default on) keeps the guidance of a
+follow-up turn in conversation history, so the next turn does not rewrite the
+provider prompt cache from that point.
+
+Both write records that older versions handle incorrectly. When upgrading from
+a version without these settings, no older and newer controller may process
+turns at the same time, even with one replica (a rolling update overlaps old
+and new pods). Either stop all controllers before starting the new version, or
+turn both off for the rollout and restore your intended values once every
+controller runs the new version. Once they have been used, roll back by
+disabling them; do not downgrade below the version that introduced them. See
+[Context management](context-management.md#rollout-and-rollback).
+
 ## Main areas
 
 For speech-provider setup, the optional listening preference, the
@@ -232,6 +247,18 @@ and realtime hints are best effort. The inbox survives restarts and refreshes on
 reconnect, focus, and periodically while visible. Existing history is not replayed
 as push after a restart. There is no email delivery in this feature.
 
+## Chat loops
+
+Two settings bound how long a `/loop` keeps firing (see
+[Using Chat](using-chat.md#repeating-a-prompt-with-loop)):
+
+| Setting | Default | Effect |
+|---|---|---|
+| `loop.default_expiry_days` | 7 | Lifetime of a loop started without `--for`. Capped to the maximum. |
+| `loop.max_expiry_days` | 30 | Longest lifetime `--for` may request. |
+
+Both apply to loops created after the change; existing loops keep their expiry.
+
 ## Secrets
 
 Secrets are stored encrypted and can be reused by tools, MCP servers, channels, and provider configurations.
@@ -282,7 +309,33 @@ when you want a clean context for every run.
 
 ## Tools and MCP servers
 
-The tools section inside settings manages shared MCP server definitions. These are configured globally and then assigned to executors.
+The tools section inside settings manages step profiles and shared MCP server definitions. MCP servers are configured globally and then assigned to executors.
+
+Admins manage **step profiles** at the top of the tools section. A profile
+decides which tools a workflow step, task, agent or chat can use; the default
+profile applies everywhere else. An agent selects its profile in its Tools tab,
+and a chat in the tool-profile chip of its details row (it applies from the next
+message). In a chat the chat's profile wins over the agent's; in a task the
+step's wins over the task's, then the agent's. A hard profile at any level also
+limits every more specific one. Managed channel conversations stay limited to the
+tools chosen when the channel was created. Each profile has a mode:
+
+- **Soft**: the profile's tools are shown directly and every other tool stays
+  available through tool search.
+- **Hard**: steps can see and call only the tools the profile selects.
+
+The editor selects tool groups by capability and adds single tools from a
+picker that lists builtin, executor, MCP and skill tools; you can also type a
+selector such as `source:local_mcp`. Built-in profiles can be edited, duplicated
+and reset. Custom profiles can be deleted: a profile still used by tasks,
+schedules, agents or chats needs a replacement profile, which takes over those
+uses. A profile used by a workflow, by the workflow an unfinished task runs, by
+a chat continued from a task step, or by a document's chat must be changed or
+finished there first. You see how many uses there are; IDs are shown only for
+your own resources. If a profile disappears anyway, whatever used it stops with
+"Step profile ‹id› is no longer available" instead of running with other tools:
+the task step fails or asks for attention, the chat turn is refused, and a
+document chat shows the message in its panel.
 
 This split matters because agents inherit tools from their executor rather than talking to MCP servers directly.
 
@@ -300,6 +353,26 @@ requires a specific mode. Device-code challenges show a verification URL and
 user code; after the operator authorizes in the provider browser page, Cognis
 polls the provider, stores the resulting token, and resumes MCP configuration
 without requiring a public redirect URI.
+
+Some providers accept only a localhost (loopback) redirect URI. The callback
+mode decides where the authorization-code redirect goes:
+
+- `auto` (default): a configured redirect URI decides (loopback host means
+  loopback); a selected OAuth executor uses its loopback listener; otherwise
+  Cognis registers its public callback and falls back to a loopback redirect
+  when dynamic client registration rejects the public one. Without
+  `COGNIS_PUBLIC_BASE_URL`, `auto` uses the loopback redirect.
+- `controller_public`: the provider redirects to the Cognis callback URL.
+- `executor_loopback`: an executor opens a one-time listener on `127.0.0.1`.
+  A browser running on that executor completes automatically.
+- `loopback_manual`: the redirect points to `http://127.0.0.1:8976/oauth/callback`
+  (or the configured loopback redirect URI) and nothing listens there.
+
+For both loopback modes, approve access in any browser. When the final page
+fails to load, copy its full address and paste it into the authorization panel
+in **Settings → Tools** or in the chat authorization request. Cognis checks that
+the address belongs to your pending authorization and exchanges the code on the
+controller, so a headless executor does not need a browser.
 
 Do not configure a static `Authorization` header on an OAuth MCP server. Non-auth
 headers such as feature flags or tenant IDs may still be configured.

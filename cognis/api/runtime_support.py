@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, cast
 from uuid import uuid4
 
 from prometheus_client import Counter, Histogram
-from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import NoInspectionAvailable
 
 from cognis.api.mcp_policy import invalid_mcp_config_reason
 from cognis.api.tool_inventory import (
@@ -22,6 +20,7 @@ from cognis.api.tool_inventory import (
 )
 from cognis.core.daily_brief_contract import daily_brief_contract_version
 from cognis.core.executor_availability import is_executor_type_available
+from cognis.core.executor_catalog_cache import ExecutorCatalogCache
 from cognis.core.executor_pin_lifecycle import (
     ensure_active_executor_pin,
     load_executor_pin_lifecycle_settings,
@@ -502,21 +501,34 @@ def _executor_config_from_row(
         "selection_source": selection_source,
         "desired_config_version": row.desired_config_version,
         "applied_config_version": row.applied_config_version,
-        "observed_tools": row.observed_tools or [],
         "last_observed_at": row.last_observed_at,
         "runtime_state": row.runtime_state,
     }
 
 
-async def _ensure_observed_tools_loaded(session: Any, row: Any) -> None:
-    """Load a deferred ``observed_tools`` column for one selected executor row."""
+async def _executor_observed_tools(
+    session_factory: Any, executor_config: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Load the stored tool catalog of the selected executor.
 
-    try:
-        state = sa_inspect(row)
-    except NoInspectionAvailable:
-        return
-    if "observed_tools" in state.unloaded:
-        await session.refresh(row, attribute_names=["observed_tools"])
+    Catalogs reach megabytes, so selection never loads them; only the
+    connection-free preview inventory reads the stored copy. It is read under
+    the same owner scope that selected the executor.
+    """
+
+    from cognis.store.queries import get_executor_row
+
+    executor_id = str(executor_config["executor_id"])
+    async with session_factory() as session:
+        row = await get_executor_row(
+            session,
+            executor_id,
+            owner_email=executor_config["executor_owner_email"],
+            include_shared=True,
+        )
+    if row is None:
+        raise RuntimeError(f"Executor '{executor_id}' is not available to this user")
+    return list(row.observed_tools or [])
 
 
 async def _execution_project_id(
@@ -809,6 +821,7 @@ async def _resolve_eligible_executor_config(
                         persisted_executor_id,
                         owner_email=executor_owner_email,
                         include_shared=True,
+                        defer_observed_tools=True,
                     )
                     if winner_row is None or not is_executor_row_usable(
                         winner_row, policy, owner_email=executor_owner_email
@@ -841,6 +854,7 @@ async def _resolve_eligible_executor_config(
                 str(explicit_id),
                 owner_email=executor_owner_email,
                 include_shared=True,
+                defer_observed_tools=True,
             )
             if row is None:
                 raise RuntimeError(f"Executor '{explicit_id}' is not available to this user")
@@ -856,6 +870,7 @@ async def _resolve_eligible_executor_config(
                     persisted_executor_id,
                     owner_email=executor_owner_email,
                     include_shared=True,
+                    defer_observed_tools=True,
                 )
                 if winner_row is None or not is_executor_row_usable(
                     winner_row, policy, owner_email=executor_owner_email
@@ -877,8 +892,6 @@ async def _resolve_eligible_executor_config(
                     "Agent must explicitly configure executor_id or executor_selector. "
                     "Configure an executor on the agent page before retrying."
                 )
-            # Only the selected default needs its tool catalog; skip decoding
-            # every candidate's multi-megabyte ``observed_tools`` column.
             candidates = await list_executors(
                 session,
                 owner_email=executor_owner_email,
@@ -907,7 +920,6 @@ async def _resolve_eligible_executor_config(
                     "Select your executor on this shared agent's page, or set an active "
                     "executor as your default in Settings > Executors."
                 )
-            await _ensure_observed_tools_loaded(session, selected)
             return _executor_config_from_row(
                 selected,
                 executor_owner_email=executor_owner_email,
@@ -952,6 +964,7 @@ async def _resolve_eligible_executor_config(
                     persisted_executor_id,
                     owner_email=executor_owner_email,
                     include_shared=True,
+                    defer_observed_tools=True,
                 )
                 if winner_row is None or not is_executor_row_usable(
                     winner_row, policy, owner_email=executor_owner_email
@@ -1059,9 +1072,19 @@ def select_static_tools(
     access_context: RuntimeAccessContext | None = None,
     knowledgebase_enabled: bool = False,
     for_management_assignment: bool = False,
+    candidates: list[ToolDefinition] | None = None,
 ) -> list[ToolDefinition]:
-    """Filter static builtin tools for an agent definition."""
-    definitions = static_tool_definitions(knowledgebase_enabled=knowledgebase_enabled)
+    """Filter static builtin tools for an agent definition.
+
+    ``candidates`` restricts the input to a subset of the static definitions;
+    each tool's selection depends only on that tool, the agent and the access
+    context, so the subset receives exactly the full selection's decisions.
+    """
+    definitions = (
+        candidates
+        if candidates is not None
+        else static_tool_definitions(knowledgebase_enabled=knowledgebase_enabled)
+    )
     if agent is None:
         return [tool for tool in definitions if tool.name not in DEFAULT_OFF_BUILTIN_TOOLS]
 
@@ -1484,6 +1507,112 @@ async def build_shared_runtime(
     )
 
 
+def _route_definitions(
+    tool_name: str,
+) -> tuple[str, Callable[[], Sequence[ToolDefinition]]] | None:
+    """Single-tool plan kind and the static group that defines the tool, if narrowable.
+
+    ToolRouter executes these tools in the controller by name, never through a
+    registry handler, and the merge reserves their names against remote tools,
+    so their definitions do not depend on the executor catalog, web settings or
+    skills. Each group is the one static_tool_definitions() takes them from.
+    Orchestration builds child runtimes and keeps the full plan.
+    """
+    from cognis.core.tool_router import ToolRoute, controller_tool_route
+    from cognis.tools.builtin.schedule import schedule_tools
+    from cognis.tools.builtin.speech import speech_tools
+
+    route = controller_tool_route(tool_name)
+    groups: dict[ToolRoute | None, tuple[str, Callable[[], Sequence[ToolDefinition]]]] = {
+        ToolRoute.MEMORY: ("controller", memory_tools),
+        ToolRoute.TOOL_OUTPUT: ("controller", tool_output_tools),
+        ToolRoute.ARTIFACT: ("controller", artifact_tools),
+        ToolRoute.DATA_SQL: ("controller", artifact_tools),
+        ToolRoute.SPEECH: ("controller", speech_tools),
+        ToolRoute.VIDEO: ("controller", video_tools),
+        ToolRoute.IMAGE: ("controller", image_tools),
+        ToolRoute.SCHEDULE: ("controller", schedule_tools),
+        # Skill tools prepare assets on the selected executor connection.
+        ToolRoute.SKILL_MANAGEMENT: ("executor_bound", skill_management_tools),
+    }
+    return groups.get(route)
+
+
+def _narrowed_tool_route(tool_name: str) -> str | None:
+    """Classify a single-tool plan: controller, executor_bound, or None (full plan)."""
+    found = _route_definitions(tool_name)
+    return found[0] if found is not None else None
+
+
+async def _controller_tools(
+    tool_name: str,
+    *,
+    tool_agent: AgentDefinition,
+    access_context: RuntimeAccessContext | None,
+    knowledgebase_enabled: bool,
+    image_generation: Any,
+    user_email: str,
+) -> list[ToolDefinition]:
+    """The full plan's selection of one controller tool definition."""
+    found = _route_definitions(tool_name)
+    assert found is not None
+    candidates = [tool for tool in found[1]() if tool.name == tool_name]
+    tools = select_static_tools(
+        tool_agent,
+        access_context=access_context,
+        knowledgebase_enabled=knowledgebase_enabled,
+        candidates=candidates,
+    )
+    tools = await enrich_image_tool_model_descriptions(
+        tools, image_generation, acting_user_email=user_email
+    )
+    agent_tools = tool_agent.tools if isinstance(tool_agent.tools, dict) else {}
+    disabled_categories = set(agent_tools.get("disabled_categories") or [])
+    disabled_tools = set(agent_tools.get("disabled_tools") or [])
+    disabled_mcp_servers = disabled_mcp_server_keys(agent_tools) if agent_tools else set()
+    task_control = getattr(access_context, "control_surface", None) == "task_control"
+    return [
+        tool
+        for tool in tools
+        if not tool_disabled_by_agent_config(
+            tool,
+            disabled_categories=disabled_categories,
+            disabled_tools=disabled_tools,
+            disabled_mcp_servers=disabled_mcp_servers,
+        )
+        and (not task_control or task_control_tool_allowed(tool))
+    ]
+
+
+def _controller_tool_runtime(
+    tools: list[ToolDefinition],
+    *,
+    tool_agent: AgentDefinition,
+    executor_agent: AgentDefinition,
+) -> ResolvedStepRuntime:
+    """A runtime for controller-only tools: no executor selection or connection."""
+    environment = ExecutorEnvironmentSnapshot.unavailable(
+        executor_type="controller", source="controller_tool_runtime"
+    )
+    return ResolvedStepRuntime(
+        tool_registry=_build_remote_runtime_registry(tools, {}),
+        executor_connection=None,
+        cleanup=noop_cleanup,
+        executor_environment=environment,
+        runtime_info=_runtime_info(
+            executor_config=None,
+            selection_source="controller_tool",
+            hard_bound=False,
+            runtime_source="controller_tool",
+            fallback_used=False,
+            environment=environment,
+            inventory_tool_count=len(tools),
+            tool_agent=tool_agent,
+            executor_agent=executor_agent,
+        ),
+    )
+
+
 def build_step_runtime_factory(
     *,
     providers: Any,
@@ -1494,6 +1623,7 @@ def build_step_runtime_factory(
     knowledgebase_service: Any | None = None,
     project_management_service: Any | None = None,
     usage_query_service: Any | None = None,
+    executor_catalog_cache: ExecutorCatalogCache | None = None,
 ) -> RuntimeFactory:
     """Create a per-step runtime factory.
 
@@ -1501,7 +1631,8 @@ def build_step_runtime_factory(
     enabled set, and builds registries WITH handlers for execution.
 
     ``session_factory`` is passed explicitly to avoid monkey-patching it
-    onto the providers container.
+    onto the providers container. ``executor_catalog_cache`` lets deterministic
+    single-tool steps reuse the catalog of an executor connection.
     """
 
     async def build_once(
@@ -1517,9 +1648,15 @@ def build_step_runtime_factory(
         _executor_pin_fallback_notice: dict[str, Any] | None = None,
         _executor_pin_fallback_retried: bool = False,
         prepare_only: bool = False,
+        only_tool: str | None = None,
+        selection_access_context: RuntimeAccessContext | None = None,
     ) -> ResolvedStepRuntime:
         tool_agent = agent
         executor_agent = executor_agent or agent
+        # Tool and skill selection may follow another run's access context (a
+        # forked child shows its source chat's tools). Ownership, executor
+        # admission, handlers and cleanup always use the run's own context.
+        selection_context = selection_access_context or access_context
         dispatcher = getattr(providers, "executor_pin_notice_dispatcher", None)
         session_factory_for_policy = getattr(providers, "_session_factory", None) or session_factory
         with turn_stage("runtime.policy_load"):
@@ -1530,6 +1667,26 @@ def build_step_runtime_factory(
             )
         if policy is None:
             raise RuntimeError("Executor policy unavailable; refusing to run agent tools")
+        narrowed = (
+            _narrowed_tool_route(only_tool) if only_tool is not None and not prepare_only else None
+        )
+        knowledgebase_enabled = knowledgebase_service is not None and bool(
+            getattr(knowledgebase_service, "enabled", False)
+        )
+        if narrowed == "controller":
+            assert only_tool is not None
+            return _controller_tool_runtime(
+                await _controller_tools(
+                    only_tool,
+                    tool_agent=tool_agent,
+                    access_context=selection_context,
+                    knowledgebase_enabled=knowledgebase_enabled,
+                    image_generation=getattr(providers, "image_generation", None),
+                    user_email=user_email,
+                ),
+                tool_agent=tool_agent,
+                executor_agent=executor_agent,
+            )
         selection_source, hard_bound_executor = _agent_executor_binding(executor_agent)
 
         # Stage 36: read conversation-level active_executor_id (if any) to
@@ -1715,62 +1872,82 @@ def build_step_runtime_factory(
         if working_directory:
             runtime_metadata["working_directory"] = working_directory
 
-        # Inject web backend config (backend name + API keys)
-        with turn_stage("runtime.web_config"):
-            web_config = await _resolve_web_config(providers, SYSTEM_USER_EMAIL)
-        runtime_metadata.update(web_config)
-
-        # Filter tools by agent config AND executor enablement.
-        # Exclude web-category tools — they are injected dynamically below
-        # based on available backends.
-        agent_tools = [
-            t
-            for t in select_static_tools(
-                tool_agent,
-                access_context=access_context,
-                knowledgebase_enabled=knowledgebase_service is not None
-                and bool(getattr(knowledgebase_service, "enabled", False)),
+        # A single executor-bound controller tool needs the selected remote
+        # connection but not its catalog, web tools, skill tools or prompt metadata.
+        executor_bound = narrowed == "executor_bound" and executor_config.get(
+            "executor_type", "in_process"
+        ) in ("websocket", "subprocess")
+        if executor_bound:
+            assert only_tool is not None
+            agent_tools = await _controller_tools(
+                only_tool,
+                tool_agent=tool_agent,
+                access_context=selection_context,
+                knowledgebase_enabled=knowledgebase_enabled,
+                image_generation=getattr(providers, "image_generation", None),
+                user_email=user_email,
             )
-            if t.category != "web"
-        ]
-        with turn_stage("runtime.image_tool_descriptions"):
-            agent_tools = await enrich_image_tool_model_descriptions(
-                agent_tools,
-                getattr(providers, "image_generation", None),
-                acting_user_email=user_email,
+        else:
+            # Inject web backend config (backend name + API keys)
+            with turn_stage("runtime.web_config"):
+                web_config = await _resolve_web_config(providers, SYSTEM_USER_EMAIL)
+            runtime_metadata.update(web_config)
+
+            # Filter tools by agent config AND executor enablement.
+            # Exclude web-category tools — they are injected dynamically below
+            # based on available backends.
+            agent_tools = [
+                t
+                for t in select_static_tools(
+                    tool_agent,
+                    access_context=selection_context,
+                    knowledgebase_enabled=knowledgebase_enabled,
+                )
+                if t.category != "web"
+            ]
+            with turn_stage("runtime.image_tool_descriptions"):
+                agent_tools = await enrich_image_tool_model_descriptions(
+                    agent_tools,
+                    getattr(providers, "image_generation", None),
+                    acting_user_email=user_email,
+                )
+
+            # Add dynamic web tool definitions based on available backends
+            from cognis.tools.executor.web.definitions import web_tool_definitions
+
+            dynamic_web_tools = web_tool_definitions(
+                web_config["web_available_backends"],
+                default_backend=web_config.get("web_backend"),
+                available_search_backends=web_config.get("web_available_search_backends"),
+                available_fetch_backends=web_config.get("web_available_fetch_backends"),
+                default_search_backend=web_config.get("web_search_backend"),
+                default_fetch_backend=web_config.get("web_fetch_backend"),
             )
-
-        # Add dynamic web tool definitions based on available backends
-        from cognis.tools.executor.web.definitions import web_tool_definitions
-
-        dynamic_web_tools = web_tool_definitions(
-            web_config["web_available_backends"],
-            default_backend=web_config.get("web_backend"),
-            available_search_backends=web_config.get("web_available_search_backends"),
-            available_fetch_backends=web_config.get("web_available_fetch_backends"),
-            default_search_backend=web_config.get("web_search_backend"),
-            default_fetch_backend=web_config.get("web_fetch_backend"),
-        )
-        allowed_web_tool_names = {
-            tool.name
-            for tool in select_static_tools(tool_agent, access_context=access_context)
-            if tool.category == "web"
-        }
-        agent_tools.extend(
-            tool for tool in dynamic_web_tools if tool.name in allowed_web_tool_names
-        )
+            allowed_web_tool_names = {
+                tool.name
+                for tool in select_static_tools(tool_agent, access_context=selection_context)
+                if tool.category == "web"
+            }
+            agent_tools.extend(
+                tool for tool in dynamic_web_tools if tool.name in allowed_web_tool_names
+            )
 
         # Resolve discoverable DB-backed skills for this agent and inject:
         # 1. Compact metadata into agent.skills for context assembly
         # 2. Executable skill tool definitions into agent_tools
         # 3. Initially attached skill tool ids for deferred exposure defaults
         try:
-            with turn_stage("runtime.skills_resolve"):
-                async with session_factory() as db_session:
-                    resolved_skills = await resolve_skills_for_agent(
-                        db_session, tool_agent, owner_email=user_email
-                    )
-            if not _management_tools_allowed(tool_agent, access_context, "manage_agents"):
+            if executor_bound:
+                from cognis.models.skill import ResolvedSkillSet
+
+                resolved_skills = ResolvedSkillSet()
+            else:
+                with turn_stage("runtime.skills_resolve"):
+                    async with session_factory() as db_session:
+                        resolved_skills = await resolve_skills_for_agent(
+                            db_session, tool_agent, owner_email=user_email
+                        )
+            if not _management_tools_allowed(tool_agent, selection_context, "manage_agents"):
                 resolved_skills.skills = [
                     skill
                     for skill in resolved_skills.skills
@@ -1914,7 +2091,7 @@ def build_step_runtime_factory(
             else:
                 filtered.append(tool)
         agent_tools = filtered
-        if getattr(access_context, "control_surface", None) == "task_control":
+        if getattr(selection_context, "control_surface", None) == "task_control":
             agent_tools = [tool for tool in agent_tools if task_control_tool_allowed(tool)]
 
         resolved_type = executor_config.get("executor_type", "in_process")
@@ -1930,7 +2107,9 @@ def build_step_runtime_factory(
             # Use the same inventory merger, but never construct handlers, spawn
             # executors, drain notices, or recover/mutate the source executor pin.
             merged = await _merge_remote_runtime_inventory(
-                remote_tools_data=executor_config.get("observed_tools") or [],
+                remote_tools_data=await _executor_observed_tools(
+                    session_factory_for_policy, executor_config
+                ),
                 program_enabled=program_runtime_executor_enabled(executor_config),
                 agent_tools=agent_tools,
                 providers=providers,
@@ -1984,7 +2163,7 @@ def build_step_runtime_factory(
                     for server in mcp_servers
                     if f"local_mcp:{server.server_id or server.name}" not in disabled_mcp_servers
                 ]
-            if getattr(access_context, "control_surface", None) == "task_control":
+            if getattr(selection_context, "control_surface", None) == "task_control":
                 # MCP discovery/connection is not part of the hard task-control surface.
                 mcp_servers = []
             secret_owner_email = executor_config.get("executor_owner_email", user_email)
@@ -2086,9 +2265,32 @@ def build_step_runtime_factory(
                 == int(executor_config.get("applied_config_version", 0) or 0)
             )
             if conn is not None and runtime_ready:
+                # Deterministic single-tool steps reuse this exact connection's
+                # catalog while the executor's change notifications cover it.
+                catalog_cache = (
+                    executor_catalog_cache if only_tool is not None and not executor_bound else None
+                )
+                cached_catalog = (
+                    catalog_cache.get(executor_id, conn) if catalog_cache is not None else None
+                )
                 try:
-                    with turn_stage("runtime.catalog_read"):
-                        remote_tools = await conn.list_tools()
+                    if executor_bound:
+                        remote_tools = []
+                    elif cached_catalog is not None:
+                        remote_tools = cached_catalog
+                    else:
+                        catalog_generation = (
+                            catalog_cache.generation(executor_id)
+                            if catalog_cache is not None
+                            else 0
+                        )
+                        with turn_stage("runtime.catalog_read"):
+                            remote_tools = await conn.list_tools()
+                        if (
+                            catalog_cache is not None
+                            and getattr(conn, "tool_catalog_notified", False) is True
+                        ):
+                            catalog_cache.put(executor_id, conn, remote_tools, catalog_generation)
                 except ExecutorDeliveryError as exc:
                     # Terminal RPC/protocol failures are not reconnect failures.
                     # The short transport recovery timeout, however, must not
@@ -2126,35 +2328,45 @@ def build_step_runtime_factory(
                         else set()
                     )
 
-                    with turn_stage("runtime.inventory_merge"):
-                        merge_result = await _merge_remote_runtime_inventory(
-                            remote_tools_data=remote_tools,
-                            program_enabled=await program_policy(conn),
-                            agent_tools=agent_tools,
-                            providers=providers,
-                            agent=tool_agent,
-                            disabled_categories=disabled_categories,
-                            disabled_tools=disabled_tools,
-                            disabled_mcp_servers=disabled_mcp_servers,
-                        )
-                    if getattr(access_context, "control_surface", None) == "task_control":
+                    if executor_bound:
+                        # The controller tool's name is reserved against remote
+                        # tools, so the catalog cannot change its definition.
+                        merge_result = RemoteInventoryMergeResult(tools=list(agent_tools))
+                    else:
+                        with turn_stage("runtime.inventory_merge"):
+                            merge_result = await _merge_remote_runtime_inventory(
+                                remote_tools_data=remote_tools,
+                                program_enabled=await program_policy(conn),
+                                agent_tools=agent_tools,
+                                providers=providers,
+                                agent=tool_agent,
+                                disabled_categories=disabled_categories,
+                                disabled_tools=disabled_tools,
+                                disabled_mcp_servers=disabled_mcp_servers,
+                                only_tool=only_tool,
+                            )
+                    if getattr(selection_context, "control_surface", None) == "task_control":
                         merge_result.tools = [
                             tool for tool in merge_result.tools if task_control_tool_allowed(tool)
                         ]
-                    handler_map = _build_handler_map(
-                        session_factory,
-                        getattr(providers.executor, "status_provider", None),
-                        getattr(providers, "guardrails", None),
-                        getattr(providers, "compaction_strategy", None),
-                        knowledgebase_service,
-                        getattr(providers, "channel_target_ref_secret", None),
-                        getattr(providers, "channel_binding_lookup", None),
-                        getattr(providers, "channel_manager_ref", None),
-                        getattr(providers, "recipient_resolution_service", None),
-                        artifact_store=artifact_store,
-                        project_management_service=project_management_service,
-                        usage_query_service=usage_query_service,
-                        usage_access_context=access_context,
+                    handler_map = (
+                        {}
+                        if executor_bound
+                        else _build_handler_map(
+                            session_factory,
+                            getattr(providers.executor, "status_provider", None),
+                            getattr(providers, "guardrails", None),
+                            getattr(providers, "compaction_strategy", None),
+                            knowledgebase_service,
+                            getattr(providers, "channel_target_ref_secret", None),
+                            getattr(providers, "channel_binding_lookup", None),
+                            getattr(providers, "channel_manager_ref", None),
+                            getattr(providers, "recipient_resolution_service", None),
+                            artifact_store=artifact_store,
+                            project_management_service=project_management_service,
+                            usage_query_service=usage_query_service,
+                            usage_access_context=access_context,
+                        )
                     )
                     with turn_stage("runtime.registry_build"):
                         remote_registry = _build_remote_runtime_registry(
@@ -2165,6 +2377,14 @@ def build_step_runtime_factory(
                     async def rebuild_tool_registry(connection: Any) -> ToolRegistry:
                         # Keep controller-owned scope and filters; replace, never union,
                         # the executor-advertised inventory.
+                        if executor_bound:
+                            return _build_remote_runtime_registry(merge_result.tools, {})
+                        if executor_catalog_cache is not None:
+                            # A rebuild follows a rejected (stale) tool contract or
+                            # a target change; no cached catalog may outlive it.
+                            executor_catalog_cache.invalidate_executor(
+                                str(getattr(connection, "executor_id", None) or executor_id)
+                            )
                         program_enabled = await program_policy(connection)
                         replacement = await _merge_remote_runtime_inventory(
                             remote_tools_data=await connection.list_tools(),
@@ -2175,8 +2395,9 @@ def build_step_runtime_factory(
                             disabled_categories=disabled_categories,
                             disabled_tools=disabled_tools,
                             disabled_mcp_servers=disabled_mcp_servers,
+                            only_tool=only_tool,
                         )
-                        if getattr(access_context, "control_surface", None) == "task_control":
+                        if getattr(selection_context, "control_surface", None) == "task_control":
                             replacement.tools = [
                                 tool
                                 for tool in replacement.tools
@@ -2218,6 +2439,13 @@ def build_step_runtime_factory(
                                 ),
                                 "collision_count": merge_result.collision_count,
                                 "intaris_fallback_used": merge_result.intaris_fallback_used,
+                                "catalog_cache": (
+                                    "off"
+                                    if catalog_cache is None
+                                    else "hit"
+                                    if cached_catalog is not None
+                                    else "miss"
+                                ),
                             }
                         },
                     )
@@ -2261,7 +2489,9 @@ def build_step_runtime_factory(
                             executor_config=executor_config,
                             selection_source=selection_source,
                             hard_bound=hard_bound_executor,
-                            runtime_source="remote_executor",
+                            runtime_source="controller_tool"
+                            if executor_bound
+                            else "remote_executor",
                             fallback_used=False,
                             executor_pin_fallback_notice=executor_config.get(
                                 "executor_pin_fallback_notice"
@@ -2891,8 +3121,14 @@ async def _merge_remote_runtime_inventory(
     disabled_mcp_servers: set[str] | None = None,
     intaris_result: IntarisMCPResolutionResult | None = None,
     program_enabled: bool = False,
+    only_tool: str | None = None,
 ) -> RemoteInventoryMergeResult:
-    """Build merged runtime-visible inventory for remote executors."""
+    """Build merged runtime-visible inventory for remote executors.
+
+    With ``only_tool`` the result holds only that name's definition, which is
+    the one the full merge gives it: names never interact in the merge. Intaris
+    MCP tools are resolved only when no earlier source already defines the name.
+    """
     warnings: list[str] = []
     merged: list[ToolDefinition] = []
     merged_names: set[str] = set()
@@ -2900,7 +3136,12 @@ async def _merge_remote_runtime_inventory(
     disabled_mcp_servers = disabled_mcp_servers or set()
 
     builtin_defs = sorted(
-        [tool for tool in agent_tools if tool.source.type in ("builtin", "skill")],
+        [
+            tool
+            for tool in agent_tools
+            if tool.source.type in ("builtin", "skill")
+            and (only_tool is None or tool.name == only_tool)
+        ],
         key=_tool_collision_identity,
     )
     reserved_controller_names = set(DEFAULT_OFF_BUILTIN_TOOLS)
@@ -2909,6 +3150,8 @@ async def _merge_remote_runtime_inventory(
     binding_access: dict[str, bool] = {}
     for tool_data in remote_tools_data:
         tool_def = ToolDefinition.model_validate(tool_data)
+        if only_tool is not None and tool_def.name != only_tool:
+            continue
         if tool_def.source.type == "local_mcp" and tool_def.source.server_id:
             from cognis.core.mcp_credentials import resolve_mcp_credential
             from cognis.models.credential import CredentialAccessError
@@ -2954,8 +3197,12 @@ async def _merge_remote_runtime_inventory(
             tool.source.raw_tool_name or tool.name,
         )
     )
+    from cognis.core.tool_router import controller_tool_route
+
     for tool in remote_defs:
-        if tool.name in reserved_controller_names:
+        # ToolRouter executes name-routed tools in the controller, so a remote
+        # definition with such a name would describe code that never runs.
+        if tool.name in reserved_controller_names or controller_tool_route(tool.name) is not None:
             collision_count += 1
             _append_warning(
                 warnings,
@@ -2983,7 +3230,10 @@ async def _merge_remote_runtime_inventory(
         merged.append(tool)
         merged_names.add(tool.name)
 
-    if intaris_result is None:
+    if only_tool is not None and only_tool in merged_names:
+        # Intaris MCP tools never shadow an earlier source.
+        intaris_result = IntarisMCPResolutionResult()
+    elif intaris_result is None:
         intaris_result = await _resolve_intaris_mcp_tools(
             providers,
             agent,
@@ -2995,6 +3245,8 @@ async def _merge_remote_runtime_inventory(
         _append_warning(warnings, warning)
     collision_count += intaris_result.collision_count
     for tool in intaris_result.tools:
+        if only_tool is not None and tool.name != only_tool:
+            continue
         if tool.name in merged_names:
             collision_count += 1
             INTARIS_MCP_COLLISIONS.inc()

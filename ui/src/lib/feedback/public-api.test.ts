@@ -5,9 +5,39 @@ const exchange: PublicFeedbackExchange = {
   share_id: 'share-guest-review', capability: 'bounded-share-capability', expires_at: '2099-01-01T00:00:00Z',
   source: { source_token: 'source-token', content_digest: 'a'.repeat(64),
     content_ref: 'art_87d6238b098f4798919dc4b299894379', format: 'html', title: 'Review', canonical_text: null },
-  allow_comments: true, discussion: 'own_only', permitted_locator_kinds: ['whole', 'html'],
+  allow_comments: true, allow_actions: false, discussion: 'own_only', permitted_locator_kinds: ['whole', 'html'],
 };
 describe('public feedback capability transport', () => {
+  it('receives action changes over capability-authenticated SSE without polling', async () => {
+    const head = `dlv_${crypto.randomUUID().replace(/-/g, '')}`;
+    const event = { head_id: head, heads: {}, unavailable: false, action_runs_changed: true };
+    const bytes = new TextEncoder().encode(`event: document_changed\ndata: ${JSON.stringify(event)}\n\n`);
+    const stream = new ReadableStream<Uint8Array>({ start(controller) {
+      controller.enqueue(bytes.slice(0, 19)); controller.enqueue(bytes.slice(19));
+    } });
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(exchange))
+      .mockResolvedValueOnce(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }));
+    const client = new PublicFeedbackClient(fetcher);
+    await client.open('share-review-token');
+    const changes: unknown[] = [];
+    const stop = client.data().watch(value => changes.push(value));
+    await vi.waitFor(() => expect(changes).toEqual([event]));
+    expect(fetcher.mock.calls[1][0]).toBe('/api/v1/public/feedback/events');
+    expect(new Headers(fetcher.mock.calls[1][1]?.headers).get('X-Cognis-Feedback-Capability')).toBe(exchange.capability);
+    stop(); client.close();
+  });
+  it('attaches verified explicit bearer identity without sending cookies to public routes', async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ token: 'short-lived-access' }))
+      .mockResolvedValueOnce(Response.json(exchange));
+    const client = new PublicFeedbackClient(fetcher, true);
+    await client.open('share-review-token');
+    expect(fetcher.mock.calls[0][0]).toBe('/api/auth/feedback-identity');
+    expect(fetcher.mock.calls[0][1]?.credentials).toBe('same-origin');
+    expect(new Headers(fetcher.mock.calls[1][1]?.headers).get('Authorization')).toBe('Bearer short-lived-access');
+    expect(fetcher.mock.calls[1][1]?.credentials).toBe('omit');
+  });
   it('uses only the share capability for public audio and downloads and closes both on teardown', async () => {
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json(exchange))

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { installLibraryFixture, libraryCatalog } from './library-fixture';
+import { chooseView, installLibraryFixture, libraryCatalog, menuItem, openPublicLinks, showDetails } from './library-fixture';
 import type { LibraryItem } from '../src/lib/library';
 
 async function authoringFixture(page: Page, mime = 'application/json', source?: string, richPayload?: unknown, filename?: string) {
@@ -47,7 +47,9 @@ async function authoringFixture(page: Page, mime = 'application/json', source?: 
   });
   await page.route('**/api/v1/artifacts/**', (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (path.endsWith('/signed-url')) return route.fulfill({ json: { url: '/authoring-preview', mode: 'view' } });
+    // HTML previews only accept a signed `/api/v1/artifacts/view/<id>/<name>?exp=&sig=` URL.
+    if (path.endsWith('/signed-url')) return route.fulfill({ json: { url: mime === 'text/html'
+      ? `/api/v1/artifacts/view/preview-token/${current.id}/page.html?exp=4102444800&sig=${'a'.repeat(64)}` : '/authoring-preview', mode: 'view' } });
     if (path.endsWith('/text-preview')) {
       if (mime === 'text/html') return route.fulfill({ status: 415, json: { error: { message: 'HTML cannot be previewed as text' } } });
       return route.fulfill({ json: { content, truncated: false, rich_payload: richPayload } });
@@ -56,6 +58,7 @@ async function authoringFixture(page: Page, mime = 'application/json', source?: 
     return route.fallback();
   });
   await page.route('**/authoring-preview', (route) => route.fulfill({ contentType: mime, body: content }));
+  await page.route('**/api/v1/artifacts/view/**', (route) => route.fulfill({ contentType: 'text/html', body: content }));
 }
 
 test('Markdown renders on open, after cancel and after saving without entering preview mode', async ({ page }) => {
@@ -67,7 +70,7 @@ test('Markdown renders on open, after cancel and after saving without entering p
   await expect(modal.getByRole('table')).toContainText('Rendered');
   await expect(modal.getByRole('textbox', { name: 'Artifact content' })).toHaveCount(0);
   await page.screenshot({ path: test.info().outputPath('markdown-artifact-rendered.png'), fullPage: true });
-  await modal.getByRole('button', { name: 'Edit', exact: true }).click();
+  await (await menuItem(modal, 'Edit')).click();
   const editor = modal.getByRole('textbox', { name: 'Artifact content' });
   await expect(editor).toHaveText(source);
   await editor.fill('# Unsaved draft');
@@ -75,7 +78,7 @@ test('Markdown renders on open, after cancel and after saving without entering p
   await expect(modal.getByRole('heading', { name: 'Unsaved draft' })).toBeVisible();
   await modal.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(modal.getByRole('heading', { name: 'Artifact report' })).toBeVisible();
-  await modal.getByRole('button', { name: 'Edit', exact: true }).click();
+  await (await menuItem(modal, 'Edit')).click();
   await editor.fill('# Saved Markdown\n\nNew content');
   await modal.getByRole('button', { name: 'Save changes' }).click();
   await expect(page).toHaveURL(/lib_item=art_authoring_revision/);
@@ -106,7 +109,7 @@ test('Mermaid uses the rich diagram renderer immediately in Library', async ({ p
   await page.goto('/library?lib_item=art_authoring_config&lib_item_kind=artifact');
   const modal = page.getByTestId('library-resource-modal');
   await expect(modal.locator('.rich-mermaid svg')).toBeVisible({ timeout: 30_000 });
-  await expect(modal.getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+  await expect(await menuItem(modal, 'Edit')).toBeVisible();
 });
 
 test('Library PDF uses the shared fitted multi-page viewer', async ({ page }) => {
@@ -130,9 +133,13 @@ test('Library PDF uses the shared fitted multi-page viewer', async ({ page }) =>
   await expect(modal.getByText('Page 1 / 2', { exact: true })).toBeVisible();
   const canvas = modal.getByLabel('PDF page 1');
   await expect.poll(() => canvas.evaluate(node => (node as HTMLCanvasElement).width)).toBeGreaterThan(0);
-  await expect.poll(() => canvas.evaluate(node =>
-    Math.abs(node.getBoundingClientRect().width - (node.parentElement!.clientWidth - 16)),
-  )).toBeLessThan(2);
+  // Opening never enlarges a page beyond its natural size (200pt = 267px); Fit width fills the viewport.
+  await expect.poll(() => canvas.evaluate(node => Math.abs(node.getBoundingClientRect().width - 200 * 96 / 72))).toBeLessThan(2);
+  await modal.getByRole('button', { name: 'Fit width', exact: true }).click();
+  await expect.poll(() => canvas.evaluate(node => {
+    const viewport = node.closest('.pdf-viewport')!;
+    return Math.abs(node.getBoundingClientRect().width - (viewport.clientWidth - 16));
+  })).toBeLessThan(2);
   await modal.getByRole('button', { name: 'Next', exact: true }).click();
   await expect(modal.getByText('Page 2 / 2', { exact: true })).toBeVisible();
   const contentBounds = await modal.getByRole('main', { name: 'Document preview' }).boundingBox();
@@ -163,7 +170,7 @@ test('edit JSON in the same pane, validate, preview, cancel and save a new revis
   await page.goto('/library?lib_item=art_authoring_config&lib_item_kind=artifact&lib_kind=artifact');
   const modal = page.getByTestId('library-resource-modal');
   await expect(modal.locator('.json-key').first()).toBeVisible({ timeout: 30_000 });
-  await modal.getByRole('button', { name: 'Edit', exact: true }).click();
+  await (await menuItem(modal, 'Edit')).click();
   const editor = modal.getByRole('textbox', { name: 'Artifact content' });
   await editor.fill('{"unfinished":');
   await expect(modal.getByRole('button', { name: 'Save changes' })).toBeDisabled();
@@ -175,11 +182,12 @@ test('edit JSON in the same pane, validate, preview, cancel and save a new revis
   await page.screenshot({ path: test.info().outputPath('artifact-edit-json.png'), fullPage: true });
   await modal.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(modal.getByText(/"ready": true/)).toBeVisible();
-  await modal.getByRole('button', { name: 'Edit', exact: true }).click();
+  await (await menuItem(modal, 'Edit')).click();
   await editor.fill('{"ready":false}');
   await modal.getByRole('button', { name: 'Save changes' }).click();
   await expect(page).toHaveURL(/lib_item=art_authoring_revision/);
-  await expect(modal.getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+  await expect(await menuItem(modal, 'Edit')).toBeVisible();
+  await showDetails(page, modal);
   await modal.getByRole('button', { name: 'Manage agent access' }).click();
   const access = page.getByRole('dialog', { name: 'Share with agents', exact: true });
   await expect(access.getByRole('button', { name: 'Share with LaForge' })).toBeDisabled();
@@ -194,14 +202,16 @@ test('edit JSON in the same pane, validate, preview, cancel and save a new revis
   await access.getByRole('combobox', { name: 'Explicit permission for Mira' }).selectOption('read');
   await access.getByRole('button', { name: 'Save agent access' }).click();
   await expect(modal.getByLabel('Mira · Explicit: read', { exact: true })).toBeVisible();
-  const share = modal.getByRole('button', { name: 'Share link' });
-  const before = await share.evaluate((node) => getComputedStyle(node).color);
+  const share = await menuItem(modal, 'Share link');
+  const look = (node: Element) => { const style = getComputedStyle(node); return `${style.color}|${style.backgroundColor}`; };
+  const before = await share.evaluate(look);
   await share.hover();
-  await expect.poll(() => share.evaluate((node) => getComputedStyle(node).color)).not.toBe(before);
+  await expect.poll(() => share.evaluate(look)).not.toBe(before);
   await share.click();
-  const publicDialog = page.getByRole('dialog', { name: 'Share link', exact: true });
-  await expect(publicDialog.getByRole('combobox', { name: 'Link access and expiration' })).toHaveValue('private');
-  await publicDialog.getByRole('combobox', { name: 'Link access and expiration' }).selectOption('7');
+  const publicDialog = await openPublicLinks(page);
+  // With people sharing available, private access is its own tab and a public link starts at seven days.
+  await expect(publicDialog.getByRole('combobox', { name: 'Link access and expiration' })).toHaveValue('7');
+  await publicDialog.getByRole('combobox', { name: 'Link access and expiration' }).selectOption('30');
   await expect(publicDialog.getByRole('combobox', { name: 'Link behavior' })).toHaveValue('view');
   await expect(publicDialog.getByText('Agent access', { exact: true })).toHaveCount(0);
   await publicDialog.getByRole('button', { name: 'Create public link' }).click();
@@ -216,7 +226,7 @@ test.describe('phone document permissions', () => {
     await authoringFixture(page);
     await page.goto('/library?lib_item=art_authoring_config&lib_item_kind=artifact');
     const modal = page.getByTestId('library-resource-modal');
-    await modal.getByRole('button', { name: 'Show details', exact: true }).tap();
+    await (await menuItem(modal, 'Show details')).tap();
     const manage = modal.getByRole('button', { name: 'Manage agent access' });
     await expect(manage).toBeEnabled();
     await manage.tap();
@@ -244,7 +254,7 @@ test('HTML opens successfully and editing preview remains sandboxed', async ({ p
   await page.goto('/library?lib_item=art_authoring_config&lib_item_kind=artifact');
   const modal = page.getByRole('dialog');
   await expect(modal.locator('iframe')).toBeVisible({ timeout: 30_000 });
-  await modal.getByRole('button', { name: 'Edit', exact: true }).click();
+  await (await menuItem(modal, 'Edit')).click();
   await modal.getByRole('textbox', { name: 'Artifact content' }).fill('<h1>Updated preview</h1>');
   await modal.getByRole('button', { name: 'Preview artifact' }).click();
   await expect(modal.getByTitle('Artifact preview')).toHaveAttribute('sandbox', 'allow-scripts');
@@ -254,7 +264,7 @@ test('HTML opens successfully and editing preview remains sandboxed', async ({ p
 test('create a named text artifact and protect draft against navigation', async ({ page }) => {
   await authoringFixture(page);
   await page.goto('/library');
-  await page.getByRole('combobox', { name: 'View', exact: true }).selectOption('conversation');
+  await chooseView(page, 'conversation');
   await page.getByRole('button', { name: 'New artifact' }).click();
   const modal = page.getByRole('dialog');
   await modal.getByRole('textbox', { name: 'Artifact name' }).fill('notes.md');
@@ -303,6 +313,7 @@ test('access management waits for grants and never starts from an empty selectio
     } });
   });
   await page.goto('/library?lib_item=art_authoring_config&lib_item_kind=artifact');
+  await showDetails(page, page.getByTestId('library-resource-modal'));
   const manage = page.getByRole('button', { name: 'Manage agent access' });
   await expect(manage).toBeDisabled();
   release();
@@ -322,17 +333,18 @@ test('mobile reader separates metadata from public sharing and restores focus', 
   await page.goto('/library?lib_item=art_authoring_config&lib_item_kind=artifact');
   const modal = page.getByTestId('library-resource-modal');
   await expect(modal.locator('.json-key').first()).toBeVisible({ timeout: 30_000 });
-  await expect(modal.getByRole('heading', { name: 'Details', exact: true })).toHaveCount(0);
+  await expect(modal.getByRole('complementary', { name: 'Document details' })).toHaveCount(0);
   await page.screenshot({ path: test.info().outputPath('artifact-mobile-reader.png'), fullPage: true });
-  await modal.getByRole('button', { name: 'Show details' }).click();
-  await expect(modal.getByRole('heading', { name: 'Details', exact: true })).toBeVisible();
+  await (await menuItem(modal, 'Show details')).click();
+  await expect(modal.getByRole('complementary', { name: 'Document details' })).toBeVisible();
   await page.screenshot({ path: test.info().outputPath('artifact-mobile-details.png'), fullPage: true });
-  const share = modal.getByRole('button', { name: 'Share link' });
+  const share = await menuItem(modal, 'Share link');
   await share.click();
-  const publicDialog = page.getByRole('dialog', { name: 'Share link', exact: true });
+  const publicDialog = page.getByRole('dialog', { name: 'Share document', exact: true });
   await expect(publicDialog).toBeVisible();
   await expect(modal.getByRole('button', { name: 'Copy internal link' })).toHaveCount(0);
-  await expect(publicDialog.getByRole('combobox', { name: 'Link access and expiration' })).toHaveValue('private');
+  // Private access lives on the people tab, which opens first.
+  await expect(publicDialog.getByRole('tab', { name: 'Share with people', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(publicDialog.getByRole('button', { name: 'Copy private link', exact: true })).toBeVisible();
   await expect(publicDialog.getByRole('button', { name: 'Create public link' })).toHaveCount(0);
   await expect(publicDialog.getByRole('button', { name: 'Manage agent access' })).toHaveCount(0);
@@ -340,9 +352,14 @@ test('mobile reader separates metadata from public sharing and restores focus', 
   expect(bounds?.x).toBeGreaterThanOrEqual(0);
   expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(390);
   await page.screenshot({ path: test.info().outputPath('artifact-mobile-public-link.png'), fullPage: true });
+  // The dialog owns focus before Escape is pressed, and keeps it while the people list loads.
+  await expect.poll(() => publicDialog.evaluate(node => node.contains(document.activeElement))).toBe(true);
+  await page.waitForTimeout(500);
+  expect(await publicDialog.evaluate(node => node.contains(document.activeElement))).toBe(true);
   await page.keyboard.press('Escape');
   await expect(publicDialog).toHaveCount(0);
-  await expect(share).toBeFocused();
+  // The menu item that opened the dialog is hidden again, so focus returns to the menu's own trigger.
+  await expect(modal.getByLabel(/^More (document )?actions$/).first()).toBeFocused();
   await expect(modal).toBeVisible();
 });
 
@@ -351,18 +368,19 @@ test('revision history failure does not hide readable artifact content', async (
   await page.route('**/api/v1/artifacts/*/revisions', route => route.fulfill({ status: 503, json: { detail: 'History unavailable' } }));
   await page.goto('/library?lib_item=art_authoring_config&lib_item_kind=artifact');
   await expect(page.getByTestId('library-resource-modal').locator('.json-key').first()).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByRole('alert')).toHaveText('Revision history is unavailable. You can still read this document.');
+  await expect(page.getByRole('alert').filter({ hasText: 'Revision history' }))
+    .toHaveText('Revision history is unavailable. You can still read this document.');
 });
 
 test('chat full-view public dialog stacks above the viewer and closes independently', async ({ page }) => {
   await page.goto('/rich-deliverable-fixture?scenario=research-answer&surface=embedded&sharing=1&capture=viewer');
-  await page.getByRole('button', { name: 'Open full view' }).click();
+  await page.getByRole('button', { name: 'Open fullscreen' }).click();
   const viewer = page.getByTestId('rich-deliverable-full-view');
   await expect(viewer).toBeVisible();
   await expect(viewer.getByRole('button', { name: 'Copy internal link' })).toHaveCount(0);
-  const share = viewer.getByRole('button', { name: 'Share link' });
+  const share = await menuItem(viewer, 'Share link');
   await share.click();
-  const dialog = page.getByRole('dialog', { name: 'Share link', exact: true });
+  const dialog = await openPublicLinks(page);
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('combobox', { name: 'Link access and expiration' })).toHaveValue('private');
   expect(await dialog.evaluate(node => {
@@ -374,7 +392,7 @@ test('chat full-view public dialog stacks above the viewer and closes independen
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(viewer).toBeVisible();
-  await expect(share).toBeFocused();
+  await expect(viewer.getByLabel(/^More (document )?actions$/).first()).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(viewer).toHaveCount(0);
 });

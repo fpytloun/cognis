@@ -73,17 +73,21 @@ export function createDocumentFind(root: HTMLElement, matchText: typeof document
       for (let parent = element; parent && root.contains(parent); parent = parent.parentElement) {
         if (parent instanceof HTMLDetailsElement) parent.open = true;
       }
+      // The document toolbar floats over the scroller it sits in; the match centres below it.
+      const docScope = element?.closest<HTMLElement>('[data-doc-scope]');
+      const toolbarHeight = parseFloat(docScope ? getComputedStyle(docScope).getPropertyValue('--doc-toolbar-offset') : '') || 0;
       for (let parent = element; parent; parent = parent.parentElement) {
         const style = getComputedStyle(parent);
         const scrolls = parent === document.scrollingElement || /(auto|scroll|overlay)/.test(`${style.overflowY} ${style.overflowX}`);
         if (!scrolls) continue;
         const rect = range.getBoundingClientRect(), box = parent.getBoundingClientRect();
-        const height = parent === document.scrollingElement ? innerHeight : parent.clientHeight;
+        const covered = docScope && parent.contains(docScope) ? toolbarHeight : 0;
+        const height = (parent === document.scrollingElement ? innerHeight : parent.clientHeight) - covered;
         const width = parent === document.scrollingElement ? innerWidth : parent.clientWidth;
-        const top = parent === document.scrollingElement ? 0 : box.top;
+        const top = (parent === document.scrollingElement ? 0 : box.top) + covered;
         const left = parent === document.scrollingElement ? 0 : box.left;
         parent.scrollBy({
-          top: parent.scrollHeight > height ? rect.top - top - (height - rect.height) / 2 : 0,
+          top: parent.scrollHeight > height + covered ? rect.top - top - (height - rect.height) / 2 : 0,
           left: parent.scrollWidth > width && (rect.left < left || rect.right > left + width) ? rect.left - left - (width - rect.width) / 2 : 0,
           behavior: 'instant',
         });

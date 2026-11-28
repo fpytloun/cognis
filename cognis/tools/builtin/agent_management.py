@@ -13,7 +13,11 @@ from cognis.core.agent_management import (
     result_to_json,
 )
 from cognis.core.agent_registry import SYSTEM_AGENTS
-from cognis.models.agent import AgentCapabilities, AutoProfileSelectionSettings
+from cognis.models.agent import (
+    MIN_CONTEXT_WINDOW_LIMIT,
+    AgentCapabilities,
+    AutoProfileSelectionSettings,
+)
 from cognis.models.hooks import HookAssignment, HookDefinition
 from cognis.models.tool import (
     MCPServerConfig,
@@ -33,6 +37,17 @@ _SOURCE = ToolSource(type="builtin")
 _GUARDRAIL_SCHEMA = {
     field: AgentCapabilities.model_json_schema()["properties"][field]
     for field in GUARDRAIL_SETTING_FIELDS
+}
+
+_CONTEXT_WINDOW_LIMIT_SCHEMA: dict[str, Any] = {
+    "type": ["integer", "null"],
+    "minimum": MIN_CONTEXT_WINDOW_LIMIT,
+    "description": (
+        "Context window limit in tokens. Cognis budgets as if the model catalog window "
+        "were this size; prompt budget, projection targets, and session compaction derive "
+        "from it. Values above the model window use the model window. Null uses the "
+        "model maximum."
+    ),
 }
 
 _SETTINGS_SCHEMA: dict[str, Any] = {
@@ -74,6 +89,7 @@ _SETTINGS_SCHEMA: dict[str, Any] = {
         "model": {"type": ["string", "null"]},
         "temperature": {"type": ["number", "null"]},
         "max_tokens": {"type": ["integer", "null"]},
+        "context_window_limit": _CONTEXT_WINDOW_LIMIT_SCHEMA,
         "reasoning_effort": {"type": ["string", "null"]},
         "voice": {"type": ["string", "null"]},
         "voices": {
@@ -158,6 +174,13 @@ _RUNTIME_PROFILE_SCHEMA: dict[str, Any] = {
         "provider_id": {"type": ["string", "null"]},
         "model": {"type": ["string", "null"]},
         "reasoning_effort": {"type": ["string", "null"]},
+        "context_window_limit": {
+            **_CONTEXT_WINDOW_LIMIT_SCHEMA,
+            "description": (
+                "Profile context window limit in tokens; overrides the agent "
+                "context_window_limit. Null inherits the agent value."
+            ),
+        },
         "system_prompt_extra": {"type": ["string", "null"]},
         "enabled": {"type": "boolean"},
         "agent_switchable": {"type": "boolean"},
@@ -211,6 +234,7 @@ _SYSTEM_OVERRIDES_SCHEMA: dict[str, Any] = {
                 "temperature": {"type": ["number", "null"]},
                 "top_p": {"type": ["number", "null"]},
                 "max_tokens": {"type": ["integer", "null"]},
+                "context_window_limit": _CONTEXT_WINDOW_LIMIT_SCHEMA,
                 "reasoning_effort": {"type": ["string", "null"]},
                 "fast_mode": {"type": ["boolean", "null"]},
                 "tts_provider_id": _SETTINGS_SCHEMA["properties"]["tts_provider_id"],

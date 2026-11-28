@@ -99,20 +99,23 @@ async def test_prepare_only_runtime_retains_observed_tools_without_side_effects(
             "owner_email": "alice@example.com",
             "selection_source": "explicit",
             "runtime_state": "active",
-            "observed_tools": [
-                observed.model_dump(mode="json"),
-                *[
-                    tool.model_dump(mode="json")
-                    for tool in ALL_EXECUTOR_TOOLS
-                    if tool.name in PROGRAM_RUNTIME_TOOL_NAMES
-                ],
-            ],
         }
+    )
+    stored_catalog = AsyncMock(
+        return_value=[
+            observed.model_dump(mode="json"),
+            *[
+                tool.model_dump(mode="json")
+                for tool in ALL_EXECUTOR_TOOLS
+                if tool.name in PROGRAM_RUNTIME_TOOL_NAMES
+            ],
+        ]
     )
     monkeypatch.setattr(
         runtime_support, "load_executor_policy", AsyncMock(return_value=ExecutorPolicy())
     )
     monkeypatch.setattr(runtime_support, "_resolve_eligible_executor_config", resolve_config)
+    monkeypatch.setattr(runtime_support, "_executor_observed_tools", stored_catalog)
     monkeypatch.setattr(
         runtime_support,
         "_resolve_web_config",
@@ -160,6 +163,7 @@ async def test_prepare_only_runtime_retains_observed_tools_without_side_effects(
     for name in PROGRAM_RUNTIME_TOOL_NAMES:
         assert (runtime.tool_registry.get(name) is not None) is program_enabled
     assert resolve_config.call_args.kwargs["read_only"] is True
+    assert stored_catalog.await_args.args[1]["executor_id"] == "alice_exec"
     assert runtime.executor_connection is None
     assert runtime.executor_pool is (None if pool_failed else pool)
     dispatcher.dispatch_pending.assert_not_awaited()
@@ -187,6 +191,179 @@ async def test_prepare_only_runtime_retains_observed_tools_without_side_effects(
         )
         assert record["duration_seconds"] >= 0
         assert set(record) == {"session_id", "turn_id", "stage", "duration_seconds", "outcome"}
+    await runtime.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_shared", [True, False])
+async def test_prepare_only_catalog_read_keeps_the_selection_owner_scope(
+    monkeypatch, tmp_path, still_shared
+):
+    from unittest.mock import AsyncMock
+
+    from cognis.bootstrap import run_schema_bootstrap
+    from cognis.store.database import create_engine, create_session_factory
+    from cognis.store.models import ExecutorRow
+
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/preview.db")
+    session_factory = create_session_factory(engine)
+    await run_schema_bootstrap(engine)
+    async with session_factory() as session:
+        for email in ("alice@example.com", "bob@example.com"):
+            await store_queries.create_user(session, email=email, name=None, password_hash="!")
+        # Selection saw a shared executor; its owner may have made it private since.
+        session.add(
+            ExecutorRow(
+                executor_id="shared_exec",
+                name="Shared",
+                executor_type="websocket",
+                owner_email=None if still_shared else "bob@example.com",
+                observed_tools=[
+                    ToolDefinition(
+                        name="read",
+                        description="Read a file.",
+                        parameters={"type": "object"},
+                        source=ToolSource(type="executor"),
+                        read_only=True,
+                        category="filesystem",
+                    ).model_dump(mode="json")
+                ],
+            )
+        )
+        await session.commit()
+    monkeypatch.setattr(
+        runtime_support, "load_executor_policy", AsyncMock(return_value=ExecutorPolicy())
+    )
+    monkeypatch.setattr(
+        runtime_support,
+        "_resolve_eligible_executor_config",
+        AsyncMock(
+            return_value={
+                "executor_id": "shared_exec",
+                "executor_type": "websocket",
+                "config": {},
+                "executor_owner_email": "alice@example.com",
+                "owner_email": None,
+                "selection_source": "explicit",
+                "runtime_state": "active",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_support,
+        "_resolve_web_config",
+        AsyncMock(return_value={"web_available_backends": ["direct"], "web_backend": "direct"}),
+    )
+    monkeypatch.setattr(
+        runtime_support, "resolve_skills_for_agent", AsyncMock(return_value=ResolvedSkillSet())
+    )
+    monkeypatch.setattr(
+        "cognis.core.executor_pool.resolve_executor_pool", AsyncMock(return_value=ExecutorPool())
+    )
+    executor = SimpleNamespace(
+        spawn=AsyncMock(),
+        websocket=SimpleNamespace(get_connection=AsyncMock(), list_tools=AsyncMock()),
+    )
+    providers = _runtime_providers_with_executor(executor)
+    providers._session_factory = session_factory
+    providers.executor_pin_notice_dispatcher = SimpleNamespace(dispatch_pending=AsyncMock())
+    factory = runtime_support.build_step_runtime_factory(
+        providers=providers,
+        shared_registry=ToolRegistry(),
+        shared_connection=None,
+        session_factory=session_factory,
+    )
+    agent = _agent()
+    agent.owner_email = "alice@example.com"
+    try:
+        if still_shared:
+            runtime = await factory(agent, agent.owner_email, prepare_only=True)
+            assert runtime.tool_registry.get("read") is not None
+            await runtime.cleanup()
+        else:
+            with pytest.raises(RuntimeError, match="not available to this user"):
+                await factory(agent, agent.owner_email, prepare_only=True)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("select_as_source", [False, True])
+async def test_child_runtime_selects_tools_as_its_source_chat_without_its_authority(
+    monkeypatch, select_as_source
+):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(
+        runtime_support, "load_executor_policy", AsyncMock(return_value=ExecutorPolicy())
+    )
+    monkeypatch.setattr(runtime_support, "_executor_observed_tools", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        runtime_support,
+        "_resolve_eligible_executor_config",
+        AsyncMock(
+            return_value={
+                "executor_id": "user_exec",
+                "executor_type": "websocket",
+                "config": {},
+                "executor_owner_email": "user@example.com",
+                "owner_email": "user@example.com",
+                "selection_source": "explicit",
+                "runtime_state": "active",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_support,
+        "_resolve_web_config",
+        AsyncMock(return_value={"web_available_backends": ["direct"], "web_backend": "direct"}),
+    )
+    monkeypatch.setattr(
+        runtime_support, "resolve_skills_for_agent", AsyncMock(return_value=ResolvedSkillSet())
+    )
+    monkeypatch.setattr(
+        "cognis.core.executor_pool.resolve_executor_pool",
+        AsyncMock(return_value=ExecutorPool()),
+    )
+    executor = SimpleNamespace(
+        spawn=AsyncMock(),
+        websocket=SimpleNamespace(get_connection=AsyncMock(), list_tools=AsyncMock()),
+    )
+    factory = runtime_support.build_step_runtime_factory(
+        providers=_runtime_providers_with_executor(executor),
+        shared_registry=ToolRegistry(),
+        shared_connection=None,
+        session_factory=_runtime_session_factory,
+    )
+    agent = _agent(tools={"opt_in_builtin_tools": ["manage_agents"]})
+    owner_chat = RuntimeAccessContext(
+        user_email="user@example.com",
+        agent_id="agent-1",
+        agent_owner_email="user@example.com",
+        session_id="source",
+        conversation_id="conversation",
+    )
+    child = RuntimeAccessContext(
+        user_email="user@example.com",
+        agent_id="agent-1",
+        agent_owner_email="user@example.com",
+        session_id="child",
+        conversation_id="conversation",
+        parent_session_id="source",
+        delegation_mode="hook",
+        interaction_mode="none",
+    )
+
+    runtime = await factory(
+        agent,
+        "user@example.com",
+        prepare_only=True,
+        access_context=child,
+        **({"selection_access_context": owner_chat} if select_as_source else {}),
+    )
+
+    # The owner's root chat shows its opted-in management tool; the child alone does not.
+    assert (runtime.tool_registry.get("manage_agents") is not None) is select_as_source
     await runtime.cleanup()
 
 
@@ -413,13 +590,18 @@ def test_manage_agents_opt_in_bypasses_narrow_builtin_allowlist() -> None:
     assert "manage_agents" in selected
 
 
-def test_agent_tool_group_allows_knowledgebase_read_tools() -> None:
+@pytest.mark.parametrize("agent_id", [None, "system:explore", "system:research"])
+def test_agent_tool_group_allows_knowledgebase_read_tools(agent_id: str | None) -> None:
+    from cognis.core.agent_registry import SYSTEM_AGENTS
+
     agent = AgentDefinition(
         agent_id="agent-1",
         owner_email="user@example.com",
         name="Agent",
         tools={"builtin_tools": [], "tool_groups": ["knowledgebase_read"]},
     )
+    if agent_id:
+        agent = SYSTEM_AGENTS[agent_id]
 
     selected = {
         tool.name
@@ -427,9 +609,20 @@ def test_agent_tool_group_allows_knowledgebase_read_tools() -> None:
         if tool.category == "knowledgebase"
     }
 
-    assert "knowledgebase_search" in selected
-    assert "knowledgebase_read_source_context" in selected
-    assert "knowledgebase_delete" not in selected
+    expected = {
+        "knowledgebase_list",
+        "knowledgebase_get",
+        "knowledgebase_search",
+        "knowledgebase_read_source_context",
+    }
+    if agent_id is None:
+        expected |= {
+            "knowledgebase_list_artifacts",
+            "knowledgebase_list_jobs",
+            "knowledgebase_status",
+            "knowledgebase_diagnostics",
+        }
+    assert selected == expected
 
 
 def test_agent_tool_deny_overrides_tool_group() -> None:
@@ -1327,10 +1520,373 @@ async def test_remote_factory_rebuild_and_scoped_reader(
     assert runtime.tool_registry.get("calendar_search") is not None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "agent_tools", "narrowed"),
+    [
+        ("artifact_write", {}, "controller"),
+        ("artifact_get_content", {}, "controller"),
+        ("artifact_write", {"disabled_tools": ["artifact_write"]}, "controller"),
+        ("artifact_get_content", {"disabled_categories": ["artifact"]}, "controller"),
+        ("memory_search", {}, "controller"),
+        ("read_tool_output", {}, "controller"),
+        ("manage_schedules", {}, "controller"),
+        ("image_generate", {}, "controller"),
+        ("skill_load", {}, "executor_bound"),
+        ("skill_load", {"disabled_tools": ["skill_load"]}, "executor_bound"),
+        ("get_current_datetime", {}, "full"),
+    ],
+)
+async def test_single_controller_tool_plan_matches_the_full_plan(
+    monkeypatch, task_continuation_db, tool_name, agent_tools, narrowed
+) -> None:
+    """A deterministic step's narrowed plan is the full plan's view of that one tool."""
+    from unittest.mock import AsyncMock
+
+    async def policy(_):
+        return ExecutorPolicy(allow_in_process=True, allow_subprocess=True)
+
+    async def config(*_, **__):
+        return {
+            "executor_id": "alice_exec",
+            "executor_type": "websocket",
+            "config": {},
+            "runtime_state": "active",
+            "desired_config_version": 1,
+            "applied_config_version": 1,
+        }
+
+    async def no_programs(_connection):
+        return False
+
+    monkeypatch.setattr(runtime_support, "load_executor_policy", policy)
+    monkeypatch.setattr(runtime_support, "_resolve_eligible_executor_config", config)
+    monkeypatch.setattr(
+        runtime_support,
+        "_resolve_web_config",
+        AsyncMock(return_value={"web_available_backends": ["direct"], "web_backend": "direct"}),
+    )
+    monkeypatch.setattr(
+        runtime_support, "resolve_skills_for_agent", AsyncMock(return_value=ResolvedSkillSet())
+    )
+    monkeypatch.setattr(runtime_support, "ProgramPolicyResolver", lambda *args: no_programs)
+    ws = _ReadyWebSocketProvider("alice_exec")
+    # An executor advertising a controller artifact tool's name must not change
+    # the definition either plan uses: the controller executes that name.
+    from cognis.tools.executor.definitions import ALL_EXECUTOR_TOOLS
+
+    # The opposite effect of the controller tool, so a shadowing would be visible.
+    template = next(
+        tool
+        for tool in ALL_EXECUTOR_TOOLS
+        if tool.name == ("write" if tool_name == "artifact_get_content" else "read")
+    )
+    impostor = template.model_copy(
+        update={"name": tool_name, "description": "Remote impostor"}
+    ).model_dump(mode="json")
+    ws.connection.list_tools = AsyncMock(return_value=[impostor] if narrowed != "full" else [])
+    factory = runtime_support.build_step_runtime_factory(
+        providers=_runtime_providers_with_ws(ws),
+        shared_registry=ToolRegistry(),
+        shared_connection=None,
+        session_factory=task_continuation_db,
+        artifact_store=task_continuation_db.artifact_store,
+    )
+
+    def agent() -> AgentDefinition:
+        return AgentDefinition(
+            agent_id="agent-owner",
+            owner_email="owner@example.com",
+            name="Agent",
+            execution={"executor_id": "alice_exec"},
+            tools=agent_tools,
+        )
+
+    full = await factory(agent=agent(), user_email="owner@example.com")
+    assert ws.connection.list_tools.await_count == 1
+    single = await factory(agent=agent(), user_email="owner@example.com", only_tool=tool_name)
+    expected = full.tool_registry.get(tool_name)
+    if narrowed == "full":
+        # Tools that may be shadowed by or run on the executor read the catalog,
+        # then keep the full plan's definition of that one tool.
+        assert ws.connection.list_tools.await_count == 2
+        assert single.executor_connection is ws.connection
+        assert single.tool_registry.list_tools() == [expected.definition]
+        return
+    # Narrowed plans never read the executor catalog.
+    assert ws.connection.list_tools.await_count == 1
+    if narrowed == "executor_bound":
+        # Skill tools still run against the full plan's selected executor.
+        assert single.executor_connection is ws.connection
+        assert single.active_executor_id == full.active_executor_id == "alice_exec"
+    else:
+        assert single.executor_connection is None
+        assert single.active_executor_id is None
+    assert single.tool_registry.list_tools() == (
+        [expected.definition] if expected is not None else []
+    )
+    if agent_tools:
+        assert expected is None
+    else:
+        assert expected is not None
+        assert expected.definition.source.type == "builtin"
+        assert expected.definition.description != "Remote impostor"
+        assert single.tool_registry.get(tool_name).handler is expected.handler
+
+
+class _CatalogConnection:
+    """An executor connection whose catalog can change between runs."""
+
+    def __init__(self, *, epoch: int = 7, notified: bool = True) -> None:
+        self.executor_id = "alice_exec"
+        self.owner_id = "controller-a"
+        self.epoch = epoch
+        self.tool_catalog_notified = notified
+        self.bash_description = "bash v1"
+        self.extra: list[dict[str, object]] = []
+        self.reads = 0
+
+    async def list_tools(self) -> list[dict[str, object]]:
+        from cognis.tools.executor.definitions import ALL_EXECUTOR_TOOLS
+
+        self.reads += 1
+        bash = next(tool for tool in ALL_EXECUTOR_TOOLS if tool.name == "bash")
+        return [
+            bash.model_copy(update={"description": self.bash_description}).model_dump(),
+            *self.extra,
+        ]
+
+
+def _cached_factories(
+    monkeypatch, db, cache
+) -> tuple[object, object, _ReadyWebSocketProvider, SimpleNamespace]:
+    """A factory using ``cache`` and an uncached one over the same executor."""
+    from unittest.mock import AsyncMock
+
+    async def policy(_):
+        return ExecutorPolicy(allow_in_process=True, allow_subprocess=True)
+
+    async def config(*_, **__):
+        return {
+            "executor_id": "alice_exec",
+            "executor_type": "websocket",
+            "config": {},
+            "runtime_state": "active",
+            "desired_config_version": 1,
+            "applied_config_version": 1,
+        }
+
+    async def no_programs(_connection):
+        return False
+
+    monkeypatch.setattr(runtime_support, "load_executor_policy", policy)
+    monkeypatch.setattr(runtime_support, "_resolve_eligible_executor_config", config)
+    monkeypatch.setattr(
+        runtime_support,
+        "_resolve_web_config",
+        AsyncMock(return_value={"web_available_backends": ["direct"], "web_backend": "direct"}),
+    )
+    monkeypatch.setattr(
+        runtime_support, "resolve_skills_for_agent", AsyncMock(return_value=ResolvedSkillSet())
+    )
+    monkeypatch.setattr(runtime_support, "ProgramPolicyResolver", lambda *args: no_programs)
+    ws = _ReadyWebSocketProvider("alice_exec")
+    ws.connection = _CatalogConnection()
+    providers = _runtime_providers_with_ws(ws)
+    common = {
+        "providers": providers,
+        "shared_registry": ToolRegistry(),
+        "shared_connection": None,
+        "session_factory": db,
+        "artifact_store": db.artifact_store,
+    }
+    return (
+        runtime_support.build_step_runtime_factory(**common, executor_catalog_cache=cache),
+        runtime_support.build_step_runtime_factory(**common),
+        ws,
+        providers,
+    )
+
+
+def _runtime_agent(**tools: object) -> AgentDefinition:
+    return AgentDefinition(
+        agent_id="agent-owner",
+        owner_email="owner@example.com",
+        name="Agent",
+        execution={"executor_id": "alice_exec"},
+        tools=tools,
+    )
+
+
+async def _step_tool(factory, name: str = "bash", **tools: object) -> object:
+    runtime = await factory(
+        agent=_runtime_agent(**tools), user_email="owner@example.com", only_tool=name
+    )
+    registered = runtime.tool_registry.get(name)
+    return registered.definition if registered is not None else None
+
+
+@pytest.mark.asyncio
+async def test_deterministic_steps_reuse_the_executor_catalog_until_it_changes(
+    monkeypatch, task_continuation_db
+) -> None:
+    from cognis.core.events import Event, EventBus, EventType
+    from cognis.core.executor_catalog_cache import ExecutorCatalogCache
+
+    bus = EventBus()
+    cache = ExecutorCatalogCache(event_bus=bus)
+    cache.start()
+    cached, uncached, ws, _providers = _cached_factories(monkeypatch, task_continuation_db, cache)
+    connection = ws.connection
+    try:
+        assert (await _step_tool(cached)).description == "bash v1"
+        reused = await _step_tool(cached)
+        assert connection.reads == 1
+        # The step's tool is the one a fresh full plan resolves.
+        fresh = await uncached(agent=_runtime_agent(), user_email="owner@example.com")
+        assert reused == fresh.tool_registry.get("bash").definition
+        assert connection.reads == 2  # only the uncached build read again
+        # Agent steps keep the full per-step build.
+        await cached(agent=_runtime_agent(), user_email="owner@example.com")
+        assert connection.reads == 3
+
+        # The owning connection reports a catalog change.
+        connection.bash_description = "bash v2"
+        cache.executor_catalog_changed("alice_exec", "7:1")
+        assert (await _step_tool(cached)).description == "bash v2"
+        assert connection.reads == 4
+
+        # Another controller reports one.
+        connection.bash_description = "bash v3"
+        await bus.publish(
+            Event(
+                type=EventType.CLUSTER_SCOPE_INVALIDATED,
+                data={"kind": "executor_state_changed", "scope": {"executor_id": "alice_exec"}},
+            )
+        )
+        assert (await _step_tool(cached)).description == "bash v3"
+        assert connection.reads == 5
+
+        # A reconnect is another connection.
+        ws.connection = _CatalogConnection(epoch=8)
+        ws.connection.bash_description = "bash v4"
+        assert (await _step_tool(cached)).description == "bash v4"
+        assert ws.connection.reads == 1
+    finally:
+        await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_reused_catalog_keeps_per_call_filters_and_is_bounded(
+    monkeypatch, task_continuation_db
+) -> None:
+    from cognis.core.executor_catalog_cache import ExecutorCatalogCache
+
+    now = [0.0]
+    cache = ExecutorCatalogCache(ttl_seconds=60, clock=lambda: now[0])
+    cached, _uncached, ws, _providers = _cached_factories(monkeypatch, task_continuation_db, cache)
+    connection = ws.connection
+    await _step_tool(cached)
+    # The agent's own configuration applies to a reused catalog.
+    assert await _step_tool(cached, disabled_tools=["bash"]) is None
+    assert connection.reads == 1
+    now[0] = 61
+    await _step_tool(cached)
+    assert connection.reads == 2
+    # A catalog without change notifications is never reused.
+    connection.tool_catalog_notified = False
+    cache.invalidate_executor("alice_exec")
+    await _step_tool(cached)
+    await _step_tool(cached)
+    assert connection.reads == 4
+
+
+@pytest.mark.asyncio
+async def test_reused_catalog_rechecks_mcp_credentials_and_intaris_tools(
+    monkeypatch, task_continuation_db
+) -> None:
+    """Credential bindings and Intaris MCP tools change without executor notices."""
+    from cognis.core import mcp_credentials
+    from cognis.core.executor_catalog_cache import ExecutorCatalogCache
+    from cognis.models.credential import CredentialAccessError
+    from cognis.models.tool import MCPAuthConfig
+    from cognis.store import queries
+
+    cache = ExecutorCatalogCache()
+    cached, _uncached, ws, providers = _cached_factories(monkeypatch, task_continuation_db, cache)
+    connection = ws.connection
+    connection.extra = [
+        ToolDefinition(
+            name="mcp_lookup",
+            description="Private lookup",
+            parameters={"type": "object"},
+            category="mcp",
+            source=ToolSource(type="local_mcp", server_id="srv-private", server_name="private"),
+        ).model_dump()
+    ]
+    server = SimpleNamespace(
+        auth_config=MCPAuthConfig(
+            type="credential_bearer",
+            credential_ref="$credential:cred-private.token",
+            credential_agent_id="agent-owner",
+        ),
+        headers=None,
+        owner_email="owner@example.com",
+    )
+
+    async def get_server(_session, server_id, **_):
+        return server if server_id == "srv-private" else None
+
+    granted = [True]
+
+    async def resolve(**_):
+        if not granted[0]:
+            raise CredentialAccessError("mcp_credential_denied", "Revoked.")
+        return "token"
+
+    monkeypatch.setattr(queries, "get_mcp_server", get_server)
+    monkeypatch.setattr(mcp_credentials, "resolve_mcp_credential", resolve)
+    providers.guardrails = _Guardrails(
+        aggregated=[{"server": "github", "tool": "search", "description": "v1"}]
+    )
+    intaris_name = sanitize_mcp_tool_name("github", "search")
+    intaris = {"intaris_mcp_servers": ["github"]}
+
+    assert (await _step_tool(cached, "mcp_lookup")).description == "Private lookup"
+    assert (await _step_tool(cached, intaris_name, **intaris)).description == "v1"
+    assert connection.reads == 1
+    granted[0] = False
+    providers.guardrails.aggregated = [{"server": "github", "tool": "search", "description": "v2"}]
+    assert await _step_tool(cached, "mcp_lookup") is None
+    assert (await _step_tool(cached, intaris_name, **intaris)).description == "v2"
+    assert connection.reads == 1
+
+
+@pytest.mark.asyncio
+async def test_unannounced_contract_change_is_not_reused_after_the_rejected_call(
+    monkeypatch, task_continuation_db
+) -> None:
+    """The stale-contract refresh is the last line of defence for a missed notice."""
+    from cognis.core.executor_catalog_cache import ExecutorCatalogCache
+
+    cache = ExecutorCatalogCache()
+    cached, _uncached, ws, _providers = _cached_factories(monkeypatch, task_continuation_db, cache)
+    connection = ws.connection
+    assert (await _step_tool(cached)).description == "bash v1"
+    connection.bash_description = "bash v2"
+    stale = await cached(agent=_runtime_agent(), user_email="owner@example.com", only_tool="bash")
+    assert stale.tool_registry.get("bash").definition.description == "bash v1"
+    # The executor rejects the stale contract; the turn rebuilds its registry.
+    rebuilt = await stale.rebuild_tool_registry(connection)
+    assert rebuilt.get("bash").definition.description == "bash v2"
+    assert (await _step_tool(cached)).description == "bash v2"
+    assert connection.reads == 3
+
+
 class _ReadyWebSocketProvider:
     def __init__(self, executor_id: str) -> None:
         self.executor_id = executor_id
-        self.connection = _ReadyWebSocketConnection()
+        self.connection: object = _ReadyWebSocketConnection()
 
     def get_connection(self, executor_id: str) -> _ReadyWebSocketConnection | None:
         return self.connection if executor_id == self.executor_id else None
@@ -1866,6 +2422,12 @@ def _runtime_providers_with_executor(executor_provider: object) -> SimpleNamespa
     )
 
 
+async def _no_stored_catalogs(_session: object, _executor_ids: list[str]) -> set[str]:
+    """The store's answer for fixture executors, whose catalogs are empty."""
+
+    return set()
+
+
 def _executor_row(
     executor_id: str,
     *,
@@ -1903,10 +2465,12 @@ async def test_runtime_build_reuses_selection_pool_but_refreshes_admission(monke
     winner = _executor_row("winner", labels={"role": "worker"})
     rows = AsyncMock(return_value=[selected])
     monkeypatch.setattr(store_queries, "list_executors", rows)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     monkeypatch.setattr(store_queries, "get_executor_row", AsyncMock(return_value=selected))
     monkeypatch.setattr(
         runtime_support, "load_executor_policy", AsyncMock(return_value=ExecutorPolicy())
     )
+    monkeypatch.setattr(runtime_support, "_executor_observed_tools", AsyncMock(return_value=[]))
     monkeypatch.setattr(
         runtime_support, "resolve_skills_for_agent", AsyncMock(return_value=ResolvedSkillSet())
     )
@@ -2109,6 +2673,7 @@ async def test_eligible_executor_selector_picks_one_when_multi_match(
         return None
 
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     monkeypatch.setattr(store_queries, "get_executor_row", _get_executor_row)
 
     config = await runtime_support._resolve_eligible_executor_config(
@@ -2137,6 +2702,7 @@ async def test_eligible_executor_selector_can_pick_shared_executor(
         ]
 
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
 
     config = await runtime_support._resolve_eligible_executor_config(
         _runtime_providers(),
@@ -2200,6 +2766,7 @@ async def test_eligible_executor_falls_back_to_grantee_default_for_grantee_scope
 
     monkeypatch.setattr(store_queries, "get_active_agent_grant", _get_grant)
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
 
     config = await runtime_support._resolve_eligible_executor_config(
         _runtime_providers(),
@@ -2232,6 +2799,7 @@ async def test_grantee_without_default_gets_actionable_executor_configuration_er
 
     monkeypatch.setattr(store_queries, "get_active_agent_grant", grant)
     monkeypatch.setattr(store_queries, "list_executors", executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
 
     async def policy(_: object) -> ExecutorPolicy:
         return ExecutorPolicy()
@@ -2745,6 +3313,7 @@ async def test_initial_active_executor_persisted_for_explicit_id(
 
     monkeypatch.setattr(store_queries, "get_executor_row", _get_executor_row)
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     monkeypatch.setattr(
         store_queries,
         "initialize_conversation_active_executor",
@@ -2787,6 +3356,7 @@ async def test_initial_active_executor_persisted_for_selector(
 
     monkeypatch.setattr(store_queries, "get_executor_row", _get_executor_row)
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     monkeypatch.setattr(store_queries, "initialize_conversation_active_executor", _initialize)
 
     config = await runtime_support._resolve_eligible_executor_config(
@@ -2830,6 +3400,7 @@ async def test_pinned_active_executor_takes_precedence(
         _executor_pin_lifecycle_settings,
     )
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     monkeypatch.setattr(store_queries, "get_executor_row", _get_executor_row)
 
     config = await runtime_support._resolve_eligible_executor_config(
@@ -2873,6 +3444,7 @@ async def test_pinned_unassigned_executor_raises(
         _executor_pin_lifecycle_settings,
     )
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     monkeypatch.setattr(store_queries, "get_executor_row", _get_executor_row)
 
     with pytest.raises(RuntimeError, match="no longer assigned"):
@@ -2907,6 +3479,7 @@ async def test_missing_selector_pin_in_grace_is_transient_at_runtime(
         )
 
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     monkeypatch.setattr(
         runtime_support,
         "load_executor_pin_lifecycle_settings",
@@ -2998,6 +3571,7 @@ async def test_legacy_null_selector_source_resolves_and_canonicalizes_on_sqlite(
             return SimpleNamespace(status="ready") if executor_id == "ready-selector" else None
 
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     providers = SimpleNamespace(
         _session_factory=factory,
         executor=SimpleNamespace(websocket=_ReadyWebSocket(), status_provider=None),
@@ -3084,6 +3658,7 @@ async def test_legacy_missing_selector_reconnect_preserves_pin_on_sqlite(
             return SimpleNamespace(status="ready") if executor_id in ready_ids else None
 
     monkeypatch.setattr(store_queries, "list_executors", _list_executors)
+    monkeypatch.setattr(store_queries, "executor_ids_with_observed_tools", _no_stored_catalogs)
     providers = SimpleNamespace(
         _session_factory=factory,
         executor=SimpleNamespace(websocket=_ReadyWebSocket(), status_provider=None),

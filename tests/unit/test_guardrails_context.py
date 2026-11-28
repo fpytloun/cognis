@@ -114,6 +114,28 @@ def test_approval_and_uncertain_delivery_are_not_success():
     assert incomplete["shell_id_truncated"] is True
 
 
+def test_outcome_redacts_reported_fields_without_walking_the_rest_of_the_metadata():
+    trace: list = []
+    for _ in range(5000):
+        trace = [trace]
+    result = ToolResult(
+        output="",
+        metadata={
+            "stored_output": "password=hunter2\n" * 1000,
+            "executor_trace": trace,  # deeper than the recursion limit
+            "status": "Bearer abc.def",
+            "exit_code": 0,
+        },
+    )
+
+    assert execution_outcome(result, executor_id=None, native_shell=True) == {
+        "status": "completed",
+        "is_error": False,
+        "execution_status": "[REDACTED:credential-bearing-text]",
+        "exit_code": 0,
+    }
+
+
 def test_real_artifact_publish_create_contract_survives_router_projection():
     from cognis.tools.executor.document import ARTIFACT_PUBLISH_TOOL
 

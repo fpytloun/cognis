@@ -281,7 +281,7 @@ def e2e_stack(
         secrets_key_path=cognis_dir / "secrets.key",
         log_level="warning",
         log_format="text",
-        serve_ui=False,
+        serve_ui=os.environ.get("COGNIS_E2E_SERVE_UI") == "1",
         cors_origins=["*"],
         artifact_path=cognis_dir / "artifacts",
         vapid_private_key_path=cognis_dir / "keys" / "vapid_private.pem",

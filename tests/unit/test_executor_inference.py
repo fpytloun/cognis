@@ -698,6 +698,8 @@ async def test_generate_translates_responses_tools_shape(monkeypatch: pytest.Mon
             "name": "search_tools",
             "description": "Search tools",
             "parameters": {"type": "object", "properties": {}},
+            # Responses treats an omitted flag as strict mode.
+            "strict": False,
         }
     ]
 

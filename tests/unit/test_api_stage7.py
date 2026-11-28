@@ -32,6 +32,8 @@ from cognis.api.websocket import (
 )
 from cognis.core.agent_direct import AGENT_DIRECT_KIND, agent_direct_context_ref
 from cognis.core.agent_loop import PendingPause
+from cognis.core.events import Event, EventType
+from cognis.core.step_profiles import SEED_PROFILE_REGISTRY
 from cognis.core.task_queue import TaskRerunResult
 from cognis.models.search import SearchMatch, SearchSessionMatch, SearchSessionsResponse
 from cognis.models.session import (
@@ -277,6 +279,112 @@ def test_task_outcome_crud_round_trip_clear_and_cross_field_validation(
             },
         )
         assert invalid_create.status_code == 400, invalid_create.text
+
+
+def test_task_edit_publishes_task_progress_for_open_task_lists(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+
+        async def seed() -> None:
+            async with client.app.state.session_factory() as db:
+                await create_user(
+                    db, email="edit@example.com", name="Edit", password_hash="hash", role="user"
+                )
+                await create_agent(
+                    db, agent_id="edit-agent", owner_email="edit@example.com", name="Edit"
+                )
+                await db.commit()
+
+        client.portal.call(seed)
+        headers = _auth_headers(client.app, email="edit@example.com")
+        created = client.post(
+            "/api/v1/tasks",
+            headers=headers,
+            json={"agent_id": "edit-agent", "title": "Check", "status": "draft"},
+        )
+        assert created.status_code in (200, 201), created.text
+        task_id = created.json()["task_id"]
+        received: list[dict[str, object]] = []
+
+        async def record(event: Event) -> None:
+            received.append(event.data)
+
+        # The WebSocket manager fans these out to the owner's open windows; the
+        # test app runs standalone, without cluster transport.
+        client.app.state.event_bus.subscribe(EventType.CLUSTER_SCOPE_INVALIDATED, record)
+        renamed = client.patch(
+            f"/api/v1/tasks/{task_id}", headers=headers, json={"title": "Renamed"}
+        )
+        assert renamed.status_code == 200, renamed.text
+        edits = [data for data in received if data["kind"] == "task_progress_changed"]
+        assert [data["scope"] for data in edits] == [
+            {
+                "owner_token": client.app.state.cluster_signals.owner_token("edit@example.com"),
+                "task_id": task_id,
+            }
+        ]
+
+
+def test_document_chat_is_read_only_from_the_chat_app(
+    monkeypatch: object,
+    tmp_path: Path,
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+
+        async def _seed() -> str:
+            async with client.app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="owner@example.com",
+                    name="Owner",
+                    password_hash=client.app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
+                await create_agent(
+                    session,
+                    agent_id="doc-agent",
+                    owner_email="owner@example.com",
+                    name="Docs",
+                    status="active",
+                )
+                # A reader's chat about the owner's document: the owner audits it.
+                chat = await create_conversation(
+                    session,
+                    user_email="owner@example.com",
+                    agent_id="doc-agent",
+                    context_type="web",
+                    context_data={"kind": "document_chat", "participant": "Reader"},
+                )
+                await session.commit()
+                return chat.conversation_id
+
+        conversation_id = client.portal.call(_seed)
+        turn_scheduler = SimpleNamespace(
+            get_queued_messages=AsyncMock(return_value=[]),
+            submit_turn=AsyncMock(),
+            update_queued_message=AsyncMock(),
+            cancel_queued_message=AsyncMock(),
+        )
+        client.app.state.turn_scheduler = turn_scheduler
+        headers = _auth_headers(client.app, email="owner@example.com")
+
+        send = client.put(
+            f"/api/v1/chat/v2/conversations/{conversation_id}/messages/txn-doc-send",
+            headers=headers,
+            json={"client_message_id": "cmsg-doc-send", "content": "as the reader"},
+        )
+        edit = client.patch(
+            f"/api/v1/conversations/{conversation_id}/queue/q-1",
+            headers=headers,
+            json={"content": "edited"},
+        )
+
+        for response in (send, edit):
+            assert response.status_code == 409
+            assert response.json()["error"]["code"] == "managed_conversation_read_only"
+        turn_scheduler.submit_turn.assert_not_awaited()
+        turn_scheduler.update_queued_message.assert_not_awaited()
 
 
 def test_managed_conversation_queue_mutations_are_read_only(
@@ -2317,12 +2425,16 @@ def test_task_mutation_rejects_non_owner(monkeypatch: object, tmp_path: Path) ->
         ("viewer", "failed", 403),
     ],
 )
+@pytest.mark.parametrize(
+    "body", [None, {"instruction": "Use the staging database.", "from_step": "plan"}]
+)
 def test_task_retry_preserves_identity_and_checks_access(
     monkeypatch: object,
     tmp_path: Path,
     actor: str,
     task_status: str,
     expected: int,
+    body: dict[str, str] | None,
 ) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
         app = client.app
@@ -2356,7 +2468,13 @@ def test_task_retry_preserves_identity_and_checks_access(
 
         task_id = client.portal.call(_seed)
 
-        async def _retry(target: str, *, preserve_step_context: bool = False) -> TaskModel:
+        async def _retry(
+            target: str,
+            *,
+            preserve_step_context: bool = False,
+            from_step: str | None = None,
+            instruction: str | None = None,
+        ) -> TaskModel:
             assert target == task_id
             assert preserve_step_context
             if task_status != "failed":
@@ -2378,12 +2496,18 @@ def test_task_retry_preserves_identity_and_checks_access(
             headers=_auth_headers(
                 app, email=f"{actor}@example.com", role="viewer" if actor == "viewer" else "user"
             ),
+            json=body,
         )
         assert response.status_code == expected
         rerun.assert_not_awaited()
         if expected == 200:
             assert response.json() == {"ok": True, "task_id": task_id, "status": "running"}
-            retry.assert_awaited_once_with(task_id, preserve_step_context=True)
+            retry.assert_awaited_once_with(
+                task_id,
+                preserve_step_context=True,
+                from_step=(body or {}).get("from_step"),
+                instruction=(body or {}).get("instruction"),
+            )
         elif expected in {403, 404}:
             retry.assert_not_awaited()
 
@@ -2553,10 +2677,11 @@ def test_task_create_rejects_explicit_creator_agent_without_side_effects() -> No
         raise AssertionError("task_create should reject before opening a task transaction")
 
     request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(step_profile_registry=SEED_PROFILE_REGISTRY)),
         state=SimpleNamespace(
             session_factory=_fail,
             user=AuthenticatedUser(email="user@example.com", role="user"),
-        )
+        ),
     )
     payload = TaskCreateRequest(
         agent_id="agent-1",

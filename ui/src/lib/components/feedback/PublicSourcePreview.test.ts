@@ -69,8 +69,8 @@ describe('comment-enabled public appearance', () => {
     });
     await waitFor(() => expect(container.querySelector('.rich-deliverable')).toHaveAttribute('data-theme-family', 'paper'));
     expect(container.querySelector('.rich-deliverable')).toHaveAttribute('data-viewer-theme', 'light');
-    await fireEvent.click(screen.getByRole('button', { name: /Switch to light theme/ }));
-    await fireEvent.click(screen.getByRole('button', { name: /Switch to dark theme/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: /Switch to light theme/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: /Switch to dark theme/ }));
     expect(container.querySelector('.rich-deliverable')).toHaveAttribute('data-viewer-theme', 'dark');
     await waitFor(() => expect(document.querySelector('meta[name="color-scheme"]')).toHaveAttribute('content', 'dark'));
   });

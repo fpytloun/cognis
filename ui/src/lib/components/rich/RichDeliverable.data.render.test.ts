@@ -1,10 +1,17 @@
-import { fireEvent, render as renderComponent, screen } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render as renderComponent, screen, waitFor } from '@testing-library/svelte';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import RichDeliverable from './RichDeliverable.svelte';
+import './RichChart.svelte';
 import { requireRichScenario } from '$lib/rich-scenarios/registry';
 
 const richDeliverableDataScenario = requireRichScenario('interactive-data-dashboard');
+
+beforeAll(async () => {
+  // Lazily loaded blocks: transform them up front so the first findByText is not a cold start.
+  await import('./blocks/FilterBlock.svelte');
+  await import('./blocks/MetricBlock.svelte');
+});
 
 function render(_: typeof RichDeliverable, props: { payload: unknown; surface?: 'embedded' | 'standalone' } & Record<string, unknown>) {
   return renderComponent(RichDeliverable, { surface: 'standalone', ...props });
@@ -31,7 +38,44 @@ vi.mock('chart.js/auto', () => ({
 }));
 
 describe('RichDeliverable data/dashboard rendering', () => {
-  it('renders dashboard, chart controls, and incident checklist without unsupported fallback', () => {
+  it('never exposes deferred fields or options before evaluation arrives', async () => {
+    const bind = { bind: '{{ data.coffee.value }}' };
+    const query = { query: 'SELECT value FROM coffee' };
+    const { container } = render(RichDeliverable, { payload: {
+      params: { origin: { type: 'enum', default: null, options: { source: 'coffee', column: 'origin' } } },
+      blocks: [
+        { type: 'metric', title: 'Stock', value: bind, delta: query },
+        { type: 'dashboard', blocks: [{ type: 'metric', title: 'Spend', value: query, delta: bind }] },
+        { type: 'markdown', content: bind },
+        { type: 'key_value', items: [{ label: 'Roaster', value: query }] },
+        { type: 'status_grid', items: [{ title: 'Supply', value: bind }] },
+        { type: 'status_grid', items: bind },
+        { type: 'chart', series: query },
+        { type: 'table', rows: bind },
+        { type: 'data_table', rows: query },
+        { type: 'select', title: 'Origin', param: 'origin', options: bind },
+      ],
+    } });
+    expect(await screen.findByText('Stock')).toBeVisible();
+    expect(screen.getAllByLabelText('Loading value')).toHaveLength(2);
+    expect(screen.getAllByRole('status').length).toBeGreaterThanOrEqual(6);
+    expect(container.textContent).not.toMatch(/bind|query|\{\{|\[object Object\]/);
+    expect(screen.getByText('Spend')).toBeVisible();
+  });
+
+  it('previews declared parameter defaults before a document has been saved', async () => {
+    render(RichDeliverable, { payload: {
+      params: { delivered: { type: 'boolean', default: true } },
+      blocks: [{ type: 'toggle', title: 'Delivered only', param: 'delivered' }],
+    } });
+    const toggle = await screen.findByRole('button', { name: 'On' });
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveTextContent('Off');
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('renders dashboard, chart controls, and incident checklist without unsupported fallback', async () => {
     render(RichDeliverable, {
       title: richDeliverableDataScenario.title,
       content: richDeliverableDataScenario.content,
@@ -40,7 +84,7 @@ describe('RichDeliverable data/dashboard rendering', () => {
 
     expect(screen.getAllByText('Service health summary').length).toBeGreaterThan(0);
     expect(screen.getByText('Availability')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '7D' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: '7D' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Requests' })).toBeTruthy();
     expect(screen.getAllByText('Retry storm remediation').length).toBeGreaterThan(0);
     expect(screen.getByText('Remediation checklist')).toBeTruthy();
@@ -54,16 +98,24 @@ describe('RichDeliverable data/dashboard rendering', () => {
       payload: richDeliverableDataScenario.payload,
     });
 
-    await fireEvent.click(screen.getByRole('button', { name: '30D' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '30D' }));
     expect(screen.getByRole('button', { name: '30D' })).toHaveAttribute('aria-pressed', 'true');
 
+    // A legend click isolates that series; the others dim, and a second click restores all.
     await fireEvent.click(screen.getByRole('button', { name: 'Errors' }));
-    expect(screen.getByRole('button', { name: 'Errors' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: 'Errors' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Requests' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: 'Show all' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
+    expect(screen.getByRole('button', { name: 'Requests' })).toHaveAttribute('aria-pressed', 'true');
+    await fireEvent.click(screen.getByRole('button', { name: 'Errors' }));
 
     await Promise.resolve();
     const chartArea = screen.getByRole('button', { name: 'Interactive chart area' });
+    // Hover is the Chart.js canvas tooltip only; no readout is inserted below the chart.
+    const before = chartArea.parentElement?.parentElement?.innerHTML;
     await fireEvent.mouseMove(chartArea, { clientX: 10, clientY: 10 });
-    expect(screen.getByTestId('rich-chart-tooltip')).toBeTruthy();
+    expect(chartArea.parentElement?.parentElement?.innerHTML).toBe(before);
     await fireEvent.click(chartArea, { clientX: 10, clientY: 10 });
     expect(screen.getByTestId('rich-chart-pinned')).toBeTruthy();
 
@@ -76,7 +128,7 @@ describe('RichDeliverable data/dashboard rendering', () => {
 
   it.each(['top', 'right', 'bottom', 'none'] as const)(
     'honors the %s canonical chart legend position',
-    (legendPosition) => {
+    async (legendPosition) => {
       render(RichDeliverable, {
         content: 'Chart fallback',
         payload: {
@@ -93,6 +145,7 @@ describe('RichDeliverable data/dashboard rendering', () => {
         },
       });
 
+      await screen.findByText('Chart data table');
       const legend = screen.queryByRole('group', { name: 'Chart series' });
       if (legendPosition === 'none') {
         expect(legend).toBeNull();
@@ -104,7 +157,7 @@ describe('RichDeliverable data/dashboard rendering', () => {
     },
   );
 
-  it('renders donut category labels in the canonical legend', () => {
+  it('renders donut category labels in the canonical legend', async () => {
     render(RichDeliverable, {
       content: 'Donut fallback',
       payload: {
@@ -123,9 +176,158 @@ describe('RichDeliverable data/dashboard rendering', () => {
       },
     });
 
+    const legend = await screen.findByRole('group', { name: 'Chart series' });
+    const colour = (name: string) => legend.querySelector(`[data-chart-category="${name}"]`)?.getAttribute('style');
+    expect(colour('Chrome')).toMatch(/--legend-color: rgb\(/);
+    expect(colour('Chrome')).not.toBe(colour('Safari'));
+  });
+
+  it('formats values with the document number format and unit, with shares and provenance in the data table', async () => {
+    const { container } = render(RichDeliverable, {
+      content: 'Spend',
+      payload: {
+        number_format: { locale: 'cs-CZ', grouping: '.' },
+        blocks: [{
+          type: 'chart',
+          spec_version: 'cognis.chart.v1',
+          chart_type: 'donut',
+          title: 'Komu šly peníze',
+          series: [{ id: 'series-1', unit: 'currencyCZK', points: [{ x: 'Stavba', y: 100000 }, { x: 'Stavba', y: 750000 }, { x: 'Projekt', y: 250000 }] }],
+          source: 'Účetnictví',
+          source_url: 'https://example.test/ledger',
+          observed_at: '2026-11-26',
+        }],
+      },
+    });
+
+    await screen.findByText('Chart data table');
+    const disclosure = container.querySelector('details.rich-chart-fallback')!;
+    // A repeated category shows its last point, the one the slice plots, next to its share.
+    expect(disclosure.textContent).toContain('750.000\u00a0Kč');
+    expect(disclosure.textContent).not.toContain('100.000\u00a0Kč');
+    expect(disclosure.textContent).toContain('75\u00a0%');
+    // A lone unlabelled series is named after the chart, never by its generated id.
+    expect([...disclosure.querySelectorAll('thead th')].map((th) => th.textContent)).toEqual(['Category', 'Komu šly peníze', 'Share']);
+    // Provenance is the last element inside the disclosure, after the table.
+    const provenance = screen.getByTestId('rich-chart-provenance');
+    expect(provenance.parentElement).toBe(disclosure);
+    expect(disclosure.lastElementChild).toBe(provenance);
+    expect(screen.getByRole('link', { name: 'Účetnictví' })).toHaveAttribute('href', 'https://example.test/ledger');
+    expect(provenance.textContent).toContain('Updated: 2026-11-26');
     const legend = screen.getByRole('group', { name: 'Chart series' });
-    expect(legend.querySelector('[data-chart-category="Chrome"]')?.getAttribute('style')).toContain('#38bdf8');
-    expect(legend.querySelector('[data-chart-category="Safari"]')?.getAttribute('style')).toContain('#34d399');
+    expect(legend.querySelector('[data-chart-category="Stavba"]')?.textContent).toContain('750.000\u00a0Kč · 75\u00a0%');
+  });
+
+  it('adds footer aggregates over all filtered numeric rows and skips pre-formatted text', async () => {
+    const { container } = render(RichDeliverable, {
+      content: 'Invoices',
+      payload: {
+        number_format: { locale: 'cs-CZ', grouping: '.' },
+        blocks: [{
+          type: 'data_table',
+          title: 'Invoices',
+          page_size: 10,
+          columns: [
+            { key: 'name', label: 'Supplier' },
+            { key: 'amount', label: 'Amount', unit: 'currencyCZK', footer: 'sum' },
+            { key: 'count', label: 'Items', footer: 'count' },
+          ],
+          // 12 rows over two pages; one amount is a pre-formatted string the sum skips.
+          rows: Array.from({ length: 12 }, (_, index) => ({
+            name: `S${index}`,
+            amount: index === 11 ? '470.000 Kč' : 100000,
+            count: index,
+          })),
+        }],
+      },
+    });
+
+    await screen.findByText('Invoices');
+    const footer = container.querySelector('[data-rich-block-type="data_table"] tfoot')!;
+    expect(footer.textContent).toContain('Total');
+    expect(footer.textContent).toContain('Sum: 1.100.000\u00a0Kč');
+    expect(footer.textContent).toContain('Count: 12');
+    expect(container.querySelector('tbody')?.textContent).toContain('100.000\u00a0Kč');
+  });
+
+  it('shows a unit-formatted table only once formatted, never its raw numbers', async () => {
+    const { container } = render(RichDeliverable, {
+      content: 'Budget',
+      payload: {
+        number_format: { locale: 'cs-CZ', grouping: '.' },
+        blocks: [
+          { type: 'table', title: 'Plain', columns: [{ key: 'name', label: 'Name' }, { key: 'qty', label: 'Qty' }], rows: [{ name: 'Bolts', qty: 1200 }] },
+          {
+            type: 'table',
+            title: 'Budget',
+            columns: [{ key: 'name', label: 'Item' }, { key: 'amount', label: 'Amount', unit: 'currencyCZK', footer: 'sum' }],
+            rows: [{ name: 'Stavba', amount: 750000 }, { name: 'Projekt', amount: 250000 }],
+          },
+        ],
+      },
+    });
+
+    // A table without units renders at once; the formatted one holds a placeholder, never raw cells.
+    expect(screen.getByText('Bolts')).toBeInTheDocument();
+    expect(container.querySelector('[data-loading-type="table"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('750000');
+    await waitFor(() => expect(container.querySelector('tfoot')?.textContent).toContain('Sum: 1.000.000\u00a0Kč'));
+    expect(screen.getAllByRole('table')[1].querySelector('tbody')?.textContent).toContain('750.000\u00a0Kč');
+    expect(container.querySelector('[data-loading-type="table"]')).toBeNull();
+    expect(container.textContent).not.toContain('750000');
+  });
+
+  it('colours a metric by tone with a marker named in the document language and a unit-formatted value', async () => {
+    const { container } = render(RichDeliverable, {
+      content: 'Budget',
+      payload: {
+        number_format: { locale: 'cs-CZ', grouping: '.' },
+        blocks: [{ type: 'metric', title: 'Zbývá', value: -120000, unit: 'currencyCZK', tone: 'critical' }],
+      },
+    });
+
+    await screen.findByText('Zbývá');
+    expect(container.querySelector('.rich-metric')).toHaveClass('tone-critical');
+    expect(screen.getByRole('img', { name: 'Kritické' })).toBeTruthy();
+    expect(container.textContent?.toLowerCase()).not.toContain('critical');
+    expect(container.querySelector('.rich-metric-value')?.textContent).toBe('-120.000\u00a0Kč');
+  });
+
+  it('marks a toned key-value item with a localized icon and no raw tone text', async () => {
+    const { container } = render(RichDeliverable, {
+      content: 'Auto',
+      payload: {
+        number_format: { locale: 'cs-CZ' },
+        blocks: [{
+          type: 'key_value',
+          title: 'Stav',
+          items: [
+            { label: 'STK', value: 'do 22. 1. 2026 – po termínu', tone: 'critical' },
+            { label: 'Pojištění', value: 'platné' },
+          ],
+        }],
+      },
+    });
+
+    await screen.findByText('Stav');
+    const [toned, plain] = container.querySelectorAll('.rich-kv dl > div');
+    expect(toned).toHaveClass('tone-critical');
+    expect(toned.querySelector('dd [role="img"]')).toHaveAttribute('aria-label', 'Kritické');
+    expect(toned.querySelector('dd [role="img"]')).toHaveAttribute('lang', 'cs');
+    expect(toned.querySelector('dd')?.textContent).toBe('do 22. 1. 2026 – po termínu');
+    expect(plain.querySelector('[role="img"]')).toBeNull();
+  });
+
+  it('keeps a free-text metric unit as its label when decimals format the value', async () => {
+    const { container } = render(RichDeliverable, {
+      content: 'Stock',
+      payload: { blocks: [{ type: 'metric', title: 'Stock', value: 12, unit: 'widgets', decimals: 2 }] },
+    });
+
+    await screen.findByText('Stock');
+    const reading = container.querySelector('.metric-reading')!;
+    expect(reading.querySelector('.rich-metric-value')?.textContent).toBe('12.00');
+    expect(reading.textContent).toContain('widgets');
   });
 });
 

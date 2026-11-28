@@ -34,6 +34,14 @@ from cognis.api.models import (
     TaskResponse,
     WorkflowResponse,
 )
+from cognis.models.recordings import (
+    RecordingSegmentView,
+    RecordingSummary,
+    RecordingTranscriptionView,
+    RecordingUpdatedEvent,
+    RecordingUploadSession,
+    RecordingView,
+)
 from cognis.models.search import (
     ConversationFlatSearchResponse,
     ConversationSearchResponse,
@@ -67,6 +75,12 @@ _MODELS_TO_CHECK = (
     ("SearchHealth", SearchHealth),
     ("ConversationSearchResponse", ConversationSearchResponse),
     ("ConversationFlatSearchResponse", ConversationFlatSearchResponse),
+    ("RecordingView", RecordingView),
+    ("RecordingSegmentView", RecordingSegmentView),
+    ("RecordingUploadSession", RecordingUploadSession),
+    ("RecordingTranscriptionView", RecordingTranscriptionView),
+    ("RecordingSummary", RecordingSummary),
+    ("RecordingUpdatedEvent", RecordingUpdatedEvent),
 )
 
 

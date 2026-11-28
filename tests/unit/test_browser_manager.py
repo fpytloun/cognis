@@ -946,7 +946,7 @@ async def test_legacy_profile_claim_rejects_live_lock_and_confirmation_mismatch(
     profile_dir = tmp_path / "account"
     profile_dir.mkdir()
     (profile_dir / "Default").mkdir()
-    (profile_dir / "SingletonLock").symlink_to("host-12345")
+    (profile_dir / "SingletonLock").symlink_to(f"host-{os.getpid()}")
     manager = BrowserManager(profile_base_dir=str(tmp_path))
     owner = _browser_owner("owner", user_email="owner@example.com")
 
@@ -986,13 +986,53 @@ def test_profile_lock_parser_uses_trailing_chromium_pid(
 
 
 @pytest.mark.parametrize("symlink", [False, True])
+def test_orphan_lock_reaper_removes_stale_lock_and_preserves_live_lock(
+    tmp_path: Path, symlink: bool
+) -> None:
+    stale = tmp_path / "stale" / "SingletonLock"
+    live = tmp_path / "live" / "SingletonLock"
+    for path, pid in ((stale, 2**31 - 1), (live, os.getpid())):
+        path.parent.mkdir()
+        if symlink:
+            path.symlink_to(f"browser-host-{pid}")
+        else:
+            path.write_text(f"browser-host {pid}")
+            old_time = time.time() - 25 * 60 * 60
+            os.utime(path, (old_time, old_time))
+
+    BrowserManager(profile_base_dir=str(tmp_path))
+
+    assert list(stale.parent.iterdir()) == []
+    if symlink:
+        assert os.readlink(live) == f"browser-host-{os.getpid()}"
+    else:
+        assert live.read_text() == f"browser-host {os.getpid()}"
+
+
+def test_orphan_lock_reaper_ignores_symlinked_profile_directories(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    lock_path = external / "SingletonLock"
+    lock_path.symlink_to("browser-host-2147483647")
+    (profiles / "linked").symlink_to(external, target_is_directory=True)
+
+    BrowserManager(profile_base_dir=str(profiles))
+
+    assert os.readlink(lock_path) == "browser-host-2147483647"
+
+
+@pytest.mark.parametrize("symlink", [False, True])
 def test_orphan_lock_reaper_preserves_replacement(
     monkeypatch: pytest.MonkeyPatch,
     symlink: bool,
 ) -> None:
     with TemporaryDirectory() as tmpdir:
         manager = BrowserManager(profile_base_dir=tmpdir)
-        lock_path = Path(tmpdir) / "SingletonLock"
+        profile_dir = Path(tmpdir) / "account"
+        profile_dir.mkdir()
+        lock_path = profile_dir / "SingletonLock"
         if symlink:
             lock_path.symlink_to("stale-99999")
         else:

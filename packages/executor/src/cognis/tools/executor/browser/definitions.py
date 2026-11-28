@@ -189,7 +189,7 @@ def browser_tool_definitions() -> list[ToolDefinition]:
             name="browser_eval",
             capabilities=[ToolCapability.WRITE, ToolCapability.PRIVILEGED],
             description=(
-                "Evaluate arbitrary JSON-returning JavaScript in the current page context. "
+                "Run a JSON-returning JavaScript function in the current page context. "
                 "This is a powerful debug/control tool and can mutate page state. "
                 "Arguments may include {value_ref: '$credential:id.field'} or deferred "
                 "{value_ref: '$auth_challenge:id.code', auth_challenge: {...}} markers."
@@ -198,7 +198,13 @@ def browser_tool_definitions() -> list[ToolDefinition]:
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string"},
-                    "script": {"type": "string"},
+                    "script": {
+                        "type": "string",
+                        "description": (
+                            "JavaScript expression that evaluates to a function, not a "
+                            "bare value or function body. Example: () => document.title"
+                        ),
+                    },
                     "args": {
                         "type": "array",
                         "items": {},
@@ -433,7 +439,10 @@ def browser_tool_definitions() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="browser_select",
-            description="Select one or more options in a native <select> element by value, label, or index.",
+            description=(
+                "Select options in a native <select> element by exact value, exact label, "
+                "or index. Send just one option for a single-select element."
+            ),
             parameters={
                 "type": "object",
                 "properties": {

@@ -58,7 +58,7 @@ it('compares immutable document, transcript and Work identities explicitly', () 
 it('does not equate matching content with matching revision or missing source with historical', () => {
   const source: ResolvedFeedbackSource = { source: { kind: 'document', content_ref: crypto.randomUUID() }, content_digest: 'a'.repeat(64),
     subject_id: crypto.randomUUID(), source_token: crypto.randomUUID(), availability: 'available', permitted_locator_kinds: ['whole'],
-    context: { kind: 'standalone' }, lineage_id: null, revision: 1, latest_content_ref: null, capabilities: { read: true, comment: true, dispatch: false, moderate: false, disclose: false }, title: 'Current title', format: 'text', canonical_text: null };
+    context: { kind: 'standalone' }, lineage_id: null, revision: 1, latest_content_ref: null, capabilities: { read: true, comment: true, act: false, dispatch: false, moderate: false, disclose: false }, title: 'Current title', format: 'text', canonical_text: null };
   expect(feedbackSourceState(source, source)).toBe('current');
   expect(feedbackSourceState({ ...source, source: { kind: 'document', content_ref: crypto.randomUUID() } }, source)).toBe('historical');
   expect(feedbackSourceState(source, null)).toBe('unavailable');

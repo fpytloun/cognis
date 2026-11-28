@@ -30,6 +30,11 @@ class SessionTransition(StrEnum):
     RESET = "reset"
 
 
+SIDE_THREAD_DELEGATION_MODE = "side_thread"
+# Internal children never appear as delegations or work in their parent's views.
+INTERNAL_CHILD_DELEGATION_MODES = ("hook", SIDE_THREAD_DELEGATION_MODE)
+
+
 TERMINAL_STATES = frozenset(
     {
         SessionStatus.COMPLETED,
@@ -77,6 +82,8 @@ class ConversationModel(BaseModel):
     user_email: str
     agent_id: str
     agent_profile_id: str | None = None
+    # Conversation-level step profile: limits the tools of every turn in it.
+    step_profile_id: str | None = None
     title: str | None = None
     title_source: str = "unset"
     context: ConversationContext

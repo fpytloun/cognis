@@ -20,7 +20,6 @@ from cognis.store.queries import (
     create_executor,
     create_mcp_server,
     create_user,
-    delete_user_cascade,
     get_executor_row,
     upsert_mcp_oauth_token,
 )
@@ -1079,42 +1078,3 @@ def test_invalid_http_mcp_server_is_flagged_in_list(monkeypatch: object, tmp_pat
         assert response.status_code == 200
         payload = response.json()
         assert payload[0]["invalid_reason"] is not None
-
-
-@pytest.mark.asyncio
-async def test_delete_user_cascade_removes_owned_mcp_servers(tmp_path: Path) -> None:
-    from cognis.store.database import create_engine, create_session_factory
-    from cognis.store.models import Base
-
-    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/cascade.db")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    session_factory = create_session_factory(engine)
-
-    async with session_factory() as session:
-        await create_user(
-            session,
-            email="owner@example.com",
-            name="Owner",
-            password_hash="hash",
-            role="user",
-        )
-        await create_mcp_server(
-            session,
-            server_id="mcp_owned",
-            name="owned",
-            transport="stdio",
-            command="/bin/echo",
-            owner_email="owner@example.com",
-        )
-        await session.commit()
-
-    async with session_factory() as session:
-        deleted = await delete_user_cascade(session, "owner@example.com")
-        await session.commit()
-        assert deleted is True
-        from cognis.store.queries import get_mcp_server
-
-        assert await get_mcp_server(session, "mcp_owned") is None
-
-    await engine.dispose()

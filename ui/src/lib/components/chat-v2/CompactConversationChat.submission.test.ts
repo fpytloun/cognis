@@ -8,7 +8,8 @@ import { createIndexedDbChatV2Outbox, IndexedDbChatV2Outbox } from '$lib/chat-v2
 import CompactConversationChat from './CompactConversationChat.svelte';
 import { DocumentDrafts } from '$lib/offline/document-drafts';
 
-const mocks = vi.hoisted(() => ({ send: vi.fn() }));
+const mocks = vi.hoisted(() => ({ send: vi.fn(), confirm: vi.fn(async () => true) }));
+vi.mock('$lib/stores/confirm', () => ({ confirmAction: mocks.confirm }));
 vi.mock('$lib/api/client', () => ({
   api: { conversations: { sidebar: async () => ({ background_work: { items: [] } }) } },
 }));
@@ -45,7 +46,7 @@ describe('compact durable submission', () => {
 
   async function start() {
     const pending = deferred();
-    const prepare = vi.spyOn(attachmentUploads, 'prepare').mockImplementation(() => pending.promise);
+    const prepare = vi.spyOn(attachmentUploads, 'prepare').mockImplementation(() => pending.promise.then(() => []));
     const conversationId = crypto.randomUUID();
     const component = render(CompactConversationChat, { conversationId });
     await fireEvent.input(screen.getByLabelText('Composer text'), { target: { value: 'keep me' } });
@@ -80,7 +81,7 @@ describe('compact durable submission', () => {
     await waitFor(() => {
       for (const refs of screen.getAllByTestId('fixture-attachments')) expect(refs).toHaveTextContent('synthetic.png');
     });
-    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue();
+    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue([]);
     await fireEvent.click(screen.getAllByTestId('compact-composer-fixture')[0]);
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     for (const input of inputs) expect(input).toHaveValue('');
@@ -90,6 +91,67 @@ describe('compact durable submission', () => {
     dashboard.unmount(); pinned.unmount();
   });
 
+  it('sends without a failed attachment after confirmation and keeps it in the composer and draft', async () => {
+    const conversationId = crypto.randomUUID(), drafts = new DocumentDrafts();
+    const key = `cognis-chat-draft:${conversationId}`;
+    const failed = { artifact_id: 'local:broken', local_id: 'broken', filename: 'broken.zip', kind: 'file' as const,
+      mime_type: 'application/zip', size_bytes: 9, upload_state: 'failed' as const, upload_error: 'Upload failed (502)' };
+    vi.mocked(attachmentUploads.stage).mockReturnValueOnce(failed);
+    const prepare = vi.spyOn(attachmentUploads, 'prepare').mockImplementation(async (refs) => refs.map((ref) => ({ ref, error: null })));
+    mocks.confirm.mockClear().mockResolvedValue(true);
+    render(CompactConversationChat, { conversationId });
+    await fireEvent.input(screen.getByLabelText('Composer text'), { target: { value: 'two files' } });
+    await fireEvent.click(screen.getByText('Attach fixture'));
+    await fireEvent.click(screen.getByText('Attach fixture'));
+    await waitFor(() => expect(screen.getByTestId('fixture-attachments')).toHaveTextContent('broken.zip,synthetic.png'));
+
+    await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
+
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Send without 1 attachment?' }));
+    expect(prepare.mock.calls[0][0].map((ref) => ref.filename)).toEqual(['synthetic.png']);
+    const body = mocks.send.mock.calls[0][2] as { content: string; attachments: Array<{ artifact_id: string }> };
+    expect(body.content).toBe('two files');
+    expect(body.attachments.map((ref) => ref.artifact_id)).toEqual(['art_synthetic']);
+    expect(screen.getByLabelText('Composer text')).toHaveValue('');
+    expect(screen.getByTestId('fixture-attachments')).toHaveTextContent('broken.zip');
+    await waitFor(() => expect(drafts.readComposite(key)?.attachments.map((ref) => ref.filename)).toEqual(['broken.zip']));
+  });
+
+  it('adds a pick and sends it right away while the limits request is still pending', async () => {
+    const conversationId = crypto.randomUUID();
+    const limits = vi.spyOn(attachmentUploads, 'limits').mockReturnValue(new Promise(() => {}));
+    vi.spyOn(attachmentUploads, 'prepare').mockImplementation(async (refs) => refs.map((ref) => ({ ref, error: null })));
+    render(CompactConversationChat, { conversationId });
+    await fireEvent.input(screen.getByLabelText('Composer text'), { target: { value: 'with file' } });
+
+    await fireEvent.click(screen.getByText('Attach fixture'));
+    expect(screen.getByTestId('fixture-attachments')).toHaveTextContent('synthetic.png');
+    await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
+
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(limits).toHaveBeenCalled();
+    expect((mocks.send.mock.calls[0][2] as { attachments: Array<{ artifact_id: string }> }).attachments
+      .map((ref) => ref.artifact_id)).toEqual(['art_synthetic']);
+  });
+
+  it('does not send when the user keeps the failed attachment', async () => {
+    const conversationId = crypto.randomUUID();
+    vi.mocked(attachmentUploads.stage).mockReturnValueOnce({ artifact_id: 'local:broken', local_id: 'broken',
+      filename: 'broken.zip', kind: 'file', mime_type: 'application/zip', size_bytes: 9, upload_state: 'rejected' });
+    const prepare = vi.spyOn(attachmentUploads, 'prepare');
+    mocks.confirm.mockClear().mockResolvedValue(false);
+    render(CompactConversationChat, { conversationId });
+    await fireEvent.input(screen.getByLabelText('Composer text'), { target: { value: 'hello' } });
+    await fireEvent.click(screen.getByText('Attach fixture'));
+    await waitFor(() => expect(screen.getByTestId('fixture-attachments')).toHaveTextContent('broken.zip'));
+    await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalledOnce());
+    expect(prepare).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Composer text')).toHaveValue('hello');
+  });
+
   it('sends local input despite a delayed empty draft from a sibling document', async () => {
     const conversationId = crypto.randomUUID();
     render(CompactConversationChat, { conversationId });
@@ -97,7 +159,7 @@ describe('compact durable submission', () => {
       input_revision: crypto.randomUUID(), text: '', attachments: [], chat_mode: null,
     });
     await fireEvent.input(screen.getByLabelText('Composer text'), { target: { value: 'send my local input' } });
-    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue();
+    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue([]);
     await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     expect(screen.queryByText(/Draft changed/)).toBeNull();
@@ -121,7 +183,7 @@ describe('compact durable submission', () => {
     render(CompactConversationChat, { conversationId });
     render(CompactConversationChat, { conversationId });
     await fireEvent.input(screen.getAllByLabelText('Composer text')[0], { target: { value: 'send once' } });
-    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue();
+    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue([]);
     const buttons = screen.getAllByTestId('compact-composer-fixture');
     await Promise.all(buttons.map((button) => fireEvent.click(button)));
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
@@ -162,7 +224,7 @@ describe('compact durable submission', () => {
       const input = { input_revision: crypto.randomUUID(), text: 'full input', attachments: [], chat_mode: mode };
       drafts.readComposite(`cognis-chat-draft:${conversationId}`);
       await drafts.writeComposite(`cognis-chat-draft:${conversationId}`, input);
-      vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue();
+      vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue([]);
       render(CompactConversationChat, { conversationId });
       await waitFor(() => expect(screen.getByLabelText('Composer text')).toHaveValue('full input'));
       await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
@@ -178,7 +240,7 @@ describe('compact durable submission', () => {
     for (const [key, text] of [[fullKey, '<b>full legacy</b>'], [compactKey, 'compact legacy']]) {
       drafts.read(key); await drafts.write(key, text);
     }
-    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue();
+    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue([]);
     render(CompactConversationChat, { conversationId });
     await screen.findByRole('button', { name: 'Use full draft as new' });
     expect(screen.getByLabelText('Composer text')).toHaveValue('');
@@ -198,7 +260,7 @@ describe('compact durable submission', () => {
     const drafts = new DocumentDrafts();
     drafts.read(key);
     await drafts.write(key, 'legacy input');
-    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue();
+    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue([]);
     render(CompactConversationChat, { conversationId });
     await screen.findByText('Recovered draft may already have been sent. Its original send identity is unavailable.');
     await fireEvent.click(screen.getByTestId('compact-composer-fixture'));

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { renderInlineMarkdown, renderInlineMarkdownNoLinks } from '$lib/markdown';
   import { blockDescription, blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
-  import { blockTone, objectList, valueText } from '../block-helpers';
+  import { blockTone, deltaText, objectList, valueText } from '../block-helpers';
   import RichIcon from '../RichIcon.svelte';
 
   export let block: RichBlock;
@@ -28,6 +28,7 @@
 </script>
 
 <section class="rich-dashboard" data-rich-block-type={type}>
+  {#if blockText(block, 'eyebrow') || blockTitle(block) || blockDescription(block) || blockText(block, 'status')}
   <div class="rich-dashboard-heading">
     <div>
       {#if blockText(block, 'eyebrow')}<span>{@html renderInlineMarkdown(blockText(block, 'eyebrow'))}</span>{/if}
@@ -38,6 +39,7 @@
       <strong class="rich-status-pill tone-{blockTone(block)}">{@html renderInlineMarkdown(blockText(block, 'status'))}</strong>
     {/if}
   </div>
+  {/if}
 
   <div class="rich-dashboard-grid">
     {#each cards as card, index}
@@ -49,10 +51,14 @@
           </span>
           {#if card.status}<strong>{@html renderInlineMarkdown(String(card.status))}</strong>{/if}
         </div>
-        {#if card.value != null || card.current != null || card.count != null || card.delta}
-        <div class="rich-dashboard-value">
+        {#if card.__data_status === 'loading' || card.value != null || card.current != null || card.count != null || card.delta}
+        <div class="rich-dashboard-value" aria-busy={card.__data_status === 'loading'}>
+          {#if card.__data_status === 'loading'}
+            <strong class="rich-value-placeholder" aria-label="Loading value">&nbsp;</strong>
+          {:else}
           <strong>{@html renderInlineMarkdown(valueText(card.value ?? card.current ?? card.count ?? ''))}</strong>
-          {#if card.delta}<em>{@html renderInlineMarkdown(String(card.delta))}</em>{/if}
+          {#if card.delta !== undefined && card.delta !== null && card.delta !== ''}<em class="tone-{blockTone(card)}">{@html renderInlineMarkdown(deltaText(card.delta))}</em>{/if}
+          {/if}
         </div>
         {/if}
         {#if sparklinePoints(card.sparkline ?? card.trend)}
@@ -122,10 +128,11 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
     gap: 0.85rem;
+    align-items: start;
   }
 
   .rich-dashboard-card {
-    min-height: 100%;
+    min-height: 0;
     border: 1px solid var(--rich-line);
     border-radius: var(--rich-radius-md);
     background: var(--rich-surface-raised);
@@ -179,10 +186,15 @@
   }
 
   .rich-dashboard-value em {
-    color: var(--rich-tone-success-fg);
+    color: var(--rich-muted);
     font-style: normal;
     font-weight: 800;
   }
+
+  .rich-dashboard-value { justify-content: flex-start; flex-wrap: wrap; }
+  .rich-dashboard-value em:is(.tone-success, .tone-positive) { color: var(--rich-tone-success-fg); }
+  .rich-dashboard-value em:is(.tone-danger, .tone-critical) { color: var(--rich-tone-danger-fg); }
+  .rich-dashboard-value em.tone-warning { color: var(--rich-tone-warning-fg); }
 
   .rich-sparkline {
     width: 100%;

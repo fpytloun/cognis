@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any
 
@@ -882,6 +883,13 @@ async def reset_skill_route(request: Request, skill_id: str) -> SkillResponse:
     user = require_current_user(request)
     if user.role != "admin":
         raise api_exception(403, "forbidden", "Only admins can reset system skills")
+    from cognis.core.rich_examples import load_rich_skill_assets
+
+    default_assets = (
+        await asyncio.to_thread(load_rich_skill_assets)
+        if skill_id == "cognis-rich-deliverable"
+        else []
+    )
     async with request.app.state.session_factory() as session:
         row = await get_skill_scoped(session, skill_id, owner_email=user.email)
         if row is None:
@@ -949,7 +957,19 @@ async def reset_skill_route(request: Request, skill_id: str) -> SkillResponse:
             and current_decomposition_hash == expected_decomposition_hash
             and (row.tags or []) == default_tags
             and row.auto_load == bool(defaults.get("auto_load", False))
-            and not current_assets
+            and sorted(
+                (ref.filename, ref.content_hash, ref.size_bytes, ref.content_type)
+                for ref in current_assets
+            )
+            == sorted(
+                (
+                    asset["filename"],
+                    asset["content_hash"],
+                    asset["size_bytes"],
+                    asset["content_type"],
+                )
+                for asset, _ in default_assets
+            )
         ):
             return await _load_skill_response(request, session, row)
         try:
@@ -983,7 +1003,14 @@ async def reset_skill_route(request: Request, skill_id: str) -> SkillResponse:
                 prompt_templates=row.prompt_templates,
                 secret_placeholders=None,
                 steps=default_steps,
-                assets=None,
+                assets=[
+                    {
+                        "filename": asset["filename"],
+                        "content_type": asset["content_type"],
+                        "content": content.decode("utf-8"),
+                    }
+                    for asset, content in default_assets
+                ],
                 allow_binary_assets=True,
             )
         except ValueError as exc:

@@ -13,7 +13,13 @@ import {
   localExecutorTypesUnavailable,
   providerInferenceExecutors,
   providerSelectorCapabilityWarning,
-  validateStdioCommand
+  validateStdioCommand,
+  programRuntimeHostEnabled,
+  mcpServerAssignmentUpdates,
+  mcpServerExecutorIds,
+  executorNativeToolCatalog,
+  toggleExecutorTool,
+  toggleExecutorToolGroup
 } from '$lib/executors';
 import type { ExecutorConfig } from '$lib/types/api';
 
@@ -323,5 +329,80 @@ describe('executor helpers', () => {
   it('rejects shell-style stdio commands with spaces', () => {
     expect(validateStdioCommand('npx -y @doist/todoist-ai')).toContain('Command must be only the executable');
     expect(validateStdioCommand('npx')).toBeNull();
+  });
+
+  it('switching one tool off under all tools keeps every other tool on', () => {
+    const all = ['bash', 'bash_kill', 'python_execute', 'read'];
+    expect(toggleExecutorTool(['*'], all, 'bash')).toEqual(['bash_kill', 'python_execute', 'read']);
+    expect(toggleExecutorTool(['read'], all, 'bash')).toEqual(['read', 'bash']);
+    expect(toggleExecutorTool(['read', 'bash'], all, 'bash')).toEqual(['read']);
+  });
+
+  it('switching one tool off under all tools keeps component tools the controller catalog does not know', () => {
+    const catalog = [
+      { name: 'bash', category: 'shell' },
+      { name: 'read', category: 'filesystem' }
+    ];
+    const reported = executor({
+      enabled_tools: ['*'],
+      observed_tools: [
+        { name: 'bash', category: 'shell', source: { type: 'executor' } },
+        { name: 'artifact_publish', category: 'document', source: { type: 'executor' } },
+        { name: 'todoist__add_task', category: 'mcp', source: { type: 'local_mcp' } }
+      ],
+      observed_capabilities: { supported_tools: ['bash', 'read', 'artifact_publish', 'browser_open'] } as never
+    });
+    const tools = executorNativeToolCatalog(reported, catalog);
+
+    expect(tools.map((tool) => [tool.name, tool.category])).toEqual([
+      ['bash', 'shell'],
+      ['read', 'filesystem'],
+      ['artifact_publish', 'document'],
+      ['browser_open', 'other']
+    ]);
+    expect(toggleExecutorTool(['*'], tools.map((tool) => tool.name), 'bash')).toEqual([
+      'read',
+      'artifact_publish',
+      'browser_open'
+    ]);
+  });
+
+  it('switching one group off under all tools keeps the other groups tools on', () => {
+    const tools = [
+      { name: 'bash', category: 'shell' },
+      { name: 'read', category: 'filesystem' },
+      { name: 'write', category: 'filesystem' }
+    ];
+    expect(toggleExecutorToolGroup({ enabled_tools: ['*'], enabled_tool_groups: [] }, tools, 'shell')).toEqual({
+      enabled_tools: ['read', 'write'],
+      enabled_tool_groups: []
+    });
+    expect(toggleExecutorToolGroup({ enabled_tools: ['bash'], enabled_tool_groups: [] }, tools, 'filesystem')).toEqual({
+      enabled_tools: ['bash'],
+      enabled_tool_groups: ['filesystem']
+    });
+  });
+
+  it('treats the Python program runtime as on unless the executor opts out', () => {
+    expect(programRuntimeHostEnabled(executor())).toBe(true);
+    expect(programRuntimeHostEnabled(executor({ config: { program_runtime: { host_enabled: false } } }))).toBe(false);
+    expect(programRuntimeHostEnabled(executor({ config: { program_runtime: { enabled: false } } }))).toBe(false);
+  });
+
+  it('plans MCP server assignment changes only for executors that differ', () => {
+    const executors = [
+      executor({ executor_id: 'a', config: { mcp_server_ids: ['github', 'todoist'] } }),
+      executor({ executor_id: 'b', config: { mcp_server_ids: ['todoist'] } }),
+      executor({ executor_id: 'c', config: {} }),
+    ];
+    expect(mcpServerExecutorIds(executors, 'github')).toEqual(['a']);
+
+    const updates = mcpServerAssignmentUpdates(executors, 'github', ['b', 'c']);
+    expect(updates.map(({ executor: item, mcpServerIds }) => [item.executor_id, mcpServerIds])).toEqual([
+      ['a', ['todoist']],
+      ['b', ['todoist', 'github']],
+      ['c', ['github']],
+    ]);
+    expect(mcpServerAssignmentUpdates(executors, 'github', ['a'])).toEqual([]);
   });
 });

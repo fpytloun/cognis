@@ -6,10 +6,13 @@
   let { id }: { id: string } = $props();
   let count = $state<number>();
   let failed = $state(false);
+  // Lists hand over fresh row objects on every reload; derive the values so the
+  // count is read again only when the document or account actually changes.
+  const ref = $derived(id);
+  const signedIn = $derived(Boolean($auth.user?.email));
   $effect(() => {
-    const ref = id;
     count = undefined; failed = false;
-    if (!$auth.user?.email || !/^(art|dlv)_[a-f0-9]{32}$/.test(ref)) return;
+    if (!signedIn || !/^(art|dlv)_[a-f0-9]{32}$/.test(ref)) return;
     return watchDocumentCommentCount(ref, (value, error) => { count = value; failed = error; });
   });
 </script>

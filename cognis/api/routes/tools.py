@@ -93,6 +93,7 @@ from cognis.store.queries import (
     get_tool_classification_override_rows,
     list_agents,
     list_executors,
+    list_skills,
     mcp_server_referenced_by_executors,
     update_mcp_server,
     upsert_tool_classification_override,
@@ -107,6 +108,8 @@ from cognis.tools.builtin.workflow import (
 )
 from cognis.tools.classification import resolve_tool_classifications
 from cognis.tools.executor.definitions import executor_tool_definitions
+from cognis.tools.skill_service import resolve_current_skill_version
+from cognis.tools.skills import raw_skill_tools_to_definitions
 
 router = APIRouter(tags=["tools"])
 
@@ -309,6 +312,44 @@ async def list_executor_tools(request: Request) -> list[ToolResponse]:
         queue=getattr(request.app.state, "tool_classification_queue", None),
     )
     return [tool_to_response(tool) for tool in tools]
+
+
+@router.get("/api/v1/tools/catalog", response_model=list[ToolResponse])
+async def list_tool_catalog(request: Request) -> list[ToolResponse]:
+    """List every tool a step profile can name: builtin, executor, MCP and skill tools.
+
+    Builtin, executor-native and observed local MCP tools are the listings above;
+    skill tools come from the caller's visible skills. Entries are unique by
+    stable tool ID, the identifier step-profile include and exclude lists use.
+    """
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        skill_tools: list[ToolDefinition] = []
+        for row in await list_skills(session, owner_email=user.email):
+            version = await resolve_current_skill_version(session, row)
+            skill_tools.extend(
+                raw_skill_tools_to_definitions(
+                    skill_id=row.skill_id,
+                    version_id=getattr(version, "version_id", None),
+                    content_hash=getattr(version, "content_hash", None),
+                    tools=getattr(version, "tools", None),
+                )
+            )
+    classified_skill_tools = await resolve_tool_classifications(
+        skill_tools,
+        session_factory=request.app.state.session_factory,
+        owner_email=user.email,
+        queue=getattr(request.app.state, "tool_classification_queue", None),
+    )
+    catalog: dict[str, ToolResponse] = {}
+    for tool in (
+        *await list_tools(request),
+        *await list_executor_tools(request),
+        *await list_observed_local_mcp_tools(request),
+        *(tool_to_response(tool) for tool in classified_skill_tools),
+    ):
+        catalog.setdefault(tool.tool_id or tool.name, tool)
+    return list(catalog.values())
 
 
 @router.get("/api/v1/agents/{agent_id}/effective-tools", response_model=EffectiveToolsResponse)
@@ -772,7 +813,7 @@ async def _resolve_effective_tools_response(
     # Stage 36: resolve the agent's full executor pool so the response can
     # describe primary + additional executors and per-tool availability.
     pool_executors: list[EffectiveToolsExecutorResponse] = []
-    pool_observed_tool_names: dict[str, set[str]] = {}
+    pool_observed_tool_names: dict[str, frozenset[str]] = {}
     try:
         from cognis.core.executor_pool import resolve_executor_pool
 
@@ -795,7 +836,7 @@ async def _resolve_effective_tools_response(
                     description=target.description,
                 )
             )
-            pool_observed_tool_names[target.executor_id] = target.observed_tool_names
+            pool_observed_tool_names[target.executor_id] = target.observed_tool_names or frozenset()
     except Exception:
         # Non-fatal: degenerate to legacy single-executor shape.
         pool = None

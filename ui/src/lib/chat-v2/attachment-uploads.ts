@@ -1,20 +1,62 @@
 // Background attachment uploads for the chat composer.
 //
 // Picking a file shows it in the composer immediately and starts uploading
-// in the background with progress. Sending does not wait: the message goes
-// into the outbox with local attachment placeholders, and the outbox resolves
-// them (awaiting the in-flight upload, or re-uploading from the durable blob
-// copy after a reload) right before the message is admitted.
+// in the background with progress, at most MAX_CONCURRENT_UPLOADS at a time.
+// Files over the server-advertised limit are rejected at pick time. Sending
+// does not wait: the message goes into the outbox with local attachment
+// placeholders, and the outbox resolves them (awaiting the in-flight upload,
+// or re-uploading from the durable blob copy after a reload) right before the
+// message is admitted. Files above the offline byte cap upload from memory
+// only; after a reload they must be attached again.
 
 import { apiUrl } from '$lib/config';
 import { auth } from '$lib/stores/auth';
 import { api } from '$lib/api/client';
 import { snapshotPersistedMetadata } from './persisted-metadata';
-import type { AttachmentRef } from '$lib/types/api';
+import type { AttachmentRef, AttachmentUploadLimits } from '$lib/types/api';
 import { AttachmentBlobStore, ATTACHMENT_UPLOADS_DB_NAME } from './attachment-blobs';
-import { documentCoordination, type DocumentLease, type DocumentCoordination } from '$lib/document-coordination';
+import { documentCoordination, StaleDocumentError, type DocumentLease, type DocumentCoordination } from '$lib/document-coordination';
 
 export const LOCAL_ATTACHMENT_PREFIX = 'local:';
+
+/** Uploads in flight at once; further picked files wait for a free slot. */
+export const MAX_CONCURRENT_UPLOADS = 3;
+/** Server default, used until (or if) the advertised limits cannot be loaded. */
+const DEFAULT_MAX_ATTACHMENTS = 20;
+/** Shown when a reload lost a file that was only held in memory. */
+export const ATTACH_AGAIN_MESSAGE = 'Attach again (not kept after reload)';
+
+export interface AttachmentLimits {
+  /** Null when the server limits could not be loaded; the server still enforces its limit. */
+  maxUploadBytes: number | null;
+  maxAttachments: number;
+}
+
+/** Whether one attachment can go out with a message, and why not. */
+export interface AttachmentPreparation {
+  ref: AttachmentRef;
+  error: Error | null;
+}
+
+/** Outcome of resolving one attachment to its server reference. */
+export interface AttachmentSettlement {
+  ref: AttachmentRef;
+  server: AttachmentRef | null;
+  error: unknown;
+}
+
+function localIdOf(ref: AttachmentRef): string {
+  return ref.local_id ?? ref.artifact_id.slice(LOCAL_ATTACHMENT_PREFIX.length);
+}
+
+function megabytes(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+/** A failed or rejected attachment that a message cannot carry. */
+export function isUnsendableAttachment(ref: AttachmentRef): boolean {
+  return isLocalAttachment(ref) && (ref.upload_state === 'failed' || ref.upload_state === 'rejected');
+}
 
 export class AttachmentUploadError extends Error {
   readonly status: number;
@@ -159,18 +201,84 @@ interface UploadRecord {
 export type UploadChangeListener = (localId: string, patch: Partial<AttachmentRef>) => void;
 interface UploadScope { lease: DocumentLease; coordination: DocumentCoordination; blobs: AttachmentBlobStore }
 
+/**
+ * Check that the caller may still read an already-uploaded attachment.
+ * Recordings have no signed URL (playback URLs are minted per read), so their
+ * parent record is the availability check.
+ */
+async function verifyServerAttachment(ref: AttachmentRef): Promise<{ artifact_id: string }> {
+  if (ref.kind === 'recording') {
+    const recording = await api.recordings.get(ref.artifact_id);
+    return { artifact_id: recording.recording_id };
+  }
+  return api.artifacts.signedUrl(encodeURIComponent(ref.artifact_id));
+}
+
 export class AttachmentUploadManager {
   private readonly records = new Map<string, UploadRecord>();
   private readonly listeners = new Set<UploadChangeListener>();
   private activeScope?: UploadScope;
+  private limitsPromise: Promise<AttachmentLimits> | null = null;
+  private loadedLimits: AttachmentLimits | null = null;
+  private activeUploads = 0;
+  private slotWaiters: Array<() => void> = [];
 
   constructor(
     private readonly blobs: AttachmentBlobStore = new AttachmentBlobStore(),
     private readonly transport: UploadTransport = xhrUploadTransport,
     private readonly uuid: () => string = () => crypto.randomUUID(),
     private readonly scopeFactory?: () => UploadScope,
-    private readonly verifyArtifact = (id: string) => api.artifacts.signedUrl(encodeURIComponent(id)),
+    private readonly verifyArtifact: (ref: AttachmentRef) => Promise<{ artifact_id: string }> = verifyServerAttachment,
+    private readonly fetchLimits: () => Promise<AttachmentUploadLimits> = () => api.artifacts.uploadLimits(),
   ) {}
+
+  /** Server-advertised limits, loaded once. A failed load is retried on the next call. */
+  limits(): Promise<AttachmentLimits> {
+    this.limitsPromise ??= Promise.resolve().then(() => this.fetchLimits()).then(
+      (limits) => (this.loadedLimits = {
+        maxUploadBytes: limits.max_upload_bytes,
+        maxAttachments: limits.max_attachments_per_message,
+      }),
+      () => {
+        this.limitsPromise = null;
+        return { maxUploadBytes: null, maxAttachments: DEFAULT_MAX_ATTACHMENTS };
+      },
+    );
+    return this.limitsPromise;
+  }
+
+  /**
+   * Stage picked files right away. Files beyond the per-message cap, counting
+   * `existing` attachments, are not staged. A file over the size limit is
+   * rejected now when the limits are loaded, otherwise before it uploads or
+   * is sent. Synchronous so the caller appends the result before another
+   * pick runs, and never waits for the limits request.
+   */
+  stageFiles(files: File[], existing: number): { staged: AttachmentRef[]; overCap: number; maxAttachments: number } {
+    void this.limits();
+    const limits = this.loadedLimits ?? { maxUploadBytes: null, maxAttachments: DEFAULT_MAX_ATTACHMENTS };
+    const accepted = files.slice(0, Math.max(0, limits.maxAttachments - existing));
+    return {
+      staged: accepted.map((file) => this.stage(file, limits.maxUploadBytes)),
+      overCap: files.length - accepted.length,
+      maxAttachments: limits.maxAttachments,
+    };
+  }
+
+  /**
+   * Reject a staged file that exceeds the advertised size limit, once the
+   * limit is known. The file is dropped and never uploaded.
+   */
+  private async rejectIfTooLarge(localId: string, record: UploadRecord): Promise<AttachmentUploadError | null> {
+    const { maxUploadBytes } = await this.limits();
+    if (maxUploadBytes === null || record.ref.size_bytes <= maxUploadBytes) return null;
+    const message = `Too large (max ${megabytes(maxUploadBytes)})`;
+    record.file = null;
+    record.ref = { ...record.ref, upload_state: 'rejected', upload_error: message };
+    void (record.scope?.blobs ?? this.blobs).delete(localId).catch(() => undefined);
+    this.emit(localId, { upload_state: 'rejected', upload_error: message });
+    return new AttachmentUploadError(message, { status: 413, code: 'attachment_too_large' });
+  }
 
   private scope(): UploadScope | undefined {
     if (!this.scopeFactory) return undefined;
@@ -200,12 +308,16 @@ export class AttachmentUploadManager {
     return { upload_state, upload_progress, upload_error };
   }
 
-  /** Create a local placeholder for `file` and start uploading it. */
-  stage(file: File): AttachmentRef {
+  /**
+   * Create a local placeholder for `file` and start uploading it. A file over
+   * `maxUploadBytes` is returned as rejected and never uploaded.
+   */
+  stage(file: File, maxUploadBytes: number | null = null): AttachmentRef {
     const scope = this.scope();
     const localId = this.uuid();
     const mime = file.type || 'application/octet-stream';
-    const previewUrl = mime.startsWith('image/') && typeof URL !== 'undefined' && URL.createObjectURL
+    const tooLarge = maxUploadBytes !== null && file.size > maxUploadBytes;
+    const previewUrl = !tooLarge && mime.startsWith('image/') && typeof URL !== 'undefined' && URL.createObjectURL
       ? URL.createObjectURL(file)
       : null;
     const ref: AttachmentRef = {
@@ -217,10 +329,19 @@ export class AttachmentUploadManager {
       url: previewUrl,
       blob_url: previewUrl,
       local_id: localId,
-      upload_state: 'uploading',
+      upload_state: tooLarge ? 'rejected' : 'queued',
       upload_progress: 0,
-      upload_error: null,
+      upload_error: tooLarge ? `Too large (max ${megabytes(maxUploadBytes)})` : null,
     };
+    if (tooLarge) {
+      this.records.set(localId, {
+        scope, ref, file: null, durable: false, durablePromise: Promise.resolve(false),
+        promise: null, controller: null, result: null,
+      });
+      return ref;
+    }
+    // Files above the offline byte cap are not persisted (put() returns
+    // false) and upload from memory only.
     const durablePromise = (scope?.blobs ?? this.blobs).put({
       local_id: localId,
       blob: file,
@@ -261,31 +382,88 @@ export class AttachmentUploadManager {
     return stored?.result?.artifact_id === ref.artifact_id;
   }
 
-  /** Pin durable bytes or authenticated server availability before consumption. */
-  async prepare(refs: AttachmentRef[], lease: DocumentLease): Promise<void> {
+  /**
+   * Check that every attachment can go out with a message: durable bytes, a
+   * live in-memory upload, or authenticated server availability. Returns one
+   * result per attachment instead of stopping at the first failure.
+   */
+  async prepare(refs: AttachmentRef[], lease: DocumentLease): Promise<AttachmentPreparation[]> {
     const scope = this.scope();
     await lease.validate();
     if (scope && (scope.lease.owner !== lease.owner || scope.lease.epoch !== lease.epoch)) {
       throw new Error('Attachment owner changed');
     }
     const blobs = scope?.blobs ?? this.blobs;
+    const results: AttachmentPreparation[] = [];
     for (const ref of snapshotPersistedMetadata(refs)) {
-      if (await this.isDurable(ref)) { await lease.validate(); continue; }
+      results.push({ ref, error: await this.prepareOne(ref, blobs, lease) });
+    }
+    return results;
+  }
+
+  private async prepareOne(ref: AttachmentRef, blobs: AttachmentBlobStore, lease: DocumentLease): Promise<Error | null> {
+    if (await this.isDurable(ref)) { await lease.validate(); return null; }
+    await lease.validate();
+    if (isLocalAttachment(ref)) {
+      const localId = localIdOf(ref);
+      const record = this.records.get(localId);
+      if (record?.file && !record.result) {
+        const tooLarge = await this.rejectIfTooLarge(localId, record);
+        await lease.validate();
+        if (tooLarge) return tooLarge;
+      }
+      // Not durable (too large for offline storage, or storage unavailable):
+      // the live upload in this page still carries it.
+      if (record && (record.file || record.result || record.promise)) return null;
+      this.emit(localId, { upload_state: 'rejected', upload_error: record?.ref.upload_error ?? ATTACH_AGAIN_MESSAGE });
+      return new AttachmentUploadError(record?.ref.upload_error ?? ATTACH_AGAIN_MESSAGE, { status: 410, code: 'attachment_missing' });
+    }
+    // Library/already-uploaded attachments need no local bytes. Authenticate
+    // availability instead of trusting an artifact id supplied by the view.
+    let verified: { artifact_id: string };
+    try {
+      verified = await this.verifyArtifact(ref);
+    } catch (error) {
       await lease.validate();
-      if (isLocalAttachment(ref)) throw new AttachmentUploadError('Attachment storage is unavailable. Input retained.',
-        { status: 0, code: 'upload_storage_unavailable' });
-      // Library/already-uploaded attachments need no local bytes. Authenticate
-      // availability instead of trusting an artifact id supplied by the view.
-      const verified = await this.verifyArtifact(ref.artifact_id);
-      await lease.validate();
-      if (verified.artifact_id !== ref.artifact_id) throw new Error('Attachment verification mismatch');
-      const saved = await blobs.put({
-        local_id: `server:${ref.artifact_id}`, blob: null, result: toServerAttachment(ref),
-        filename: ref.filename, mime_type: ref.mime_type, created_at: Date.now(),
-      });
-      await lease.validate();
-      if (!saved) throw new AttachmentUploadError('Attachment receipt could not be saved. Input retained.',
-        { status: 0, code: 'upload_storage_unavailable' });
+      return error instanceof Error ? error : new Error('Attachment is unavailable.');
+    }
+    await lease.validate();
+    if (verified.artifact_id !== ref.artifact_id) return new Error('Attachment verification mismatch');
+    const saved = await blobs.put({
+      local_id: `server:${ref.artifact_id}`, blob: null, result: toServerAttachment(ref),
+      filename: ref.filename, mime_type: ref.mime_type, created_at: Date.now(),
+    });
+    await lease.validate();
+    return saved ? null : new AttachmentUploadError('Attachment receipt could not be saved. Input retained.',
+      { status: 0, code: 'upload_storage_unavailable' });
+  }
+
+  /**
+   * Reconcile attachments restored from a draft after a reload: reuse a
+   * finished upload, resume from saved bytes, or mark the file to be
+   * attached again when only memory held it.
+   */
+  async recover(refs: AttachmentRef[]): Promise<void> {
+    const scope = this.scope();
+    const blobs = scope?.blobs ?? this.blobs;
+    for (const ref of refs) {
+      if (!isLocalAttachment(ref) || ref.upload_state === 'rejected') continue;
+      const localId = localIdOf(ref);
+      if (this.records.has(localId)) continue;
+      const stored = await blobs.get(localId);
+      if (scope) await scope.lease.validate();
+      if (this.records.has(localId)) continue;
+      const base = { scope, ref: { ...ref, local_id: localId }, durable: Boolean(stored),
+        durablePromise: Promise.resolve(Boolean(stored)), promise: null, controller: null };
+      if (stored?.result) {
+        this.records.set(localId, { ...base, file: null, result: toServerAttachment(stored.result) });
+        this.emit(localId, { upload_state: 'uploaded', upload_progress: 1, upload_error: null });
+      } else if (stored?.blob) {
+        this.records.set(localId, { ...base, file: stored.blob, result: null });
+        void this.start(localId).catch(() => undefined);
+      } else {
+        this.emit(localId, { upload_state: 'rejected', upload_error: ATTACH_AGAIN_MESSAGE });
+      }
     }
   }
 
@@ -330,10 +508,7 @@ export class AttachmentUploadManager {
         return server;
       }
       if (!stored?.blob) {
-        throw new AttachmentUploadError(
-          `Attachment "${ref.filename}" is no longer available. Attach it again.`,
-          { status: 410, code: 'attachment_missing' },
-        );
+        throw new AttachmentUploadError(ATTACH_AGAIN_MESSAGE, { status: 410, code: 'attachment_missing' });
       }
       this.records.set(localId, {
         scope,
@@ -349,8 +524,19 @@ export class AttachmentUploadManager {
     return this.start(localId);
   }
 
-  async resolveAll(refs: AttachmentRef[]): Promise<AttachmentRef[]> {
-    return Promise.all(refs.map((ref) => this.resolve(ref)));
+  /**
+   * Resolve every attachment, waiting for all of them, and report each
+   * outcome so one failure does not discard the others' finished uploads.
+   */
+  async settleAll(refs: AttachmentRef[]): Promise<AttachmentSettlement[]> {
+    return Promise.all(refs.map(async (ref): Promise<AttachmentSettlement> => {
+      try {
+        return { ref, server: await this.resolve(ref), error: null };
+      } catch (error) {
+        if (error instanceof StaleDocumentError) throw error;
+        return { ref, server: null, error };
+      }
+    }));
   }
 
   /** Drop stored state for attachments of an admitted message. */
@@ -407,31 +593,30 @@ export class AttachmentUploadManager {
     }
     const controller = new AbortController();
     record.controller = controller;
-    this.emit(localId, { upload_state: 'uploading', upload_error: null });
+    this.emit(localId, { upload_state: 'queued', upload_progress: 0, upload_error: null });
     let lastProgress = -1;
     const scope = record.scope;
     const execute = async () => {
       await record.durablePromise;
       if (scope) await scope.lease.validate();
+      const tooLarge = await this.rejectIfTooLarge(localId, record);
+      if (scope) await scope.lease.validate();
+      if (tooLarge) throw tooLarge;
       const blobs = scope?.blobs ?? this.blobs;
       // A sibling may have completed this upload while this document queued.
+      // An attempt whose response was lost re-uploads; that can stage a second
+      // artifact, but the message references only the result recorded here.
       const stored = scope ? await blobs.get(localId) : null;
       if (scope) await scope.lease.validate();
       if (stored?.result) return toServerAttachment(stored.result);
-      if (scope) {
-        if (!stored || stored.attempted) {
-          throw new AttachmentUploadError('Upload outcome is uncertain. File retained for verified recovery.',
-            { status: 409, code: 'upload_outcome_uncertain' });
-        }
-        const durable = await blobs.put({ ...stored, attempted: true });
-        await scope.lease.validate();
-        if (!durable) throw new AttachmentUploadError('Cannot durably coordinate this upload.',
-          { status: 0, code: 'upload_storage_unavailable' });
-      }
       const abort = () => controller.abort(scope?.lease.signal.reason);
       scope?.lease.signal.addEventListener('abort', abort, { once: true });
       try {
-        const uploaded = await this.transport(file, record.ref.filename, {
+        await this.acquireSlot(controller.signal);
+        let uploaded: AttachmentRef;
+        try {
+          this.emit(localId, { upload_state: 'uploading' });
+          uploaded = await this.transport(file, record.ref.filename, {
       signal: controller.signal,
       onProgress: (fraction) => {
         if (scope?.lease.signal.aborted) return;
@@ -442,14 +627,15 @@ export class AttachmentUploadManager {
         lastProgress = percent;
         this.emit(localId, { upload_progress: progress });
       },
-        });
+          });
+        } finally { this.releaseSlot(); }
         if (scope) await scope.lease.validate();
         const server = toServerAttachment(uploaded);
-        const saved = await blobs.put({ local_id: localId, blob: null, result: server,
+        // Without a saved receipt only a reload loses the result; this page
+        // still sends the uploaded reference.
+        if (scope) await blobs.put({ local_id: localId, blob: null, result: server,
           filename: record.ref.filename, mime_type: record.ref.mime_type, created_at: Date.now() });
         if (scope) await scope.lease.validate();
-        if (scope && !saved) throw new AttachmentUploadError('Upload receipt could not be saved. File retained for recovery.',
-          { status: 409, code: 'upload_outcome_uncertain' });
         return server;
       } finally { scope?.lease.signal.removeEventListener('abort', abort); }
     };
@@ -479,7 +665,8 @@ export class AttachmentUploadManager {
       (error: unknown) => {
         record.promise = null;
         record.controller = null;
-        if (!scope?.lease.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError')) {
+        const rejected = error instanceof AttachmentUploadError && error.code === 'attachment_too_large';
+        if (!rejected && !scope?.lease.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError')) {
           this.emit(localId, {
             upload_state: 'failed',
             upload_error: error instanceof Error ? error.message : 'Upload failed.',
@@ -489,6 +676,33 @@ export class AttachmentUploadManager {
       },
     );
     return record.promise;
+  }
+
+  private async acquireSlot(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (this.activeUploads < MAX_CONCURRENT_UPLOADS) {
+      this.activeUploads += 1;
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => {
+        signal.removeEventListener('abort', abort);
+        resolve();
+      };
+      const abort = () => {
+        this.slotWaiters = this.slotWaiters.filter((waiter) => waiter !== wake);
+        reject(new DOMException('Upload cancelled', 'AbortError'));
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      this.slotWaiters.push(wake);
+    });
+  }
+
+  /** Hand the slot to the next waiting upload, or free it. */
+  private releaseSlot(): void {
+    const next = this.slotWaiters.shift();
+    if (next) next();
+    else this.activeUploads -= 1;
   }
 
   private emit(localId: string, patch: Partial<AttachmentRef>): void {

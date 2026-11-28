@@ -12,10 +12,14 @@ The detail reader verifies ownership, session membership, sequence, kind, and ca
 References are locators, not access grants.
 
 `offset` is a one-based line number. `limit` defaults to 200 lines.
-Historical reads clamp `limit` to 1–2000 lines and apply the current context-pressure character limit.
+Arguments are validated against the tool schema: `offset` and `limit` must be integers of at least 1 and `column` at least 0.
+Other values, including `offset=0`, booleans, fractions and numeric strings, are rejected with an error the model can correct.
+Valid values are still capped: a recorded event returns at most 2,000 lines per call, and every page stays within the context size limits.
 The returned `next_offset` points to the next unconsumed line.
-A single oversized line can be truncated, with an explicit notice.
-Existing output-store line truncation still applies.
+A page of a recorded event (no saved copy, or a persisted event preview) never cuts text: a line longer than one page continues with `[Line N continues; read with offset=N, column=C.]`, and every continuation hint names a `column`.
+A call with `column` always reads the recorded event, even on a replica that has a saved copy, so the pages of one read come from one source.
+When that event is no longer in the current session (for example after compaction), the call fails and points to the historical `reference` from `read_conversation_messages`, or to restarting at `offset=1` without `column`.
+Saved outputs keep the output store's line truncation.
 
 Arguments come from the persisted event, not the original exact request.
 Persisted arguments can contain a bounded or redacted representation.

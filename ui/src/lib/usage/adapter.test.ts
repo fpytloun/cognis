@@ -117,6 +117,24 @@ describe('frozen public operation catalog and bounded active views', () => {
     expect(calls[1].body.forecast).toBeUndefined();
     expect(calls[2].body).toMatchObject({ group_by: 'provider', metric: 'attempts' });
   });
+  it('loads Forecast as one total trend plus a provider-grouped trend whose failure keeps the total', async () => {
+    const grouped = response();
+    grouped.buckets[0].groups = [{ key: 'openai', label: 'OpenAI', metrics: metrics() }];
+    const { send, calls } = transport((_path, body) => body.group_by ? grouped : response());
+    const result = await createUsageDataSource(send).query({ ...query, surface: 'forecast' }, signal());
+    expect(calls.slice(1).map((c) => [c.body.view, c.body.group_by])).toEqual([['trend', undefined], ['trend', 'provider']]);
+    expect(calls[2].body).toMatchObject({ start: calls[1].body.start, end: calls[1].body.end, bucket: calls[1].body.bucket });
+    if (result.state !== 'ready') throw new Error('Expected forecast history');
+    expect(result.view.groupBy).toBe('provider');
+    expect(result.view.buckets[0].groups?.map((group) => [group.id, group.label, group.totals.attempts])).toEqual([['openai', 'OpenAI', 12]]);
+
+    const failing = transport((_path, body) => { if (body.group_by) throw new ApiError('Unavailable', { status: 503 }); return response(); });
+    const degraded = await createUsageDataSource(failing.send).query({ ...query, surface: 'forecast' }, signal());
+    if (degraded.state !== 'ready') throw new Error('Expected total forecast history');
+    expect(degraded.view.groupBy).toBeUndefined();
+    expect(degraded.view.buckets).toHaveLength(1);
+    expect(degraded.view.sectionErrors?.[0]).toContain('Provider projections unavailable');
+  });
   it('keeps successful trends degraded if its one ranking fails, but clears on authorization failure', async () => {
     const { send } = transport((_path, body) => { if (body.view === 'ranking') throw new ApiError('Unavailable', { status: 503 }); return response(); });
     const result = await createUsageDataSource(send).query({ ...query, surface: 'costs' }, signal());

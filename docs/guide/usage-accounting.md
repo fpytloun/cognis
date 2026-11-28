@@ -101,6 +101,11 @@ client/key IDs, app metadata, user agent or client labels; client/key filters,
 grouping and facets are forbidden there. Private selectors stay in POST bodies.
 Unauthenticated HTTP failures are not attributed to a personal usage log.
 
+Agents with the `query_usage` tool read usage with the authority of the user they
+act for: the same personal, project, admin and provider quota-history visibility
+that user has in the Usage page and REST API, across all of the user's agents.
+Give the tool only to agents that should see that usage.
+
 ### Safe metadata
 
 Only these headers are considered:
@@ -246,6 +251,16 @@ The snapshot records its source, fetch time and SHA-256. ChatGPT/Codex
 subscription models take only the price fields of the matching OpenAI API model,
 so subscription usage is estimated at the API price; their capabilities and limits
 still come from the Codex catalog.
+
+A catalog entry prices only the dimensions it declares. Entries that carry
+capabilities but no prices, such as the ones registered for Codex models that
+are newer than the snapshot, leave the model unpriced.
+
+Each newly published price queues a backfill for its provider and model. The
+backfill binds every retained attempt that was captured without a price: to the
+price that was effective when the attempt started or, when the model had no
+price yet, to its first published price. Historical totals then include calls
+made before the price was configured. Attempts captured with a price keep it.
 
 Batch, flex, priority and ultrafast rates and zero-priced extras do not block a
 token-priced model. Extras the estimate does not meter (for example search or

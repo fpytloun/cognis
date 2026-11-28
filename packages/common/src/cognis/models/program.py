@@ -6,8 +6,26 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
 
+from cognis import json_codec
+
 PROGRAM_PROTOCOL_VERSION: Literal["cognis.program.v1"] = "cognis.program.v1"
 PROGRAM_APPROVAL_RESULT_GRACE_SECONDS = 5
+PROGRAM_TOOL_SEARCH_MAX_RESULTS = 50
+# Advertised in ``executor.ready`` by executors whose program runtime has the
+# nested-result input budget below. Older executors keep receiving the
+# model-facing previews of nested results.
+PROGRAM_FULL_RESULTS_PROTOCOL = "program-full-results-v1"
+# Nested tool results one program run may take in, counted with
+# ``encode_program_value``. They stay in the kernel and never reach the model.
+PROGRAM_INPUT_BUDGET_BYTES = 32 * 1024 * 1024
+
+
+def encode_program_value(value: dict[str, Any]) -> bytes:
+    """Encode a dumped ``ProgramToolValue`` as the kernel receives it.
+
+    Its length is the one measure of the input budget on every path.
+    """
+    return json_codec.encode(value)
 
 
 class ProgramModel(BaseModel):
@@ -38,11 +56,29 @@ class ProgramToolDescriptor(ProgramModel):
     output_schema: dict[str, Any] | None = None
 
 
+class ProgramToolEntry(ProgramModel):
+    """Compact allowlist entry of an effective program plan.
+
+    Full descriptors (description and schemas) are resolved on demand from the
+    current registry, so a plan stays small for inventories of any size.
+    """
+
+    tool_id: StrictStr = Field(min_length=1, max_length=256)
+    name: StrictStr = Field(min_length=1, max_length=256)
+    alias: StrictStr = Field(min_length=1, max_length=128)
+    schema_hash: StrictStr = Field(min_length=1, max_length=256)
+    read_only: bool = True
+
+
 class ProgramToolPlan(ProgramModel):
-    """Exact effective tool inventory for a program invocation."""
+    """Controller-side frozen allowlist for one program invocation.
+
+    The plan never leaves the controller; the executor receives only its hash
+    and resolves descriptors through governed lookups.
+    """
 
     plan_hash: StrictStr = Field(min_length=1, max_length=256)
-    tools: list[ProgramToolDescriptor] = Field(default_factory=list, max_length=256)
+    tools: list[ProgramToolEntry] = Field(default_factory=list)
     read_only_required: bool = True
     exclude_model_invoking: bool = False
     allowed_tool_ids: list[StrictStr] | None = None
@@ -64,7 +100,6 @@ class ProgramRuntimeBinding(ProgramModel):
     tool_manifest_digest: StrictStr = Field(min_length=1, max_length=256)
     input_schema: dict[str, Any] | None = None
     output_schema: dict[str, Any] | None = None
-    tools: list[ProgramToolDescriptor] = Field(default_factory=list, max_length=256)
     executor_id: StrictStr = Field(min_length=1, max_length=256)
     executor_instance_id: StrictStr = Field(min_length=1, max_length=256)
 
@@ -102,7 +137,6 @@ class ProgramExecutionRequest(ProgramModel):
     program_digest: StrictStr | None = Field(default=None, min_length=1, max_length=256)
     code_digest: StrictStr | None = Field(default=None, min_length=1, max_length=256)
     tool_manifest_digest: StrictStr | None = Field(default=None, min_length=1, max_length=256)
-    tools: list[ProgramToolDescriptor] = Field(default_factory=list, max_length=256)
     limits: ProgramLimits = Field(default_factory=ProgramLimits)
     mode: Literal["interactive", "workflow"] = "interactive"
 
@@ -127,6 +161,19 @@ class ProgramToolCall(ProgramModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+class ProgramToolLookup(ProgramModel):
+    """Reverse RPC request resolving plan descriptors for an active kernel."""
+
+    protocol_version: Literal["cognis.program.v1"] = PROGRAM_PROTOCOL_VERSION
+    program_id: StrictStr = Field(min_length=1, max_length=256)
+    execution_id: StrictStr = Field(min_length=1, max_length=256)
+    kernel_generation: StrictInt = Field(ge=1)
+    sequence: StrictInt = Field(ge=1)
+    operation: Literal["search", "describe"]
+    query: StrictStr = Field(max_length=1024)
+    limit: StrictInt = Field(default=10, ge=1, le=PROGRAM_TOOL_SEARCH_MAX_RESULTS)
+
+
 class ProgramToolValue(ProgramModel):
     """Bounded ordinary tool result returned to an awaited Python call."""
 
@@ -139,6 +186,9 @@ class ProgramToolValue(ProgramModel):
     recovery_reference: StrictStr | None = None
     is_error: bool = False
     outcome_certainty: Literal["known", "unknown"] = "known"
+    # Provenance of ``data``/``text``; sent only to executors that request it
+    # with ``value_trust`` because older executors reject unknown fields.
+    trust: Literal["trusted", "untrusted"] | None = None
 
 
 class ProgramError(ProgramModel):

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   export interface AccessibleTab {
     id: string;
     label: string;
@@ -17,6 +18,7 @@
     edgeFade = true,
     divider = true,
     testIdPrefix = 'tab',
+    tabLabel,
   } = $props<{
     tabs: AccessibleTab[];
     activeId: string;
@@ -28,6 +30,7 @@
     edgeFade?: boolean;
     divider?: boolean;
     testIdPrefix?: string;
+    tabLabel?: Snippet<[AccessibleTab]>;
   }>();
 
   function selectAt(index: number): void {
@@ -51,7 +54,7 @@
 
 <div class={`${sticky ? 'sticky top-0 z-20 bg-chrome/95 material-chrome' : ''} relative ${divider ? 'border-b border-separator' : ''}`}>
   <div class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}>
-    <div class={`flex min-w-max gap-1 ${edgeFade ? 'pr-8' : ''}`}>
+    <div class={`tabs-track flex min-w-max gap-1 ${edgeFade ? 'pr-8' : ''}`}>
       {#each tabs as tab, index (tab.id)}
         <button
           id={`${idPrefix}-tab-${tab.id}`}
@@ -65,7 +68,7 @@
           onkeydown={(event) => onKeydown(event, index)}
           data-testid={`${testIdPrefix}-${tab.id}`}
         >
-          {tab.label}
+           {#if tabLabel}{@render tabLabel(tab)}{:else}{tab.label}{/if}
           {#if tab.count !== undefined}
             <span class="rounded-full bg-raised px-1.5 py-0.5 text-[10px] tabular-nums">{tab.count}</span>
           {/if}

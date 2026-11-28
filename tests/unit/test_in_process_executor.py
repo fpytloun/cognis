@@ -673,6 +673,90 @@ async def test_in_process_background_bash_completion_callback(
 
 
 @pytest.mark.asyncio
+async def test_user_stop_kills_matching_background_shell_and_notifies_the_agent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path))
+    config = load_config()
+    _, engine, session_factory, _ = await bootstrap_runtime(config, create_password_hasher())
+    provider = InProcessExecutorProvider(session_factory=session_factory)
+    completed: list[dict[str, object]] = []
+    done = asyncio.Event()
+
+    async def on_completed(executor_id: str, status: dict[str, object]) -> None:
+        completed.append(status)
+        done.set()
+
+    provider.register_background_shell_completed_callback(on_completed)
+    handle = await provider.spawn(
+        ExecutorConfig(
+            executor_id="exec-bash",
+            tools=[BASH_TOOL],
+            metadata={"conversation_id": "conv-1", "session_id": "sess-1", "agent_id": "agent-1"},
+        )
+    )
+    connection = await provider.get_executor(handle)
+    try:
+        result = await connection.tool_execute(
+            _contract_call(
+                connection,
+                call_id="call-bash",
+                name="bash",
+                arguments={
+                    "command": "sleep 60",
+                    "description": "long background command",
+                    "run_in_background": True,
+                    "timeout": 100,
+                },
+                runtime_metadata={
+                    "turn_id": "turn-1",
+                    "tool_call_id": "call-bash",
+                    "runtime_access": {
+                        "conversation_id": "conv-1",
+                        "session_id": "sess-1",
+                        "agent_id": "agent-1",
+                    },
+                },
+                execution_scope_id="scope-1",
+            )
+        )
+        assert result.is_error is False
+        [shell] = (await connection.background_shell_status(include_completed=True))["shells"]
+        assert shell["status"] == "running"
+
+        # A stale incarnation or another conversation never stops the process.
+        for conversation_id, incarnation in (
+            ("conv-1", "stale"),
+            ("conv-other", shell["incarnation"]),
+        ):
+            missed = await connection.background_shell_stop(
+                shell_id=shell["shell_id"],
+                conversation_id=conversation_id,
+                incarnation=incarnation,
+            )
+            assert missed == {"stopped": False, "reason": "not_found"}
+        assert not done.is_set()
+
+        stopped = await connection.background_shell_stop(
+            shell_id=shell["shell_id"], conversation_id="conv-1", incarnation=shell["incarnation"]
+        )
+        assert stopped["stopped"] is True
+        assert stopped["shell"]["status"] == "killed"
+        await asyncio.wait_for(done.wait(), timeout=5)
+        assert completed[0]["status"] == "killed"
+        assert completed[0]["stopped_by"] == "user"
+
+        again = await connection.background_shell_stop(
+            shell_id=shell["shell_id"], conversation_id="conv-1", incarnation=shell["incarnation"]
+        )
+        assert again["stopped"] is False
+        assert again["reason"] == "finished"
+    finally:
+        await provider.cleanup()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_in_process_executor_discovers_local_mcp_tools(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

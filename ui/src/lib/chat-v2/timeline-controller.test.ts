@@ -207,7 +207,7 @@ describe('canonical timeline ownership', () => {
 
   it('repairs leaked delegate compaction from a device cache after ordinary cursor sync', async () => {
     const cached = { ...orphanState(), localItems: [...orphanState().localItems, childCompaction] };
-    await offlineCache.put('timeline', scope.key, { state: cached }, device.owner);
+    await offlineCache.put('timeline', scope.key, { state: { ...cached, historyStartConfirmed: true } }, device.owner);
     const client = { ...api(), activityOverview: vi.fn(async () => childGraph) };
     const view = acquireTimeline(scope, client);
     await view.controller.load();
@@ -217,6 +217,81 @@ describe('canonical timeline ownership', () => {
     expect(client.activityOverview).toHaveBeenCalledWith(scope, { detail: 'lightweight', signal: view.controller.ownerSignal });
     expect(cached.localItems).toHaveLength(2);
     view.release();
+  });
+
+  function exactSnapshot(hasMoreBefore: boolean): ChatSnapshot {
+    const base = snapshot();
+    return { ...base, timeline: {
+      ...base.timeline, has_more_before: hasMoreBefore,
+      before_cursor: hasMoreBefore ? 'cursor:older' : null, history_start_exact: true,
+    } };
+  }
+
+  it('reloads a cached "no older history" claim that no exact controller confirmed', async () => {
+    const cached = orphanState();
+    expect(cached.hasMoreBefore).toBe(false);
+    await offlineCache.put('timeline', scope.key, { state: cached }, device.owner);
+    const client = api();
+    client.snapshot.mockResolvedValue(exactSnapshot(true));
+    const reopened = acquireTimeline(scope, client);
+    await reopened.controller.load();
+    expect(client.sync).not.toHaveBeenCalled();
+    expect(client.snapshot).toHaveBeenCalledOnce();
+    expect(reopened.controller.store.snapshot).toMatchObject({
+      hasMoreBefore: true, beforeCursor: 'cursor:older', historyStartConfirmed: false,
+    });
+    expect(reopened.controller.store.snapshot.localItems).toEqual(cached.localItems);
+    await vi.waitFor(() => expect(device.rows.get(`timeline:${scope.key}`)).toMatchObject({
+      state: { hasMoreBefore: true, historyStartConfirmed: false },
+    }));
+    const saved = (device.rows.get(`timeline:${scope.key}`) as { state: typeof cached }).state;
+    reopened.release();
+
+    // An older client paging against an older controller keeps the stored
+    // fields but can wrongly end history; nothing certified that claim.
+    clearTimelineMemory();
+    await offlineCache.put('timeline', scope.key, {
+      state: { ...saved, hasMoreBefore: false, beforeCursor: null },
+    }, device.owner);
+    const paged = acquireTimeline(scope, client);
+    await paged.controller.load();
+    expect(client.snapshot).toHaveBeenCalledTimes(2);
+    expect(client.sync).not.toHaveBeenCalled();
+    paged.release();
+
+    // An exact controller's "no older history" survives reopen.
+    clearTimelineMemory();
+    await offlineCache.put('timeline', scope.key, { state: { ...cached, historyStartConfirmed: true } }, device.owner);
+    const trusted = acquireTimeline(scope, client);
+    await trusted.controller.load();
+    expect(client.sync).toHaveBeenCalledOnce();
+    expect(client.snapshot).toHaveBeenCalledTimes(2);
+    trusted.release();
+  });
+
+  it('reloads again after a rolling upgrade until an exact controller confirms the start', async () => {
+    await offlineCache.put('timeline', scope.key, { state: orphanState() }, device.owner);
+    const client = api();
+    // An older controller omits history_start_exact; its claim stays unconfirmed.
+    client.snapshot.mockResolvedValueOnce(snapshot()).mockResolvedValue(exactSnapshot(false));
+    const reopen = async () => {
+      clearTimelineMemory();
+      const view = acquireTimeline(scope, client);
+      await view.controller.load();
+      await vi.waitFor(() => expect(device.rows.get(`timeline:${scope.key}`)).toMatchObject({
+        state: { historyStartConfirmed: view.controller.store.snapshot.historyStartConfirmed },
+      }));
+      view.release();
+      return view.controller.store.snapshot;
+    };
+    expect(await reopen()).toMatchObject({ hasMoreBefore: false, historyStartConfirmed: false });
+    expect(client.snapshot).toHaveBeenCalledTimes(1);
+    expect(await reopen()).toMatchObject({ hasMoreBefore: false, historyStartConfirmed: true });
+    expect(client.snapshot).toHaveBeenCalledTimes(2);
+    expect(client.sync).not.toHaveBeenCalled();
+    await reopen();
+    expect(client.snapshot).toHaveBeenCalledTimes(2);
+    expect(client.sync).toHaveBeenCalledOnce();
   });
 
   it('retries unknown compaction metadata on a later successful load and coalesces reads', async () => {
@@ -327,6 +402,36 @@ describe('canonical timeline ownership', () => {
     expect(view.controller.store.snapshot.localItems).toEqual([legacy, unsent]);
     const cached = await offlineCache.get<{ state: ReturnType<typeof emptyChatV2State> }>('timeline', scope.key);
     expect(cached?.state.admissionPlacements['processing-input'].clientTxnId).toBe('processing-txn');
+    view.release();
+  });
+
+  it('reconciles runtime-admitted input whose send acknowledgement was lost', async () => {
+    const client = { ...api(), messageAdmission: vi.fn(), messageAdmissionByClient: vi.fn(async () => ({
+      ...failedAdmission, client_txn_id: 'server-txn', status: 'completed' as const, started: true,
+    })) };
+    const view = acquireTimeline(scope, client);
+    await view.controller.load();
+    const state = orphanState();
+    const admitted = { ...state.localItems[0], client_txn_id: undefined };
+    const sending = { ...admitted, id: 'user:sending', client_message_id: 'sending', turn_id: undefined,
+      status: 'pending' as const };
+    view.controller.store.restoreState({
+      ...state, localItems: [admitted, sending], admissionPlacements: {
+        'processing-input': { placement: 'timeline', status: 'pending' },
+        sending: { placement: 'timeline', status: 'pending' },
+      },
+    });
+    await view.controller.reconcileAdmissions();
+    expect(client.messageAdmission).not.toHaveBeenCalled();
+    expect(client.messageAdmissionByClient).toHaveBeenCalledOnce();
+    expect(client.messageAdmissionByClient).toHaveBeenCalledWith(
+      scope.conversation_id, 'processing-input', expect.anything(), expect.anything());
+    expect(view.controller.store.visibleItems.map(item => item.id)).toEqual([sending.id]);
+    expect(view.controller.store.snapshot.localItems).toEqual([admitted, sending]);
+    const cached = await offlineCache.get<{ state: ReturnType<typeof emptyChatV2State> }>('timeline', scope.key);
+    expect(cached?.state.admissionPlacements['processing-input']).toMatchObject({
+      status: 'complete', clientTxnId: 'server-txn',
+    });
     view.release();
   });
 

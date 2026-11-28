@@ -8,7 +8,7 @@ import pytest
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import Connection
 
 from cognis.bootstrap import run_schema_bootstrap
@@ -53,9 +53,18 @@ def exercise_usage_schema(connection: Connection) -> None:
         assert {c["name"] for c in inspector.get_columns(name)} == {
             c.name for c in Base.metadata.tables[name].columns
         }
-        assert {
-            i["name"] for i in inspector.get_indexes(name) if not i.get("duplicates_constraint")
-        } == {i.name for i in Base.metadata.tables[name].indexes}
+        # Catalog names: reflection omits expression indexes. Indexes that back
+        # constraints (NULL sql on SQLite, pg_constraint on PostgreSQL) are excluded.
+        catalog = (
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = :table AND sql IS NOT NULL"
+            if connection.dialect.name == "sqlite"
+            else "SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
+            "WHERE x.indrelid = to_regclass(:table) "
+            "AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = x.indexrelid)"
+        )
+        declared = connection.scalars(text(catalog), {"table": name})
+        assert set(declared) == {i.name for i in Base.metadata.tables[name].indexes}
     pending = next(
         i
         for i in inspector.get_indexes("usage_projection_outbox")

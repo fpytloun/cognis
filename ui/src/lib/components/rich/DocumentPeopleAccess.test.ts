@@ -14,7 +14,7 @@ const contentRef = `art_${crypto.randomUUID().replaceAll('-', '')}`;
 const email = 'reviewer@cognis.test';
 function page(version = 3, revoked = true): DocumentPeople {
   return { kind: 'artifact', lineage_id: contentRef,
-    items: [{ principal_email: email, allow_comments: false, revoked, version }] };
+    items: [{ principal_email: email, allow_comments: false, allow_actions: false, revoked, version }] };
 }
 beforeEach(() => {
   vi.clearAllMocks();
@@ -34,7 +34,7 @@ it('uses a view-only default and preserves the version of a previously revoked g
   render(DocumentPeopleAccess, { contentRef });
   await fillAndSubmit();
   await waitFor(() => expect(calls.setPerson).toHaveBeenCalledWith('artifact', contentRef, {
-    principal_email: email, expected_version: 3, allow_comments: false, revoked: false,
+    principal_email: email, expected_version: 3, allow_comments: false, allow_actions: false, revoked: false,
   }));
   expect(await screen.findByText('Document access saved.')).toBeVisible();
   expect(calls.people).toHaveBeenCalledTimes(1);
@@ -52,7 +52,7 @@ it('preserves input after an uncertain save and never retries it automatically',
   expect(calls.setPerson).toHaveBeenCalledTimes(1);
   await fireEvent.change(screen.getByRole('combobox', { name: `Permission for ${email}` }), { target: { value: 'commenter' } });
   await waitFor(() => expect(calls.setPerson).toHaveBeenLastCalledWith('artifact', contentRef, {
-    principal_email: email, expected_version: 4, allow_comments: true, revoked: false,
+    principal_email: email, expected_version: 4, allow_comments: true, allow_actions: false, revoked: false,
   }));
 });
 it('discards late access responses after changing documents', async () => {

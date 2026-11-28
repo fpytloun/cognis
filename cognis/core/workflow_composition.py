@@ -14,7 +14,7 @@ from cognis.core.json_utils import (
     extract_text_from_response,
 )
 from cognis.core.program_guidance import workflow_skill_guidance
-from cognis.core.step_profiles import list_step_profile_definitions
+from cognis.core.step_profiles import SYSTEM_DEFAULT_PROFILE_ID, list_step_profile_definitions
 from cognis.logging import get_logger
 from cognis.models.skill import ResolvedSkill, ResolvedSkillSet, SkillToolSpec
 from cognis.models.tool import stable_tool_id
@@ -173,6 +173,9 @@ def _resolved_skill_tool_identifiers(
 def _step_profile_catalog_text() -> str:
     lines = ["Available seeded step profiles:"]
     for definition in list_step_profile_definitions():
+        if definition.profile_id == SYSTEM_DEFAULT_PROFILE_ID:
+            # Composed run steps always name a profile; the fallback is not a choice.
+            continue
         hint = _STEP_PROFILE_PROMPT_HINTS.get(
             definition.profile_id,
             "use this profile when its default tool surface matches the step",

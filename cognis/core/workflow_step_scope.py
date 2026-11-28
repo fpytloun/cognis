@@ -27,6 +27,18 @@ def canonical_digest(value: Any) -> str:
     ).hexdigest()
 
 
+def admission_call_id(logical_call_id: str, attempt: int) -> str:
+    """Name one Intaris admission of a canonical controller call.
+
+    Intaris admits each logical call at most once. A replay that reconciliation
+    proved safe is a new dispatch and needs its own admission; the canonical call
+    ID, events and executor receipts stay unchanged. Attempt 0 is the call itself.
+    """
+    if type(attempt) is not int or attempt < 0:
+        raise ValueError("Invalid admission attempt")
+    return logical_call_id if attempt == 0 else f"{logical_call_id}.a{attempt}"
+
+
 class WorkflowStepDeclaration(BaseModel):
     """Frozen v1 wire contract. No raw argument contents or human claims."""
 
@@ -224,7 +236,14 @@ class WorkflowStepScope:
         )
 
     def declaration(
-        self, *, session_id: str, call_id: str, tool: str, args: dict[str, Any], executor_id: str
+        self,
+        *,
+        session_id: str,
+        call_id: str,
+        tool: str,
+        args: dict[str, Any],
+        executor_id: str,
+        admission_attempt: int = 0,
     ) -> WorkflowStepDeclaration:
         """Capture the exact evaluation object after routing transformations."""
         if (session_id, call_id, tool) != (self.session_id, self.logical_call_id, self.tool):
@@ -236,7 +255,7 @@ class WorkflowStepScope:
             workflow_id=self.workflow_id,
             step_name=self.step_name,
             step_run_id=self.step_run_id,
-            logical_call_id=self.logical_call_id,
+            logical_call_id=admission_call_id(self.logical_call_id, admission_attempt),
             workflow_definition_digest=self.workflow_definition_digest,
             step_definition_digest=self.step_definition_digest,
             rendered_args_digest=self.rendered_args_digest,

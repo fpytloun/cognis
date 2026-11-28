@@ -6,7 +6,7 @@
 // failures are retried automatically in order; permanent rejections are left
 // for the user.
 
-import { attachmentUploads, isLocalAttachment, toServerAttachment } from './attachment-uploads';
+import { attachmentUploads, isLocalAttachment, isUnsendableAttachment, toServerAttachment } from './attachment-uploads';
 import { chatV2Api } from './api';
 import type { ComposerDispatchResult } from './composer-dispatch';
 import type { ChatV2Outbox, OutboxEntry } from './outbox';
@@ -32,9 +32,31 @@ async function measureSend<T>(
   }
 }
 
+/** Some attachments of an outbox entry could not be uploaded. */
+export class OutboxAttachmentsError extends Error {
+  /**
+   * Retryable only when every failure is transient. One permanent failure
+   * (missing file, too large) needs the user, so the entry must not hold the
+   * ordered drain for later messages.
+   */
+  readonly status: number | undefined;
+
+  constructor(readonly failedCount: number, errors: unknown[]) {
+    const permanent = errors.find((error) => !isRetryableSendError(error));
+    const reported = permanent ?? errors[0];
+    super(`${failedCount === 1 ? 'An attachment' : `${failedCount} attachments`} could not be uploaded: ${
+      reported instanceof Error ? reported.message : 'upload failed'}`);
+    this.name = 'OutboxAttachmentsError';
+    this.status = typeof reported === 'object' && reported !== null && 'status' in reported
+      && typeof reported.status === 'number' ? reported.status : undefined;
+  }
+}
+
 /**
  * Finish background uploads for an entry and persist the server references,
- * so a later retry does not upload the files again.
+ * so a later retry does not upload the files again. Every attachment is
+ * settled; failures are recorded on the entry's attachment and reported
+ * together, keeping the uploads that did finish.
  */
 export async function resolveOutboxAttachments(
   outbox: ChatV2Outbox,
@@ -43,9 +65,16 @@ export async function resolveOutboxAttachments(
   // Entries written by older builds may have no attachments field.
   const refs = entry.attachments ?? [];
   if (!refs.some(isLocalAttachment)) return refs.map(toServerAttachment);
-  const resolved = await attachmentUploads.resolveAll(refs);
-  await outbox.update(entry.client_txn_id, { attachments: resolved }).catch(() => undefined);
-  return resolved;
+  const settled = await attachmentUploads.settleAll(refs);
+  const attachments = settled.map(({ ref, server, error }) => server ?? {
+    ...ref,
+    upload_state: 'failed' as const,
+    upload_error: error instanceof Error ? error.message : 'Upload failed.',
+  });
+  await outbox.update(entry.client_txn_id, { attachments }).catch(() => undefined);
+  const errors = settled.filter(({ server }) => !server).map(({ error }) => error);
+  if (errors.length > 0) throw new OutboxAttachmentsError(errors.length, errors);
+  return attachments;
 }
 
 /** True when the entry (text and attachment files) survives a reload. */
@@ -190,6 +219,53 @@ export async function projectAdmissionFailure(
     if (error instanceof StaleDocumentError) return 'stale';
     throw error;
   }
+}
+
+export type FailedOutboxAction = 'retry' | 'discard' | 'send_without_failed';
+
+/**
+ * A manual action may change only a failed send owned by this account.
+ * `send_without_failed` drops the failed attachments and retries the rest.
+ */
+export async function updateFailedOutboxEntry(
+  outbox: ChatV2Outbox, entry: OutboxEntry, action: FailedOutboxAction
+): Promise<boolean> {
+  const owner = outbox instanceof CoordinatedOutbox ? outbox.coordination : documentCoordination();
+  const lease = outbox instanceof CoordinatedOutbox ? outbox.lease : owner.capture();
+  return owner.run(`send:${lease.owner}:${entry.conversation_id}`, lease, async () => {
+    const current = await outbox.get(entry.client_txn_id);
+    await lease.validate();
+    if (!current || current.owner !== lease.owner || current.status !== 'failed' || current.admitted) return false;
+    if (action === 'retry' && current.feedback) {
+      throw new Error('Use Check delivery for this feedback before retrying.');
+    }
+    const remaining = (current.attachments ?? []).filter((ref) => !isUnsendableAttachment(ref));
+    if (action === 'send_without_failed' && !current.content.trim() && !current.feedback && remaining.length === 0) {
+      // Leave the row untouched so Retry still has the attachments.
+      throw new Error('Nothing left to send without the failed attachments. Retry them or delete the message.');
+    }
+    // A lost response is not proof of rejection. Keep the transaction until
+    // the server confirms that no admitted turn owns it.
+    try {
+      await chatV2Api.messageAdmission(current.conversation_id, current.client_txn_id);
+      await lease.validate();
+      throw new Error('This message was already accepted. Refresh the conversation to see its status.');
+    } catch (error) {
+      await lease.validate();
+      if (!(error && typeof error === 'object' && 'status' in error && error.status === 404)) throw error;
+    }
+    if (action === 'discard') {
+      if (!(outbox instanceof CoordinatedOutbox)) throw new CoordinationUnavailableError();
+      await outbox.discardFailed(current.client_txn_id);
+    } else if (action === 'send_without_failed') {
+      await outbox.update(current.client_txn_id, { attachments: remaining, retryable: true, last_error: null });
+    } else {
+      // Preserve the original IDs and failed status for feedback reconciliation.
+      await outbox.update(current.client_txn_id, { retryable: true, last_error: null });
+    }
+    await lease.validate();
+    return true;
+  });
 }
 
 /** Queued (not yet admitted, not permanently rejected) entries in send order. */

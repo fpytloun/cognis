@@ -39,8 +39,8 @@ describe('conversationActivityState', () => {
       pending_notification_types: ['credential_request', 'step_question'],
     }));
     expect(state).toMatchObject({
-      active, attention: false, error: false, unread: !active, tone: 'default',
-      label: active ? 'Control chat is working' : 'Unread control chat activity',
+      active, attention: false, error: false, unread: true, tone: 'default',
+      label: active ? 'Control chat is working · Unread control chat activity' : 'Unread control chat activity',
     });
   });
 
@@ -179,10 +179,10 @@ describe('conversationActivityState', () => {
   });
 
   it('matches conversation-sidebar background work semantics', () => {
-    const state = conversationActivityState(conversation(), {
+    const state = conversationActivityState(conversation({ has_unread: true }), {
       backgroundWork: [{
         kind: 'managed_conversation',
-        work_id: 'work-1',
+        work_id: 'work-1', actions: [],
         controller_conversation_id: 'conversation-1',
         title: 'Worker',
         agent_id: 'agent-1',
@@ -192,5 +192,7 @@ describe('conversationActivityState', () => {
     });
     expect(state.background).toBe(true);
     expect(state.active).toBe(false);
+    expect(state.unread).toBe(true);
+    expect(state.label).toBe('Background work active · Unread control chat activity');
   });
 });

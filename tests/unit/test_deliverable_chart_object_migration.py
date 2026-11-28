@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import cognis.store.deliverable_chart_migration as migration_module
 from cognis.api.app import create_app
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
+from cognis.models.deliverable import RICH_DELIVERABLE_MAX_BYTES
 from cognis.rendering.deliverables import render_standalone_html
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.deliverable_chart_migration import DeliverableChartPayloadMigration
@@ -533,7 +534,7 @@ async def test_canonical_expansion_over_size_limit_is_not_staged(
     monkeypatch.setattr(
         migration_module,
         "_json_bytes",
-        lambda _payload: b"x" * 256_001,
+        lambda _payload: b"x" * (RICH_DELIVERABLE_MAX_BYTES + 1),
     )
 
     stats = await DeliverableChartPayloadMigration(

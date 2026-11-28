@@ -2,6 +2,7 @@ import { fileURLToPath, URL } from 'node:url';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig, type Plugin } from 'vite';
 import { standaloneDependencyViolation } from './src/standalone-build-policy';
+import { bundleAnalysis } from './scripts/bundle-analysis-plugin.mjs';
 
 const standaloneBase = '/api/v1/deliverables/standalone-assets/';
 
@@ -43,6 +44,15 @@ function excludePrivateFavoriteControls(offline: boolean): Plugin {
       if (offline && /\/(?:PublicFeedbackHost|FeedbackHost)\.svelte$/.test(source)) {
         return fileURLToPath(new URL('./src/lib/components/feedback/FeedbackDisabled.svelte', import.meta.url));
       }
+      // Offline publications show custom blocks' fallbacks and never carry the frame, bridge or libraries.
+      if (offline && source.endsWith('/blocks/CustomView.svelte')) {
+        return fileURLToPath(new URL('./src/lib/components/rich/blocks/CustomFallback.svelte', import.meta.url));
+      }
+      // Hosted pages load research, decision and agenda renderers as their own chunks; the
+      // page shell preloads the ones a document uses.
+      if (!offline && /(?:^|\/)specialized-blocks$/.test(source)) {
+        return fileURLToPath(new URL('./src/lib/components/rich/specialized-blocks-lazy.ts', import.meta.url));
+      }
     },
   };
 }
@@ -53,7 +63,7 @@ export default defineConfig(({ mode }) => ({
   // charts, markdown) in one script; the hosted entry retains its budget.
   plugins: mode === 'offline'
     ? [excludePrivateFavoriteControls(true), svelte()]
-    : [excludePrivateFavoriteControls(false), svelte(), enforceStandaloneDependencyBoundary()],
+    : [excludePrivateFavoriteControls(false), svelte(), enforceStandaloneDependencyBoundary(), ...bundleAnalysis()],
   resolve: {
     alias: {
       '$app/paths': fileURLToPath(new URL('./src/standalone-paths.ts', import.meta.url)),

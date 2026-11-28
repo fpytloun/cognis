@@ -1,5 +1,8 @@
 import type { CanonicalFeedbackText, FeedbackAnchor, FeedbackEntryVersion, FeedbackLocator, FeedbackSourceRef, FeedbackTextRequest, FeedbackThread, FeedbackThreadPage, ObservedCaptureCandidate, ResolvedFeedbackSource, ScopedCanonicalFeedbackText } from './types';
 import type { DocumentAudioClient } from '$lib/document-audio';
+import type { DocumentActionClient } from '$lib/components/rich/actions';
+import type { DocumentChatClient } from '$lib/components/rich/document-chat';
+import type { DocumentDataClient } from '$lib/components/rich/live-data';
 
 export interface PublicGuestSession { guest_session_id: string; guest_capability: string; expires_at: string }
 export interface PublicFeedbackExchange {
@@ -7,6 +10,7 @@ export interface PublicFeedbackExchange {
   share_id: string; capability: string; expires_at: string;
   source: { source_token: string; content_digest: string; content_ref: string; format: string; title: string | null; canonical_text: CanonicalFeedbackText | null };
   allow_comments: boolean; discussion: 'own_only' | 'shared'; permitted_locator_kinds: FeedbackLocator['kind'][];
+  allow_actions: boolean;
   guest_session?: PublicGuestSession | null; viewer_path?: string;
 }
 /** Local viewer state also supports a pre-minted standalone capability. */
@@ -23,23 +27,42 @@ export class PublicFeedbackClient {
   private expiresAt: string | null = null;
   private lifetime = new AbortController();
   guest: PublicGuestSession | null = null;
-  constructor(private readonly fetcher: typeof fetch = fetch) {}
+  constructor(private readonly fetcher: typeof fetch = fetch, private readonly browserIdentity = false) {}
+  private async identity(): Promise<string | null> {
+    if (!this.browserIdentity) return null;
+    const response = await this.fetcher('/api/auth/feedback-identity', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      credentials: 'same-origin', cache: 'no-store', signal: this.lifetime.signal,
+    });
+    if (response.status === 401) return null;
+    if (!response.ok) throw new Error('Could not verify the signed-in identity.');
+    const value = await response.json();
+    return value.token;
+  }
   private async response(path: string, options: RequestInit = {}, exchange = false): Promise<Response> {
     const headers = new Headers(options.headers);
+    const identity = await this.identity();
+    if (identity) headers.set('Authorization', `Bearer ${identity}`);
     if (typeof options.body === 'string') headers.set('Content-Type', 'application/json');
     if (!exchange) {
-      if (!this.capability || (this.expiresAt && Date.parse(this.expiresAt) <= Date.now())) throw new Error('This feedback link has expired. Ask the owner for a new link.');
+      // An expired link ends access like the server's 401 would.
+      if (!this.capability || (this.expiresAt && Date.parse(this.expiresAt) <= Date.now())) {
+        throw Object.assign(new Error('This feedback link has expired. Ask the owner for a new link.'), { status: 401, code: 'link_expired' });
+      }
       headers.set('X-Cognis-Feedback-Capability', this.capability);
       if (this.guest && Date.parse(this.guest.expires_at) > Date.now()) headers.set('X-Cognis-Feedback-Guest', this.guest.guest_capability);
     }
     const response = await this.fetcher(`/api/v1/public/feedback/${path}`, {
-      ...options, headers, signal: this.lifetime.signal, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+      ...options, headers, signal: options.signal ? AbortSignal.any([options.signal, this.lifetime.signal]) : this.lifetime.signal,
+      credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
       const message = typeof payload?.detail?.message === 'string' ? payload.detail.message
         : typeof payload?.detail === 'string' ? payload.detail : `Public feedback unavailable (${response.status}).`;
-      throw Object.assign(new Error(message), { status: response.status });
+      throw Object.assign(new Error(message), {
+        status: response.status, code: payload?.detail?.code, retryAfter: response.headers.get('Retry-After'),
+      });
     }
     return response;
   }
@@ -63,12 +86,74 @@ export class PublicFeedbackClient {
     return { capability, share_id: resolved.subject_id, expires_at: null, source: {
       source_token: resolved.source_token, content_digest: resolved.content_digest, content_ref: resolved.source.content_ref,
       format: resolved.format, title: resolved.title, canonical_text: resolved.canonical_text,
-    }, allow_comments: resolved.capabilities.comment, discussion: 'unknown', permitted_locator_kinds: resolved.permitted_locator_kinds };
+    }, allow_comments: resolved.capabilities.comment, allow_actions: resolved.capabilities.act, discussion: 'unknown', permitted_locator_kinds: resolved.permitted_locator_kinds };
   }
   resolve(source: Extract<FeedbackSourceRef, { kind: 'document' }>): Promise<ResolvedFeedbackSource> {
     return this.request('sources/resolve', { method: 'POST', body: JSON.stringify({ source, context: { kind: 'standalone' } }) });
   }
   content(): Promise<PublicFeedbackContent> { return this.request('source'); }
+  data(): DocumentDataClient {
+    return {
+      evaluate: (params, page) => this.request(`data?${new URLSearchParams({ params: JSON.stringify(params), ...(page ? { page } : {}) })}`),
+      details: () => this.request('details'),
+      definition: () => this.request('definition'),
+      customSource: artifactId => this.request(`custom-sources/${encodeURIComponent(artifactId)}`),
+      watch: changed => {
+        const abort = new AbortController();
+        void (async () => {
+          const response = await this.response('events', { signal: abort.signal });
+          if (!response.body) throw new Error('Document events are unavailable.');
+          const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+          let pending = '';
+          try {
+            for (;;) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              pending += value;
+              if (pending.length > 65536) throw new Error('Document event exceeds its size limit.');
+              let end;
+              while ((end = pending.indexOf('\n\n')) >= 0) {
+                const event = pending.slice(0, end); pending = pending.slice(end + 2);
+                const data = event.split('\n').find(line => line.startsWith('data: '));
+                if (event.startsWith('event: document_changed\n') && data) changed(JSON.parse(data.slice(6)));
+                else if (event.startsWith('event: expired\n')) throw new Error('Document view expired.');
+              }
+            }
+            if (!abort.signal.aborted) throw new Error('Document event stream closed.');
+          } finally { await reader.cancel(); reader.releaseLock(); }
+        })().catch(() => {
+          if (!abort.signal.aborted && !this.lifetime.signal.aborted) changed({ head_id: null, heads: {}, unavailable: true });
+        });
+        return () => abort.abort();
+      },
+    };
+  }
+  actions(): DocumentActionClient {
+    return {
+      list: id => this.request(`action-runs?${new URLSearchParams({ deliverable_id: id })}`),
+      run: (id, action, input) => this.request(`actions/${encodeURIComponent(action)}/runs?${new URLSearchParams({ deliverable_id: id })}`,
+        { method: 'POST', body: JSON.stringify(input) }),
+      upload: async (id, action, input, key, slot, file, progress) => {
+        if (!this.capability || !this.guest) throw new Error('Uploading is not permitted for this link.');
+        const headers: Record<string, string> = {
+          'X-Cognis-Feedback-Capability': this.capability,
+          'X-Cognis-Feedback-Guest': this.guest.guest_capability,
+        };
+        const identity = await this.identity();
+        if (identity) headers.Authorization = `Bearer ${identity}`;
+        const { uploadActionFile } = await import('$lib/components/rich/action-upload');
+        return uploadActionFile(`/api/v1/public/feedback/actions/${encodeURIComponent(action)}/uploads/${encodeURIComponent(input)}?${new URLSearchParams({ deliverable_id: id, idempotency_key: key, filename: file.name, slot: String(slot) })}`, file, progress, headers, this.lifetime.signal, false);
+      },
+      file: (_id, run, artifact) => this.request(`action-runs/${encodeURIComponent(run)}/files/${encodeURIComponent(artifact)}`),
+    };
+  }
+  chat(): DocumentChatClient {
+    return {
+      state: () => this.request('chat'),
+      send: (id, message) => this.request(`chat/messages?${new URLSearchParams({ deliverable_id: id })}`,
+        { method: 'POST', body: JSON.stringify(message) }),
+    };
+  }
   async bytes(download = false): Promise<Blob> {
     const response = await this.response(`source/bytes${download ? '?download=true' : ''}`);
     return this.readBoundedBlob(response, 32 * 1024 * 1024);

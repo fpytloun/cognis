@@ -72,7 +72,9 @@
       event.preventDefault();
       if (filtered[active]) select(filtered[active].value);
     }
-    if (event.key === 'Tab') open = false;
+    // The panel is portalled outside any surrounding dialog; return focus to the
+    // trigger so Tab continues inside the dialog's focus order.
+    if (event.key === 'Tab') { event.preventDefault(); close(); }
   }
 </script>
 

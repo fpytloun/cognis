@@ -11,7 +11,6 @@ from enum import StrEnum
 from typing import Any
 
 from cognis import json_codec as json
-from cognis.core.tool_deferral import deferred_builtin_family_names
 from cognis.models.config import ModelInfo
 from cognis.models.tool import (
     ToolDefinition,
@@ -20,7 +19,6 @@ from cognis.models.tool import (
     tool_profile_group,
     tool_provider_exposure_schema,
 )
-from cognis.tools.builtin.orchestration import is_task_tool
 from cognis.tools.builtin.tool_search import CALL_TOOL_TOOL, DESCRIBE_TOOL_TOOL, SEARCH_TOOLS_TOOL
 
 _VISIBLE_TOOL_NAME_PATTERN = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -588,29 +586,6 @@ def prepare_tool_exposure(
             "native_anthropic_tool_count": native_anthropic_tool_count,
         },
     )
-
-
-def _deferred_integration_names(tools: list[ToolDefinition]) -> list[str]:
-    family_names: dict[str, str] = {
-        name.casefold(): name for name in deferred_builtin_family_names(tool.name for tool in tools)
-    }
-    if any(is_task_tool(tool.name) for tool in tools):
-        family_names["task management"] = "task management"
-    integration_names: dict[str, str] = {}
-    for tool in tools:
-        if tool.source.type not in {"local_mcp", "intaris_mcp"}:
-            continue
-        name = str(tool.source.server_name or tool.source.server_id or "").strip()
-        if name:
-            integration_names.setdefault(name.casefold(), name)
-    for family_key in family_names:
-        integration_names.pop(family_key, None)
-    remaining_slots = max(0, 20 - len(family_names))
-    names = [
-        *family_names.values(),
-        *sorted(integration_names.values(), key=str.casefold)[:remaining_slots],
-    ]
-    return sorted(names, key=str.casefold)
 
 
 def _schema_bytes(schema: dict[str, Any]) -> int:

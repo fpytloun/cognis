@@ -12,6 +12,9 @@ denial of a tool call.
 
 Explicit read-only restrictions remain binding. Clients that explicitly send
 `read_only_required=true` still request that strict ceiling, independently of
-their chat mode. Older captured approvals keep their original restrictions.
+their chat mode. Under it, a call runs only when its operation is declared
+read-only; Bash is assessed per command, and a tool or operation without a
+read-only declaration is refused. Older captured approvals keep their original
+restrictions.
 Deploy the corresponding Intaris change as well: older Intaris versions infer
 the strict ceiling from `chat_mode=plan`.

@@ -8,8 +8,8 @@ import datetime
 import html
 import math
 import re
-from collections.abc import Iterator
-from dataclasses import replace
+import uuid
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -25,7 +25,7 @@ from cognis.core.agent_profiles import (
     render_agent_profile_context,
     resolve_conversation_agent_profile,
 )
-from cognis.core.attachment_compat import supports_native_image_input
+from cognis.core.attachment_compat import is_video_mime_type, supports_native_image_input
 from cognis.core.attachment_utils import (
     attachment_label as _attachment_label,
 )
@@ -36,25 +36,21 @@ from cognis.core.attachment_utils import (
     attachment_placeholder_text as _attachment_placeholder_text,
 )
 from cognis.core.context_budget import (
-    LOOP_PRESSURE_THRESHOLD_RATIO,
     prompt_serialization_margin_ratio_for_model,
     resolve_context_budget,
 )
 from cognis.core.context_projection import (
-    PressureMode,
-    ProjectionPolicy,
-    ProjectionResult,
+    ContextProjectionPolicy,
+    ProjectionPhase,
+    ToolHistoryProjection,
     apply_projection_decisions,
-    clear_large_tool_call_arguments,
-    compact_tool_result,
-    compacted_tool_group_anchors,
-    compaction_shrinks_tool_result,
+    context_projection_log_fields,
     materialize_presentation_references,
-    presentation_dependent_indices,
-    project_messages,
+    omit_prior_thinking,
+    omit_prior_thinking_decision,
+    prior_thinking_anchor,
+    project_tool_history,
     projection_decisions_from_diff,
-    projection_diagnostic_fields,
-    projection_result_from_messages,
 )
 from cognis.core.cpu_offload import run_cpu_bound
 from cognis.core.errors import ImmutablePrefixUnavailable
@@ -64,6 +60,7 @@ from cognis.core.followups import (
     build_history_boundary_message,
     render_follow_up_block,
 )
+from cognis.core.forked_children import fork_origin
 from cognis.core.immutable_prefix import (
     ImmutablePrefixEntry,
     build_context_snapshot_event,
@@ -72,7 +69,7 @@ from cognis.core.immutable_prefix import (
 )
 from cognis.core.initial_profile_selection import SELECTION_KEY
 from cognis.core.long_lived_chat import NON_CHANNEL_CONTEXT_TYPES, is_web_main_chat_context
-from cognis.core.message_envelope import render_user_event_content, render_user_message
+from cognis.core.message_envelope import render_user_message
 from cognis.core.message_markers import (
     ANCHOR_NAMES,
     AUDIT_METADATA,
@@ -82,18 +79,22 @@ from cognis.core.message_markers import (
     FOLLOW_UP_CONTEXT,
     IMMUTABLE_PREFIX,
     LATEST_MEMORY_RECALL_CONTEXT,
-    PRESENTATION_REFERENCE,
     PRESENTATION_REFERENCE_TEXT,
     PRESENTATION_SOURCE,
+    PRIOR_CONTEXT,
     PROJECT_CONTEXT,
-    PROJECTED_COMPACTED,
     PROJECTION_EVENT_SEQS,
     PROTECTED_TOOL_OUTPUT,
     ROUTING_REMINDER,
-    TOKEN_ESTIMATE,
     TURN_BOUNDARY,
 )
 from cognis.core.orchestration_policy import is_managed_agent_conversation_context
+from cognis.core.project_context import PROJECT_EXPOSURE_REFERENCE, project_instruction_hash
+from cognis.core.prompt_cache_state import (
+    PromptCacheColdness,
+    last_model_response_at,
+    prompt_cache_coldness,
+)
 from cognis.core.prompts import (
     PromptContext,
     build_critical_rules,
@@ -102,7 +103,11 @@ from cognis.core.prompts import (
     build_system_instructions,
 )
 from cognis.core.runtime import ExecutorEnvironmentSnapshot, build_local_executor_environment
-from cognis.core.session_cache import CachedEvent, CanonicalContextSnapshot
+from cognis.core.session_cache import (
+    CachedEvent,
+    CanonicalContextSnapshot,
+    project_exposure_view,
+)
 from cognis.core.title_policy import sync_intaris_title
 from cognis.core.tool_output_presentation import (
     is_safe_lazy_artifact_ref,
@@ -112,6 +117,7 @@ from cognis.core.tool_output_presentation import (
 )
 from cognis.core.tool_result_settlement import CanonicalToolHistoryError
 from cognis.core.turn_timing import turn_stage
+from cognis.core.untrusted_content import frame_untrusted
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.artifact import ArtifactKind
@@ -130,11 +136,23 @@ from cognis.providers.llm.anthropic.contracts import (
 from cognis.providers.llm.responses_bridge import RESPONSES_TOOL_CALL_TYPES
 from cognis.providers.memory.policy import MemoryRuntimePolicy, resolve_memory_policy
 from cognis.runtime_context import scoped_runtime_context
+from cognis.settings_schema import get_setting_spec
 from cognis.store.queries import get_setting_value
 
 logger = get_logger(__name__)
 
 _DELEGATION_REPLAY_HEAD_CHARS = 6_000
+_LEGACY_DELEGATION_SALVAGE_SUMMARY = "Partial delegated result recovered from saved tool outputs."
+_LEGACY_DELEGATION_SALVAGE_SECTION = re.compile(
+    r"^\[\[message:([1-9][0-9]*)\]\]\n--- Assistant message \1 ---\n"
+    + re.escape(
+        f"{_LEGACY_DELEGATION_SALVAGE_SUMMARY} "
+        "The child session failed before it produced a final assistant response, "
+        "so this report preserves the completed tool work instead of discarding it."
+    )
+    + "$",
+    re.MULTILINE,
+)
 
 
 def _bounded_delegation_replay_content(
@@ -142,19 +160,24 @@ def _bounded_delegation_replay_content(
     *,
     call_id: str | None,
     session_id: str | None,
+    partial: bool,
 ) -> str:
     if len(content) <= _DELEGATION_REPLAY_HEAD_CHARS:
         return content
-    handle_parts: list[str] = []
-    if call_id:
-        handle_parts.append(f"read_tool_output(call_id={call_id!r})")
-    if session_id:
-        handle_parts.append(f"get_subsession(session_id={session_id!r})")
-    handle = " or ".join(handle_parts) or "the original delegation event/tool-output handle"
+    if partial:
+        guidance = "No verified recovery link is available for this partial result."
+    else:
+        handle_parts: list[str] = []
+        if call_id:
+            handle_parts.append(f"read_tool_output(call_id={call_id!r})")
+        if session_id:
+            handle_parts.append(f"get_subsession(session_id={session_id!r})")
+        handle = " or ".join(handle_parts) or "the original delegation event/tool-output handle"
+        guidance = f"Recover the full result with {handle}."
     return (
         content[:_DELEGATION_REPLAY_HEAD_CHARS].rstrip()
         + "\n\n[Delegation replay truncated for cross-turn context. "
-        + f"Recover the full result with {handle}.]"
+        + f"{guidance}]"
     )
 
 
@@ -198,6 +221,16 @@ _VISIBLE_HISTORY_EVENT_TYPES = {
 def _event_seq(event: Any) -> int:
     raw_seq = event.get("seq", 0) if isinstance(event, dict) else getattr(event, "seq", 0)
     return raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
+
+
+def _preamble_reference_hashes(revision: dict[str, Any], contents: list[str]) -> list[str]:
+    """Return the base instruction hashes of reference blocks among ``contents``."""
+
+    references = revision.get("project_references")
+    if not isinstance(references, dict):
+        return []
+    hashes = {references.get(project_instruction_hash(content)) for content in contents}
+    return sorted(value for value in hashes if isinstance(value, str))
 
 
 def _event_prefix_source(event: Any) -> str | None:
@@ -247,13 +280,15 @@ class ContextAssemblyResult(BaseModel):
     max_context_tokens: int = 0
     max_input_tokens: int = 0
     available_prompt_tokens: int = 0
+    # The projection trigger: at or above it after the turn-start projection, compaction is recommended.
     compaction_threshold_prompt_tokens: int = 0
-    loop_pressure_threshold_prompt_tokens: int = 0
-    compaction_threshold: float = 0.0
     recommend_compaction: bool = False
     cache_breakpoint_index: int | None = None
-    projection_mutable_start_index: int = 0
-    projection_compacted_tool_group_anchors: list[str] = Field(default_factory=list)
+    # Turn-start projection, if one was applied; the loop measures evidence recovery after it.
+    context_projection_id: str | None = None
+    context_projection_phase: str | None = None
+    context_projection_call_ids: list[str] = Field(default_factory=list)
+    context_projection_call_signatures: list[str] = Field(default_factory=list)
 
 
 def _audit_hash(role: str, content: str, source: str) -> str:
@@ -339,38 +374,56 @@ def _native_attachment_blocks(
         if isinstance(artifact_id, str) and artifact_id in disabled_artifact_ids:
             unsupported.append(filename)
             continue
+        # A recording reaches the model only as its transcript context, never as audio.
+        if kind == ArtifactKind.RECORDING.value:
+            unsupported.append(filename)
+            continue
         if not isinstance(url, str) or not url or url in disabled_artifact_urls:
             unsupported.append(filename)
             continue
         mime_type = attachment.get("mime_type") or attachment.get("content_type")
+        # The URL is only a stable reference: the provider boundary replaces
+        # artifact blocks with inline content and withholds every remote URL.
+        artifact_ref = (
+            {
+                "artifact_id": artifact_id,
+                "filename": filename,
+                "mime_type": str(mime_type or ""),
+                "size_bytes": int(attachment.get("size_bytes") or 0),
+            }
+            if isinstance(artifact_id, str) and artifact_id
+            else None
+        )
         if kind == ArtifactKind.IMAGE.value and supports_native_image_input(
             model_info,
             mime_type,
             filename=filename,
         ):
             image_url: dict[str, Any] = {"url": url}
-            if isinstance(artifact_id, str) and artifact_id:
-                image_url["cognis_artifact"] = {
-                    "artifact_id": artifact_id,
-                    "filename": filename,
-                    "mime_type": str(mime_type or ""),
-                    "size_bytes": int(attachment.get("size_bytes") or 0),
-                }
+            if artifact_ref is not None:
+                image_url["cognis_artifact"] = artifact_ref
             blocks.append({"type": "image_url", "image_url": image_url})
             continue
+        file_block: dict[str, Any] = {"file_url": url, "filename": filename}
+        if artifact_ref is not None:
+            file_block["cognis_artifact"] = artifact_ref
         if kind == ArtifactKind.PDF.value and (
             getattr(model_info, "supports_pdf_input", False)
             or getattr(model_info, "supports_file_input", False)
         ):
-            blocks.append({"type": "file", "file": {"file_url": url, "filename": filename}})
+            blocks.append({"type": "file", "file": file_block})
             continue
         if kind == ArtifactKind.AUDIO.value and getattr(model_info, "supports_audio_input", False):
-            blocks.append({"type": "file", "file": {"file_url": url, "filename": filename}})
+            blocks.append({"type": "file", "file": file_block})
             continue
-        if kind in {ArtifactKind.FILE.value, ArtifactKind.VIDEO.value} and getattr(
-            model_info, "supports_file_input", False
+        # Video never goes into chat history (generated videos are stored as files);
+        # artifact_read analyzes it once inline instead.
+        if (
+            kind == ArtifactKind.FILE.value
+            and not is_video_mime_type(mime_type)
+            and getattr(model_info, "supports_file_input", False)
         ):
-            blocks.append({"type": "file", "file": {"file_url": url, "filename": filename}})
+            blocks.append({"type": "file", "file": file_block})
             continue
         unsupported.append(filename)
     return blocks, unsupported
@@ -824,6 +877,75 @@ def _append_routing_reminder(
     )
 
 
+def _append_turn_context(
+    messages: list[dict[str, Any]],
+    *,
+    prior_context: list[dict[str, Any]] | None,
+    follow_up: FollowUpMetadata | None,
+    turn_id: str | None,
+    replay_follow_up: bool,
+) -> None:
+    """Append caller turn context after history.
+
+    ``prior_context`` is turn-local (task-control snapshots, interruption
+    recovery) and is never replayed. With ``replay_follow_up`` the follow-up
+    notices are recorded as replayable: later requests of the live turn keep
+    them, so the next turn's replay must keep them too, or every later message
+    moves up and the provider prompt cache is rewritten from here. A same-turn
+    reassembly finds a delivered copy in history and does not append it again,
+    also after the setting is turned off.
+    """
+    for message in prior_context or []:
+        message[PRIOR_CONTEXT] = True
+        message.setdefault(AUDIT_SOURCE, "workflow_step_context")
+        message.setdefault(AUDIT_ROLE, message.get("role", "developer"))
+        messages.append(message)
+    notices: list[dict[str, Any]] = []
+    if follow_up is not None:
+        follow_up_prompt_context = (
+            PromptContext.FOLLOW_UP_OUTCOME
+            if follow_up.mode is FollowUpMode.HANDLE
+            else PromptContext.FOLLOW_UP_INTEGRATE
+            if follow_up.mode is FollowUpMode.INTEGRATE
+            else PromptContext.FOLLOW_UP_NOTIFY
+        )
+        follow_up_contents = [
+            ("follow_up_guidance", build_follow_up_guidance(follow_up_prompt_context)),
+            ("follow_up_boundary", build_history_boundary_message()),
+            ("follow_up_boundary", render_follow_up_block(follow_up)),
+        ]
+        notices.extend(
+            {
+                "role": "system",
+                "content": content,
+                FOLLOW_UP_CONTEXT: True,
+                AUDIT_SOURCE: source,
+                AUDIT_ROLE: "developer",
+            }
+            for source, content in follow_up_contents
+            if content
+        )
+    delivered = {
+        (message.get(AUDIT_SOURCE), message.get("content"))
+        for message in messages
+        if turn_id is not None and message.get(AUDIT_METADATA, {}).get("turn_id") == turn_id
+    }
+    for notice in notices:
+        if (notice[AUDIT_SOURCE], notice["content"]) in delivered:
+            continue
+        if replay_follow_up:
+            notice[AUDIT_METADATA] = {
+                "context_injection": True,
+                "replayable": True,
+                "replay_scope": "same_session",
+                "visibility": "agent_context",
+                "model_role": notice["role"],
+                "canonical_role": notice[AUDIT_ROLE],
+                "turn_id": turn_id,
+            }
+        messages.append(notice)
+
+
 def _append_executor_pool_reminder(
     messages: list[dict[str, Any]],
     *,
@@ -1112,7 +1234,6 @@ class ContextAssembler:
         session_cache: Any,
         session_manager: Any,
         max_context_tokens: int | None = None,
-        compaction_threshold: float,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         artifact_store: Any | None = None,
         memory_instructions_max_tokens: int = _DEFAULT_MEMORY_INSTRUCTIONS_MAX_TOKENS,
@@ -1129,7 +1250,6 @@ class ContextAssembler:
         self.session_cache = session_cache
         self.session_manager = session_manager
         del max_context_tokens
-        self.compaction_threshold = compaction_threshold
         self.session_factory = session_factory
         self.artifact_store = artifact_store
         self.memory_instructions_max_tokens = max(1, int(memory_instructions_max_tokens))
@@ -1156,9 +1276,6 @@ class ContextAssembler:
         """Create a context assembler with DB-backed settings."""
 
         async with session_factory() as db_session:
-            compaction_threshold = await get_setting_value(
-                db_session, "session.compaction_threshold", 0.85
-            )
             memory_instructions_max_tokens = await get_setting_value(
                 db_session,
                 "session.memory_instructions_max_tokens",
@@ -1190,9 +1307,6 @@ class ContextAssembler:
             llm=llm,
             session_cache=session_cache,
             session_manager=session_manager,
-            compaction_threshold=float(compaction_threshold)
-            if isinstance(compaction_threshold, (int, float))
-            else 0.85,
             session_factory=session_factory,
             artifact_store=artifact_store,
             memory_instructions_max_tokens=(
@@ -1260,6 +1374,7 @@ class ContextAssembler:
         disabled_artifact_ids: set[str] | None = None,
         tool_schema_tokens_override: int | None = None,
         memory_policy: MemoryRuntimePolicy | None = None,
+        first_turn_request: bool = False,
     ) -> ContextAssemblyResult:
         """Build the LLM message list for a single turn.
 
@@ -1275,8 +1390,14 @@ class ContextAssembler:
 
         ``prompt_context`` selects which system instructions to inject
         (chat routing, step execution, or delegation focus).
+
+        ``first_turn_request`` marks the genuine first request of a turn, never a
+        retry, reentry or profile-switch reassembly. Only then may a turn-start
+        projection leave out earlier turns' thinking: later requests already sent
+        thinking sealed against the earlier blocks.
         """
 
+        drop_prior_thinking = first_turn_request and await self._prior_thinking_projection_enabled()
         logger.debug(
             "context: assembly started",
             extra={"extra_data": {"session_id": session.session_id, "agent_id": agent.agent_id}},
@@ -1320,6 +1441,7 @@ class ContextAssembler:
                 disabled_artifact_ids=disabled_artifact_ids,
                 tool_schema_tokens_override=tool_schema_tokens_override,
                 memory_policy=memory_policy,
+                drop_prior_thinking=drop_prior_thinking,
             )
 
         cached_intention = self.session_cache.get_intention(session.session_id)
@@ -1626,6 +1748,7 @@ class ContextAssembler:
                 model_info,
                 resolved_model,
             ),
+            context_window_limit=resolved_agent_profile.context_window_limit,
         )
         max_context_tokens = budget.max_context_tokens
         max_prompt_tokens = budget.available_prompt_tokens
@@ -1764,55 +1887,14 @@ class ContextAssembler:
             )
 
         # Prior context from caller (e.g. prior workflow step output).
-        # Mark these messages so _prune_messages can protect them.
-        if prior_context:
-            for msg in prior_context:
-                msg["_prior_context"] = True
-                msg.setdefault("_audit_source", "workflow_step_context")
-                msg.setdefault("_audit_role", msg.get("role", "developer"))
-            messages.extend(prior_context)
-            logger.debug(
-                "context: injecting prior step context",
-                extra={"extra_data": {"message_count": len(prior_context)}},
-            )
-
-        if follow_up is not None:
-            follow_up_prompt_context = (
-                PromptContext.FOLLOW_UP_OUTCOME
-                if follow_up.mode is FollowUpMode.HANDLE
-                else PromptContext.FOLLOW_UP_INTEGRATE
-                if follow_up.mode is FollowUpMode.INTEGRATE
-                else PromptContext.FOLLOW_UP_NOTIFY
-            )
-            follow_up_guidance = build_follow_up_guidance(follow_up_prompt_context)
-            if follow_up_guidance:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": follow_up_guidance,
-                        FOLLOW_UP_CONTEXT: True,
-                        "_audit_source": "follow_up_guidance",
-                        "_audit_role": "developer",
-                    }
-                )
-            messages.append(
-                {
-                    "role": "system",
-                    "content": build_history_boundary_message(),
-                    FOLLOW_UP_CONTEXT: True,
-                    "_audit_source": "follow_up_boundary",
-                    "_audit_role": "developer",
-                }
-            )
-            messages.append(
-                {
-                    "role": "system",
-                    "content": render_follow_up_block(follow_up),
-                    FOLLOW_UP_CONTEXT: True,
-                    "_audit_source": "follow_up_boundary",
-                    "_audit_role": "developer",
-                }
-            )
+        _append_turn_context(
+            messages,
+            prior_context=prior_context,
+            follow_up=follow_up,
+            turn_id=required_turn_id,
+            replay_follow_up=follow_up is not None
+            and await self._follow_up_context_replay_enabled(),
+        )
 
         # Detect whether the current user_message was already recorded into
         # the Intaris history (turn_scheduler / agent_loop record it early so
@@ -1876,10 +1958,9 @@ class ContextAssembler:
             messages.append(
                 {
                     "role": "system",
-                    "content": (
-                        '<memory_context trust="untrusted">\n'
-                        "Recalled memories:\n" + mutable_search_results + "\n</memory_context>"
-                    ),
+                    "content": frame_untrusted(
+                        "memory_context", "Recalled memories:\n" + mutable_search_results
+                    ).text,
                     LATEST_MEMORY_RECALL_CONTEXT: True,
                     AUDIT_SOURCE: "memory_search",
                     AUDIT_ROLE: "developer",
@@ -2023,27 +2104,26 @@ class ContextAssembler:
         # worker owns ``messages`` from here on and returns the final list.
         (
             messages,
-            projection,
-            projection_compacted_anchors,
             audit_messages,
             cache_breakpoint_index,
             prompt_tokens,
             projection_decision_delta,
+            turn_start_projection,
         ) = await run_cpu_bound(
             self._finalize_assembled_messages,
             messages=messages,
             session_id=session.session_id,
-            effective_input_tokens=(
-                budget.available_prompt_tokens + budget.prompt_serialization_margin_tokens
-            ),
             resolved_model=resolved_model,
             calibration_ratio=self._projection_calibration_ratio(
                 session.session_id, resolved_model, provider_id
             ),
             max_context_tokens=max_context_tokens,
             available_prompt_tokens=budget.available_prompt_tokens,
-            max_prompt_tokens=max_prompt_tokens,
             tool_schema_tokens=tool_schema_tokens,
+            prompt_cache_coldness=self._prompt_cache_coldness(
+                session.session_id, model_info=model_info, history_events=history_events
+            ),
+            drop_prior_thinking=drop_prior_thinking,
         )
         await self._persist_projection_decisions(
             session=session,
@@ -2053,9 +2133,16 @@ class ContextAssembler:
                 projection_decisions,
             ),
         )
+        projection_policy = ContextProjectionPolicy.from_budget(budget.available_prompt_tokens)
         recommend_compaction = (
             budget.available_prompt_tokens > 0
-            and (prompt_tokens / budget.available_prompt_tokens) >= self.compaction_threshold
+            and projection_policy.projection_exhausted(
+                "cross_turn",
+                before_tokens=turn_start_projection.before_prompt_tokens
+                if turn_start_projection
+                else prompt_tokens,
+                after_tokens=prompt_tokens,
+            )
         )
         logger.info(
             "context: assembly completed",
@@ -2085,17 +2172,10 @@ class ContextAssembler:
             max_context_tokens=max_context_tokens,
             max_input_tokens=budget.max_input_tokens,
             available_prompt_tokens=budget.available_prompt_tokens,
-            compaction_threshold_prompt_tokens=int(
-                budget.available_prompt_tokens * self.compaction_threshold
-            ),
-            loop_pressure_threshold_prompt_tokens=int(
-                budget.available_prompt_tokens * LOOP_PRESSURE_THRESHOLD_RATIO
-            ),
-            compaction_threshold=self.compaction_threshold,
+            compaction_threshold_prompt_tokens=projection_policy.trigger_tokens,
             recommend_compaction=recommend_compaction,
             cache_breakpoint_index=cache_breakpoint_index,
-            projection_mutable_start_index=projection.mutable_start_index,
-            projection_compacted_tool_group_anchors=projection_compacted_anchors,
+            **_context_projection_fields(turn_start_projection),
         )
 
     async def assemble_snapshot(
@@ -2152,6 +2232,7 @@ class ContextAssembler:
         skip_user_message: bool = False,
         required_turn_id: str | None = None,
         require_user_event: bool = False,
+        drop_prior_thinking: bool = False,
         prompt_context: PromptContext = PromptContext.TASK_STEP,
         executor_environment: ExecutorEnvironmentSnapshot | None = None,
         workspace_root: str | None = None,
@@ -2258,6 +2339,7 @@ class ContextAssembler:
                 model_info,
                 resolved_model,
             ),
+            context_window_limit=resolved_agent_profile.context_window_limit,
         )
         max_context_tokens = budget.max_context_tokens
         if snapshot is None:
@@ -2406,50 +2488,14 @@ class ContextAssembler:
         # No recalled memories (skip_memory)
         # No active delegations (secondary agents don't delegate)
 
-        if prior_context:
-            for msg in prior_context:
-                msg["_prior_context"] = True
-                msg.setdefault("_audit_source", "workflow_step_context")
-                msg.setdefault("_audit_role", msg.get("role", "developer"))
-            messages.extend(prior_context)
-
-        if follow_up is not None:
-            follow_up_prompt_context = (
-                PromptContext.FOLLOW_UP_OUTCOME
-                if follow_up.mode is FollowUpMode.HANDLE
-                else PromptContext.FOLLOW_UP_INTEGRATE
-                if follow_up.mode is FollowUpMode.INTEGRATE
-                else PromptContext.FOLLOW_UP_NOTIFY
-            )
-            follow_up_guidance = build_follow_up_guidance(follow_up_prompt_context)
-            if follow_up_guidance:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": follow_up_guidance,
-                        FOLLOW_UP_CONTEXT: True,
-                        "_audit_source": "follow_up_guidance",
-                        "_audit_role": "developer",
-                    }
-                )
-            messages.append(
-                {
-                    "role": "system",
-                    "content": build_history_boundary_message(),
-                    FOLLOW_UP_CONTEXT: True,
-                    "_audit_source": "follow_up_boundary",
-                    "_audit_role": "developer",
-                }
-            )
-            messages.append(
-                {
-                    "role": "system",
-                    "content": render_follow_up_block(follow_up),
-                    FOLLOW_UP_CONTEXT: True,
-                    "_audit_source": "follow_up_boundary",
-                    "_audit_role": "developer",
-                }
-            )
+        _append_turn_context(
+            messages,
+            prior_context=prior_context,
+            follow_up=follow_up,
+            turn_id=required_turn_id,
+            replay_follow_up=follow_up is not None
+            and await self._follow_up_context_replay_enabled(),
+        )
 
         persisted_user_message = (
             _complete_user_message_text(
@@ -2572,26 +2618,26 @@ class ContextAssembler:
         # worker owns ``messages`` from here on and returns the final list.
         (
             messages,
-            projection,
-            projection_compacted_anchors,
             audit_messages,
             cache_breakpoint_index,
             prompt_tokens,
             projection_decision_delta,
+            turn_start_projection,
         ) = await run_cpu_bound(
             self._finalize_assembled_messages,
             messages=messages,
-            effective_input_tokens=(
-                budget.available_prompt_tokens + budget.prompt_serialization_margin_tokens
-            ),
             resolved_model=resolved_model,
             calibration_ratio=self._projection_calibration_ratio(
                 session.session_id, resolved_model, provider_id
             ),
             max_context_tokens=max_context_tokens,
             available_prompt_tokens=budget.available_prompt_tokens,
-            max_prompt_tokens=max_prompt_tokens,
             tool_schema_tokens=tool_schema_tokens,
+            prompt_cache_coldness=self._prompt_cache_coldness(
+                session.session_id, model_info=model_info, history_events=history_events
+            ),
+            # A detached snapshot never writes decisions, so it never drops thinking.
+            drop_prior_thinking=drop_prior_thinking and snapshot is None,
         )
         if snapshot is None:
             await self._persist_projection_decisions(
@@ -2602,9 +2648,16 @@ class ContextAssembler:
                     projection_decisions,
                 ),
             )
+        projection_policy = ContextProjectionPolicy.from_budget(budget.available_prompt_tokens)
         recommend_compaction = (
             budget.available_prompt_tokens > 0
-            and (prompt_tokens / budget.available_prompt_tokens) >= self.compaction_threshold
+            and projection_policy.projection_exhausted(
+                "cross_turn",
+                before_tokens=turn_start_projection.before_prompt_tokens
+                if turn_start_projection
+                else prompt_tokens,
+                after_tokens=prompt_tokens,
+            )
         )
         logger.info(
             "context: assembly completed (skip_memory)",
@@ -2628,17 +2681,10 @@ class ContextAssembler:
             max_context_tokens=max_context_tokens,
             max_input_tokens=budget.max_input_tokens,
             available_prompt_tokens=budget.available_prompt_tokens,
-            compaction_threshold_prompt_tokens=int(
-                budget.available_prompt_tokens * self.compaction_threshold
-            ),
-            loop_pressure_threshold_prompt_tokens=int(
-                budget.available_prompt_tokens * LOOP_PRESSURE_THRESHOLD_RATIO
-            ),
-            compaction_threshold=self.compaction_threshold,
+            compaction_threshold_prompt_tokens=projection_policy.trigger_tokens,
             recommend_compaction=recommend_compaction,
             cache_breakpoint_index=cache_breakpoint_index,
-            projection_mutable_start_index=projection.mutable_start_index,
-            projection_compacted_tool_group_anchors=projection_compacted_anchors,
+            **_context_projection_fields(turn_start_projection),
         )
 
     def _get_available_skills_metadata(self, agent: AgentDefinition) -> str | None:
@@ -2711,11 +2757,17 @@ class ContextAssembler:
             current_identity = _compose_identity_prompt(agent)
             if cached_identity != current_identity:
                 cached_entries = [entry for entry in cached_entries if entry.source != "identity"]
+        # A forked child shares its source's copied prefix byte for byte; its own
+        # Mnemory session is adopted by the first per-turn recall instead.
         if (
             cached_entries
             and not self.session_cache.needs_prefix_repair(session.session_id)
             and not policy_changed
-            and (allow_empty_memory or session.mnemory_session_id is not None)
+            and (
+                allow_empty_memory
+                or session.mnemory_session_id is not None
+                or fork_origin(session) is not None
+            )
         ):
             return list(cached_entries)
 
@@ -3066,22 +3118,31 @@ class ContextAssembler:
             [message for message in messages if not message.get(IMMUTABLE_PREFIX)]
         )
         revisions = snapshot.preamble_events()
-        exposed_projects = {
-            event.data.get("content")
-            for event in snapshot.events
-            if event.data.get("source") == "project_context_exposure"
+        exposures = project_exposure_view(snapshot.events, snapshot.projection_decisions)
+        get_project_contexts = getattr(self.session_cache, "get_project_contexts", None)
+        project_contexts = (
+            get_project_contexts(session.session_id) if callable(get_project_contexts) else []
+        )
+        redelivered = {
+            item.content for item in project_contexts if exposures.pending_redelivery(item, turn_id)
         }
         initial_project_contents = {
             block["content"]
             for block in (revisions[0].data["blocks"] if revisions else [])
             if block.get(PROJECT_CONTEXT)
         }
+        # A block whose text a mid-turn exposure notice already delivered is not
+        # repeated, unless the root was rediscovered this turn and that notice
+        # is no longer visible (projected away): then the preamble delivers it
+        # again. Blocks already in the preamble stay, so nothing is retracted.
         current = [
             block
             for block in current
             if not block.get(PROJECT_CONTEXT)
-            or block["content"] not in exposed_projects
+            or block["content"] not in exposures.noticed
             or block["content"] in initial_project_contents
+            or block["content"] in exposures.preamble
+            or block["content"] in redelivered
         ]
         previous = copy.deepcopy(revisions[-1].data["blocks"]) if revisions else None
         if revisions:
@@ -3105,6 +3166,18 @@ class ContextAssembler:
                 "blocks": current,
                 "turn_id": turn_id,
             }
+            # Content-free dependency of reference blocks on their full base,
+            # so projection keeps the base while the preamble shows them.
+            block_contents = {block["content"] for block in current if block.get(PROJECT_CONTEXT)}
+            references = {
+                project_instruction_hash(item.content): item.instructions_hash
+                for item in project_contexts
+                if item.exposure_kind == PROJECT_EXPOSURE_REFERENCE
+                and item.instructions_hash
+                and item.content in block_contents
+            }
+            if references:
+                data["project_references"] = references
             if revisions:
                 previous_contents = {message["content"] for message in previous or []}
                 changed = [
@@ -3190,6 +3263,10 @@ class ContextAssembler:
             message.pop(AUDIT_SOURCE, None)
             message.pop(AUDIT_ROLE, None)
             message[AUDIT_METADATA] = {"session_preamble": True}
+            if revisions and message.get(PROJECT_CONTEXT):
+                hashes = _preamble_reference_hashes(revisions[0].data, [message["content"]])
+                if hashes:
+                    message[AUDIT_METADATA]["project_reference_hashes"] = hashes
         return immutable + frozen, snapshot
 
     @staticmethod
@@ -3213,6 +3290,19 @@ class ContextAssembler:
                     "session_preamble": True,
                 },
             )
+            hashes = _preamble_reference_hashes(
+                event.data,
+                [
+                    block["content"]
+                    for block in event.data.get("blocks") or []
+                    if isinstance(block, dict)
+                    and block.get(PROJECT_CONTEXT)
+                    and isinstance(block.get("content"), str)
+                    and block["content"] in content
+                ],
+            )
+            if hashes:
+                notice.data["project_reference_hashes"] = hashes
             anchor = event.data.get("before_user_seq")
             if isinstance(anchor, int):
                 before.setdefault(anchor, []).append(notice)
@@ -3361,13 +3451,14 @@ class ContextAssembler:
 
         if immutable_core_memories:
             sections.append(
-                '<memory_context trust="untrusted">\n'
-                + self._cap_prefix_section(
-                    immutable_core_memories,
-                    resolved_model,
-                    self.core_memories_max_tokens,
-                )
-                + "\n</memory_context>"
+                frame_untrusted(
+                    "memory_context",
+                    self._cap_prefix_section(
+                        immutable_core_memories,
+                        resolved_model,
+                        self.core_memories_max_tokens,
+                    ),
+                ).text
             )
 
         skill_metadata = self._get_available_skills_metadata(agent)
@@ -3772,6 +3863,34 @@ class ContextAssembler:
             )
         return immutable_prefix, system_prompt_tokens, tool_schema_tokens
 
+    def _prompt_cache_coldness(
+        self,
+        session_id: str,
+        *,
+        model_info: Any,
+        history_events: list[CachedEvent],
+    ) -> PromptCacheColdness | None:
+        if not getattr(model_info, "supported_cache_ttls", None):
+            # Implicit caches have no TTL the controller could reason about.
+            return None
+        get_observation = getattr(self.session_cache, "get_prompt_cache_observation", None)
+        observation = get_observation(session_id) if callable(get_observation) else None
+        coldness = prompt_cache_coldness(
+            observation, last_response_at=last_model_response_at(history_events)
+        )
+        if coldness is not None:
+            logger.info(
+                "context: provider prompt cache estimated cold",
+                extra={
+                    "extra_data": {
+                        "session_id": session_id,
+                        "reason": coldness.reason,
+                        "idle_seconds": round(coldness.idle_seconds or 0.0, 1),
+                    }
+                },
+            )
+        return coldness
+
     def _projection_calibration_ratio(
         self, session_id: str, model: str, provider_id: str | None
     ) -> float:
@@ -3790,6 +3909,34 @@ class ContextAssembler:
         )
         return float(calibration["applied_ratio"]) if calibration is not None else 1.0
 
+    async def _follow_up_context_replay_enabled(self) -> bool:
+        """Read the setting that records follow-up notices as replayable.
+
+        On by default. A multi-replica upgrade from a version without it turns it
+        off until every replica runs this version: an older replica replays these
+        records but does not find them on a same-turn retry, so it would send the
+        notice twice.
+        """
+
+        return await self._session_setting_enabled("session.follow_up_context_replay_enabled")
+
+    async def _session_setting_enabled(self, key: str) -> bool:
+        if self.session_factory is None:
+            return False
+        async with self.session_factory() as db_session:
+            value = await get_setting_value(db_session, key, get_setting_spec(key).default)
+        return value is True
+
+    async def _prior_thinking_projection_enabled(self) -> bool:
+        """Read the setting that lets projections drop earlier turns' thinking.
+
+        On by default. A multi-replica upgrade from a version without it turns it
+        off until every replica runs this version: an older replica neither
+        replays the decision nor carries it across rotation.
+        """
+
+        return await self._session_setting_enabled("session.prior_thinking_projection_enabled")
+
     def _finalize_assembled_messages(
         self,
         *,
@@ -3797,242 +3944,188 @@ class ContextAssembler:
         resolved_model: str,
         max_context_tokens: int,
         available_prompt_tokens: int,
-        max_prompt_tokens: int,
         tool_schema_tokens: int,
         calibration_ratio: float = 1.0,
-        effective_input_tokens: int | None = None,
         session_id: str | None = None,
+        prompt_cache_coldness: PromptCacheColdness | None = None,
+        drop_prior_thinking: bool = False,
     ) -> tuple[
         list[dict[str, Any]],
-        ProjectionResult,
-        list[str],
         list[dict[str, Any]],
         int | None,
         int,
         dict[str, list[dict[str, Any]]],
+        _AppliedProjection | None,
     ]:
-        """Project, prune, strip markers and count the final prompt (sync, CPU-bound).
+        """Project, collect audit data and count the final prompt (sync, CPU-bound).
 
         Runs on a worker thread via ``run_cpu_bound``. The caller hands over
         ``messages`` and must not touch it until this returns.
         """
 
-        messages, projection = self._project_cross_turn_messages(
+        del max_context_tokens
+        source = messages
+        messages, applied_projection = self._project_turn_start_history(
             messages=messages,
             resolved_model=resolved_model,
-            max_context_tokens=max_context_tokens,
             available_prompt_tokens=available_prompt_tokens,
-            max_prompt_tokens=max_prompt_tokens,
             tool_schema_tokens=tool_schema_tokens,
             calibration_ratio=calibration_ratio,
-            effective_input_tokens=effective_input_tokens,
             session_id=session_id,
+            prompt_cache_coldness=prompt_cache_coldness,
+            drop_prior_thinking=drop_prior_thinking,
         )
-        projection_decision_delta = projection.decisions
-        projection_compacted_anchors = sorted(compacted_tool_group_anchors(messages))
-
+        decisions = projection_decisions_from_diff(source, messages)
+        if applied_projection is not None and applied_projection.thinking_anchor is not None:
+            # Written only on a turn's first request with the rollout setting on.
+            for key, values in omit_prior_thinking_decision(
+                applied_projection.thinking_anchor
+            ).items():
+                decisions.setdefault(key, []).extend(values)
         audit_messages = self._collect_audit_messages(messages)
 
         # Recompute cache breakpoint after pruning while internal markers are still present.
         cache_breakpoint_index = _find_cache_breakpoint(messages)
 
-        # The loop may project again under pressure. Keep canonical rendering
-        # inputs (names, recovery, protection, provenance) until its provider
-        # boundary strips controller-only fields.
-
+        # The loop may project again. Keep canonical rendering inputs (names,
+        # recovery, protection, provenance) until its provider boundary strips
+        # controller-only fields.
         prompt_tokens = (
             self.llm.count_messages_tokens(messages, resolved_model) + tool_schema_tokens
         )
         prompt_tokens = math.ceil(prompt_tokens * calibration_ratio)
-        return (
-            messages,
-            projection,
-            projection_compacted_anchors,
-            audit_messages,
-            cache_breakpoint_index,
-            prompt_tokens,
-            projection_decision_delta,
-        )
-
-    def _project_cross_turn_messages(
-        self,
-        *,
-        messages: list[dict[str, Any]],
-        resolved_model: str,
-        max_context_tokens: int,
-        available_prompt_tokens: int,
-        max_prompt_tokens: int,
-        tool_schema_tokens: int,
-        calibration_ratio: float = 1.0,
-        effective_input_tokens: int | None = None,
-        session_id: str | None = None,
-    ) -> tuple[list[dict[str, Any]], ProjectionResult]:
-        """Project only enough history to return to the steady prompt target."""
-
-        policy = ProjectionPolicy.from_budget(
-            max_context_tokens=max_context_tokens,
-            available_prompt_tokens=available_prompt_tokens,
-            phase="cross_turn",
-            pressure_mode="normal",
-            effective_input_tokens=effective_input_tokens,
-        )
-        raw_prompt_tokens = (
-            self.llm.count_messages_tokens(messages, resolved_model) + tool_schema_tokens
-        )
-        # Projection savings and pruning counters use raw estimator units.
-        # Convert the budget, not just the trigger, so a calibrated overage
-        # requests enough raw savings without double-scaling message counters.
-        raw_steady_target = math.floor(policy.steady_target_tokens / calibration_ratio)
-        if (
-            raw_prompt_tokens * calibration_ratio
-            <= (effective_input_tokens or available_prompt_tokens) * 0.75
-        ):
-            projection = ProjectionResult(messages=list(messages), mutable_start_index=0)
-        else:
-            # Critical projection is a hard-pressure fallback that may discard
-            # unrecoverable evidence. Do not use it for routine pre-turn sizing.
-            for mode in (PressureMode.normal, PressureMode.pressure):
-                policy = ProjectionPolicy.from_budget(
-                    max_context_tokens=max_context_tokens,
-                    available_prompt_tokens=available_prompt_tokens,
-                    phase="cross_turn",
-                    pressure_mode=mode,
+        if applied_projection is not None:
+            note_projection = getattr(self.session_cache, "note_context_projection", None)
+            if session_id and callable(note_projection):
+                note_projection(
+                    session_id,
+                    phase=applied_projection.phase,
+                    before_prompt_tokens=applied_projection.before_prompt_tokens,
+                    after_prompt_tokens=prompt_tokens,
                 )
-                projection = project_messages(
-                    messages,
-                    policy=policy,
-                    token_counter=lambda text: self.llm.count_tokens(text, resolved_model),
-                    required_savings_tokens=raw_prompt_tokens - raw_steady_target,
-                )
-                remaining = (
-                    self.llm.count_messages_tokens(projection.messages, resolved_model)
-                    + tool_schema_tokens
-                )
-                if remaining <= raw_steady_target:
-                    break
-        pruned_messages = self._prune_messages(
-            messages=projection.messages,
-            resolved_model=resolved_model,
-            max_prompt_tokens=(
-                max(1, math.floor(max_prompt_tokens / calibration_ratio))
-                if max_prompt_tokens > 0
-                else max_prompt_tokens
-            ),
-            tool_schema_tokens=tool_schema_tokens,
-        )
-        decisions = projection_decisions_from_diff(
-            messages, pruned_messages, arg_clear_threshold=policy.arg_clear_threshold
-        )
-        if decisions:
-            after_tokens = (
-                self.llm.count_messages_tokens(pruned_messages, resolved_model) + tool_schema_tokens
-            )
             logger.info(
-                "Context projection decision",
+                "context projection applied",
                 extra={
                     "extra_data": {
                         "session_id": session_id,
-                        "projection_decision_targets": len(decisions),
-                        **projection_diagnostic_fields(
-                            ProjectionPolicy.from_budget(
-                                max_context_tokens=max_context_tokens,
-                                available_prompt_tokens=available_prompt_tokens,
-                                effective_input_tokens=effective_input_tokens,
-                                phase="cross_turn",
-                                pressure_mode=policy.pressure_mode,
-                            ),
-                            reason=(
-                                "cross_turn_threshold"
-                                if raw_prompt_tokens * calibration_ratio
-                                > (effective_input_tokens or available_prompt_tokens) * 0.75
-                                else "hard_budget_prune"
-                            ),
-                            before_prompt_tokens=math.ceil(raw_prompt_tokens * calibration_ratio),
-                            after_prompt_tokens=math.ceil(after_tokens * calibration_ratio),
-                            trigger_tokens=int(
-                                (effective_input_tokens or available_prompt_tokens) * 0.75
-                            ),
-                            savings_target_tokens=math.ceil(raw_steady_target * calibration_ratio),
+                        "projection_id": applied_projection.projection_id,
+                        "model": resolved_model,
+                        "cold_reason": (
+                            prompt_cache_coldness.reason if prompt_cache_coldness else None
+                        ),
+                        "emergency_compaction_required": applied_projection.policy.projection_exhausted(
+                            applied_projection.phase,
+                            before_tokens=applied_projection.before_prompt_tokens,
+                            after_tokens=prompt_tokens,
+                        ),
+                        **context_projection_log_fields(
+                            applied_projection.tool_projection,
+                            phase=applied_projection.phase,
+                            policy=applied_projection.policy,
+                            before_prompt_tokens=applied_projection.before_prompt_tokens,
+                            after_prompt_tokens=prompt_tokens,
+                            dropped_thinking_blocks=applied_projection.dropped_thinking_blocks,
                         ),
                     }
                 },
             )
-        result = projection_result_from_messages(pruned_messages)
-        return pruned_messages, ProjectionResult(
-            messages=result.messages,
-            mutable_start_index=result.mutable_start_index,
-            decisions=decisions,
+        return (
+            messages,
+            audit_messages,
+            cache_breakpoint_index,
+            prompt_tokens,
+            decisions,
+            applied_projection,
         )
 
-    def _prune_messages(
+    def _project_turn_start_history(
         self,
         *,
         messages: list[dict[str, Any]],
         resolved_model: str,
-        max_prompt_tokens: int,
+        available_prompt_tokens: int,
         tool_schema_tokens: int,
-    ) -> list[dict[str, Any]]:
-        if max_prompt_tokens <= 0:
-            return messages
+        calibration_ratio: float,
+        session_id: str | None,
+        prompt_cache_coldness: PromptCacheColdness | None,
+        drop_prior_thinking: bool = False,
+    ) -> tuple[list[dict[str, Any]], _AppliedProjection | None]:
+        """Apply the projection rule at turn start.
 
-        pruned_messages = list(messages)
-        estimates = [
-            self._message_token_estimate(message, resolved_model) for message in pruned_messages
-        ]
-        current_tokens = sum(estimates) + tool_schema_tokens
+        A warm cache is projected only at the trigger, because every projection rewrites
+        the cached prefix. A cold cache must be rewritten anyway, so the projection
+        to the cross-turn target applies whenever the prompt is above it. With
+        ``drop_prior_thinking`` (the turn's first request only: later requests of
+        the turn already sent thinking sealed against the earlier blocks), either
+        projection also leaves out the thinking of every earlier turn. The
+        estimator cannot see that thinking; calibration carries its share.
+        """
 
-        # Compact in one forward pass before dropping any history. Restarting
-        # the scan per group makes long sessions quadratic.
-        if current_tokens > max_prompt_tokens:
-            for replacements in _compact_droppable_tool_groups(pruned_messages):
-                for idx, new_message in replacements.items():
-                    new_estimate = self._message_token_estimate(new_message, resolved_model)
-                    current_tokens += new_estimate - estimates[idx]
-                    estimates[idx] = new_estimate
-                    pruned_messages[idx] = new_message
-                if current_tokens <= max_prompt_tokens:
-                    break
+        del session_id
+        if available_prompt_tokens <= 0:
+            return messages, None
+        policy = ContextProjectionPolicy.from_budget(available_prompt_tokens)
+        raw_prompt_tokens = (
+            self.llm.count_messages_tokens(messages, resolved_model) + tool_schema_tokens
+        )
+        prompt_tokens = math.ceil(raw_prompt_tokens * calibration_ratio)
+        phase: ProjectionPhase = (
+            "cold_turn_start" if prompt_cache_coldness is not None else "cross_turn"
+        )
+        threshold = (
+            policy.cross_turn_target_tokens
+            if prompt_cache_coldness is not None
+            else policy.trigger_tokens
+        )
+        if prompt_tokens < threshold or prompt_tokens <= policy.cross_turn_target_tokens:
+            return messages, None
+        anchor = prior_thinking_anchor(messages) if drop_prior_thinking else None
+        projected, dropped_thinking_blocks = (
+            omit_prior_thinking(messages, anchor) if anchor is not None else (messages, 0)
+        )
+        tool_projection = project_tool_history(
+            projected,
+            # Projection savings use raw estimator units; the policy is calibrated.
+            required_savings_tokens=raw_prompt_tokens
+            - math.floor(policy.cross_turn_target_tokens / calibration_ratio),
+            token_counter=lambda text: self.llm.count_tokens(text, resolved_model),
+            protected_recent_tokens=math.floor(policy.protected_recent_tokens / calibration_ratio),
+        )
+        if not tool_projection.changed and not dropped_thinking_blocks:
+            return messages, None
+        return tool_projection.messages, _AppliedProjection(
+            projection_id=f"proj_{uuid.uuid4().hex[:12]}",
+            phase=phase,
+            policy=policy,
+            tool_projection=tool_projection,
+            before_prompt_tokens=prompt_tokens,
+            thinking_anchor=anchor if dropped_thinking_blocks else None,
+            dropped_thinking_blocks=dropped_thinking_blocks,
+        )
 
-        while current_tokens > max_prompt_tokens:
-            # Priority 2: Drop oldest non-protected messages (history).
-            # Tool call groups (assistant message with tool_calls + matching
-            # tool role responses) must be dropped atomically to avoid
-            # orphaned tool_calls that LLM providers reject.
-            indices_to_drop = _find_oldest_droppable_group(pruned_messages)
-            if not indices_to_drop:
-                break
-            for idx in sorted(indices_to_drop, reverse=True):
-                current_tokens -= estimates.pop(idx)
-                pruned_messages.pop(idx)
-        exact_tokens = self.llm.count_messages_tokens(pruned_messages, resolved_model)
-        if exact_tokens + tool_schema_tokens <= max_prompt_tokens:
-            return pruned_messages
 
-        # Cached estimates should be close, but preserve the old exact-count
-        # behavior if an estimate under-counted under extreme pressure.
-        for replacements in _compact_droppable_tool_groups(pruned_messages):
-            for idx, new_message in replacements.items():
-                pruned_messages[idx] = new_message
-            exact_tokens = self.llm.count_messages_tokens(pruned_messages, resolved_model)
-            if exact_tokens + tool_schema_tokens <= max_prompt_tokens:
-                return pruned_messages
+@dataclass(frozen=True)
+class _AppliedProjection:
+    projection_id: str
+    phase: ProjectionPhase
+    policy: ContextProjectionPolicy
+    tool_projection: ToolHistoryProjection
+    before_prompt_tokens: int
+    thinking_anchor: int | None = None
+    dropped_thinking_blocks: int = 0
 
-        while exact_tokens + tool_schema_tokens > max_prompt_tokens:
-            indices_to_drop = _find_oldest_droppable_group(pruned_messages)
-            if not indices_to_drop:
-                break
-            for idx in sorted(indices_to_drop, reverse=True):
-                pruned_messages.pop(idx)
-            exact_tokens = self.llm.count_messages_tokens(pruned_messages, resolved_model)
-        return pruned_messages
 
-    def _message_token_estimate(self, message: dict[str, Any], resolved_model: str) -> int:
-        if message.get(PROJECTED_COMPACTED):
-            return int(self.llm.count_messages_tokens([message], resolved_model))
-        estimate = message.get(TOKEN_ESTIMATE)
-        if isinstance(estimate, int) and estimate >= 0:
-            return estimate
-        return int(self.llm.count_messages_tokens([message], resolved_model))
+def _context_projection_fields(applied: _AppliedProjection | None) -> dict[str, Any]:
+    if applied is None:
+        return {}
+    return {
+        "context_projection_id": applied.projection_id,
+        "context_projection_phase": applied.phase,
+        "context_projection_call_ids": sorted(applied.tool_projection.cleared_call_ids),
+        "context_projection_call_signatures": sorted(
+            applied.tool_projection.cleared_call_signatures
+        ),
+    }
 
 
 def _attachment_content_message(
@@ -4159,6 +4252,7 @@ def _events_to_messages_base(
 
     from cognis.core.history_replay import (
         defer_tool_batch_notices,
+        drop_result_represented_delegations,
         format_tool_result_message,
         interrupted_batch_evidence,
         is_model_history_event,
@@ -4169,7 +4263,9 @@ def _events_to_messages_base(
         format_tool_notice,
     )
 
-    normalized_events = [event for event in events if is_model_history_event(event)]
+    normalized_events = drop_result_represented_delegations(
+        [event for event in events if is_model_history_event(event)]
+    )
     seen_call_ids: set[tuple[Any, Any, Any]] = set()
 
     def _event_seq(item: Any) -> int | None:
@@ -4604,7 +4700,15 @@ def _events_to_messages_base(
                     attachment_context=None,
                     attachments=safe_attachments,
                 )
-                content = render_user_event_content(event, content_override=complete_content)
+                # Only persisted event data may shape the prompt. The Intaris
+                # timestamp exists after a reload but not on locally appended
+                # events, so using it rewrote the cached prefix on every
+                # replica switch, restart or cache reload.
+                content = render_user_message(
+                    complete_content,
+                    event_data.get("message_metadata"),
+                    event_data.get("context_messages"),
+                )
                 if isinstance(attachments, list) and attachments:
                     msg = _attachment_content_message(
                         content=content,
@@ -4693,6 +4797,11 @@ def _events_to_messages_base(
                             "turn_id",
                             "trust",
                             "session_preamble",
+                            "project_repo_identity",
+                            "project_instructions_hash",
+                            "project_exposure_kind",
+                            "project_base_root",
+                            "project_reference_hashes",
                         )
                         if key in event_data
                     },
@@ -4815,10 +4924,24 @@ def _events_to_messages_base(
                 result_content = event_data.get("result_content", "")
                 result_summary = event_data.get("result_summary", "No result provided.")
                 result_text = result_content if result_content else result_summary
+                # Older salvage could be reselected as assistant_messages.
+                # Keep the shape check while those events can be replayed.
+                result_source = event_data.get("result_source")
+                partial = (
+                    event_data.get("result_partial") is True
+                    or result_source == "saved_tool_results"
+                    or (
+                        result_source == "assistant_messages"
+                        and result_summary == _LEGACY_DELEGATION_SALVAGE_SUMMARY
+                        and isinstance(result_content, str)
+                        and _LEGACY_DELEGATION_SALVAGE_SECTION.search(result_content) is not None
+                    )
+                )
                 result_text = _bounded_delegation_replay_content(
                     str(result_text),
                     call_id=event_data.get("call_id"),
                     session_id=str(child_id) if child_id else None,
+                    partial=partial,
                 )
                 messages.append(
                     {
@@ -4829,6 +4952,7 @@ def _events_to_messages_base(
                             f"</delegation_result>"
                         ),
                         "_delegation_result_replay": True,
+                        **({"_delegation_partial_result": True} if partial else {}),
                         "_recovery_call_id": event_data.get("call_id"),
                         "_source_session_id": child_id,
                         **({PROJECTION_EVENT_SEQS: [event_seq]} if event_seq is not None else {}),
@@ -5152,154 +5276,6 @@ def _format_search_results(search_results: Any) -> str | None:
     return "\n".join(lines) if lines else None
 
 
-def _compact_droppable_tool_groups(
-    messages: list[dict[str, Any]],
-) -> Iterator[dict[int, dict[str, Any]]]:
-    """Yield oldest-first replacements without rescanning already visited groups.
-
-    The caller may replace messages at the yielded indices, but must not insert
-    or remove messages until this iterator is exhausted or abandoned.
-    """
-
-    last_idx = next(
-        (i for i in range(len(messages) - 1, -1, -1) if PRESENTATION_REFERENCE not in messages[i]),
-        -1,
-    )
-    terminal_call_id = messages[last_idx].get("tool_call_id") if last_idx >= 0 else None
-    current_user_idx = _current_turn_anchor_index(messages)
-    for index, message in enumerate(messages):
-        if index in (last_idx, current_user_idx):
-            continue
-        if _is_protected_context_message(message) or message.get(FOLLOW_UP_CONTEXT):
-            continue
-        if message.get("role") != "assistant" or not isinstance(message.get("tool_calls"), list):
-            continue
-        call_ids = {
-            tc.get("id") or tc.get("call_id", "")
-            for tc in message["tool_calls"]
-            if isinstance(tc, dict)
-        } - {""}
-        if not call_ids or terminal_call_id in call_ids:
-            continue
-
-        result_indices: list[int] = []
-        for follow_index in range(index + 1, last_idx):
-            follow = messages[follow_index]
-            if follow.get("role") == "tool" and follow.get("tool_call_id") in call_ids:
-                result_indices.append(follow_index)
-                continue
-            if follow.get("role") == "tool":
-                continue
-            break
-        if not result_indices:
-            continue
-
-        replacements: dict[int, dict[str, Any]] = {}
-        compacted_call = clear_large_tool_call_arguments(message)
-        compacted_call.pop(TOKEN_ESTIMATE, None)
-        if compacted_call != message:
-            replacements[index] = compacted_call
-        for result_index in result_indices:
-            tool_message = messages[result_index]
-            if tool_message.get("_protected_tool_output") or tool_message.get(
-                "_projected_compacted"
-            ):
-                continue
-            content = tool_message.get("content")
-            if not isinstance(content, str) or not content:
-                continue
-            if not compaction_shrinks_tool_result(tool_message):
-                continue
-            replacements[result_index] = compact_tool_result(
-                {k: v for k, v in tool_message.items() if k != TOKEN_ESTIMATE}
-            )
-        if replacements:
-            yield replacements
-
-
-def _find_oldest_droppable_group(
-    messages: list[dict[str, Any]],
-) -> list[int]:
-    """Find the indices of the oldest droppable message group.
-
-    Tool call groups (an assistant message with ``tool_calls`` followed by
-    matching ``tool`` role responses) are treated atomically — all indices
-    in the group are returned so they can be dropped together.  Standalone
-    messages return a single-element list.
-
-    Returns an empty list when no droppable messages remain.
-    """
-    last_idx = next(
-        (i for i in range(len(messages) - 1, -1, -1) if PRESENTATION_REFERENCE not in messages[i]),
-        -1,
-    )
-    terminal_call_id = messages[last_idx].get("tool_call_id") if last_idx >= 0 else None
-    terminal_call_ids: set[str] = set()
-    if terminal_call_id:
-        for parent in reversed(messages[:last_idx]):
-            ids = {tc.get("id") or tc.get("call_id", "") for tc in parent.get("tool_calls", [])} - {
-                ""
-            }
-            if terminal_call_id in ids:
-                terminal_call_ids = ids
-                break
-    current_user_idx = _current_turn_anchor_index(messages)
-    for i, msg in enumerate(messages):
-        if PRESENTATION_REFERENCE in msg:
-            continue  # A historical reference is omitted only with its source.
-        if msg.get("role") == "tool" and msg.get("tool_call_id") in terminal_call_ids:
-            continue
-        if i in (last_idx, current_user_idx):
-            continue  # Never drop the last tail reminder or current user turn.
-        if _is_protected_context_message(msg):
-            continue
-        if msg.get(FOLLOW_UP_CONTEXT):
-            continue
-
-        # If this is an assistant message with tool_calls, collect the
-        # entire group (assistant + all matching tool responses).
-        # Never include the last message (current user turn) in a group.
-        if msg.get("role") == "assistant" and msg.get("tool_calls"):
-            call_ids = {tc.get("id") or tc.get("call_id", "") for tc in msg["tool_calls"]} - {""}
-            if call_ids & terminal_call_ids:
-                continue
-            group = [i]
-            for j in range(i + 1, last_idx):
-                if (
-                    messages[j].get("role") == "tool"
-                    and messages[j].get("tool_call_id") in call_ids
-                ):
-                    group.append(j)
-            return presentation_dependent_indices(messages, group)
-
-        # If this is a tool response, find its parent assistant message
-        # and drop the entire group from the parent.
-        if msg.get("role") == "tool":
-            target_id = msg.get("tool_call_id", "")
-            if not target_id:
-                return [i]  # Malformed — safe to drop individually
-            for k in range(i - 1, -1, -1):
-                parent = messages[k]
-                if parent.get("role") == "assistant" and parent.get("tool_calls"):
-                    parent_ids = {
-                        tc.get("id") or tc.get("call_id", "") for tc in parent["tool_calls"]
-                    } - {""}
-                    if target_id in parent_ids:
-                        group = [k]
-                        for j in range(k + 1, last_idx):
-                            if (
-                                messages[j].get("role") == "tool"
-                                and messages[j].get("tool_call_id") in parent_ids
-                            ):
-                                group.append(j)
-                        return presentation_dependent_indices(messages, group)
-
-        # Standalone message (user, assistant without tool_calls, system)
-        return presentation_dependent_indices(messages, [i])
-
-    return []
-
-
 def _current_turn_anchor_index(messages: list[dict[str, Any]]) -> int | None:
     for index in range(len(messages) - 1, -1, -1):
         if messages[index].get(TURN_BOUNDARY):
@@ -5318,29 +5294,6 @@ def _is_immutable_prefix_message(message: dict[str, Any]) -> bool:
     Uses the ``IMMUTABLE_PREFIX`` marker constant from ``message_markers``.
     """
     return message.get("role") == "system" and bool(message.get(IMMUTABLE_PREFIX))
-
-
-def _is_protected_context_message(message: dict[str, Any]) -> bool:
-    """Check if a message is protected from pruning.
-
-    Protected messages that should never be pruned:
-    - Consolidated immutable prefix
-    - Frozen project instruction messages loaded during the session
-    - Prior step context (workflow step output from a previous step)
-    """
-    from cognis.core.current_policy_context import is_current_policy_message
-
-    if is_current_policy_message(message) or (message.get(AUDIT_METADATA) or {}).get(
-        "session_preamble"
-    ):
-        return True
-    if message.get("_prior_context"):
-        return True
-    if message.get(PROJECT_CONTEXT):
-        return True
-    if message.get(LATEST_MEMORY_RECALL_CONTEXT):
-        return True
-    return _is_immutable_prefix_message(message)
 
 
 # ---------------------------------------------------------------------------

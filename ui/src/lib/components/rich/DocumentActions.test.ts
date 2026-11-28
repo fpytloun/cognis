@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import DocumentActions from './DocumentActions.svelte';
+import DocumentActionsHarness from './DocumentActions.harness.test.svelte';
 import './PublicLinkDialog.svelte';
 
 describe('DocumentActions sharing', () => {
@@ -75,5 +76,26 @@ describe('DocumentActions sharing', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/library/deliverable/read-only`));
     expect(dialog.getAllByRole('option')).toHaveLength(1);
     expect(dialog.queryByRole('button', { name: 'Create public link' })).toBeNull();
+  });
+});
+
+describe('DocumentActions Actions entry', () => {
+  const menuNames = async (props: Record<string, unknown>) => {
+    const view = render(DocumentActionsHarness, props);
+    await fireEvent.click(screen.getByLabelText('More document actions'));
+    await vi.dynamicImportSettled();
+    const menu = view.container.querySelector('.chat-document-menu') as HTMLElement;
+    const names = within(menu).getAllByRole('button').map(button => button.textContent?.trim());
+    view.unmount();
+    return names;
+  };
+
+  it('hides Actions when the document declares none, even for a viewer who may inspect runs', async () => {
+    expect(await menuNames({ canInspect: true })).not.toContain('Actions');
+  });
+
+  it('shows Actions for declared actions and for runs the viewer can see', async () => {
+    expect(await menuNames({ definitions: { refresh: { label: 'Refresh' } } })).toContain('Actions');
+    expect(await menuNames({ items: [{ run_id: 'run_1' }] })).toContain('Actions');
   });
 });

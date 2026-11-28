@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from cognis.core.step_profiles import STEP_PROFILE_UNAVAILABLE
+
 SESSION_TRANSIENT_MAX_ATTEMPTS = 120
 
 
@@ -12,6 +14,10 @@ def step_failure_traits(output: Any) -> tuple[bool, bool]:
     """Return transient/database-conflict flags using the normal turn policy."""
     text = str(getattr(output, "error", "") or "").lower()
     metadata = getattr(output, "metadata", None)
+    if isinstance(metadata, dict) and metadata.get("error_code") == STEP_PROFILE_UNAVAILABLE:
+        # Typed and permanent; its text names a profile, which may contain
+        # words such as "timeout" that the heuristics below would retry.
+        return False, False
     model_error = metadata.get("model_error") if isinstance(metadata, dict) else None
     structured = model_error.get("transient") if isinstance(model_error, dict) else None
     conflict = any(

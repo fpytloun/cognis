@@ -116,6 +116,8 @@ describe('subscribeDashboardRealtime', () => {
     expect(dashboardRealtimeLoads('scope_invalidated', 'schedule_action_changed')).toEqual([
       'schedules', 'issues'
     ]);
+    // Open chats stream runtime snapshots throughout a turn; lists must not reload on them.
+    expect(dashboardRealtimeLoads('conversation_runtime_snapshot')).toEqual([]);
     expect(dashboardModalDetailInvalidation({
       type: 'scope_invalidated',
       reason: 'chat_scope_changed',

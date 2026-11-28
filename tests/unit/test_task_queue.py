@@ -12,13 +12,20 @@ from sqlalchemy import select
 
 from cognis.core.agent_registry import AgentRegistry
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.step_profiles import StepProfileDefinition, StepProfileUnavailableError
 from cognis.core.task_execution import TaskExecutionClaim
 from cognis.core.task_queue import TaskQueue, TaskRerunResult, _row_to_task_model
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.models.task import TaskModel, TaskStatus
-from cognis.models.workflow import StepDefinition, Workflow, WorkflowState
+from cognis.models.workflow import (
+    StepDefinition,
+    StepProfileConfig,
+    StepProfileMode,
+    Workflow,
+    WorkflowState,
+)
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import Agent, Base, StepRun, User
+from cognis.store.models import Agent, Base, StepProfileRow, StepRun, User
 from cognis.store.queries import (
     add_task_dependency,
     create_conversation,
@@ -41,6 +48,7 @@ from cognis.store.queries import (
     update_task_status,
     update_task_workflow_state,
 )
+from cognis.store.step_profiles import seed_step_profiles, step_profile_row_values
 
 
 async def _bootstrap_db(tmp_path: object) -> tuple[object, object]:
@@ -292,9 +300,9 @@ async def test_queue_remote_wakeup_and_idle_attempt_reduction(
     await queue.start()
     try:
         await asyncio.sleep(0.02)
-        assert picks.await_count == 1  # Startup recheck does not wait for a signal.
+        assert picks.await_count == 2  # Startup checks the default and actions lanes.
         await asyncio.sleep(1.05)
-        assert picks.await_count == 1  # No old one-second idle claim attempt.
+        assert picks.await_count == 2  # No old one-second idle claim attempt.
         await bus.publish(
             Event(
                 type=EventType.CLUSTER_SCOPE_INVALIDATED,
@@ -302,7 +310,7 @@ async def test_queue_remote_wakeup_and_idle_attempt_reduction(
             )
         )
         await asyncio.sleep(0.02)
-        assert picks.await_count == 2
+        assert picks.await_count == 4
     finally:
         await queue.stop()
     assert not bus._handlers[EventType.CLUSTER_SCOPE_INVALIDATED]
@@ -1282,6 +1290,7 @@ async def test_rerun_task_clones_terminal_task_with_dependencies(tmp_path: objec
                 workflow_id="wf-1",
                 workspace_root="/tmp/workspace",
                 working_directory="/tmp/workspace/subdir",
+                step_profile_id="office-lite",
                 task_id="task_original",
             )
             await add_task_dependency(session, original.task_id, dependency.task_id, required=False)
@@ -1298,6 +1307,28 @@ async def test_rerun_task_clones_terminal_task_with_dependencies(tmp_path: objec
             workflow_registry=SimpleNamespace(),
             event_bus=SimpleNamespace(publish=_publish),
         )
+
+        # The task's profile was deleted after it finished: a rerun must not
+        # silently run without the limit.
+        with pytest.raises(
+            StepProfileUnavailableError, match="'office-lite' is no longer available"
+        ):
+            await queue.rerun_task("task_original")
+        async with factory() as session:
+            await seed_step_profiles(session)
+            session.add(
+                StepProfileRow(
+                    **step_profile_row_values(
+                        StepProfileDefinition(
+                            profile_id="office-lite",
+                            name="Office lite",
+                            mode=StepProfileMode.HARD,
+                            config=StepProfileConfig(),
+                        )
+                    )
+                )
+            )
+            await session.commit()
 
         result = await queue.rerun_task("task_original")
 
@@ -1324,6 +1355,8 @@ async def test_rerun_task_clones_terminal_task_with_dependencies(tmp_path: objec
             assert cloned.workflow_id == "wf-1"
             assert cloned.workspace_root == "/tmp/workspace"
             assert cloned.working_directory == "/tmp/workspace/subdir"
+            # A rerun keeps the task's step profile, including a hard boundary.
+            assert cloned.step_profile_id == "office-lite"
             assert cloned.status == "ready"
             assert len(dependencies) == 1
             assert dependencies[0].depends_on == "task_dependency"

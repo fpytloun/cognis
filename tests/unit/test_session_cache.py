@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,6 +15,7 @@ from cognis.core.project_context import (
     normalize_project_path,
     project_context_event_data,
 )
+from cognis.core.prompt_cache_state import prompt_cache_observation
 from cognis.core.redis_service import RedisService
 from cognis.core.session_cache import (
     CachedEvent,
@@ -21,6 +23,7 @@ from cognis.core.session_cache import (
     SessionCache,
     _deserialize_entry,
     _serialize_entry,
+    drop_prompt_token_calibration_if_oversized,
 )
 from cognis.models.session import (
     EventAppendResult,
@@ -294,7 +297,7 @@ async def test_session_cache_uses_byte_payloads_with_injected_service(
     await cache.refresh(_session("session-bytes"))
 
     key, payload = redis_set.await_args.args
-    assert key.startswith("cognis:session-cache:v3:session-bytes:")
+    assert key.startswith("cognis:session-cache:v5:session-bytes:")
     assert ":chunk:" in key
     assert isinstance(payload, bytes)
     assert redis_set.await_args.kwargs == {"ttl_seconds": 45}
@@ -328,7 +331,7 @@ async def test_session_cache_classifies_redis_read_failure_as_error(
     error_inc.assert_called_once_with()
     miss_inc.assert_not_called()
     assert [call.args[0] for call in redis_get.await_args_list] == [
-        "cognis:session-cache:v3:session-failed",
+        "cognis:session-cache:v5:session-failed",
         "cognis:session-cache:v2:session-failed",
     ]
 
@@ -498,13 +501,13 @@ async def test_incremental_redis_generation_hydrates_complete_cached_event_chain
             (event.seq, event.data) for event in expected.events
         ]
         # The old worker cannot republish removed membership, even at a higher watermark.
-        canonical_metadata = values[f"cognis:session-cache:v3:{session.session_id}"]
+        canonical_metadata = values[f"cognis:session-cache:v5:{session.session_id}"]
         await reader.append_recorded_events(
             session,
             [SessionEvent(type="assistant_message", data={"content": "stale"})],
             EventAppendResult(ok=True, count=1, first_seq=14, last_seq=14),
         )
-        assert values[f"cognis:session-cache:v3:{session.session_id}"] == canonical_metadata
+        assert values[f"cognis:session-cache:v5:{session.session_id}"] == canonical_metadata
         await fresh.aclose()
     await writer.aclose()
     await reader.aclose()
@@ -1483,12 +1486,6 @@ async def test_session_cache_exposes_last_llm_usage_in_context_snapshot() -> Non
         agent_profile_synthetic=False,
         reserve_output_tokens=1_000,
         effective_reserve_output_tokens=1_000,
-        compaction_threshold=0.85,
-        projection_policy={
-            "phase": "within_turn",
-            "pressure_mode": "normal",
-            "steady_target_tokens": 5_000,
-        },
         turn_id="turn-current",
         runtime_selection_revision=7,
     )
@@ -1522,11 +1519,13 @@ async def test_session_cache_exposes_last_llm_usage_in_context_snapshot() -> Non
     assert usage["max_input_tokens"] == 6_000
     assert usage["available_prompt_tokens"] == 6_000
     assert usage["effective_prompt_budget"] == 6_000
-    assert usage["compaction_threshold"] == 0.85
-    assert usage["projection_policy"] == {
-        "phase": "within_turn",
-        "pressure_mode": "normal",
-        "steady_target_tokens": 5_000,
+    assert usage["context_projection_policy"] == {
+        "trigger_tokens": 5_100,
+        "cross_turn_target_tokens": 1_500,
+        "within_turn_target_tokens": 2_100,
+        "available_prompt_tokens": 6_000,
+        "cross_turn_exhaustion_tokens": 4_200,
+        "within_turn_exhaustion_tokens": 4_350,
     }
     assert usage["last_llm_usage"] == {
         "prompt_tokens": 1_500,
@@ -1640,6 +1639,63 @@ async def test_session_cache_calibrates_latest_compatible_prompt_estimate() -> N
 
 
 @pytest.mark.asyncio
+async def test_a_matching_runtime_calibration_applies_when_the_recorded_one_is_for_another_model() -> (
+    None
+):
+    """Model B answered last, but its event had no room for the calibration field."""
+
+    cache = SessionCache(_Guardrails(), max_entries=10)
+    session = _session()
+    entry = await cache.refresh(session)
+    recorded_a = {
+        "provider_id": "anthropic",
+        "model": "claude-opus-5",
+        "estimator_identity": "est:anthropic",
+        "observed_ratio": 1.56,
+        "applied_ratio": 1.56,
+        "source_request_id": "llmr_a",
+    }
+    seq = entry.last_event_seq + 1
+    await cache.append_recorded_events(
+        session,
+        [
+            SessionEvent(
+                type="assistant_message",
+                data={"content": "answer", "prompt_token_calibration": recorded_a},
+            )
+        ],
+        EventAppendResult(ok=True, count=1, first_seq=seq, last_seq=seq),
+    )
+    cache.update_prompt_token_calibration(
+        session.session_id,
+        provider_id="codex",
+        model="gpt-5.6-sol",
+        estimator_identity="est:openai",
+        raw_prompt_tokens=1_000,
+        actual_prompt_tokens=1_250,
+        source_request_id="llmr_b",
+    )
+
+    calibrated_b, used_b = cache.apply_prompt_token_calibration(
+        session.session_id,
+        raw_prompt_tokens=2_000,
+        provider_id="codex",
+        model="gpt-5.6-sol",
+        estimator_identity="est:openai",
+    )
+    calibrated_a, used_a = cache.apply_prompt_token_calibration(
+        session.session_id,
+        raw_prompt_tokens=1_000,
+        provider_id="anthropic",
+        model="claude-opus-5",
+        estimator_identity="est:anthropic",
+    )
+
+    assert (calibrated_b, used_b and used_b["source_request_id"]) == (2_500, "llmr_b")
+    assert (calibrated_a, used_a and used_a["source_request_id"]) == (1_560, "llmr_a")
+
+
+@pytest.mark.asyncio
 async def test_runtime_diagnostics_write_through_and_hydrate_from_redis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1722,6 +1778,118 @@ async def test_runtime_diagnostics_write_through_and_hydrate_from_redis(
 
 
 @pytest.mark.asyncio
+async def test_runtime_frame_from_a_replica_without_the_session_carries_the_full_context_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replica that never ran the session still reports every meter value."""
+
+    from cognis.api.chat_v2.sync import runtime_input_from_scheduler
+
+    session = _session("session-other-replica")
+    writer_service = RedisService("")
+    monkeypatch.setattr(writer_service, "set", AsyncMock(return_value=True))
+    writer_eval = AsyncMock(side_effect=[1, 1, 1])
+    monkeypatch.setattr(writer_service, "eval", writer_eval)
+    monkeypatch.setattr(writer_service, "get", AsyncMock(return_value=None))
+    writer = SessionCache(_Guardrails(), max_entries=10, redis_service=writer_service)
+    await writer.refresh(session)
+    writer.update_context_usage(
+        session,
+        prompt_tokens=625_520,
+        max_context_tokens=1_000_000,
+        available_prompt_tokens=839_232,
+        model="claude-opus-5-5",
+        provider_id="anthropic",
+        explicit_prompt_cache=True,
+        prompt_cache_keepalive_turn_id="turn-1",
+    )
+    confirmed_at = time.time() - 120
+    writer.note_prompt_cache_observation(
+        session.session_id,
+        prompt_cache_observation(
+            provider_id="anthropic",
+            model="claude-opus-5-5",
+            ttl="1h",
+            usage={"prompt_tokens": 625_520, "cache_read_input_tokens": 600_000},
+            completed_at=confirmed_at,
+        ),
+    )
+    writer.note_context_projection(
+        session.session_id,
+        phase="within_turn",
+        before_prompt_tokens=720_000,
+        after_prompt_tokens=300_000,
+    )
+    writer.note_projection_recovery(session.session_id)
+    await writer.persist_runtime_metadata(session.session_id)
+    stored = writer_eval.await_args_list[-1].kwargs["args"][1]
+
+    reader_service = RedisService("")
+    monkeypatch.setattr(
+        reader_service,
+        "get",
+        AsyncMock(side_effect=lambda key: stored if "session-runtime:v1" in key else None),
+    )
+    reader = SessionCache(_Guardrails(), max_entries=10, redis_service=reader_service)
+
+    runtime = await runtime_input_from_scheduler(
+        conversation_id="conversation-other-replica",
+        active_session_id=session.session_id,
+        turn_scheduler=None,
+        session_cache=reader,
+    )
+
+    usage = runtime.context_usage
+    assert usage is not None
+    assert usage["prompt_tokens"] == 625_520
+    assert usage["available_prompt_tokens"] == 839_232
+    # 85%, 25% and 35% of the budget, rounded down; the exhaustion points lie
+    # three quarters of the way from each target to the trigger.
+    assert usage["context_projection_policy"] == {
+        "available_prompt_tokens": 839_232,
+        "trigger_tokens": 713_347,
+        "cross_turn_target_tokens": 209_808,
+        "within_turn_target_tokens": 293_731,
+        "cross_turn_exhaustion_tokens": 587_462,
+        "within_turn_exhaustion_tokens": 608_443,
+    }
+    cache = usage["prompt_cache"]
+    assert cache["mode"] == "explicit"
+    assert cache["state"] == "warm"
+    assert cache["ttl_seconds"] == 3_600
+    assert cache["confirmed_at"] == pytest.approx(confirmed_at)
+    assert cache["cold_after"] == pytest.approx(confirmed_at + 3_660)
+    assert cache["keepalive_active"] is True
+    projection = usage["last_projection"]
+    assert (projection["phase"], projection["before_prompt_tokens"]) == ("within_turn", 720_000)
+    assert projection["after_prompt_tokens"] == 300_000
+    assert usage["projection_recoveries"] == 1
+
+
+@pytest.mark.asyncio
+async def test_ending_a_turn_clears_the_keepalive_flag() -> None:
+    session = _session("session-keepalive")
+    cache = SessionCache(_Guardrails(), max_entries=10)
+    await cache.refresh(session)
+    cache.update_context_usage(
+        session,
+        prompt_tokens=10_000,
+        max_context_tokens=200_000,
+        available_prompt_tokens=168_000,
+        model="gpt-5",
+        provider_id="openai",
+        explicit_prompt_cache=False,
+        prompt_cache_keepalive_turn_id="turn-1",
+    )
+
+    await cache.end_prompt_cache_keepalive(session.session_id)
+
+    usage = cache.get_context_usage(session.session_id)
+    assert usage is not None
+    assert usage["prompt_cache"] == {"mode": "provider_managed", "keepalive_active": False}
+
+
+@pytest.mark.asyncio
 async def test_runtime_diagnostics_reject_delayed_older_redis_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1784,6 +1952,48 @@ async def test_runtime_diagnostics_reject_delayed_older_redis_write(
     stored = json.loads(stored_payload.decode("utf-8"))
     assert stored["revision"] == 2
     assert stored["last_prompt_tokens"] == 200
+
+
+@pytest.mark.asyncio
+async def test_prompt_cache_observation_publication_reports_whether_other_replicas_see_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = RedisService("")
+    runtime_payloads: list[bytes] = []
+    revision = 0
+    redis_available = True
+
+    async def fake_eval(script: str, *, keys: tuple[str, ...], args: tuple[object, ...]) -> int:
+        nonlocal revision
+        if not redis_available:
+            raise ConnectionError("redis unavailable")
+        if "session-runtime:v1" not in keys[0]:
+            return 0
+        if "INCR" in script:
+            revision += 1
+            return revision
+        payload = args[1]
+        assert isinstance(payload, bytes)
+        runtime_payloads.append(payload)
+        return 1
+
+    monkeypatch.setattr(service, "eval", fake_eval)
+    monkeypatch.setattr(service, "get", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "set", AsyncMock(return_value=True))
+    session = _session("session-prompt-cache-publication")
+    cache = SessionCache(_Guardrails(), max_entries=10, redis_service=service)
+    await cache.refresh(session)
+    observation = {"ttl_seconds": 300.0, "completed_at": 1_000.0, "cache_read_tokens": 5_000}
+
+    assert await cache.publish_prompt_cache_observation(session.session_id, observation)
+    shared = json.loads(runtime_payloads[-1].decode("utf-8"))
+    assert shared["context_metadata"]["prompt_cache"] == observation
+
+    redis_available = False
+    assert not await cache.publish_prompt_cache_observation(
+        session.session_id, {**observation, "completed_at": 1_240.0}
+    )
+    assert not await cache.publish_prompt_cache_observation("session-not-cached", observation)
 
 
 @pytest.mark.asyncio
@@ -2453,3 +2663,54 @@ async def test_history_shrink_diagnostic_fires_only_without_compaction(
     cache.record_assembled_history(session.session_id, events[3:], estimator_identity="est:v1")
     assert not [r for r in caplog.records if "shrank" in r.getMessage()]
     await cache.aclose()
+
+
+# What the Intaris receiver counts per character of event text (intaris@5d913b80,
+# api/schemas.py SessionEvent: len(json.dumps(data, separators=(",", ":"))) <= 1 MiB):
+# "é" -> \u00e9 (6), "😀" -> \ud83d\ude00 (12), '"' -> \" (2), newline -> \n (2).
+_ESCAPED_RUN = 'é😀"\n'
+_ESCAPED_RUN_CHARS = 6 + 12 + 2 + 2
+_INTARIS_LIMIT = 1_048_576
+_CALIBRATION = {
+    "provider_id": "anthropic",
+    "model": "claude-opus-5-5",
+    "estimator_identity": "litellm:1.82.6:anthropic:litellm_native:v1",
+    "observed_ratio": 1.5565938274920174,
+    "applied_ratio": 1.5565938274920174,
+    "raw_prompt_tokens": 430453,
+    "actual_prompt_tokens": 670007,
+    "source_request_id": "llmr_d8e8bd4ec467",
+    "updated_at": "2026-11-19T01:05:12.679543+00:00",
+}
+
+
+def _response_event(content: str) -> dict[str, object]:
+    return {"content": content, "turn_id": "turn_1", "prompt_token_calibration": dict(_CALIBRATION)}
+
+
+def _content_filling_limit() -> str:
+    """Escaped and multibyte text that makes the event exactly as long as Intaris allows."""
+
+    # Every other character of the event is ASCII and counts once.
+    frame = len(json.dumps(_response_event(""), separators=(",", ":")))
+    runs, rest = divmod(_INTARIS_LIMIT - frame, _ESCAPED_RUN_CHARS)
+    return _ESCAPED_RUN * runs + "a" * rest
+
+
+def test_calibration_is_kept_on_an_event_exactly_at_the_intaris_limit() -> None:
+    data = _response_event(_content_filling_limit())
+
+    drop_prompt_token_calibration_if_oversized(data)
+
+    assert data["prompt_token_calibration"] == _CALIBRATION
+
+
+def test_calibration_is_dropped_when_the_event_would_exceed_the_intaris_limit() -> None:
+    content = _content_filling_limit() + "é"
+    data = _response_event(content)
+    # Its UTF-8 size is far below the limit; Intaris counts the escapes.
+    assert len(json.dumps(data, ensure_ascii=False).encode()) < _INTARIS_LIMIT * 0.6
+
+    drop_prompt_token_calibration_if_oversized(data)
+
+    assert data == {"content": content, "turn_id": "turn_1"}

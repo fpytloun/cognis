@@ -316,7 +316,9 @@ async def test_cold_page_delivers_more_than_four_bodies_with_constant_metadata_q
     items = [op.item for op in response.ops] if sync else response.items
     assert all(item.deliverable is not None for item in items)
     assert {item.deliverable.deliverable_id for item in items} == set(ids)
-    assert len(statements) <= 5
+    # Batched rows, three access predicates, the conversation and lineage
+    # positions: independent of the number of bodies.
+    assert len(statements) <= 6
     originals = [op.item for op in original.ops] if sync else original.items
     assert all(item.deliverable is None for item in originals)
 

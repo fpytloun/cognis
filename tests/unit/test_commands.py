@@ -13,6 +13,7 @@ from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.agent_direct import AGENT_DIRECT_KIND, agent_direct_context_ref
 from cognis.core.agent_loop import PauseWaiter, PendingPause
 from cognis.core.commands import CommandDispatcher, is_system_slash_command_message
+from cognis.core.compaction import SummaryPreparationFailed
 from cognis.core.session_cache import SessionCache
 from cognis.models.agent import AgentDefinition, AgentLLMConfig, AgentRuntimeProfile
 from cognis.models.session import (
@@ -177,7 +178,6 @@ class _TurnSchedulerWithTaskQueue:
 
 class _CompactionStrategy:
     def __init__(self) -> None:
-        self.compaction_threshold = 0.85
         self.calls: list[dict[str, object]] = []
         self.lock_probe: object | None = None
 
@@ -190,6 +190,35 @@ class _CompactionStrategy:
             method="skipped",
             reason="nothing_to_compact",
         )
+
+
+@pytest.fixture
+def detached_compaction(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """Prepares /compact's conversation request without a runtime; records each call."""
+    from cognis.core.inference_preparation import AuxiliaryInference
+
+    calls: list[dict[str, object]] = []
+
+    async def prepare(**kwargs: object) -> AuxiliaryInference:
+        calls.append(kwargs)
+        return AuxiliaryInference(
+            messages=[
+                {"role": "user", "content": "Earlier work."},
+                {"role": "user", "content": kwargs["instruction"]},
+            ],
+            tools=[{"type": "function", "function": {"name": "read"}}],
+            model="session-model",
+            provider_id="session-provider",
+            request_kwargs={"cache_breakpoint_index": [0]},
+            prompt_budget_tokens=180_000,
+        )
+
+    monkeypatch.setattr("cognis.core.commands.prepare_detached_inference", prepare)
+    return calls
+
+
+async def _runtime_factory(*args: object, **kwargs: object) -> object:
+    raise AssertionError("detached_compaction prepares the request")
 
 
 class _LockingAgentLoop:
@@ -224,6 +253,9 @@ class _SessionCache:
 
     def get_context_usage(self, _: str) -> dict[str, object] | None:
         return self.usage
+
+    async def acquire_context_snapshot(self, _: SessionModel) -> object:
+        return SimpleNamespace(last_event_seq=0)
 
     def get_model_override(self, _: str) -> str | None:
         return self.model_override
@@ -1428,22 +1460,25 @@ async def test_skill_command_reports_missing_skill(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_manual_compact_resolves_same_session_model_from_default_route() -> None:
+async def test_manual_compact_summarizes_with_the_conversation_request(
+    detached_compaction: list[dict[str, object]],
+) -> None:
+    """/compact asks the conversation's own request for the summary, not a text dump."""
+
     strategy = _CompactionStrategy()
-    resolve_model_target = AsyncMock(
-        return_value=(
-            "default-model",
-            SimpleNamespace(provider_id="default-provider"),
-        )
-    )
+    generate = AsyncMock(return_value={"choices": [{"message": {"content": "the summary"}}]})
+    scheduler = _TurnScheduler(cancelled=False)
+    scheduler._agent_loop = _LockingAgentLoop()
     dispatcher = CommandDispatcher(
         session_factory=None,
         session_manager=None,
         session_cache=_SessionCache(),
         compaction_strategy=strategy,
-        providers=SimpleNamespace(llm=SimpleNamespace(resolve_model_target=resolve_model_target)),
+        providers=SimpleNamespace(llm=SimpleNamespace(generate=generate)),
         pause_waiter=PauseWaiter(),
         notification_service=_NotificationService(),
+        turn_scheduler=scheduler,
+        skill_runtime_factory=_runtime_factory,
     )
 
     result = await dispatcher.dispatch(
@@ -1455,18 +1490,76 @@ async def test_manual_compact_resolves_same_session_model_from_default_route() -
     )
 
     assert result is not None
-    resolve_model_target.assert_awaited_once_with(
-        explicit_provider_id=None,
-        task_type="default",
-        acting_user_email="user@example.com",
-    )
-    model_context = cast(Any, strategy.calls[0]["model_context"])
-    assert model_context.model == "default-model"
-    assert model_context.provider_id == "default-provider"
+    # The strategy prepares the request inside its attempt.
+    assert detached_compaction == []
+    summary_request = await cast(Any, strategy.calls[0]["prepare_summary_request"])()
+    (prepared,) = detached_compaction
+    assert "<context_compaction>" in str(prepared["instruction"])
+    assert (
+        summary_request.model,
+        summary_request.provider_id,
+        summary_request.prompt_budget_tokens,
+    ) == ("session-model", "session-provider", 180_000)
+    assert await summary_request.summarize() == "the summary"
+    sent = generate.await_args
+    assert sent.args[0][-1]["content"] == prepared["instruction"]
+    assert sent.kwargs["tools"] == [{"type": "function", "function": {"name": "read"}}]
+    assert sent.kwargs["model"] == "session-model"
+    assert sent.kwargs["provider_id"] == "session-provider"
+    assert sent.kwargs["task_type"] == "compaction"
+    assert sent.kwargs["cache_breakpoint_index"] == [0]
 
 
 @pytest.mark.asyncio
-async def test_manual_compaction_without_summarized_events_does_not_rotate() -> None:
+async def test_manual_compact_preparation_failure_reaches_the_fallback_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed request preparation is a failed summary attempt, not a failed /compact."""
+
+    attempts: list[int] = []
+
+    async def prepare(**_: object) -> object:
+        attempts.append(1)
+        raise RuntimeError("model resolution failed")
+
+    monkeypatch.setattr("cognis.core.commands.prepare_detached_inference", prepare)
+    strategy = _CompactionStrategy()
+    scheduler = _TurnScheduler(cancelled=False)
+    scheduler._agent_loop = _LockingAgentLoop()
+    dispatcher = CommandDispatcher(
+        session_factory=None,
+        session_manager=None,
+        session_cache=_SessionCache(),
+        compaction_strategy=strategy,
+        providers=SimpleNamespace(llm=SimpleNamespace()),
+        pause_waiter=PauseWaiter(),
+        notification_service=_NotificationService(),
+        turn_scheduler=scheduler,
+        skill_runtime_factory=_runtime_factory,
+    )
+
+    result = await dispatcher.dispatch(
+        "/compact",
+        conversation=_conversation(),
+        session=_session(),
+        agent=_agent(),
+        user_email="user@example.com",
+    )
+
+    assert result is not None
+    # The strategy prepares the request and declares the failure, so it takes
+    # its fallback policy instead of failing /compact.
+    prepare_summary_request = cast(Any, strategy.calls[0]["prepare_summary_request"])
+    with pytest.raises(SummaryPreparationFailed) as failure:
+        await prepare_summary_request()
+    assert isinstance(failure.value.__cause__, RuntimeError)
+    assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+async def test_manual_compaction_without_summarized_events_does_not_rotate(
+    detached_compaction: list[dict[str, object]],
+) -> None:
     strategy = _CompactionStrategy()
     strategy.compact = AsyncMock(
         return_value=SimpleNamespace(
@@ -1478,23 +1571,18 @@ async def test_manual_compaction_without_summarized_events_does_not_rotate() -> 
         )
     )
     rotate_session = AsyncMock()
+    scheduler = _TurnScheduler(cancelled=False)
+    scheduler._agent_loop = _LockingAgentLoop()
     dispatcher = CommandDispatcher(
         session_factory=None,
         session_manager=SimpleNamespace(rotate_session=rotate_session),
         session_cache=_SessionCache(),
         compaction_strategy=strategy,
-        providers=SimpleNamespace(
-            llm=SimpleNamespace(
-                resolve_model_target=AsyncMock(
-                    return_value=(
-                        "default-model",
-                        SimpleNamespace(provider_id="default-provider"),
-                    )
-                )
-            )
-        ),
+        providers=SimpleNamespace(llm=SimpleNamespace()),
         pause_waiter=PauseWaiter(),
         notification_service=_NotificationService(),
+        turn_scheduler=scheduler,
+        skill_runtime_factory=_runtime_factory,
     )
 
     result = await dispatcher.dispatch(
@@ -1513,7 +1601,9 @@ async def test_manual_compaction_without_summarized_events_does_not_rotate() -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled", [False, True])
-async def test_manual_compact_publishes_first_class_runtime_lifecycle(cancelled: bool) -> None:
+async def test_manual_compact_publishes_first_class_runtime_lifecycle(
+    cancelled: bool, detached_compaction: list[dict[str, object]]
+) -> None:
     import asyncio
 
     strategy = _CompactionStrategy()
@@ -1545,16 +1635,11 @@ async def test_manual_compact_publishes_first_class_runtime_lifecycle(cancelled:
         session_manager=SimpleNamespace(rotate_session=rotate_session),
         session_cache=session_cache,
         compaction_strategy=strategy,
-        providers=SimpleNamespace(
-            llm=SimpleNamespace(
-                resolve_model_target=AsyncMock(
-                    return_value=("default-model", SimpleNamespace(provider_id="default"))
-                )
-            )
-        ),
+        providers=SimpleNamespace(llm=SimpleNamespace()),
         pause_waiter=PauseWaiter(),
         notification_service=_NotificationService(),
         turn_scheduler=scheduler,
+        skill_runtime_factory=_runtime_factory,
     )
 
     if cancelled:
@@ -1607,46 +1692,9 @@ async def test_manual_compact_publishes_first_class_runtime_lifecycle(cancelled:
 
 
 @pytest.mark.asyncio
-async def test_manual_compact_preserves_explicit_agent_model_context() -> None:
-    strategy = _CompactionStrategy()
-    resolve_model_target = AsyncMock()
-    dispatcher = CommandDispatcher(
-        session_factory=None,
-        session_manager=None,
-        session_cache=_SessionCache(),
-        compaction_strategy=strategy,
-        providers=SimpleNamespace(llm=SimpleNamespace(resolve_model_target=resolve_model_target)),
-        pause_waiter=PauseWaiter(),
-        notification_service=_NotificationService(),
-    )
-
-    result = await dispatcher.dispatch(
-        "/compact",
-        conversation=_conversation(),
-        session=_session(),
-        agent=AgentDefinition(
-            agent_id="agent-1",
-            owner_email="user@example.com",
-            name="Agent",
-            llm_config=AgentLLMConfig(
-                model="agent-model",
-                provider_id="agent-provider",
-                reasoning_effort="none",
-            ),
-        ),
-        user_email="user@example.com",
-    )
-
-    assert result is not None
-    resolve_model_target.assert_not_awaited()
-    model_context = cast(Any, strategy.calls[0]["model_context"])
-    assert model_context.model == "agent-model"
-    assert model_context.provider_id == "agent-provider"
-    assert model_context.reasoning_effort == "none"
-
-
-@pytest.mark.asyncio
-async def test_manual_compact_holds_session_lock_and_reloads_runtime() -> None:
+async def test_manual_compact_holds_session_lock_and_reloads_runtime(
+    detached_compaction: list[dict[str, object]],
+) -> None:
     strategy = _CompactionStrategy()
     agent_loop = _LockingAgentLoop()
     scheduler = _TurnScheduler(cancelled=False)
@@ -1669,6 +1717,7 @@ async def test_manual_compact_holds_session_lock_and_reloads_runtime() -> None:
         pause_waiter=PauseWaiter(),
         notification_service=_NotificationService(),
         turn_scheduler=scheduler,
+        skill_runtime_factory=_runtime_factory,
     )
 
     result = await dispatcher.dispatch(
@@ -1688,9 +1737,12 @@ async def test_manual_compact_holds_session_lock_and_reloads_runtime() -> None:
 
 
 @pytest.mark.asyncio
-async def test_manual_compact_blocks_concurrent_turn_admission_until_command_finishes() -> None:
+async def test_manual_compact_blocks_concurrent_turn_admission_until_command_finishes(
+    detached_compaction: list[dict[str, object]],
+) -> None:
     strategy = _CompactionStrategy()
     scheduler = _TurnScheduler(cancelled=False)
+    scheduler._agent_loop = _LockingAgentLoop()
     scheduler.runtime = (_conversation(), _session(), _agent(), False)
     compaction_started = asyncio.Event()
     finish_compaction = asyncio.Event()
@@ -1716,6 +1768,7 @@ async def test_manual_compact_blocks_concurrent_turn_admission_until_command_fin
         pause_waiter=PauseWaiter(),
         notification_service=_NotificationService(),
         turn_scheduler=scheduler,
+        skill_runtime_factory=_runtime_factory,
     )
 
     compact_task = asyncio.create_task(
@@ -1786,7 +1839,9 @@ async def test_manual_compact_rechecks_busy_state_after_waiting_for_admission() 
 
 
 @pytest.mark.asyncio
-async def test_manual_compact_transfers_lock_when_reload_changes_active_session() -> None:
+async def test_manual_compact_transfers_lock_when_reload_changes_active_session(
+    detached_compaction: list[dict[str, object]],
+) -> None:
     strategy = _CompactionStrategy()
     agent_loop = _LockingAgentLoop()
     scheduler = _TurnScheduler(cancelled=False)
@@ -1810,6 +1865,7 @@ async def test_manual_compact_transfers_lock_when_reload_changes_active_session(
         pause_waiter=PauseWaiter(),
         notification_service=_NotificationService(),
         turn_scheduler=scheduler,
+        skill_runtime_factory=_runtime_factory,
     )
 
     result = await dispatcher.dispatch(
@@ -2624,6 +2680,19 @@ async def test_new_channel_session_clears_execution_paths_but_preserves_routing(
     reset_active_executor = AsyncMock(return_value=True)
     monkeypatch.setattr(store_queries, "update_conversation_context_data", update_context_data)
     monkeypatch.setattr(store_queries, "reset_conversation_active_executor", reset_active_executor)
+    stored_context = {
+        "channel_type": "signal",
+        "account_id": "acct-1",
+        "chat_id": "chat-1",
+        "thread_id": None,
+        "workspace_root": "/home/alice/src/sample-app",
+        "working_directory": "/home/alice/src/sample-app",
+    }
+    monkeypatch.setattr(
+        store_queries,
+        "get_conversation_for_update",
+        AsyncMock(return_value=SimpleNamespace(context_data=stored_context)),
+    )
     pause_waiter = PauseWaiter()
     pause_waiter.register(
         PendingPause(
@@ -3358,18 +3427,10 @@ async def test_context_reports_effective_prompt_budget() -> None:
                 "reserve_output_tokens": 500_000,
                 "effective_reserve_output_tokens": 32_768,
                 "effective_prompt_budget": 1_015_808,
-                "loop_pressure_threshold": 965_017,
-                "projection_policy": {
-                    "phase": "within_turn",
-                    "pressure_mode": "normal",
-                    "steady_target_tokens": 320_000,
-                    "burst_target_tokens": 600_000,
-                    "hard_prompt_tokens": 660_000,
-                    "cross_turn_tool_budget_tokens": 57_600,
-                    "within_turn_tool_budget_tokens": 228_000,
-                    "preserve_recent_tool_groups": 20,
-                    "preserve_recent_tool_bytes": 912_000,
-                    "max_historical_tool_result_bytes": 25_600,
+                "context_projection_policy": {
+                    "trigger_tokens": 863_436,
+                    "cross_turn_target_tokens": 253_952,
+                    "within_turn_target_tokens": 355_532,
                 },
                 "last_llm_usage": {
                     "prompt_tokens": 12_345,
@@ -3381,7 +3442,7 @@ async def test_context_reports_effective_prompt_budget() -> None:
                 },
             }
         ),
-        compaction_strategy=SimpleNamespace(compaction_threshold=0.85),
+        compaction_strategy=SimpleNamespace(),
         providers=SimpleNamespace(
             llm=SimpleNamespace(
                 get_model_info=AsyncMock(return_value=SimpleNamespace(context_window=1_048_576))
@@ -3407,15 +3468,12 @@ async def test_context_reports_effective_prompt_budget() -> None:
         "Requested output tokens: 500,000 (controller reserve: 32,768 for prompt budgeting)"
         in result.text
     )
-    assert "Effective prompt budget: 1,015,808 tokens" in result.text
-    assert "Loop pressure threshold: 965,017 tokens" in result.text
-    assert "Projection policy: within_turn / normal" in result.text
-    assert "Projection prompt targets: 320,000 steady, 600,000 burst, 660,000 hard" in result.text
-    assert "Projection tool budgets: 57,600 cross-turn, 228,000 within-turn tokens" in result.text
+    assert "Prompt budget: 1,015,808 tokens" in result.text
     assert (
-        "Projection retention: 20 recent groups, 912,000 recent bytes, 25,600 historical bytes"
+        "Context projection: at 863,436 tokens, down to 253,952 at turn start or 355,532 within a turn"
         in result.text
     )
+    assert "Context status: healthy" in result.text
     assert "Last LLM call tokens: 12,345 prompt, 678 completion, 13,023 total" in result.text
     assert "Last LLM call cache read tokens: 7,277" in result.text
     assert "Last LLM call cache write tokens: 249" in result.text

@@ -115,8 +115,10 @@ def test_multimodal_block_count_matches_native_without_network() -> None:
         },
     ]
     provider = LiteLLMProvider(object())  # type: ignore[arg-type]
+    # The provider counts images with LiteLLM's default image count so it never
+    # fetches image URLs; the native reference uses the same mode.
     assert provider.count_messages_tokens(messages, "gpt-4o") == litellm.token_counter(
-        model="gpt-4o", messages=messages
+        model="gpt-4o", messages=messages, use_default_image_token_count=True
     )
 
 

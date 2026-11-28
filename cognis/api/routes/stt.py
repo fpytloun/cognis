@@ -25,8 +25,10 @@ from cognis.api.common import (
 from cognis.api.models import SttTranscribeResponse
 from cognis.audio.preprocessing import normalize_audio_mime_type
 from cognis.core.artifact_revisions import ContentActor
-from cognis.core.speech import MAX_AUDIO_BYTES, SpeechService
+from cognis.core.speech import SPEECH_MEMORY_MAX_BYTES, SpeechService
 from cognis.logging import get_logger
+from cognis.providers.llm.stt_segments import AudioTooLarge
+from cognis.store.models import RECORDING_FAMILY_PURPOSES
 from cognis.store.queries import get_artifact_record
 
 logger = get_logger(__name__)
@@ -34,7 +36,7 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/v1/stt", tags=["stt"])
 
 
-_MAX_AUDIO_BYTES = MAX_AUDIO_BYTES
+_MAX_AUDIO_BYTES = SPEECH_MEMORY_MAX_BYTES
 
 
 def _is_audio_mime(mime_type: str | None) -> bool:
@@ -81,9 +83,7 @@ async def transcribe_stt(
             raise api_exception(400, "validation_error", "Empty audio file")
         if len(audio_bytes) > _MAX_AUDIO_BYTES:
             raise api_exception(
-                413,
-                "payload_too_large",
-                "Audio exceeds 25MB transcription limit",
+                413, "payload_too_large", "Audio exceeds the transcription size limit"
             )
         filename = file.filename or "voice-input.webm"
         guessed = mimetypes.guess_type(filename)[0]
@@ -96,12 +96,15 @@ async def transcribe_stt(
         artifact_store = request.app.state.artifact_store
         async with request.app.state.session_factory() as session:
             row = await get_artifact_record(session, artifact_id)
-        if row is None or row.status == "deleted":
+        # A recording is transcribed by its own worker; its audio is not an STT input (D21).
+        if row is None or row.status == "deleted" or row.purpose in RECORDING_FAMILY_PURPOSES:
             raise api_exception(404, "not_found", "Artifact not found")
         if row.owner_email != user.email:
             raise api_exception(404, "not_found", "Artifact not found")
         if row.size_bytes > _MAX_AUDIO_BYTES:
-            raise api_exception(413, "payload_too_large", "Audio exceeds 25MB transcription limit")
+            raise api_exception(
+                413, "payload_too_large", "Audio exceeds the transcription size limit"
+            )
         if not _is_audio_mime(row.mime_type):
             raise api_exception(400, "validation_error", "Artifact is not an audio file")
         audio_bytes, content_type = await artifact_store.async_load(
@@ -126,6 +129,8 @@ async def transcribe_stt(
             language=language,
             prompt=prompt,
         )
+    except AudioTooLarge as exc:
+        raise api_exception(413, "payload_too_large", str(exc)) from exc
     except ValueError as exc:
         raise api_exception(400, "validation_error", str(exc)) from exc
     except Exception as exc:

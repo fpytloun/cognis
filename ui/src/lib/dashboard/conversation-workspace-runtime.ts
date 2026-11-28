@@ -164,7 +164,7 @@ export function startConversationWorkspace(): () => void {
       if (id && ids().has(id)) queue(id);
       else if (!id) refreshAll();
     }
-    if (['work_invalidated', 'conversation_runtime_snapshot'].includes(event.type)) {
+    if (event.type === 'work_invalidated') {
       backgroundQueued = true; schedule();
     }
   });

@@ -99,7 +99,10 @@ class ExecutorUsageObserver:
     """Bounded byte/item buffer; physical adapters alone own the attempts."""
 
     def __init__(
-        self, context: UsageAttemptContext, media_operation: UsageMediaOperation | None = None
+        self,
+        context: UsageAttemptContext,
+        media_operation: UsageMediaOperation | None = None,
+        input_audio_ms: int | None = None,
     ) -> None:
         self.events: list[UsageObservation] = []
         self.pending_bytes = 0
@@ -116,6 +119,7 @@ class ExecutorUsageObserver:
             context.selection.provider_id,
             context.selection.effective_model,
             media_operation=media_operation,
+            input_audio_ms=input_audio_ms,
         )
 
     def try_emit(self, observation: UsageObservation) -> bool:
@@ -194,8 +198,11 @@ def executor_observer(metadata: dict[str, Any] | None) -> ExecutorUsageObserver 
             "video_extend",
         }:
             operation = None
+        audio_ms = (metadata or {}).get("cognis_input_audio_ms")
+        if type(audio_ms) is not int or audio_ms < 0 or operation != "transcribe":
+            audio_ms = None
         return (
-            ExecutorUsageObserver(UsageAttemptContext.model_validate(raw), operation)
+            ExecutorUsageObserver(UsageAttemptContext.model_validate(raw), operation, audio_ms)
             if raw
             else None
         )

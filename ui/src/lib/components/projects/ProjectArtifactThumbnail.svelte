@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import FileText from 'lucide-svelte/icons/file-text';
-  import { api } from '$lib/api/client';
+  import { signedArtifactUrl } from '$lib/attachments/signed-urls';
   import type { ProjectActivity } from '$lib/types/api';
 
   let { artifact } = $props<{ artifact: ProjectActivity['artifacts'][number] }>();
@@ -18,16 +18,26 @@
     return () => observer.disconnect();
   });
 
+  // Activity reloads hand over a fresh artifact object; sign a URL again only
+  // for a different file, or when the previous attempt failed.
+  const artifactId = $derived(artifact.artifact_id);
+  const isImage = $derived(artifact.mime_type.startsWith('image/'));
+  let attempt = $state(0);
   $effect(() => {
-    const id = artifact.artifact_id;
-    const image = artifact.mime_type.startsWith('image/');
+    void artifact;
+    untrack(() => { if (failed) attempt++; });
+  });
+  $effect(() => {
+    const id = artifactId;
+    const image = isImage;
+    void attempt;
     let cancelled = false;
     url = null;
     failed = false;
     if (visible && image) {
       // The view URL is an HTML viewer; use the authenticated raw-file URL for img.
-      void api.artifacts.signedUrl(id, 900, 'download').then((result) => {
-        if (!cancelled) url = result.url;
+      void signedArtifactUrl(id, 900, 'download').then((signed) => {
+        if (!cancelled) url = signed;
       }).catch(() => { if (!cancelled) failed = true; });
     }
     return () => { cancelled = true; };

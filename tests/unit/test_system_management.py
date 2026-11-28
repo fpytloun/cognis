@@ -30,8 +30,9 @@ from cognis.models.config import ModelInfo
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.runtime_context import RuntimeAccessContext
 from cognis.store.database import create_engine, create_session_factory
+from cognis.store.models import Agent as AgentRow
 from cognis.store.models import Base
-from cognis.store.queries import create_llm_provider, create_user, upsert_setting
+from cognis.store.queries import create_agent, create_llm_provider, create_user, upsert_setting
 from cognis.tools.builtin.system_management import system_management_tools
 from cognis.tools.introspection import audit_tool_descriptors
 
@@ -85,7 +86,7 @@ async def deps(tmp_path: Path):
             category="web",
         )
         await upsert_setting(
-            session, key="session.compaction_threshold", value=0.75, category="session"
+            session, key="session.step_timeout_seconds", value=7200, category="session"
         )
         await session.commit()
     llm = SimpleNamespace(
@@ -338,19 +339,19 @@ async def test_settings_hot_apply_failure_restores_durable_state(deps):
     async with deps.session_factory() as session:
         from cognis.store.queries import get_setting
 
-        row = await get_setting(session, "session.compaction_threshold")
+        row = await get_setting(session, "session.step_timeout_seconds")
     with pytest.raises(HTTPException) as caught:
         await deps.settings.put(
-            key="session.compaction_threshold",
-            value=0.8,
+            key="session.step_timeout_seconds",
+            value=3600,
             updated_by=EMAIL,
             expected_updated_at=row.updated_at.isoformat(),
         )
     assert caught.value.status_code == 500
     current = json.loads(
-        (await call(deps, "manage_settings", "get", key="session.compaction_threshold")).output
+        (await call(deps, "manage_settings", "get", key="session.step_timeout_seconds")).output
     )
-    assert current["value"] == 0.75
+    assert current["value"] == 7200
 
 
 async def test_executor_create_preview_update_and_delete(deps):
@@ -392,6 +393,93 @@ async def test_executor_create_preview_update_and_delete(deps):
     )
     assert not deleted.is_error
     deps.executors.fence.assert_awaited_once_with("remote-test")
+
+
+async def test_executor_runtime_observations_do_not_conflict_with_config_updates(deps):
+    """Heartbeats and call snapshots between read and update must not invalidate it."""
+    from datetime import UTC, datetime
+
+    from cognis.core.executor_connection_ownership import ExecutorConnectionOwnership
+    from cognis.store.queries import update_executor_runtime_state
+
+    deps = replace(
+        deps,
+        executors=replace(deps.executors, websocket=SimpleNamespace(get_connection=Mock())),
+    )
+    payload = {"executor_id": "remote-test", "name": "Remote", "executor_type": "websocket"}
+    assert not (await call(deps, "manage_executors", "create", payload=payload)).is_error
+    read = json.loads(
+        (await call(deps, "manage_executors", "get", executor_id="remote-test")).output
+    )
+
+    ownership = ExecutorConnectionOwnership(deps.session_factory, "controller-a:boot-a")
+    owner = await ownership.takeover_validated("remote-test", token_version=0)
+    assert owner is not None
+    await asyncio.sleep(0.01)
+    async with deps.session_factory() as session:
+        assert await ownership.update_runtime_state(
+            session,
+            owner,
+            runtime_metadata={"call_snapshot": {"seq": 1}},
+            last_observed_at=datetime.now(UTC),
+        )
+        await session.commit()
+    await asyncio.sleep(0.01)
+    async with deps.session_factory() as session:
+        assert await update_executor_runtime_state(
+            session,
+            "remote-test",
+            runtime_state="ready",
+            last_observed_at=datetime.now(UTC),
+        )
+        await session.commit()
+
+    for action, extra in (
+        ("update", {"payload": {"config": {"program_runtime": {"host_enabled": True}}}}),
+        ("set_default", {}),
+    ):
+        result = await call(
+            deps,
+            "manage_executors",
+            action,
+            executor_id="remote-test",
+            expected_updated_at=read["updated_at"],
+            preview=True,
+            **extra,
+        )
+        assert not result.is_error, result.output
+    applied = await call(
+        deps,
+        "manage_executors",
+        "update",
+        executor_id="remote-test",
+        expected_updated_at=read["updated_at"],
+        payload={
+            "expected_config_version": read["desired_config_version"],
+            "config": {"program_runtime": {"host_enabled": True}},
+        },
+    )
+    assert not applied.is_error, applied.output
+
+    # A real configuration change still invalidates the earlier read.
+    stale = await call(
+        deps,
+        "manage_executors",
+        "update",
+        executor_id="remote-test",
+        expected_updated_at=read["updated_at"],
+        payload={"name": "Renamed"},
+    )
+    assert stale.is_error and "configuration_conflict" in stale.output
+    stale_version = await call(
+        deps,
+        "manage_executors",
+        "update",
+        executor_id="remote-test",
+        expected_updated_at=json.loads(applied.output)["executor"]["updated_at"],
+        payload={"expected_config_version": read["desired_config_version"], "name": "Renamed"},
+    )
+    assert stale_version.is_error and "executor_config_conflict" in stale_version.output
 
 
 @pytest.mark.parametrize(
@@ -520,6 +608,79 @@ async def test_profile_snapshot_ignores_stale_local_registry_and_protects_revisi
     assert not reset.is_error
     newest = json.loads((await call(other, "manage_settings", "step_profiles_list")).output)
     assert newest["revision"] != original["revision"]  # no absent -> present -> absent ABA
+
+
+async def test_agent_tool_duplicates_and_deletes_a_profile_in_use_with_a_replacement(deps):
+    from cognis.store.step_profiles import seed_step_profiles
+
+    async with deps.session_factory() as session:
+        await seed_step_profiles(session)
+        await session.commit()
+    listed = json.loads((await call(deps, "manage_settings", "step_profiles_list")).output)
+    previewed = await call(
+        deps,
+        "manage_settings",
+        "step_profiles_duplicate",
+        profile_id="system:research",
+        new_profile_id="research-copy",
+        preview=True,
+    )
+    assert not previewed.is_error, previewed.output
+    assert json.loads(previewed.output)["result"]["preview"] is True
+    after_preview = json.loads((await call(deps, "manage_settings", "step_profiles_list")).output)
+    # A dry run creates nothing and leaves the revision alone.
+    assert after_preview == listed
+    duplicated = await call(
+        deps,
+        "manage_settings",
+        "step_profiles_duplicate",
+        profile_id="system:research",
+        new_profile_id="research-copy",
+        new_name="Research copy",
+    )
+    assert not duplicated.is_error, duplicated.output
+    copy = json.loads(duplicated.output)["result"]
+    assert copy["is_custom"] and copy["name"] == "Research copy"
+    assert (
+        copy["config"]["matrix"]
+        == next(p for p in listed["profiles"] if p["profile_id"] == "system:research")["config"][
+            "matrix"
+        ]
+    )
+    async with deps.session_factory() as session:
+        await create_agent(
+            session,
+            agent_id="profiled-agent",
+            owner_email=EMAIL,
+            name="Profiled",
+            tools={"step_profile_id": "research-copy"},
+        )
+        await session.commit()
+    revision = json.loads((await call(deps, "manage_settings", "step_profiles_list")).output)[
+        "revision"
+    ]
+
+    blocked = await call(
+        deps,
+        "manage_settings",
+        "step_profiles_reset",
+        profile_id="research-copy",
+        expected_revision=revision,
+    )
+    assert blocked.is_error and blocked.metadata["status_code"] == 409
+    deleted = await call(
+        deps,
+        "manage_settings",
+        "step_profiles_reset",
+        profile_id="research-copy",
+        expected_revision=revision,
+        replacement_profile_id="system:review",
+    )
+
+    assert not deleted.is_error, deleted.output
+    async with deps.session_factory() as session:
+        agent = await session.get(AgentRow, "profiled-agent")
+        assert agent is not None and agent.tools["step_profile_id"] == "system:review"
 
 
 async def test_profile_invalid_mode_is_validation_error(deps):

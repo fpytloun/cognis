@@ -1,4 +1,4 @@
-import { fireEvent, render as renderComponent, screen } from '@testing-library/svelte';
+import { fireEvent, render as renderComponent, screen, waitFor } from '@testing-library/svelte';
 import { describe, expect, it } from 'vitest';
 
 import RichDeliverable from './RichDeliverable.svelte';
@@ -124,7 +124,18 @@ describe('section_header block', () => {
 });
 
 describe('metric progress bar', () => {
-  it('renders an accessible progressbar with value/max/label from block.progress', () => {
+  it('renders the latest metric value when the payload changes during loading', async () => {
+    const { rerender } = render({
+      payload: { blocks: [{ type: 'metric', title: 'Stock', value: 40 }] },
+    });
+
+    await rerender({ payload: { blocks: [{ type: 'metric', title: 'Stock', value: 50 }] } });
+
+    expect(await screen.findByText('50')).toBeInTheDocument();
+    expect(screen.queryByText('40')).not.toBeInTheDocument();
+  });
+
+  it('renders an accessible progressbar with value/max/label from block.progress', async () => {
     render({
       payload: {
         blocks: [{
@@ -134,19 +145,20 @@ describe('metric progress bar', () => {
       },
     });
 
-    const bar = screen.getByRole('progressbar');
+    const bar = await screen.findByRole('progressbar');
     expect(bar).toHaveAttribute('aria-valuenow', '61');
     expect(bar).toHaveAttribute('aria-valuemin', '0');
     expect(bar).toHaveAttribute('aria-valuemax', '100');
     expect(screen.getByText('38.4 / 63 GB')).toBeTruthy();
   });
 
-  it('renders no progress bar when block.progress is absent', () => {
+  it('renders no progress bar when block.progress is absent', async () => {
     render({ payload: { blocks: [{ type: 'metric', title: 'Disk used', value: '61%' }] } });
+    await screen.findByText('Disk used');
     expect(screen.queryByRole('progressbar')).toBeNull();
   });
 
-  it('keeps accessible progress values within their declared range', () => {
+  it('keeps accessible progress values within their declared range', async () => {
     render({
       payload: {
         blocks: [
@@ -157,6 +169,7 @@ describe('metric progress bar', () => {
       },
     });
 
+    await waitFor(() => expect(screen.getAllByRole('progressbar')).toHaveLength(3));
     const bars = screen.getAllByRole('progressbar');
     expect(bars[0]).toHaveAttribute('aria-valuenow', '100');
     expect(bars[1]).toHaveAttribute('aria-valuenow', '0');
@@ -329,7 +342,7 @@ describe('typed table cells', () => {
 });
 
 describe('capacity-dashboard fixture scenario', () => {
-  it('exists and renders without any unsupported block fallback', () => {
+  it('exists and renders without any unsupported block fallback', async () => {
     expect(capacityDashboardScenario).toBeTruthy();
     const { container, queryByText } = render({
       title: capacityDashboardScenario!.title,
@@ -337,6 +350,7 @@ describe('capacity-dashboard fixture scenario', () => {
       payload: capacityDashboardScenario!.payload,
     });
 
+    await waitFor(() => expect(container.querySelectorAll('[data-rich-block-type="metric"] [role="progressbar"]')).toHaveLength(4));
     expect(queryByText(/Unsupported block:/)).toBeNull();
     expect(container.querySelector('[data-testid="rich-deliverable"]')).toHaveAttribute('data-presentation', 'dashboard');
     expect(container.querySelector('[data-testid="rich-deliverable"]')).toHaveAttribute('data-rich-canvas', 'wide');

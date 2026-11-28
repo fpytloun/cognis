@@ -38,6 +38,20 @@ async def grant_referenced_inputs(
         if target.agent_id.startswith("system:")
         else target.agent_id
     )
+    # An existing input grant makes add_grant a no-op, so its authorization
+    # need not be rebuilt (consecutive steps of one session hand over the same refs).
+    refs -= set(
+        await session.scalars(
+            sa.select(ArtifactGrantRow.content_ref).where(
+                ArtifactGrantRow.owner_email == owner_email,
+                ArtifactGrantRow.agent_id == recipient,
+                ArtifactGrantRow.source == "input",
+                ArtifactGrantRow.content_ref.in_(refs),
+            )
+        )
+    )
+    if not refs:
+        return
     for model, ref_col in (
         (ArtifactRecordRow, ArtifactRecordRow.artifact_id),
         (DeliverableRow, DeliverableRow.deliverable_id),

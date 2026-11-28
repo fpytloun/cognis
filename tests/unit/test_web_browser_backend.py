@@ -1281,6 +1281,48 @@ async def test_handle_web_fetch_empty_verification_page_attempts_browser_fallbac
 
 
 @pytest.mark.asyncio
+async def test_handle_web_fetch_reads_old_reddit_through_www_reddit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logged-out old.reddit.com always redirects to its login page."""
+    from cognis.tools.executor.web import handlers
+
+    fetched_urls: list[str] = []
+
+    class _FakePrimary:
+        async def fetch(self, url: str, **_: Any) -> ToolResult:
+            fetched_urls.append(url)
+            return ToolResult(output="HTTP 403: Blocked", is_error=True)
+
+    class _FakeBrowser:
+        async def fetch(self, url: str, **_: Any) -> ToolResult:
+            fetched_urls.append(url)
+            return ToolResult(output="PuraMax owner thread")
+
+    monkeypatch.setattr(
+        handlers,
+        "resolve_fetch_backend",
+        lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
+    )
+    monkeypatch.setattr(handlers, "get_browser_fetch_backend", lambda metadata: _FakeBrowser())
+
+    ctx = _FakeContext({"web_fetch_backend": "direct", "web_fetch_fallback_browser": True})
+    result = await handlers.handle_web_fetch(
+        {"url": "old.reddit.com/r/petkit/search/?q=PuraMax&restrict_sr=on"}, ctx
+    )
+
+    expected = "https://www.reddit.com/r/petkit/search/?q=PuraMax&restrict_sr=on"
+    assert fetched_urls == [expected, expected]
+    assert not result.is_error
+    assert "PuraMax owner thread" in result.output
+    metadata = result.metadata or {}
+    assert (
+        metadata.get("requested_url") == "old.reddit.com/r/petkit/search/?q=PuraMax&restrict_sr=on"
+    )
+    assert metadata.get("url_rewritten_to") == expected
+
+
+@pytest.mark.asyncio
 async def test_handle_web_fetch_preserves_partial_primary_when_browser_fallback_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -271,6 +271,7 @@ def build_work_projection(
     before_cursor: str | None,
     server_time: str,
     workstreams: Iterable[WorkstreamRef] = (),
+    session_stream_ids: Mapping[str, str] | None = None,
     graph_fingerprint: str | None = None,
     graph_truncated: bool = False,
     work_revision: int = 0,
@@ -295,6 +296,13 @@ def build_work_projection(
     workstream_by_stream = {
         f"intaris:{node.event_store_session_id}": node for node in workstream_list
     }
+    # Logical nodes represent all rotation members, not just their current session.
+    if session_stream_ids is not None:
+        for node in workstream_list:
+            for session_id in node.backing_session_ids:
+                stream_id = session_stream_ids.get(session_id)
+                if stream_id is not None:
+                    workstream_by_stream[f"intaris:{stream_id}"] = node
     roots = _trusted_work_roots(ordered, derive_from_files=complete_files)
     final_deliverable: WorkDeliverable | None = None
     primary_deliverable: WorkDeliverable | None = None

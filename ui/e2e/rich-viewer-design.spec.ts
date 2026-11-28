@@ -35,6 +35,8 @@ test('embedded full-view theme and keyboard close', async ({ page }) => {
   const trigger = viewer.getByRole('button', { name: 'Open full view' });
   await trigger.click();
   const full = page.getByTestId('rich-deliverable-full-view');
+  // The header names the document; scrolled away, the capsule carries its identity (icon and label).
+  await full.locator('.rich-full-panel').evaluate(panel => { panel.scrollTop = 1200; });
   await expect(full.getByTestId('rich-viewer-identity')).toHaveText('ORBIT');
   await page.evaluate(() => { document.documentElement.dataset.resolvedTheme = 'dark'; });
   await expect(full).toHaveAttribute('data-viewer-theme', 'dark');
@@ -44,7 +46,7 @@ test('embedded full-view theme and keyboard close', async ({ page }) => {
   await expect(trigger).toBeFocused();
 });
 
-test('desktop full-view collapsed contents reopens beside the title', async ({ page }) => {
+test('desktop full-view collapsed contents reopens from the toolbar toggle', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto('/rich-deliverable-fixture?scenario=design-document-composed&surface=embedded&width=1440');
   const trigger = page.getByTestId('rich-deliverable').getByRole('button', { name: 'Open full view' });
@@ -53,9 +55,10 @@ test('desktop full-view collapsed contents reopens beside the title', async ({ p
   await expect(full.locator('aside.rich-toc')).toBeVisible();
   await full.locator('aside.rich-toc').getByRole('button', { name: 'Close table of contents' }).click();
   const openToc = full.getByRole('button', { name: 'Open table of contents' });
-  await expect(openToc.locator('svg')).toHaveAttribute('data-viewer-icon', 'expand');
-  const title = await full.locator('.viewer-title').boundingBox();
-  expect((await openToc.boundingBox())!.x).toBeLessThan(title!.x);
+  await expect(openToc.locator('svg')).toHaveAttribute('data-viewer-icon', 'contents');
+  // The toggle leads the floating toolbar, ahead of its actions.
+  const actions = await full.locator('[data-find-actions]').first().boundingBox();
+  expect((await openToc.boundingBox())!.x).toBeLessThan(actions!.x);
   await openToc.click();
   await expect(full.locator('aside.rich-toc')).toBeVisible();
   await page.keyboard.press('Escape');

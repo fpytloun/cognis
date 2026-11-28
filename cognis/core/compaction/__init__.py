@@ -32,12 +32,20 @@ from cognis.core.compaction.strategy import (
     CompactionModelContext,
     CompactionResult,
     CompactionStrategy,
+    LiveSummaryRequest,
+    PrepareSummaryRequest,
+    SummaryPreparationFailed,
+    live_compaction_instruction,
 )
 
 __all__ = [
     "CompactionStrategy",
     "CompactionResult",
     "CompactionModelContext",
+    "LiveSummaryRequest",
+    "PrepareSummaryRequest",
+    "SummaryPreparationFailed",
+    "live_compaction_instruction",
     "LONG_LIVED_CHAT_COMPACTION_ADDENDUM",
     "COMPACTION_TOTAL",
     "COMPACTION_FALLBACK_USED",

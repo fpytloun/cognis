@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from jsonschema import Draft7Validator, SchemaError, ValidationError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from cognis.logging import get_logger
 
@@ -124,20 +126,34 @@ def validate_tool_arguments(
     effective_schema = _narrow_oneof_branch(schema, raw_arguments) or schema
 
     try:
-        validator = Draft7Validator(effective_schema)
+        Draft7Validator.check_schema(effective_schema)
     except SchemaError:
-        # Fail open on a bad schema — this is a controller programming
-        # error; we should not break production tool calls for it.
+        # MCP servers publish slightly non-conforming schemas (for example a
+        # duplicated ``required`` entry). Keep validating what the schema does
+        # express rather than rejecting the tool or skipping its checks.
         logger.warning(
-            "tool_arguments: invalid schema for tool; skipping validation",
+            "tool_arguments: tool schema does not conform to Draft 7",
             extra={"extra_data": {"tool_name": tool_name}},
         )
-        return None
 
-    errors: list[ValidationError] = sorted(
-        validator.iter_errors(raw_arguments),
-        key=lambda err: err.path,
-    )
+    # An empty registry resolves local refs only; tool schemas come from MCP
+    # servers and agents, so validation must never fetch a remote $ref.
+    validator = Draft7Validator(effective_schema, registry=Registry())
+    try:
+        errors: list[ValidationError] = sorted(
+            validator.iter_errors(raw_arguments),
+            key=lambda err: err.path,
+        )
+    except Unresolvable as exc:
+        return ToolArgumentError(
+            tool_name=tool_name,
+            reason="unresolvable_schema_reference",
+            message=(
+                f"Tool {tool_name!r} has a schema reference that cannot be resolved "
+                "offline, so its arguments cannot be validated and the call was not run."
+            ),
+            errors=[type(exc).__name__],
+        )
     if not errors:
         return None
 

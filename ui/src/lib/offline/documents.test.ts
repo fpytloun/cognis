@@ -240,7 +240,7 @@ describe('application operations across documents', () => {
     a.dispose(); b.dispose();
   });
 
-  it('an interrupted upload cannot be silently repeated by a sibling window', async () => {
+  it('re-sends an interrupted upload only after the old attempt settles', async () => {
     const { a, b } = await documents();
     const rows = new Map<string, StoredAttachmentBlob>();
     const blobs = Object.assign(new AttachmentBlobStore(undefined), {
@@ -249,7 +249,11 @@ describe('application operations across documents', () => {
       delete: async (id: string) => { rows.delete(id); }, prune: async () => {},
     });
     const pending = deferred<AttachmentRef>();
-    const upload = vi.fn(() => pending.promise);
+    const retried = { artifact_id: 'retried-fixture-result', kind: 'file', filename: 'retained.txt',
+      mime_type: 'application/octet-stream', size_bytes: 8 };
+    const upload = vi.fn()
+      .mockImplementationOnce(() => pending.promise)
+      .mockImplementationOnce(async () => retried);
     const first = new AttachmentUploadManager(blobs, upload, () => crypto.randomUUID(),
       () => ({ lease: a.capture(), coordination: a, blobs }));
     const ref = first.stage(new File(['retained'], 'retained.txt'));
@@ -259,15 +263,18 @@ describe('application operations across documents', () => {
     await b.verified('first@cognis.test');
     const next = new AttachmentUploadManager(blobs, upload, () => crypto.randomUUID(),
       () => ({ lease: b.capture(), coordination: b, blobs }));
-    const rejected = expect(next.resolve(ref)).rejects.toMatchObject({ code: 'upload_outcome_uncertain' });
+    const resolved = next.resolve(ref);
     // A transport that ignores abort must settle before the old lock is
     // released; otherwise a second request could overlap it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(upload).toHaveBeenCalledTimes(1);
     pending.resolve({ artifact_id: 'late-fixture-result', kind: 'file', filename: 'retained.txt',
       mime_type: 'application/octet-stream', size_bytes: 8 });
     await oldResult;
-    await rejected;
-    expect(upload).toHaveBeenCalledTimes(1);
-    expect(rows.get(ref.local_id!)?.blob).toBeTruthy();
+    // The lost outcome may have staged an artifact; only the retry is referenced.
+    expect(await resolved).toMatchObject({ artifact_id: 'retried-fixture-result' });
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(rows.get(ref.local_id!)?.result).toMatchObject({ artifact_id: 'retried-fixture-result' });
     a.dispose(); b.dispose();
   });
 

@@ -17,6 +17,8 @@
     description = 'Choose the primary agent for the new conversation.',
     confirmLabel = 'Create conversation',
     profileOnly = false,
+    withMessage = false,
+    message = $bindable(''),
     busy = false,
     error = '',
     oncancel,
@@ -32,6 +34,9 @@
     description?: string;
     confirmLabel?: string;
     profileOnly?: boolean;
+    /** Offer an optional first message; without one the chat opens with a draft. */
+    withMessage?: boolean;
+    message?: string;
     busy?: boolean;
     error?: string;
     oncancel: () => void;
@@ -116,6 +121,13 @@
             <p class="mt-2 text-xs text-muted">This agent is shared with you through a project and works only there.</p>
           {/if}
         </div>
+      {/if}
+      {#if withMessage}
+        <label class="mt-4 block space-y-1">
+          <span class="block text-sm font-medium text-foreground">Message <span class="font-normal text-muted">(optional)</span></span>
+          <textarea bind:value={message} rows="3" disabled={busy} placeholder="Leave empty to write it in the chat"
+            class="w-full rounded-xl border border-control-border bg-inset px-3 py-2 text-base text-foreground placeholder:text-quiet focus:border-accent md:text-sm"></textarea>
+        </label>
       {/if}
     </div>
   {/snippet}

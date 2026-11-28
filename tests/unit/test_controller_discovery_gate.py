@@ -13,9 +13,12 @@ from cognis.core.agent_loop import (
     StepContext,
     _controller_builtin_enabled,
     _filter_model_inventory_tools,
-    _tool_visible_by_default,
 )
-from cognis.core.step_profiles import resolve_step_profile, step_profile_allows_tool
+from cognis.core.step_profiles import (
+    resolve_step_profile,
+    step_profile_allows_tool,
+    step_profile_exposes_directly,
+)
 from cognis.core.tool_exposure import (
     LLMApiMode,
     ToolDiscoveryMode,
@@ -117,9 +120,7 @@ def test_controller_direct_responses_discovery_and_promotion(restriction: str) -
         if step_profile_allows_tool(tool, profile)
     ]
     defaults = {
-        stable_tool_id(tool)
-        for tool in inventory
-        if _tool_visible_by_default(tool, profile, activated_tool_ids=set())
+        stable_tool_id(tool) for tool in inventory if step_profile_exposes_directly(tool, profile)
     }
     assert stable_tool_id(bash) not in defaults
 

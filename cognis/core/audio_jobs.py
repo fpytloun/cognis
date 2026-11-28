@@ -14,7 +14,8 @@ from sqlalchemy.exc import IntegrityError
 from cognis.core.artifact_revisions import ContentActor
 from cognis.core.audio_planning import podcast_length_estimates
 from cognis.core.audio_sources import AudioSource, load_audio_source, source_speech_binding
-from cognis.core.speech import AudioNarrativeError, SpeechService, SpeechUnavailable, speech_chunks
+from cognis.core.media_jobs import media_failure_code
+from cognis.core.speech import SpeechService, speech_chunks
 from cognis.core.speech_models import (
     AudioJobCreate,
     AudioJobView,
@@ -22,50 +23,12 @@ from cognis.core.speech_models import (
     SpeechRequest,
 )
 from cognis.logging import get_logger
-from cognis.providers.llm.errors import classify_llm_exception
 from cognis.store.models import AudioJobRow
 from cognis.store.queries import get_artifact_record
 
 logger = get_logger(__name__)
 ACTIVE = ("scripting", "synthesizing")
 TERMINAL = ("completed", "failed", "cancelled", "interrupted")
-
-
-def audio_failure_code(exc: Exception) -> str:
-    """Persist actionable categories, never provider text or submitted content."""
-    if isinstance(exc, AudioNarrativeError):
-        return exc.code
-    if isinstance(exc, SpeechUnavailable):
-        return "speech_unavailable"
-    payload = classify_llm_exception(exc)
-    code = payload.get("code")
-    code = code if isinstance(code, str) else None
-    if code in {"TypeError", "AttributeError", "NameError"}:
-        return "generation_internal_error"
-    if code in {"invalid_api_key", "missing_permissions", "unauthorized"}:
-        return "provider_access_denied"
-    cause: BaseException | None = exc
-    for _ in range(8):
-        if cause is None:
-            break
-        status = getattr(cause, "status_code", None)
-        if status is None:
-            status = getattr(getattr(cause, "response", None), "status_code", None)
-        if status == 401 or status == 403:
-            return "provider_access_denied"
-        cause = cause.__cause__
-    return {
-        "quota_exhausted": "provider_quota_exhausted",
-        "rate_limit": "provider_rate_limited",
-        "invalid_request": "provider_request_rejected",
-        "content_policy": "provider_request_rejected",
-        "connection": "provider_unavailable",
-        "provider_5xx": "provider_unavailable",
-        "idle_timeout_raw": "provider_unavailable",
-        "idle_timeout_activity": "provider_unavailable",
-        "idle_timeout_reasoning": "provider_unavailable",
-        "protocol": "speech_stream_incomplete",
-    }.get(str(payload.get("category")), "generation_failed")
 
 
 class AudioJobService:
@@ -309,7 +272,7 @@ class AudioJobService:
         except PermissionError:
             await self.progress(job_id, status="failed", error_code="source_unavailable")
         except Exception as exc:
-            code = audio_failure_code(exc)
+            code = media_failure_code(exc)
             logger.warning(
                 "Audio generation failed",
                 extra={

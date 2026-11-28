@@ -1,0 +1,188 @@
+/* Theme renditions (R G B channels, used as rgb(var(--chart-hue-*))) of the chart hue tokens authors pin in `chart_colors` and a
+   chart's `series_colors` (see CHART_HUE_TOKENS in $lib/rich-chart-colors.ts).
+   Each palette interprets a token in its own character: Paper as muted inks,
+   Gruvbox from its own colours, dark palettes as luminous tones. A palette
+   without a block here gets a rendition derived from its accent and surface
+   (deriveHueColor), so every token always resolves. Loaded with the chart code. */
+
+/* Independent reader palette (anonymous and offline readers); Classic shares it. */
+:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root):not(.theme-palette),
+.theme-palette[data-theme-family="classic"][data-resolved-theme="dark"]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
+  --chart-hue-red: 248 113 113;
+  --chart-hue-orange: 251 146 60;
+  --chart-hue-amber: 251 191 36;
+  --chart-hue-yellow: 250 204 21;
+  --chart-hue-lime: 163 230 53;
+  --chart-hue-green: 74 222 128;
+  --chart-hue-teal: 45 212 191;
+  --chart-hue-cyan: 34 211 238;
+  --chart-hue-sky: 56 189 248;
+  --chart-hue-blue: 96 165 250;
+  --chart-hue-indigo: 129 140 248;
+  --chart-hue-violet: 167 139 250;
+  --chart-hue-purple: 192 132 252;
+  --chart-hue-pink: 244 114 182;
+  --chart-hue-rose: 251 113 133;
+  --chart-hue-slate: 148 163 184;
+  --chart-hue-black: 71 85 105;
+  --chart-hue-gray: 161 161 170;
+  --chart-hue-white: 241 245 249;
+}
+
+:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root)[data-viewer-theme="light"]:not(.theme-palette),
+.theme-palette[data-theme-family="classic"][data-resolved-theme="light"]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
+  --chart-hue-red: 220 38 38;
+  --chart-hue-orange: 234 88 12;
+  --chart-hue-amber: 217 119 6;
+  --chart-hue-yellow: 202 138 4;
+  --chart-hue-lime: 101 163 13;
+  --chart-hue-green: 22 163 74;
+  --chart-hue-teal: 13 148 136;
+  --chart-hue-cyan: 8 145 178;
+  --chart-hue-sky: 2 132 199;
+  --chart-hue-blue: 37 99 235;
+  --chart-hue-indigo: 79 70 229;
+  --chart-hue-violet: 124 58 237;
+  --chart-hue-purple: 147 51 234;
+  --chart-hue-pink: 219 39 119;
+  --chart-hue-rose: 225 29 72;
+  --chart-hue-slate: 100 116 139;
+  --chart-hue-black: 30 41 59;
+  --chart-hue-gray: 113 113 122;
+  --chart-hue-white: 203 213 225;
+}
+
+/* Paper: iron-gall and pigment inks on white, carbon rather than pure black. */
+.theme-palette[data-theme-family="paper"][data-resolved-theme="light"]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
+  --chart-hue-red: 168 56 44;
+  --chart-hue-orange: 181 96 42;
+  --chart-hue-amber: 168 117 34;
+  --chart-hue-yellow: 154 132 32;
+  --chart-hue-lime: 111 125 44;
+  --chart-hue-green: 79 122 63;
+  --chart-hue-teal: 47 116 104;
+  --chart-hue-cyan: 46 111 128;
+  --chart-hue-sky: 59 106 143;
+  --chart-hue-blue: 52 85 143;
+  --chart-hue-indigo: 70 74 138;
+  --chart-hue-violet: 94 74 138;
+  --chart-hue-purple: 116 70 132;
+  --chart-hue-pink: 160 74 114;
+  --chart-hue-rose: 163 64 79;
+  --chart-hue-slate: 91 101 112;
+  --chart-hue-black: 46 44 41;
+  --chart-hue-gray: 122 118 110;
+  --chart-hue-white: 217 212 200;
+}
+
+.theme-palette[data-theme-family="paper"][data-resolved-theme="dark"]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
+  --chart-hue-red: 232 133 122;
+  --chart-hue-orange: 233 160 107;
+  --chart-hue-amber: 226 184 102;
+  --chart-hue-yellow: 221 203 118;
+  --chart-hue-lime: 185 205 122;
+  --chart-hue-green: 148 197 154;
+  --chart-hue-teal: 132 196 182;
+  --chart-hue-cyan: 134 193 208;
+  --chart-hue-sky: 146 180 220;
+  --chart-hue-blue: 147 166 223;
+  --chart-hue-indigo: 163 161 220;
+  --chart-hue-violet: 184 162 220;
+  --chart-hue-purple: 201 159 211;
+  --chart-hue-pink: 224 156 188;
+  --chart-hue-rose: 230 144 160;
+  --chart-hue-slate: 167 173 180;
+  --chart-hue-black: 106 103 95;
+  --chart-hue-gray: 161 157 147;
+  --chart-hue-white: 243 239 230;
+}
+
+/* Gruvbox: its own faded (light) and bright (dark) colours. */
+.theme-palette[data-theme-family="gruvbox"][data-resolved-theme="light"]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
+  --chart-hue-red: 157 0 6;
+  --chart-hue-orange: 175 58 3;
+  --chart-hue-amber: 181 118 20;
+  --chart-hue-yellow: 166 138 13;
+  --chart-hue-lime: 121 116 14;
+  --chart-hue-green: 95 127 42;
+  --chart-hue-teal: 66 123 88;
+  --chart-hue-cyan: 63 127 134;
+  --chart-hue-sky: 60 127 154;
+  --chart-hue-blue: 7 102 120;
+  --chart-hue-indigo: 60 90 138;
+  --chart-hue-violet: 107 77 140;
+  --chart-hue-purple: 143 63 113;
+  --chart-hue-pink: 168 69 110;
+  --chart-hue-rose: 168 58 74;
+  --chart-hue-slate: 102 92 84;
+  --chart-hue-black: 60 56 54;
+  --chart-hue-gray: 124 111 100;
+  --chart-hue-white: 213 196 161;
+}
+
+.theme-palette[data-theme-family="gruvbox"][data-resolved-theme="dark"]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
+  --chart-hue-red: 251 73 52;
+  --chart-hue-orange: 254 128 25;
+  --chart-hue-amber: 244 168 58;
+  --chart-hue-yellow: 250 189 47;
+  --chart-hue-lime: 184 187 38;
+  --chart-hue-green: 152 181 94;
+  --chart-hue-teal: 142 192 124;
+  --chart-hue-cyan: 127 196 192;
+  --chart-hue-sky: 131 165 152;
+  --chart-hue-blue: 122 156 198;
+  --chart-hue-indigo: 143 147 209;
+  --chart-hue-violet: 169 145 212;
+  --chart-hue-purple: 193 137 198;
+  --chart-hue-pink: 211 134 155;
+  --chart-hue-rose: 234 105 98;
+  --chart-hue-slate: 168 153 132;
+  --chart-hue-black: 90 82 76;
+  --chart-hue-gray: 146 131 116;
+  --chart-hue-white: 235 219 178;
+}
+
+/* Porcelain: glazed, slightly greyed tones around its jade accent. */
+.theme-palette[data-theme-family="porcelain"][data-resolved-theme="light"]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
+  --chart-hue-red: 176 68 74;
+  --chart-hue-orange: 184 98 47;
+  --chart-hue-amber: 169 120 42;
+  --chart-hue-yellow: 149 132 39;
+  --chart-hue-lime: 108 138 46;
+  --chart-hue-green: 63 133 80;
+  --chart-hue-teal: 23 106 85;
+  --chart-hue-cyan: 43 118 134;
+  --chart-hue-sky: 61 111 146;
+  --chart-hue-blue: 59 95 158;
+  --chart-hue-indigo: 80 85 155;
+  --chart-hue-violet: 106 82 156;
+  --chart-hue-purple: 129 80 143;
+  --chart-hue-pink: 166 79 123;
+  --chart-hue-rose: 168 71 92;
+  --chart-hue-slate: 95 107 114;
+  --chart-hue-black: 42 43 44;
+  --chart-hue-gray: 122 123 124;
+  --chart-hue-white: 212 212 213;
+}
+
+.theme-palette[data-theme-family="porcelain"][data-resolved-theme="dark"]:is(.rich-deliverable, .rich-full, .rich-toc-drawer-root) {
+  --chart-hue-red: 228 160 163;
+  --chart-hue-orange: 231 176 138;
+  --chart-hue-amber: 223 192 140;
+  --chart-hue-yellow: 220 209 147;
+  --chart-hue-lime: 191 211 143;
+  --chart-hue-green: 159 207 168;
+  --chart-hue-teal: 119 190 159;
+  --chart-hue-cyan: 143 200 210;
+  --chart-hue-sky: 161 191 220;
+  --chart-hue-blue: 162 178 227;
+  --chart-hue-indigo: 174 171 224;
+  --chart-hue-violet: 192 170 223;
+  --chart-hue-purple: 207 168 214;
+  --chart-hue-pink: 226 168 196;
+  --chart-hue-rose: 230 164 176;
+  --chart-hue-slate: 173 182 188;
+  --chart-hue-black: 90 91 92;
+  --chart-hue-gray: 162 163 164;
+  --chart-hue-white: 238 239 240;
+}

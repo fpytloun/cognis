@@ -116,7 +116,17 @@ def test_xhigh_is_rejected_on_46_models(model_id: str) -> None:
         )
 
 
-@pytest.mark.parametrize("model_id", ["claude-fable-5", "claude-mythos-5", "claude-mythos-preview"])
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5",
+        "claude-mythos-preview",
+        "claude-opus-5-5",
+    ],
+)
 def test_always_on_models_reject_disabled_thinking(model_id: str) -> None:
     efforts = reasoning_efforts_for_model(
         model_id,
@@ -141,10 +151,10 @@ def test_always_on_models_reject_disabled_thinking(model_id: str) -> None:
         "claude-opus-4-8",
         "claude-opus-4-7",
         "claude-opus-4-6",
-        "claude-opus-5-5",
         "claude-opus-5",
         "claude-sonnet-4-6",
         "claude-sonnet-5",
+        "claude-haiku-5-5",
     ],
 )
 def test_disable_capable_adaptive_models_send_documented_disabled_mode(model_id: str) -> None:

@@ -115,6 +115,31 @@ def is_model_history_event(event: Any) -> bool:
     return kind in {"user_message", "assistant_message", "tool_call", "tool_result", "delegation"}
 
 
+def drop_result_represented_delegations(events: list[Any]) -> list[Any]:
+    """Drop delegation records that the same call's later tool result already carries.
+
+    A blocking delegation records its started/completed/failed lifecycle before
+    the parent tool result that returns the outcome. The live turn only sends
+    that tool result, so replaying the records as extra notices would rewrite
+    the cached prompt prefix on the next turn. A record after its tool result
+    (background completion) remains the only model-visible copy and is kept.
+    """
+    later_result_call_ids: set[str] = set()
+    represented: set[int] = set()
+    for position in range(len(events) - 1, -1, -1):
+        event = events[position]
+        kind = event.get("type") if isinstance(event, dict) else event.type
+        data = event.get("data", {}) if isinstance(event, dict) else event.data
+        call_id = data.get("call_id") if isinstance(data, dict) else None
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        if kind == "tool_result":
+            later_result_call_ids.add(call_id)
+        elif kind == "delegation" and call_id in later_result_call_ids:
+            represented.add(position)
+    return [event for position, event in enumerate(events) if position not in represented]
+
+
 def defer_tool_batch_notices(events: list[Any]) -> Iterator[Any]:
     """Keep auxiliary context after tool results without editing native envelopes.
 

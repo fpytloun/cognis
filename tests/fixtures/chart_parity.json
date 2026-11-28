@@ -48,18 +48,18 @@
           { "id": "requests", "label": "Requests", "stack": "traffic", "values": [80, 100, 120] },
           { "id": "errors", "label": "Errors", "stack": "traffic", "values": [2, 5, 3] }
         ],
-        "x_axis": { "type": "time", "label": "Time", "unit": "UTC", "min": null, "max": null },
-        "y_axis": { "type": "linear", "label": "Rate", "unit": "req/s", "min": 0, "max": 150 },
+        "x_axis": { "type": "time", "label": "Time", "unit": "UTC", "min": null, "max": null, "decimals": null },
+        "y_axis": { "type": "linear", "label": "Rate", "unit": "req/s", "min": 0, "max": 150, "decimals": null },
         "chartjs_x_type": "category",
         "chartjs_y_type": "linear",
         "stack": false,
         "legend_position": "right",
         "palette_token": "warm",
-        "python_palette": ["#c2410c", "#dc2626"],
+        "python_palette": ["#bf544f", "#be5260"],
         "typescript_palette": ["#fb7185", "#fb923c"],
         "svg_selector": "polyline.chart-line",
         "svg_element_count": 2,
-        "trend_text": "Requests: 80 → 120 (up 40); Errors: 2 → 3 (up 1)"
+        "trend_text": "Requests: 80\u00a0req/s → 120\u00a0req/s (up 40\u00a0req/s); Errors: 2\u00a0req/s → 3\u00a0req/s (up 1\u00a0req/s)"
       }
     },
     {
@@ -92,18 +92,18 @@
         "series": [
           { "id": "latency", "label": "Latency", "stack": null, "values": [[10, 30], [60, 90]] }
         ],
-        "x_axis": { "type": "category", "label": "Percentile", "unit": null, "min": null, "max": null },
-        "y_axis": { "type": "linear", "label": "Latency", "unit": "ms", "min": 0, "max": 100 },
+        "x_axis": { "type": "category", "label": "Percentile", "unit": null, "min": null, "max": null, "decimals": null },
+        "y_axis": { "type": "linear", "label": "Latency", "unit": "ms", "min": 0, "max": 100, "decimals": null },
         "chartjs_x_type": "category",
         "chartjs_y_type": "linear",
         "stack": false,
         "legend_position": "bottom",
         "palette_token": "cool",
-        "python_palette": ["#0369a1"],
+        "python_palette": ["#409dca"],
         "typescript_palette": ["#38bdf8"],
         "svg_selector": "g.chart-range-mark",
         "svg_element_count": 2,
-        "trend_text": "Latency: 10–30 → 60–90 (up 50–60)"
+        "trend_text": "Latency: 10\u00a0ms–30\u00a0ms → 60\u00a0ms–90\u00a0ms (up 50\u00a0ms–60\u00a0ms)"
       }
     },
     {
@@ -146,20 +146,20 @@
           { "id": "share", "label": "Share", "stack": null, "values": [55, 30, 15] },
           { "id": "forecast", "label": "Forecast", "stack": null, "values": [60, null, 20] }
         ],
-        "x_axis": { "type": "category", "label": "Browser", "unit": null, "min": null, "max": null },
-        "y_axis": { "type": "linear", "label": "Share", "unit": "%", "min": 0, "max": 100 },
+        "x_axis": { "type": "category", "label": "Browser", "unit": null, "min": null, "max": null, "decimals": null },
+        "y_axis": { "type": "linear", "label": "Share", "unit": "%", "min": 0, "max": 100, "decimals": null },
         "chartjs_x_type": null,
         "chartjs_y_type": null,
         "stack": false,
         "legend_position": "bottom",
         "palette_token": "categorical",
-        "python_palette": ["#2563eb", "#dc2626"],
+        "python_palette": ["#0f7178", "#cc7673"],
         "typescript_palette": ["#38bdf8", "#34d399"],
-        "python_point_palette": ["#2563eb", "#dc2626", "#16a34a", "#2563eb", "#16a34a"],
+        "python_point_palette": ["#0f7178", "#cc7673", "#9485cf", "#0f7178", "#9485cf"],
         "typescript_point_palette": ["#38bdf8", "#34d399", "#fbbf24"],
         "svg_selector": "path.chart-donut-segment",
         "svg_element_count": 5,
-        "trend_text": "Share: 55 → 15 (down 40); Forecast: 20 → 60 (up 40)"
+        "trend_text": "Share: 55\u00a0% → 15\u00a0% (down 40\u00a0%); Forecast: 20\u00a0% → 60\u00a0% (up 40\u00a0%)"
       }
     },
     {
@@ -211,18 +211,18 @@
           { "id": "actual-core", "label": "Actual core", "stack": "actual", "values": [75, 95] },
           { "id": "actual-addon", "label": "Actual add-on", "stack": "actual", "values": [15, 25] }
         ],
-        "x_axis": { "type": "category", "label": "Quarter", "unit": null, "min": null, "max": null },
-        "y_axis": { "type": "linear", "label": "Revenue", "unit": "USD", "min": -20, "max": 200 },
+        "x_axis": { "type": "category", "label": "Quarter", "unit": null, "min": null, "max": null, "decimals": null },
+        "y_axis": { "type": "linear", "label": "Revenue", "unit": "USD", "min": -20, "max": 200, "decimals": null },
         "chartjs_x_type": "category",
         "chartjs_y_type": "linear",
         "stack": true,
         "legend_position": "top",
         "palette_token": "default",
-        "python_palette": ["#0e7490", "#7c3aed", "#db2777", "#15803d"],
+        "python_palette": ["#7c8104", "#c57598", "#00755e", "#b85e16"],
         "typescript_palette": ["#38bdf8", "#34d399", "#fbbf24", "#f472b6"],
         "svg_selector": "rect.chart-stack-segment",
         "svg_element_count": 8,
-        "trend_text": "Planned core: 80 → 90 (up 10); Planned add-on: 20 → 30 (up 10); Actual core: 75 → 95 (up 20)"
+        "trend_text": "Planned core: 80\u00a0USD → 90\u00a0USD (up 10\u00a0USD); Planned add-on: 20\u00a0USD → 30\u00a0USD (up 10\u00a0USD); Actual core: 75\u00a0USD → 95\u00a0USD (up 20\u00a0USD)"
       }
     }
   ]

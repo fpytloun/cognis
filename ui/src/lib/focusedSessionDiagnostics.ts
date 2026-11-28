@@ -74,6 +74,17 @@ function contextMatchesExecution(
   return true;
 }
 
+/** How current a session's context usage is relative to its execution. */
+export function diagnosticsFreshness(
+  usage: ContextUsage | null,
+  execution: WorkstreamRef | null,
+  connected: boolean,
+): FocusedDiagnosticsFreshness {
+  if (!connected) return 'reconnecting';
+  if (!isOngoing(execution)) return usage ? 'idle' : 'unavailable';
+  return contextMatchesExecution(usage, execution) ? 'current' : 'updating';
+}
+
 function executionSignature(node: WorkstreamRef | null): string {
   return JSON.stringify([
     node?.session_id ?? null,
@@ -285,9 +296,7 @@ export class FocusedSessionDiagnosticsController {
   }
 
   private freshness(usage: ContextUsage | null): FocusedDiagnosticsFreshness {
-    if (!this.socketConnected) return 'reconnecting';
-    if (!isOngoing(this.execution)) return usage ? 'idle' : 'unavailable';
-    return contextMatchesExecution(usage, this.execution) ? 'current' : 'updating';
+    return diagnosticsFreshness(usage, this.execution, this.socketConnected);
   }
 
   private publish(

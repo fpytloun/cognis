@@ -54,6 +54,7 @@ RECONCILE_SCOPE_TIMEOUT_SECONDS = 3.0
 MAX_SIGNAL_REVISION_LENGTH = 160
 MAX_DISPATCH_CONCURRENCY = 32
 MAX_DISPATCH_LANES = 2048
+MAX_OBSERVED_WORK_REVISIONS = 4096
 
 CLUSTER_SIGNAL_PUBLISH_DURATION = Histogram(
     "cognis_cluster_signal_publish_duration_seconds",
@@ -86,12 +87,15 @@ def _bounded_revision(revision: str | int | datetime) -> str:
 
 
 class ClusterSignalKind(StrEnum):
+    ACTION_RUN_CHANGED = "action_run_changed"
+    LINEAGE_CHANGED = "lineage_changed"
     CHAT_SCOPE_CHANGED = "chat_scope_changed"
     CHANNEL_OUTBOX_CHANGED = "channel_outbox_changed"
     TASK_PROGRESS_CHANGED = "task_progress_changed"
     TASK_QUEUE_CHANGED = "task_queue_changed"
     NOTIFICATION_STATE_CHANGED = "notification_state_changed"
     INBOX_CHANGED = "inbox_changed"
+    SIDE_THREAD_CHANGED = "side_thread_changed"
     SCHEDULE_ACTION_CHANGED = "schedule_action_changed"
     EXECUTOR_STATE_CHANGED = "executor_state_changed"
     EXECUTOR_MONITOR_CHANGED = "executor_monitor_changed"
@@ -107,6 +111,9 @@ class ClusterEventStoreId(StrEnum):
     INTARIS = "intaris"
 
 
+LINEAGE_ID_PATTERN = r"^(art|dlv)_[0-9a-f]{32}$"
+
+
 class ClusterSignalScope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -117,6 +124,7 @@ class ClusterSignalScope(BaseModel):
     step_run_id: str | None = Field(default=None, max_length=160)
     notification_id: str | None = Field(default=None, max_length=160)
     executor_id: str | None = Field(default=None, max_length=160)
+    lineage_id: str | None = Field(default=None, pattern=LINEAGE_ID_PATTERN)
     owner_token: str | None = Field(default=None, min_length=32, max_length=64)
     event_store_id: ClusterEventStoreId | None = None
     event_session_token: str | None = Field(default=None, min_length=64, max_length=64)
@@ -136,6 +144,24 @@ class ClusterSignal(BaseModel):
 
     @model_validator(mode="after")
     def _validate_event_store_scope(self) -> ClusterSignal:
+        if self.kind == ClusterSignalKind.LINEAGE_CHANGED:
+            import re
+
+            if (
+                self.scope.model_dump(exclude_none=True).keys() != {"lineage_id"}
+                or re.fullmatch(r"(art|dlv)_[0-9a-f]{32}|deleted", self.revision) is None
+            ):
+                raise ValueError("lineage_changed requires only lineage and revision")
+        elif self.kind == ClusterSignalKind.ACTION_RUN_CHANGED:
+            import re
+
+            if (
+                self.scope.model_dump(exclude_none=True).keys() != {"lineage_id"}
+                or re.fullmatch(r"run_[0-9a-f]{32}:[a-zA-Z0-9:.+ _-]{1,80}", self.revision) is None
+            ):
+                raise ValueError("action_run_changed requires only lineage and run watermark")
+        elif self.scope.lineage_id is not None:
+            raise ValueError("lineage scope is reserved for lineage_changed")
         if self.kind in (
             ClusterSignalKind.USAGE_CHANGED,
             ClusterSignalKind.USAGE_PRICING_CHANGED,
@@ -264,6 +290,10 @@ class ClusterSignalService:
         self._pending: asyncio.Queue[ClusterSignal] = asyncio.Queue(MAX_PENDING_SIGNALS)
         self._dedup: OrderedDict[tuple[str, str, str], None] = OrderedDict()
         self._watermarks: dict[str, str] = {}
+        # Per owner token: the Work revision up to which every revision was
+        # delivered here (live or healed), and revisions delivered above it.
+        self._work_delivered: dict[str, int] = {}
+        self._work_observed: dict[str, set[int]] = {}
         self._reconcile_offset = 0
         self._listener_task: asyncio.Task[None] | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
@@ -271,6 +301,8 @@ class ClusterSignalService:
         self._reconcile_task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         self._reconcile_now = asyncio.Event()
+        self._document_reconcile_task: asyncio.Task[None] | None = None
+        self._document_reconcile_requested = False
 
     def owner_token(self, user_email: str) -> str:
         """Return a non-reversible stable routing token for one principal."""
@@ -306,7 +338,12 @@ class ClusterSignalService:
         self._stopping.set()
         tasks = [
             task
-            for task in (self._listener_task, self._dispatch_task, self._reconcile_task)
+            for task in (
+                self._listener_task,
+                self._dispatch_task,
+                self._reconcile_task,
+                self._document_reconcile_task,
+            )
             if task is not None
         ]
         for task in tasks:
@@ -375,6 +412,21 @@ class ClusterSignalService:
             revision=step.updated_at if step is not None else task.updated_at,
         )
 
+    async def publish_task_edit(
+        self, task_id: str, *, owner_email: str, revision: datetime
+    ) -> None:
+        """Tell every open window of the task owner that the task's metadata changed."""
+        signal = ClusterSignal(
+            kind=ClusterSignalKind.TASK_PROGRESS_CHANGED,
+            origin_controller_id=self.controller_id,
+            scope=ClusterSignalScope(owner_token=self.owner_token(owner_email), task_id=task_id),
+            revision=_bounded_revision(revision),
+        )
+        # The editing controller ignores its transport echo; local windows wake
+        # even when cluster transport is disabled.
+        await self._emit_local(signal)
+        await self.publish(signal.kind, scope=signal.scope, revision=signal.revision)
+
     async def publish_chat_change(
         self,
         conversation_id: str,
@@ -433,6 +485,17 @@ class ClusterSignalService:
                 f"{executor.updated_at.isoformat()}:"
                 f"{executor.desired_config_version}:{executor.applied_config_version}"
             ),
+        )
+
+    async def publish_executor_catalog_change(self, executor_id: str, revision: str) -> bool:
+        """Tell other controllers that an owned executor connection's catalog changed.
+
+        The owning controller has already invalidated its own caches.
+        """
+        return await self.publish(
+            ClusterSignalKind.EXECUTOR_STATE_CHANGED,
+            scope=ClusterSignalScope(executor_id=executor_id),
+            revision=f"catalog:{revision}",
         )
 
     async def publish_event_store_invalidation(
@@ -527,19 +590,36 @@ class ClusterSignalService:
         except asyncio.QueueFull:
             CLUSTER_SIGNAL_DROPPED.labels(reason="queue_full").inc()
             self._reconcile_now.set()
+            self._request_document_reconcile()
+
+    def _request_document_reconcile(self) -> None:
+        self._document_reconcile_requested = True
+        if self._listener_task is None:
+            return
+        if self._document_reconcile_task is None or self._document_reconcile_task.done():
+            self._document_reconcile_task = asyncio.create_task(self._reconcile_documents())
+
+    async def _reconcile_documents(self) -> None:
+        while self._document_reconcile_requested and not self._stopping.is_set():
+            self._document_reconcile_requested = False
+            await self._event_bus.publish(Event(type=EventType.DOCUMENT_RECONCILE))
 
     async def reconcile_once(self) -> None:
         scopes: list[tuple[ClusterSignalScope, str | None]] = []
+        work_scopes: list[tuple[ClusterSignalScope, str]] = []
         for raw in self._scope_provider():
             raw_scope = dict(raw)
             owner_email = raw_scope.pop("user_email", None)
-            scopes.append(
-                (
-                    ClusterSignalScope.model_validate(raw_scope),
-                    owner_email if isinstance(owner_email, str) else None,
-                )
-            )
-        all_keys = {scope.model_dump_json(exclude_none=True) for scope, _owner_email in scopes}
+            scope = ClusterSignalScope.model_validate(raw_scope)
+            if scope.work_scope_key and isinstance(owner_email, str):
+                work_scopes.append((scope, owner_email))
+            else:
+                scopes.append((scope, owner_email if isinstance(owner_email, str) else None))
+        all_keys = {
+            scope.model_dump_json(exclude_none=True)
+            for scope, _owner_email in (*scopes, *work_scopes)
+        }
+        await self._reconcile_work_scopes(work_scopes)
         if len(scopes) > MAX_RECONCILE_SCOPES:
             start = self._reconcile_offset % len(scopes)
             end = start + MAX_RECONCILE_SCOPES
@@ -623,12 +703,105 @@ class ClusterSignalService:
             key: value for key, value in self._watermarks.items() if key in all_keys
         }
 
+    async def _reconcile_work_scopes(
+        self, work_scopes: list[tuple[ClusterSignalScope, str]]
+    ) -> None:
+        """Heal only Work revisions that never reached this controller.
+
+        The durable Work revision is owner-wide, so it advances whenever any of
+        the owner's work changes. Comparing it per scope would invalidate every
+        open Work view on each tick while an agent runs, although the scoped
+        live signals already delivered those changes. Revisions are gap-free
+        per owner, so a revision above the contiguously delivered one means a
+        signal was lost (or not published), and only then are the owner's
+        scopes invalidated. A newly subscribed scope is still invalidated once.
+        """
+        owners = {owner_email for _scope, owner_email in work_scopes}
+        tokens = {owner_email: self.owner_token(owner_email) for owner_email in owners}
+        semaphore = asyncio.Semaphore(MAX_RECONCILE_CONCURRENCY)
+
+        async def _read(owner_email: str) -> tuple[str, int | None]:
+            async with semaphore:
+                try:
+                    async with asyncio.timeout(RECONCILE_SCOPE_TIMEOUT_SECONDS):
+                        async with self._session_factory() as session:
+                            return owner_email, await read_live_work_revision(session, owner_email)
+                except Exception:
+                    return owner_email, None
+
+        revisions = dict(await asyncio.gather(*(_read(owner) for owner in owners)))
+        failed_reads = sum(revision is None for revision in revisions.values())
+        if failed_reads:
+            logger.warning(
+                "cluster_signals: Work revision reconciliation reads failed",
+                extra={"extra_data": {"failed": failed_reads, "total": len(revisions)}},
+            )
+        for scope, owner_email in work_scopes:
+            revision = revisions[owner_email]
+            if revision is None:
+                continue
+            key = scope.model_dump_json(exclude_none=True)
+            delivered = self._work_delivered.get(tokens[owner_email])
+            if key in self._watermarks and delivered is not None and revision <= delivered:
+                continue
+            self._watermarks[key] = str(revision)
+            await self._emit_local(
+                ClusterSignal(
+                    kind=ClusterSignalKind.WORK_INVALIDATED,
+                    origin_controller_id="reconciliation",
+                    scope=scope,
+                    revision=str(revision),
+                )
+            )
+        for owner_email, revision in revisions.items():
+            if revision is not None:
+                self._mark_work_delivered(tokens[owner_email], revision)
+        current = set(tokens.values())
+        for token in set(self._work_delivered) - current:
+            del self._work_delivered[token]
+        for token in set(self._work_observed) - current:
+            del self._work_observed[token]
+
+    def _mark_work_delivered(self, token: str, revision: int) -> None:
+        delivered = max(self._work_delivered.get(token, revision), revision)
+        observed = {item for item in self._work_observed.pop(token, set()) if item > delivered}
+        while delivered + 1 in observed:
+            delivered += 1
+            observed.remove(delivered)
+        self._work_delivered[token] = delivered
+        if observed:
+            self._work_observed[token] = observed
+
+    def _observe_work_revision(self, signal: ClusterSignal) -> None:
+        token = signal.scope.owner_token
+        if (
+            signal.kind != ClusterSignalKind.WORK_INVALIDATED
+            or signal.origin_controller_id == "reconciliation"
+            or token is None
+            or not signal.revision.isdigit()
+        ):
+            return
+        revision = int(signal.revision)
+        # Only owners with subscribed Work scopes are tracked; reconciliation
+        # starts and prunes that set.
+        delivered = self._work_delivered.get(token)
+        if delivered is None or revision <= delivered:
+            return
+        observed = self._work_observed.setdefault(token, set())
+        observed.add(revision)
+        if len(observed) > MAX_OBSERVED_WORK_REVISIONS:
+            # Unbounded gaps are healed by reconciliation instead.
+            observed.clear()
+            return
+        self._mark_work_delivered(token, delivered)
+
     async def _listen_loop(self) -> None:
         assert self._transport is not None
         failures = 0
         while not self._stopping.is_set():
             try:
                 connection = await self._transport.listen(CHANNEL, self.receive_payload)
+                await self._event_bus.publish(Event(type=EventType.DOCUMENT_RECONCILE))
                 # Indexed usage catch-up runs only after a real LISTEN connection,
                 # not in subscribed-UI-scope periodic reconciliation.
                 if self._usage_waker is not None:
@@ -732,6 +905,7 @@ class ClusterSignalService:
                 logger.warning("cluster_signals: reconciliation failed", exc_info=True)
 
     async def _emit_local(self, signal: ClusterSignal, *, metadata_only: bool = False) -> None:
+        self._observe_work_revision(signal)
         await self._event_bus.publish(
             Event(
                 type=EventType.CLUSTER_SCOPE_INVALIDATED,
@@ -749,11 +923,7 @@ class ClusterSignalService:
     ) -> str:
         values: list[str] = []
         event_store_read: tuple[str, str, str, str] | None = None
-        trailing_values: list[str] = []
         async with self._session_factory() as session:
-            if scope.work_scope_key and owner_email:
-                revision = await read_live_work_revision(session, owner_email)
-                trailing_values.append(f"work:{revision}")
             if owner_email and not any(
                 (
                     scope.conversation_id,
@@ -862,7 +1032,6 @@ class ClusterSignalService:
                     session_id=event_store_session_id
                 )
             values.append(f"event_store:{watermark.last_seq}")
-        values.extend(trailing_values)
         return json.dumps(values, separators=(",", ":"))
 
     async def _invalidate_reconciled_event_cache(self, scope: ClusterSignalScope) -> None:

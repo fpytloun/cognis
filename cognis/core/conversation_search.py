@@ -16,6 +16,7 @@ from cognis.models.search import (
     SearchSessionMatch,
     kind_rank,
 )
+from cognis.models.session import INTERNAL_CHILD_DELEGATION_MODES
 from cognis.store.models import Conversation, Session
 from cognis.store.queries import get_conversation, list_sessions_by_intaris_session_ids
 
@@ -100,7 +101,10 @@ async def join_session_matches(
         if not _match_is_displayable(match.top_match, query=query, min_score=min_score):
             continue
         session_row = session_by_id.get(match.session_id)
-        if session_row is None or getattr(session_row, "delegation_mode", None) == "hook":
+        if (
+            session_row is None
+            or getattr(session_row, "delegation_mode", None) in INTERNAL_CHILD_DELEGATION_MODES
+        ):
             continue
         conversation = conversation_by_id.get(session_row.conversation_id)
         if conversation is None:
@@ -229,7 +233,7 @@ async def join_flat_matches(
         if (
             session_row is None
             or session_row.conversation_id != conversation_id
-            or getattr(session_row, "delegation_mode", None) == "hook"
+            or getattr(session_row, "delegation_mode", None) in INTERNAL_CHILD_DELEGATION_MODES
         ):
             continue
         output.append(

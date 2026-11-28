@@ -61,6 +61,45 @@ def test_workflow_accepts_input_scoped_session_reuse() -> None:
 
 
 @pytest.mark.parametrize(
+    "source_agent,target_agent,accepted",
+    [
+        (None, None, True),
+        ("agent-a", "agent-a", False),
+        ("agent-a", "agent-b", False),
+    ],
+)
+def test_workflow_tool_continuation_keeps_agent_boundary(source_agent, target_agent, accepted):
+    from cognis.core.management import validate_workflow_definition
+
+    definition = {
+        "name": "Private artifact authoring",
+        "steps": [
+            {
+                "name": "draft",
+                "type": "tool_call",
+                "agent_override": source_agent,
+                "tool_call": {"tool": "artifact_write", "args": {"draft": True}},
+            },
+            {
+                "name": "preview",
+                "type": "tool_call",
+                "agent_override": target_agent,
+                "input": {"source": "draft", "reuse_session_from": "draft"},
+                "tool_call": {"tool": "artifact_read", "args": {}},
+            },
+        ],
+    }
+    if accepted:
+        assert (
+            validate_workflow_definition(definition)["steps"][1]["input"]["reuse_session_from"]
+            == "draft"
+        )
+    else:
+        with pytest.raises(ValueError, match="cannot use agent/input"):
+            validate_workflow_definition(definition)
+
+
+@pytest.mark.parametrize(
     ("reuse_source", "source", "match"),
     [
         ("missing", ["plan"], "unknown step"),

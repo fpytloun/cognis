@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cognis.api.models import UserPreferencesResponse
+from cognis.core.conversation_ongoing_work import has_ongoing_work
 from cognis.core.diff_stats import count_diff_lines
 from cognis.core.events import Event, EventType
 from cognis.core.json_utils import extract_json_object, extract_visible_text_from_response
@@ -23,9 +24,6 @@ from cognis.store.queries import (
     get_conversation,
     get_session_row,
     get_user_ui_state,
-    list_active_delegation_sessions,
-    list_active_tasks_by_source_conversation,
-    list_open_managed_conversation_links,
     list_pending_notification_types_by_conversation,
     list_recent_web_recap_candidates,
 )
@@ -627,62 +625,13 @@ class RecapService:
 
     async def _has_ongoing_work(self, conversation: ConversationModel) -> bool:
         """Use the ongoing-work lifecycle sources, not just the parent turn."""
-        conversation_id = conversation.conversation_id
-        async with self._session_factory() as db:
-            if await list_active_delegation_sessions(
-                db,
-                user_email=conversation.user_email,
-                controller_conversation_id=conversation_id,
-                limit=1,
-            ) or await list_active_tasks_by_source_conversation(
-                db,
-                created_by=conversation.user_email,
-                controller_conversation_id=conversation_id,
-                limit=1,
-            ):
-                return True
-            links = await list_open_managed_conversation_links(
-                db,
-                user_email=conversation.user_email,
-                controller_conversation_id=conversation_id,
-                limit=501,
-            )
-        # A full bounded page cannot prove that the remainder is idle.
-        if len(links) == 501:
-            return True
-        for link in links:
-            if (
-                link.turn_state in {"queued", "running"}
-                or await self._scheduler.durable_running_turn_state(link.target_conversation_id)
-                is not None
-                or await self._scheduler.get_queued_messages(link.target_conversation_id)
-            ):
-                return True
-        # Shell jobs can survive their turn and controller session. Query all
-        # connected executors, and filter by owner plus conversation, not session.
-        try:
-            handles = await self._providers.executor.list_active()
-
-            async def has_shell(handle: Any) -> bool:
-                connection = await self._providers.executor.get_executor(handle)
-                payload = await asyncio.wait_for(
-                    connection.background_shell_status(include_completed=False), timeout=2.0
-                )
-                if not isinstance(payload, dict) or not isinstance(payload.get("shells"), list):
-                    return True
-                return any(
-                    isinstance(shell, dict)
-                    and shell.get("user_email") == conversation.user_email
-                    and shell.get("conversation_id") == conversation_id
-                    and shell.get("status", "running") in {"running", "queued"}
-                    for shell in payload["shells"]
-                )
-
-            return any(await asyncio.gather(*(has_shell(handle) for handle in handles)))
-        except Exception:
-            # Unknown background state must not publish a premature automatic recap.
-            logger.debug("Automatic recap deferred: background status unavailable", exc_info=True)
-            return True
+        return await has_ongoing_work(
+            session_factory=self._session_factory,
+            providers=self._providers,
+            scheduler=self._scheduler,
+            conversation_id=conversation.conversation_id,
+            user_email=conversation.user_email,
+        )
 
     async def _generate_in_context(
         self,

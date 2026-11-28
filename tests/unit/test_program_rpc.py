@@ -11,7 +11,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
-from cognis.core.program_plan import build_effective_program_plan
+from cognis.core.program_plan import build_effective_program_plan, describe_program_tool
 from cognis.executor import runner as runner_module
 from cognis.executor.runner import ExecutorRunner
 from cognis.models.program import (
@@ -44,7 +44,34 @@ def _web_search_descriptor() -> ProgramToolDescriptor:
     registry.register(
         RegisteredTool(definition=WEB_SEARCH_TOOL.model_copy(update={"output_schema": None}))
     )
-    return build_effective_program_plan(registry).tools[0]
+    descriptor = describe_program_tool(
+        registry, build_effective_program_plan(registry), WEB_SEARCH_TOOL.name
+    )
+    assert descriptor is not None
+    return descriptor
+
+
+async def _recv_tool_call(ws: Any, descriptor: ProgramToolDescriptor) -> dict[str, Any]:
+    """Answer the kernel's descriptor lookups like the controller; return the call."""
+    while True:
+        request = json.loads(await ws.recv())
+        assert request["method"] == "program.tool_call"
+        operation = request["params"].get("operation")
+        if operation is None:
+            return request
+        found = descriptor.model_dump(mode="json")
+        await ws.send(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "data": [found] if operation == "search" else found,
+                        "format": "structured",
+                    },
+                }
+            )
+        )
 
 
 def _binding(
@@ -60,7 +87,6 @@ def _binding(
         scope_id=scope_id or uuid.uuid4().hex,
         description="Test a scoped reverse callback.",
         tool_manifest_digest="test-plan",
-        tools=[],
         executor_id=connection.executor_id,
         executor_instance_id=connection.executor_instance_id,
     )
@@ -130,6 +156,33 @@ async def test_reverse_rpc_is_answered_without_blocking_the_receive_owner() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value_trust", [False, True])
+async def test_reverse_rpc_sends_trust_only_to_executors_that_accept_it(
+    value_trust: bool,
+) -> None:
+    """Older executors validate ProgramToolValue strictly and reject unknown fields."""
+    connection = _connection()
+    binding = _binding(connection, program_id=uuid.uuid4().hex)
+    payload: dict[str, Any] = {
+        "program_id": binding.program_id,
+        "execution_id": binding.execution_id,
+        "scope_id": binding.scope_id,
+        "executor_id": binding.executor_id,
+        "executor_instance_id": binding.executor_instance_id,
+    }
+    if value_trust:
+        payload["value_trust"] = True
+    value = {"data": {"agents": []}, "format": "structured", "trust": "untrusted"}
+    connection.register_program_tool_call_handler(binding, AsyncMock(return_value=value))
+
+    await connection._answer_program_tool_call("rpc-request", payload)
+
+    sent = connection._send_rpc_message.await_args.args[0]["result"]
+    ProgramToolValue.model_validate(sent)
+    assert sent == (value if value_trust else {"data": {"agents": []}, "format": "structured"})
+
+
+@pytest.mark.asyncio
 async def test_reverse_rpc_cancellation_reaches_nested_dispatch() -> None:
     connection = _connection()
     started = asyncio.Event()
@@ -186,11 +239,11 @@ async def test_real_websocket_approval_pause_resumes_same_kernel_cell(
     response_ids: list[str] = []
     child_call_id = uuid.uuid4().hex
     child_call_count = 0
+    descriptor = _web_search_descriptor()
 
     async def controller_peer(ws: Any) -> None:
         nonlocal child_call_count
-        request = json.loads(await ws.recv())
-        assert request["method"] == "program.tool_call"
+        request = await _recv_tool_call(ws, descriptor)
         params = request["params"]
         child_call_count += 1
         messages.append(request)
@@ -238,7 +291,6 @@ async def test_real_websocket_approval_pause_resumes_same_kernel_cell(
         ws = await connect(f"ws://127.0.0.1:{port}")
         runner._current_ws = ws
         message_task = asyncio.create_task(runner._message_loop(ws))
-        descriptor = _web_search_descriptor()
         request = ProgramExecutionRequest(
             program_id=program_id,
             execution_id=execution_id,
@@ -252,7 +304,6 @@ async def test_real_websocket_approval_pause_resumes_same_kernel_cell(
                 "value = await tool(query='approval-gated query')\n"
                 "await cognis.emit({'attempts': attempts, 'value': value.data})"
             ),
-            tools=[descriptor],
             output_schema={"type": "object"},
             limits=ProgramLimits(wall_seconds=1),
         )
@@ -324,9 +375,10 @@ async def test_real_websocket_disconnect_fails_pending_program_rpc(
     program_id = uuid.uuid4().hex
     execution_id = uuid.uuid4().hex
     approval_started = asyncio.Event()
+    descriptor = _web_search_descriptor()
 
     async def controller_peer(ws: Any) -> None:
-        request = json.loads(await ws.recv())
+        request = await _recv_tool_call(ws, descriptor)
         params = request["params"]
         await ws.send(
             json.dumps(
@@ -360,7 +412,6 @@ async def test_real_websocket_disconnect_fails_pending_program_rpc(
                 runner._fail_program_rpcs_for_connection(ws)
 
         message_task = asyncio.create_task(receive_until_disconnect())
-        descriptor = _web_search_descriptor()
         request = ProgramExecutionRequest(
             program_id=program_id,
             execution_id=execution_id,
@@ -372,7 +423,6 @@ async def test_real_websocket_disconnect_fails_pending_program_rpc(
                 "value = await tool(query='disconnect review')\n"
                 "await cognis.emit(value.text)"
             ),
-            tools=[descriptor],
             limits=ProgramLimits(wall_seconds=10),
         )
 
@@ -437,8 +487,7 @@ async def test_real_websocket_disconnect_does_not_retry_accepted_nested_mutation
     )
 
     async def controller_peer(ws: Any) -> None:
-        request = json.loads(await ws.recv())
-        assert request["method"] == "program.tool_call"
+        request = await _recv_tool_call(ws, descriptor)
         params = request["params"]
         assert params["tool_id"] == descriptor.tool_id
         assert params["sequence"] == 1
@@ -480,7 +529,6 @@ async def test_real_websocket_disconnect_does_not_retry_accepted_nested_mutation
                 "else:\n"
                 "    await cognis.emit({'retry_blocked': False})"
             ),
-            tools=[descriptor],
             output_schema={"type": "object"},
             limits=ProgramLimits(wall_seconds=10),
         )
@@ -539,9 +587,10 @@ async def test_real_websocket_approval_deadline_cancels_pending_child_call(
     program_id = uuid.uuid4().hex
     execution_id = uuid.uuid4().hex
     cancellation: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    descriptor = _web_search_descriptor()
 
     async def controller_peer(ws: Any) -> None:
-        request = json.loads(await ws.recv())
+        request = await _recv_tool_call(ws, descriptor)
         params = request["params"]
         await ws.send(
             json.dumps(
@@ -577,7 +626,6 @@ async def test_real_websocket_approval_deadline_cancels_pending_child_call(
                 runner._fail_program_rpcs_for_connection(ws)
 
         message_task = asyncio.create_task(receive_until_disconnect())
-        descriptor = _web_search_descriptor()
         request = ProgramExecutionRequest(
             program_id=program_id,
             execution_id=execution_id,
@@ -589,7 +637,6 @@ async def test_real_websocket_approval_deadline_cancels_pending_child_call(
                 "value = await tool(query='approval deadline')\n"
                 "await cognis.emit(value.text)"
             ),
-            tools=[descriptor],
             limits=ProgramLimits(wall_seconds=10),
         )
 
@@ -622,3 +669,63 @@ async def test_real_websocket_approval_deadline_cancels_pending_child_call(
             await ws.close()
             await asyncio.gather(message_task, return_exceptions=True)
             await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_delegate_session_keeps_parent_conversation_kernel_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: a finished delegate made its parent's Python scope terminal."""
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runner = ExecutorRunner(
+        ExecutorConfig(executor_id=uuid.uuid4().hex, controller_token=uuid.uuid4().hex)
+    )
+    runtime = runner._program_runtime
+    conversation_id = uuid.uuid4().hex
+    runner._send_rpc_result = AsyncMock()  # type: ignore[method-assign]
+
+    async def no_tools(_call: Any) -> ProgramToolValue:
+        raise AssertionError("No nested tools are expected.")
+
+    def cell(code: str, generation: int | None) -> ProgramExecutionRequest:
+        return ProgramExecutionRequest(
+            program_id=uuid.uuid4().hex,
+            execution_id=uuid.uuid4().hex,
+            scope_id=conversation_id,
+            expected_generation=generation,
+            description="Keep a value in the conversation kernel.",
+            code=code,
+            output_schema={"type": "integer"},
+        )
+
+    try:
+        first = await runtime.execute(
+            cell("value = 41\nawait cognis.emit(value)", None), tool_call_handler=no_tools
+        )
+        assert first.status == "completed", first.model_dump()
+
+        child_session_id = uuid.uuid4().hex
+        await runner._handle_browser_session_terminal(
+            AsyncMock(),
+            "terminal-1",
+            {
+                "owner": {
+                    "execution_scope_id": child_session_id,
+                    "session_id": child_session_id,
+                    "conversation_id": conversation_id,
+                    "user_email": "owner@example.com",
+                    "agent_id": "laforge",
+                    "parent_session_id": uuid.uuid4().hex,
+                    "delegation_mode": "sync",
+                }
+            },
+        )
+
+        second = await runtime.execute(
+            cell("value += 1\nawait cognis.emit(value)", first.kernel_generation),
+            tool_call_handler=no_tools,
+        )
+        assert second.status == "completed", second.model_dump()
+        assert second.result == 42
+    finally:
+        await runtime.close()

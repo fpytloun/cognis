@@ -271,6 +271,19 @@ class CognisConfig:
     event_cache_compression_threshold_bytes: int = 64 * 1024
     event_cache_max_value_bytes: int = 2 * 1024 * 1024
 
+    # Largest file accepted by the chat attachment upload route
+    attachment_upload_max_size_bytes: int = 200 * 1024 * 1024
+
+    # Storage encoding for new artifact writes ("none" or "zstd"); reads decode both
+    artifact_compression: str = "none"
+
+    # Recording limits, independent of the generic artifact size limit
+    recording_segment_max_size_bytes: int = 2048 * 1024 * 1024
+    recording_max_segments: int = 500
+    recording_max_duration_hours: int = 12
+    recording_max_total_duration_hours: int = 8
+    recording_scratch_max_bytes: int = 2048 * 1024 * 1024
+
 
 def load_config() -> CognisConfig:
     """Load configuration from environment variables.
@@ -395,6 +408,7 @@ def load_config() -> CognisConfig:
             os.environ.get("COGNIS_ARTIFACT_SIGNED_URL_TTL_SECONDS", "3600")
         ),
         artifact_signing_secret=os.environ.get("COGNIS_ARTIFACT_SIGNING_SECRET", ""),
+        artifact_compression=os.environ.get("COGNIS_ARTIFACT_COMPRESSION", "none").strip().lower(),
         deliverable_share_link_ttl_seconds=int(
             os.environ.get("COGNIS_DELIVERABLE_SHARE_LINK_TTL_SECONDS", str(7 * 24 * 60 * 60))
         ),
@@ -469,6 +483,30 @@ def load_config() -> CognisConfig:
             minimum=1,
             maximum=2 * 1024 * 1024,
         ),
+        attachment_upload_max_size_bytes=_bounded_int_env(
+            "COGNIS_ATTACHMENT_UPLOAD_MAX_SIZE_MB", 200, minimum=1, maximum=10 * 1024
+        )
+        * 1024
+        * 1024,
+        recording_segment_max_size_bytes=_bounded_int_env(
+            "COGNIS_RECORDING_SEGMENT_MAX_SIZE_MB", 2048, minimum=1, maximum=64 * 1024
+        )
+        * 1024
+        * 1024,
+        recording_max_segments=_bounded_int_env(
+            "COGNIS_RECORDING_MAX_SEGMENTS", 500, minimum=1, maximum=10_000
+        ),
+        recording_max_duration_hours=_bounded_int_env(
+            "COGNIS_RECORDING_MAX_DURATION_HOURS", 12, minimum=1, maximum=48
+        ),
+        recording_max_total_duration_hours=_bounded_int_env(
+            "COGNIS_RECORDING_MAX_TOTAL_DURATION_HOURS", 8, minimum=1, maximum=48
+        ),
+        recording_scratch_max_bytes=_bounded_int_env(
+            "COGNIS_RECORDING_SCRATCH_MAX_MB", 2048, minimum=64, maximum=64 * 1024
+        )
+        * 1024
+        * 1024,
         tool_output_backend=os.environ.get("COGNIS_TOOL_OUTPUT_BACKEND", "filesystem"),
         tool_output_s3_endpoint=os.environ.get(
             "COGNIS_TOOL_OUTPUT_S3_ENDPOINT", "http://localhost:9000"
@@ -666,7 +704,15 @@ ENV_TEMPLATE = """\
 # COGNIS_ARTIFACT_MAX_SIZE_MB=50
 # COGNIS_ARTIFACT_SIGNED_URL_TTL_SECONDS=3600
 # COGNIS_ARTIFACT_SIGNING_SECRET=
+# COGNIS_ARTIFACT_COMPRESSION=none  # "none" or "zstd"; affects new writes only
 # COGNIS_DELIVERABLE_SHARE_LINK_TTL_SECONDS=604800
+
+# Recordings
+# COGNIS_RECORDING_SEGMENT_MAX_SIZE_MB=2048
+# COGNIS_RECORDING_MAX_SEGMENTS=500
+# COGNIS_RECORDING_MAX_DURATION_HOURS=12
+# COGNIS_RECORDING_MAX_TOTAL_DURATION_HOURS=8
+# COGNIS_RECORDING_SCRATCH_MAX_MB=2048
 
 # Knowledgebase (optional; hidden unless backend and embedding route are configured)
 # COGNIS_KNOWLEDGEBASE_VECTOR_BACKEND=disabled

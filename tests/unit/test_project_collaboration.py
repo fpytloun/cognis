@@ -70,6 +70,7 @@ OWNER = "owner@example.com"
 WIFE = "wife@example.com"
 VIEWER = "viewer@example.com"
 OUTSIDER = "outsider@example.com"
+ICON_KEY = "media_" + "a" * 24
 
 
 def _native_context(actor: str = OWNER, agent: str = "butler") -> ToolExecutionContext:
@@ -458,6 +459,9 @@ def test_project_activity_workflow_deliverable_uses_author_step_scope(
                     format="markdown",
                 )
                 row.status = "approved"
+                row.render_metadata = {
+                    "viewer_identity": {"icon": {"key": ICON_KEY, "alt": "Report"}}
+                }
                 task.visibility = "project"
                 await session.commit()
                 return row.deliverable_id, step.step_run_id
@@ -475,6 +479,21 @@ def test_project_activity_workflow_deliverable_uses_author_step_scope(
             )
             assert item["step_run_id"] == step_id
             assert item["is_readonly_for_caller"] is readonly
+            assert item["icon"] == {
+                "kind": "image",
+                "name": None,
+                "url": f"/api/v1/deliverables/{deliverable_id}/media/{ICON_KEY}?w=160",
+                "accent": None,
+                "alt": "Report",
+            }
+
+            # The media route admits the workflow author too, although the detail route
+            # sends them through the step run: an admitted reader reaches the width
+            # check (400), anyone else gets 404 first.
+            media = client.get(
+                item["icon"]["url"].replace("w=160", "w=7"), headers=_headers(client.app, email)
+            )
+            assert media.status_code == 400, media.text
             assert item["content_preview"].startswith("Verified summary.")
             assert len(item["content_preview"]) == 600
             path = (
@@ -493,6 +512,13 @@ def test_project_activity_workflow_deliverable_uses_author_step_scope(
         assert client.get(
             "/api/v1/projects/proj_home/activity", headers=_headers(client.app, OUTSIDER)
         ).status_code in (403, 404)
+        assert (
+            client.get(
+                f"/api/v1/deliverables/{deliverable_id}/media/{ICON_KEY}?w=7",
+                headers=_headers(client.app, OUTSIDER),
+            ).status_code
+            == 404
+        )
 
 
 def test_project_conversation_activity_is_only_queried_for_author(
@@ -850,7 +876,9 @@ def test_shared_chat_discovery_identity_and_revocation(
         assert client.get("/api/v1/agents/private-bot", headers=headers).status_code == 403
         avatar = private_agent_chat["agent_avatar_url"]
         assert client.get(avatar, headers=headers).status_code == 200
-        assert client.get(avatar, headers=headers).headers["cache-control"] == "private, no-store"
+        assert client.get(avatar, headers=headers).headers["cache-control"] == (
+            "private, max-age=31536000, immutable"
+        )
         assert client.get("/api/v1/images/img_private_avatar", headers=headers).status_code == 404
         assert (
             client.get(
@@ -2671,3 +2699,39 @@ def test_snapshot_rebuild_keeps_shared_reader_restriction(monkeypatch: pytest.Mo
     result = asyncio.run(coordinator.rebuild_chat_snapshot_coordinated(app, context))  # type: ignore[arg-type]
     assert calls == [True]
     assert result.queue.messages == []
+
+
+def test_disabled_users_cannot_be_invited_or_promoted_but_can_be_revoked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cognis.store.queries import disable_user
+
+    with _client(monkeypatch, tmp_path) as client:
+
+        async def seed() -> None:
+            async with client.app.state.session_factory() as session:
+                await _seed_home(session)
+                for email in (WIFE, OUTSIDER):
+                    await disable_user(session, email, disabled_by=OWNER)
+                await session.commit()
+
+        client.portal.call(seed)
+        owner = _headers(client.app, OWNER)
+        invited = client.post(
+            "/api/v1/projects/proj_home/grants",
+            headers=owner,
+            json={"grantee_user_email": OUTSIDER, "permission": "member"},
+        )
+        assert invited.status_code == 400
+        grants = client.get("/api/v1/projects/proj_home/grants", headers=owner).json()
+        assert OUTSIDER not in {grant["grantee_user_email"] for grant in grants}
+        wife_grant = next(grant for grant in grants if grant["grantee_user_email"] == WIFE)
+        assert wife_grant["grantee_disabled"] is True
+        path = f"/api/v1/projects/proj_home/grants/{wife_grant['grant_id']}"
+        promoted = client.patch(path, headers=owner, json={"permission": "manager"})
+        assert promoted.status_code == 409
+        assert client.delete(path, headers=owner).status_code == 200
+        grants = client.get("/api/v1/projects/proj_home/grants", headers=owner).json()
+        revoked = next(grant for grant in grants if grant["grant_id"] == wife_grant["grant_id"])
+        assert revoked["permission"] == "member"
+        assert revoked["revoked_at"] is not None

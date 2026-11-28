@@ -860,4 +860,9 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if sys.argv[1:] == ["--coffee"]:
+        from coffee_seed import main as coffee_main
+
+        asyncio.run(coffee_main())
+    else:
+        asyncio.run(main())

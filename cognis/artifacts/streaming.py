@@ -14,6 +14,7 @@ from typing import Any, BinaryIO, Protocol
 from botocore.exceptions import ClientError
 
 from cognis import json_codec as json
+from cognis.artifacts import encoding as codec
 from cognis.artifacts.json_validation import JSONStreamValidator
 from cognis.transfers.models import TRANSFER_CHUNK_BYTES
 
@@ -38,11 +39,16 @@ class StreamWriter(Protocol):
 
 
 class FilesystemStreamWriter:
-    """Write once on the destination filesystem; commit by atomic replacement."""
+    """Write once on the destination filesystem; commit by atomic replacement.
 
-    def __init__(self, path: Path, metadata_path: Path) -> None:
+    ``stale_path`` is the other storage form of the same logical file; it is
+    removed after publication so readers never prefer an older form.
+    """
+
+    def __init__(self, path: Path, metadata_path: Path, stale_path: Path | None) -> None:
         self.path = path
         self.metadata_path = metadata_path
+        self.stale_path = stale_path
         self.source: BinaryIO | None = None
         self.staging_path: Path | None = None
         self.published = False
@@ -69,6 +75,8 @@ class FilesystemStreamWriter:
         self.source.close()
         self.staging_path.replace(self.path)
         self.published = True
+        if self.stale_path is not None:
+            self.stale_path.unlink(missing_ok=True)
         self.metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
     async def complete(self, metadata: dict[str, Any]) -> None:
@@ -100,9 +108,17 @@ class S3StreamWriter:
         metadata_key: str,
         expected_size: int,
         content_type: str = "application/octet-stream",
+        *,
+        stale_key: str | None,
+        content_encoding: str | None = None,
     ) -> None:
         self.client, self.bucket, self.key, self.metadata_key = client, bucket, key, metadata_key
         self.content_type = content_type
+        # The other storage form of the same logical file, removed after publication.
+        self.stale_key = stale_key
+        self.object_args: dict[str, str] = {"ContentType": content_type}
+        if content_encoding is not None:
+            self.object_args["ContentEncoding"] = content_encoding
         # S3 allows 10,000 parts. Larger files increase disk-backed part sizes,
         # never process-memory buffers.
         self.part_size = max(8 * 1024 * 1024, (expected_size + 9998) // 9999)
@@ -121,7 +137,7 @@ class S3StreamWriter:
             def begin() -> None:
                 self.started = True
                 result = self.client.create_multipart_upload(
-                    Bucket=self.bucket, Key=self.key, ContentType=self.content_type
+                    Bucket=self.bucket, Key=self.key, **self.object_args
                 )
                 self.upload_id = result["UploadId"]
 
@@ -180,7 +196,7 @@ class S3StreamWriter:
             def publish_empty() -> None:
                 self.started = True
                 self.client.put_object(
-                    Bucket=self.bucket, Key=self.key, Body=b"", ContentType=self.content_type
+                    Bucket=self.bucket, Key=self.key, Body=b"", **self.object_args
                 )
                 self.published = True
 
@@ -203,6 +219,8 @@ class S3StreamWriter:
                 self.published = True
 
             await storage_io(publish_parts)
+        if self.stale_key is not None:
+            await storage_io(self.client.delete_object, Bucket=self.bucket, Key=self.stale_key)
         await storage_io(
             self.client.put_object,
             Bucket=self.bucket,
@@ -235,6 +253,88 @@ class S3StreamWriter:
                 Bucket=self.bucket,
                 Delete={"Objects": [{"Key": self.key}, {"Key": self.metadata_key}]},
             )
+
+
+class EncodingStreamWriter:
+    """Choose the stored form from a bounded sample, then compress while streaming.
+
+    ``open_writer`` creates the backend writer for the chosen encoding (``None``
+    for raw bytes). Only the receiving task calls this writer, so the
+    compressor is never used concurrently.
+    """
+
+    def __init__(
+        self,
+        open_writer: Callable[[str | None], StreamWriter],
+        *,
+        namespace: str,
+        expected_size: int,
+    ) -> None:
+        self.open_writer = open_writer
+        self.namespace = namespace
+        self.expected_size = expected_size
+        self.sample: list[bytes] = []
+        self.sample_bytes = 0
+        self.inner: StreamWriter | None = None
+        self.compressor: Any = None
+        self.received = 0
+        self.stored = 0
+
+    def _choose(self, buffered: bytes) -> None:
+        # Decide from exactly the first STREAM_SAMPLE_BYTES, independent of chunking.
+        sample = buffered[: codec.STREAM_SAMPLE_BYTES]
+        encoded = codec.compress_bytes(sample)
+        if codec.is_worth_storing(len(sample), len(encoded)):
+            self.inner = self.open_writer(codec.ZSTD)
+            self.compressor = codec.stream_compressor(self.expected_size)
+        else:
+            self.inner = self.open_writer(None)
+
+    async def _decide(self) -> None:
+        buffered = b"".join(self.sample)
+        self.sample, self.sample_bytes = [], 0
+        await storage_io(self._choose, buffered)
+        await self._forward(buffered)
+
+    async def _forward(self, chunk: bytes) -> None:
+        assert self.inner is not None
+        if self.compressor is not None:
+            chunk = await storage_io(self.compressor.compress, chunk)
+            if not chunk:
+                return
+        self.stored += len(chunk)
+        await self.inner.write(chunk)
+
+    async def write(self, chunk: bytes) -> None:
+        self.received += len(chunk)
+        if self.inner is not None:
+            await self._forward(chunk)
+            return
+        self.sample.append(chunk)
+        self.sample_bytes += len(chunk)
+        if self.sample_bytes >= codec.STREAM_SAMPLE_BYTES:
+            await self._decide()
+
+    async def complete(self, metadata: dict[str, Any]) -> None:
+        """Flush the compressor and publish through the chosen backend writer."""
+        if self.inner is None:
+            await self._decide()
+        assert self.inner is not None
+        if self.compressor is not None:
+            tail = await storage_io(self.compressor.flush)
+            if tail:
+                self.stored += len(tail)
+                await self.inner.write(tail)
+        await self.inner.complete(metadata)
+        if self.compressor is not None:
+            codec.record_write(self.namespace, codec.ZSTD, self.received, self.stored)
+        else:
+            codec.record_write(self.namespace, "low_ratio")
+
+    async def abort(self) -> None:
+        """Abort the chosen backend writer, if any bytes reached it."""
+        if self.inner is not None:
+            await self.inner.abort()
 
 
 async def write_stream(

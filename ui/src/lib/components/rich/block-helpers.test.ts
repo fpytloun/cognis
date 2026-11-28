@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
-import { asTypedCell, blockSpan, blockSurface, progressPercent } from './block-helpers';
+import { asTypedCell, blockSpan, blockSurface, humanize, progressPercent } from './block-helpers';
+
+describe('humanize', () => {
+  it('capitalises words without touching letters inside accented words', () => {
+    expect(humanize('káva')).toBe('Káva');
+    expect(humanize('zbývá_dní')).toBe('Zbývá Dní');
+    expect(humanize('číslo-nákupu')).toBe('Číslo Nákupu');
+    expect(humanize('last_updated')).toBe('Last Updated');
+    // Decomposed input: a combining accent is part of the word, not a boundary.
+    expect(humanize('ka\u0301va')).toBe('Ka\u0301va');
+  });
+});
 
 describe('generic block surface/span helpers', () => {
   it('accepts only recognized surface values and returns undefined otherwise', () => {

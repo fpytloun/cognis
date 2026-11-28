@@ -200,12 +200,16 @@ describe('AssistantDeliverableBlock revisions', () => {
     await waitFor(() => expect(screen.getByRole('dialog', { name: 'Report' })).not.toHaveClass('fullscreen-pending'));
     const dialog = screen.getByRole('dialog', { name: 'Report' });
     const toggle = await within(dialog).findByTestId('deliverable-revision-toggle');
-    expect(toggle.closest('.chat-document-more')).toBeNull();
+    // The floating document toolbar folds revision controls into its ⋯ menu.
+    expect(toggle.closest('.chat-document-more')).not.toBeNull();
+    await fireEvent.click(within(dialog).getByLabelText('More document actions'));
     await fireEvent.click(toggle);
     const options = await within(dialog).findAllByTestId('deliverable-revision-option');
     await fireEvent.click(options[1]);
     await waitFor(() => expect(within(screen.getByRole('dialog', { name: 'Report' })).getByTestId('deliverable-revision-toggle')).toHaveTextContent('Revision 2 of 3'));
     expect(within(screen.getByRole('dialog', { name: 'Report' })).getByText('Body of revision 2')).toBeInTheDocument();
+    // Choosing a revision closes the ⋯ menu; Escape afterwards closes the reopened menu, not the dialog.
+    await fireEvent.click(within(screen.getByRole('dialog', { name: 'Report' })).getByLabelText('More document actions'));
     await fireEvent.click(within(screen.getByRole('dialog', { name: 'Report' })).getByTestId('deliverable-revision-toggle'));
     await within(screen.getByRole('dialog', { name: 'Report' })).findAllByTestId('deliverable-revision-option');
     await fireEvent.keyDown(within(screen.getByRole('dialog', { name: 'Report' })).getByTestId('deliverable-revision-toggle'), { key: 'Escape' });

@@ -27,6 +27,12 @@ attached at that point; it is not silently replaced by newer content.
 
 ## Library
 
+Agent authoring drafts (`drf_` IDs) are separate from Library documents. They
+are visible only to their authoring user, agent, and conversation, cannot be
+attached or shared, and do not appear in Library, search, or output cards.
+They expire 24 hours after their last edit; reads do not extend retention.
+Publication, discard, or conversation deletion removes the draft.
+
 ### Create and edit files
 
 Use **New artifact** to upload a file (up to 20 MiB) or write text (up to 1 MiB).
@@ -91,6 +97,17 @@ what to write; the server never merges or retries. This also applies to two
 writes from one session and explicit revisions from the same workflow step.
 Revoking or downgrading write takes effect at the next publication transaction,
 including in running sessions. It does not cancel already committed revisions.
+
+Agent artifact writes also accept a `dlv_` base for non-step-owned deliverables.
+Rich sources round-trip as JSON via `artifact_get_content` and `artifact_save`;
+`application/vnd.cognis.rich+json` creates a new silent Rich deliverable.
+`artifact_write` can apply an atomic RFC 6902 patch to JSON, or literal
+`old_string`/`new_string` edits to text and parsed JSON string values (not keys).
+Literal uniqueness is counted across all string leaves; repeated matches require
+`replace_all`. Text also accepts an apply_patch envelope or unified-diff update
+string, with exactly one update and its path ignored. JSON rejects diff strings.
+The same forms work on drafts and direct revisions. Matching is exact, not fuzzy.
+Presentation remains explicit through `attach_artifact` or `write_deliverable`.
 
 JSON is pretty-printed and highlighted in the shared source and code readers,
 including artifact previews, chat attachments, knowledge documents, and rich
@@ -172,6 +189,13 @@ They pin one document revision and enable comments explicitly. **Own comments
 only** is the default; shared discussion is an explicit alternative. Owners can
 disable commenting or revoke a link.
 
+For Rich actions, **Can act** on an email grant includes commenting. Project
+members can comment and act by default. A revocable link has a separate
+**Allow actions** switch and can permit actions without comments. Signed-in link
+visitors retain their verified identity but receive only the link's rights,
+including when the visitor owns the document. Other visitors use a guest
+session; neither kind of caller receives access to backing artifacts.
+
 Guest names are unverified labels, not account identities. Guests have no agent
 send control or owner-session fallback, even in a signed-in browser. The public
 viewer exchanges and removes the raw URL token, then uses bounded public
@@ -243,6 +267,10 @@ revision's ID is the document's stable `lineage_id`.
   without an executor file. `artifact_publish` uploads an executor file. Both
   accept `supersedes` (the `art_` ID you last read) to create the next
   revision.
+- Revisions inherit an omitted filename and MIME type from their base, including
+  inline writes, patches, file publication, and drafts. Explicit values override
+  them. The document's kind and project are preserved; new documents still infer
+  their MIME type from the filename when none is supplied.
 - Only the latest revision can be superseded. A stale write fails with
   `supersedes_not_latest` and `latest_artifact_id`; re-read and retry. A JSON
   MIME type must contain valid JSON. A rejected write stores nothing.
@@ -287,16 +315,40 @@ another chat or a task, keeps its project.
 
 - People with a project role can read project documents; writing a revision
   needs a role that can use the project.
-- An agent can read its own artifacts and deliverables across chats without
-  project assignment, provided the acting person owns that content and still
-  has project read access, including when working in another project.
-  Reading other agents' project documents or writing project revisions still
-  requires assignment to and usability in that project for the acting person,
-  and the work must not be running in another project.
+- An agent may read and revise an artifact or deliverable in exactly these
+  cases, from any chat or task of the acting person, in another project or in
+  none:
+  - it is the document's owner agent;
+  - the document belongs to a project the agent is assigned to and usable in;
+  - the document is shared with the agent explicitly, at the share's level
+    (a read share reads, a write share also revises).
+
+  A project document also needs the acting person's current role on the
+  document's own active project (view to read, use to revise), so an agent
+  never exceeds what its person may do there. For project documents of other
+  members, the project grant to the person is that share: their assigned
+  agents read with a viewer role and also revise with a member role. A revision
+  keeps its document's project. Nothing else grants access: another person
+  without a project grant or a share gets nothing, and another agent of the
+  same person needs one of the cases above. For an agent shared with the
+  person, assignment counts only where the person may use the agent in the
+  document's project, and its own and explicitly shared content needs a use
+  grant for the work it acts in; specialists and managed or delegated children
+  keep their narrower rules for their own work.
+- When an agent may not use a document its person can see, the tools say so:
+  reads return `Access denied: ...` and revisions fail with
+  `supersedes_access_denied`, naming the owner agent, the project and what
+  would grant access. Content the person cannot see is still reported as not
+  found, so its existence is not revealed.
+- A shared project chat or task may name its own active project as
+  `project_id` explicitly; new documents join that project anyway. Naming any other
+  project requires assignment to it.
   Membership never opens the owner's private artifacts.
 - `artifact_search` and `artifact_list_recent` include the current project's
-  documents and accept `project_id` (or `"current"`). Task deliverables are
-  included as well.
+  documents and accept `project_id` (or `"current"`). Without `project_id` they
+  list the current project and the agent's own documents; documents of other
+  projects the agent is assigned to appear when that project is named. Task
+  deliverables are included as well.
 - `GET /api/v1/artifacts/{id}/revisions` lists readable revisions.
 
 ## Documents and PDFs

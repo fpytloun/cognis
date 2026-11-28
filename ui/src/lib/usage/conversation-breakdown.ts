@@ -53,7 +53,7 @@ const HISTORY_DAYS = 90;
 const RANGE_MS: Record<Exclude<BreakdownRange, 'auto'>, number> = { '24h': DAY, '7d': 7 * DAY, '30d': 30 * DAY };
 
 function post<T>(body: W.Query, signal: AbortSignal): Promise<T> {
-  return request<T>('/api/v1/usage/query', { method: 'POST', body: JSON.stringify(body), signal });
+  return request<T>('/api/v1/usage/query', { method: 'POST', readOnly: true, body: JSON.stringify(body), signal });
 }
 function cost(metrics: W.Metrics): { amount: string | null; currency: string | null } {
   const known = metrics.costs.find((item) => item.known_amount !== null);
@@ -148,7 +148,7 @@ export async function loadConversationBreakdown(conversationId: string, inclusio
     // Without the conversation list the failures cannot be read; report them missing.
     inclusion === 'inclusive' && !conversations ? Promise.resolve(null)
     : conversationIds.length
-      ? request<W.AttemptPage>('/api/v1/usage/attempts/search', { method: 'POST', signal, body: JSON.stringify({
+      ? request<W.AttemptPage>('/api/v1/usage/attempts/search', { method: 'POST', readOnly: true, signal, body: JSON.stringify({
         scope: base.scope, ...window, pricing_basis: 'historical', limit: 100,
         filters: { conversation_ids: conversationIds, states: ['failed', 'cancelled'] } } satisfies W.DetailBody) })
         .catch((error: unknown) => { if (signal.aborted) throw error; return null; })

@@ -261,7 +261,7 @@ async def perform_executor_switch(
             )
         await session.commit()
 
-    available_tools = sorted(target.observed_tool_names)
+    available_tools = sorted(target.observed_tool_names or ())
 
     logger.info(
         "executor_switch: success",

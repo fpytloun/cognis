@@ -1,10 +1,12 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { api } from '$lib/api/client';
 import ChatV2Composer from './ChatV2Composer.svelte';
 import SettingsFixture from './ChatV2Composer.settings-test-fixture.svelte';
 import InputFixture from './ChatV2Composer.input-test-fixture.svelte';
+
+beforeAll(async () => { await import('$lib/components/MicRecorderButton.svelte'); });
 
 function props(overrides: Record<string, unknown> = {}) {
   return {
@@ -58,7 +60,8 @@ describe('ChatV2Composer', () => {
     await fireEvent.change(input, { target: { files: [file] } });
 
     expect(onFiles).toHaveBeenCalledWith([file]);
-    expect(screen.getByRole('button', { name: /Record voice message/ })).toBeInTheDocument();
+    // The recorder loads lazily; its slot is reserved until it does.
+    expect(await screen.findByRole('button', { name: /Record voice message/ })).toBeInTheDocument();
   });
 
   it('queues a draft during an active turn and stops when the draft is empty', async () => {

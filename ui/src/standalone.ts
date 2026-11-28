@@ -3,6 +3,7 @@ import StandaloneViewer from './StandaloneViewer.svelte';
 import './standalone.css';
 import { standaloneCloseHandler } from '$lib/standalone-navigation';
 import { normalizeThemeFamily } from '$lib/theme/catalog';
+import { pendingSpecializedBlocks } from '$lib/components/rich/specialized-blocks';
 
 interface StandalonePayload {
   content: string;
@@ -47,11 +48,20 @@ const template = requiredElement('#cognis-deliverable-payload', HTMLTemplateElem
 const target = requiredElement('#cognis-deliverable-root', HTMLDivElement);
 const data = parsePayload(template);
 const mediaBase = template.dataset.mediaBase ?? '';
+// The chat scope a reader opened the page through, applied to every media request.
+const mediaQuery = template.dataset.mediaQuery ?? '';
 const offline = template.dataset.offline === 'true';
-const mediaUrlFor = (mediaKey: string): string => offline
+// A signed-in reader's media path names the opened revision; media of a followed head is
+// read from that head, which the route authorizes on its own. A share link's media path
+// already resolves to the head the page shows.
+const revisionMediaBase = `/api/v1/deliverables/${encodeURIComponent(data.instanceId)}/media`;
+const mediaBaseFor = (revisionId: string): string => mediaBase === revisionMediaBase && revisionId
+  ? `/api/v1/deliverables/${encodeURIComponent(revisionId)}/media`
+  : mediaBase;
+const mediaUrlFor = (mediaKey: string, revisionId = data.instanceId): string => offline
   ? data.media?.[mediaKey] ?? ''
   : mediaBase
-  ? `${mediaBase}/${encodeURIComponent(mediaKey)}`
+  ? `${mediaBaseFor(revisionId)}/${encodeURIComponent(mediaKey)}${mediaQuery ? `?${mediaQuery}` : ''}`
   : '';
 
 document.addEventListener('click', (event) => {
@@ -61,7 +71,9 @@ document.addEventListener('click', (event) => {
   if (link) link.target = '_self';
 }, true);
 
-mount(StandaloneViewer, {
+// Renderers that load as their own chunks (preloaded by the page shell) are ready before the
+// document mounts, so it never shows a loading state in their place.
+const mountViewer = () => mount(StandaloneViewer, {
   target,
   props: { feedbackShareToken: offline ? '' : template.dataset.feedbackShareToken ?? '', viewerProps: {
     content: data.content,
@@ -84,3 +96,7 @@ mount(StandaloneViewer, {
     title: data.title,
   } },
 });
+// Mount once every renderer the document uses is loaded; the shell preloads them beside this entry.
+const pending = pendingSpecializedBlocks(data.payload);
+if (pending) void pending.then(mountViewer);
+else mountViewer();

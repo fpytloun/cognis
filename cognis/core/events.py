@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import defaultdict
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import StrEnum
 from time import monotonic
@@ -116,12 +117,23 @@ class EventType(StrEnum):
     INBOX_CREATED = "inbox_created"
     INBOX_CHANGED = "inbox_changed"
 
+    # Content-free recording status for its owner; local to the publishing replica,
+    # clients poll while processing as the cross-replica fallback.
+    RECORDING_UPDATED = "recording_updated"
+
+    # Private side threads; data carries ids only and reaches the requester only.
+    SIDE_THREAD_UPDATED = "side_thread_updated"
+    # Live answer text of a running side-thread turn, for its requester only;
+    # local to the replica running the turn.
+    SIDE_THREAD_DELTA = "side_thread_delta"
+
     # Session-scoped system notices
     SYSTEM_NOTICE = "system_notice"
 
     # Best-effort cross-controller invalidation. Canonical content is never
     # transported on EventBus or PostgreSQL NOTIFY.
     CLUSTER_SCOPE_INVALIDATED = "cluster_scope_invalidated"
+    DOCUMENT_RECONCILE = "document_reconcile"
 
 
 class Event(BaseModel):
@@ -135,6 +147,33 @@ class Event(BaseModel):
         """Set timestamp if not provided."""
         if self.timestamp is None:
             self.timestamp = datetime.now(UTC)
+
+
+# (session_id, conversation_id) while a private side-thread turn runs; inherited
+# by the tasks it creates.
+_PRIVATE_SESSION: ContextVar[tuple[str, str] | None] = ContextVar(
+    "cognis_private_session", default=None
+)
+# Events a private turn may still publish: they are routed to its requester only.
+_PRIVATE_SESSION_EVENT_TYPES = frozenset(
+    {EventType.SIDE_THREAD_UPDATED, EventType.SIDE_THREAD_DELTA}
+)
+
+
+@contextlib.contextmanager
+def private_session_events(session_id: str, conversation_id: str) -> Iterator[None]:
+    """Withhold a private session's conversation-scoped events from subscribers.
+
+    Agent-loop events carry the parent conversation id and are fanned out to
+    every subscriber of that conversation, so a private side thread publishes
+    none of them; its transcript is read through its own session scope. Events
+    without that conversation id (cluster invalidation, usage) pass unchanged.
+    """
+    token = _PRIVATE_SESSION.set((session_id, conversation_id))
+    try:
+        yield
+    finally:
+        _PRIVATE_SESSION.reset(token)
 
 
 class EventBus:
@@ -184,6 +223,17 @@ class EventBus:
         Handlers are called concurrently. Individual handler errors are
         logged but never propagate.
         """
+        private = _PRIVATE_SESSION.get()
+        if (
+            private is not None
+            and event.type not in _PRIVATE_SESSION_EVENT_TYPES
+            and event.data.get("conversation_id") == private[1]
+        ):
+            logger.debug(
+                "event withheld from private session",
+                extra={"extra_data": {"session_id": private[0], "type": event.type}},
+            )
+            return
         handlers = list(self._handlers.get(event.type, []))
         handlers.extend(self._global_handlers)
         if not handlers:

@@ -8,6 +8,7 @@ from cognis.executor.component_registry import load_component
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolCapability, ToolSource
 from cognis.tools.executor.definitions import (
+    BASH_TOOL,
     PYTHON_EXECUTE_TOOL,
     PYTHON_KERNEL_RESET_TOOL,
     PYTHON_KERNEL_STATUS_TOOL,
@@ -419,64 +420,6 @@ GREP_TOOL = ToolDefinition(
 )
 
 # -- Shell tools ---------------------------------------------------------------
-
-BASH_TOOL = ToolDefinition(
-    name="bash",
-    capabilities=[ToolCapability.WRITE, ToolCapability.PRIVILEGED],
-    description=(
-        "Execute a shell command and return its output. Use for shell-native operations: git, "
-        "build/test/package-manager commands, process management, permissions, background "
-        "processes, and atomic filesystem operations such as mv, cp, rm, mkdir, and chmod. Do "
-        "not use for routine file/code inspection when dedicated tools are visible: use read "
-        "instead of cat/head/tail/sed -n, grep instead of grep/rg, glob instead of find, and "
-        "list_directory instead of ls. Commands are parsed by the shell, so quote literal paths "
-        "containing spaces, parentheses, globs, $, or other shell metacharacters. For background "
-        "commands, provide a concise description so completion follow-ups and per-turn reminders "
-        "identify the job; running jobs are summarized in prompt reminders and completion triggers "
-        "a follow-up turn. Each call runs in a fresh shell: cd/export do not persist; use workdir "
-        "and env parameters."
-    ),
-    parameters={
-        "type": "object",
-        "properties": {
-            "command": {
-                "type": "string",
-                "description": "Shell command to execute. Commands are shell-parsed, so quote literal paths or arguments that contain shell metacharacters.",
-            },
-            "description": {
-                "type": "string",
-                "description": (
-                    "Brief description of what this command does and why shell execution is "
-                    "needed instead of a dedicated tool. For background commands this is used "
-                    "as the human-readable job identifier in reminders and completion follow-ups."
-                ),
-            },
-            "timeout": {
-                "type": "integer",
-                "description": "Timeout in milliseconds. Foreground commands default to 120000 ms and may run up to 3600000 ms; use run_in_background=true for longer operations. For background commands, this only controls the initial preview wait.",
-            },
-            "workdir": {
-                "type": "string",
-                "description": "Working directory for the command. Use ~ for home directory. Defaults to the executor home directory if omitted.",
-            },
-            "env": {
-                "type": "object",
-                "description": "Optional environment variables for the command. Values may be resolved transiently from credential refs.",
-            },
-            "run_in_background": {
-                "type": "boolean",
-                "description": "Start the command in the background and return a shell_id for later inspection. Background commands continue until completion, bash_kill, or executor cleanup. While running, brief status is injected on later turns; when the command completes, the conversation receives a follow-up event.",
-            },
-        },
-        "required": ["command"],
-    },
-    source=_EXECUTOR_SOURCE,
-    category="shell",
-    read_only=False,
-    non_bypassable=True,
-    content_trust="untrusted",
-    timeout_seconds=3605,
-)
 
 BASH_OUTPUT_TOOL = ToolDefinition(
     name="bash_output",
@@ -919,7 +862,6 @@ async def handle_python_execute(arguments: dict[str, Any], context: Any) -> Any:
             program_digest=program_context.program_digest,
             code_digest=program_context.code_digest,
             tool_manifest_digest=program_context.tool_manifest_digest,
-            tools=program_context.tools,
             limits=ProgramLimits.model_validate(arguments.get("limits") or {}),
             mode=program_context.mode,
         )
@@ -931,6 +873,7 @@ async def handle_python_execute(arguments: dict[str, Any], context: Any) -> Any:
                     "executor_id": program_context.executor_id,
                     "executor_instance_id": program_context.executor_instance_id,
                     "scope_id": request.scope_id,
+                    "value_trust": True,
                 }
             )
             return ProgramToolValue.model_validate(raw)

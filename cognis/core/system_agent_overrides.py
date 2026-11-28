@@ -46,6 +46,7 @@ SYSTEM_AGENT_LLM_FIELDS = frozenset(
         "temperature",
         "top_p",
         "max_tokens",
+        "context_window_limit",
         "reasoning_effort",
         "fast_mode",
         "tts_provider_id",

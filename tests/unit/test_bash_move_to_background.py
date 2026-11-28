@@ -182,6 +182,61 @@ async def test_handoff_does_not_apply_foreground_timeout(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_handoff_of_cut_foreground_output_reports_truncation(tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    shared: dict[str, Any] = {}
+    chunks: list[str] = []
+    control = ToolBackgroundControl()
+    ctx = _context(control, shared=shared, chunks=chunks)
+    # 450,001 characters exceed the 400,000 the foreground buffer keeps.
+    command = (
+        "python -c 'print(\"x\" * 450000, flush=True)'; "
+        f"while [ ! -f '{release}' ]; do sleep 0.05; done; echo after"
+    )
+    task = asyncio.create_task(handle_bash({"command": command, "timeout": 30_000}, ctx))
+
+    await _wait_until(lambda: control.supported and sum(map(len, chunks)) > 450_000)
+    assert control.request() is ToolBackgroundRequestOutcome.ACCEPTED
+    started = await asyncio.wait_for(task, timeout=5)
+    shell_id = (started.metadata or {})["shell_id"]
+    earliest = (await list_background_shell_statuses(shared))[0]["trimmed_chars"]
+    from_start = await handle_bash_output({"shell_id": shell_id, "cursor": 0}, ctx)
+    retained = await handle_bash_output({"shell_id": shell_id, "cursor": earliest}, ctx)
+    await handle_bash_kill({"shell_id": shell_id}, ctx)
+
+    assert (started.metadata or {}).get("producer_truncated") is True
+    assert (from_start.metadata or {}).get("producer_truncated") is True
+    assert "producer_truncated" not in (retained.metadata or {})
+    assert "foreground output truncated" not in retained.output
+
+
+@pytest.mark.asyncio
+async def test_handoff_preview_shorter_than_output_reports_truncation(tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    shared: dict[str, Any] = {}
+    chunks: list[str] = []
+    control = ToolBackgroundControl()
+    ctx = _context(control, shared=shared, chunks=chunks)
+    # 50,001 characters: longer than the handoff preview, all kept for bash_output.
+    command = (
+        "python -c 'print(\"x\" * 50000, flush=True)'; "
+        f"while [ ! -f '{release}' ]; do sleep 0.05; done"
+    )
+    task = asyncio.create_task(handle_bash({"command": command, "timeout": 30_000}, ctx))
+
+    await _wait_until(lambda: control.supported and sum(map(len, chunks)) > 50_000)
+    assert control.request() is ToolBackgroundRequestOutcome.ACCEPTED
+    started = await asyncio.wait_for(task, timeout=5)
+    shell_id = (started.metadata or {})["shell_id"]
+    everything = await handle_bash_output({"shell_id": shell_id, "cursor": 0}, ctx)
+    await handle_bash_kill({"shell_id": shell_id}, ctx)
+
+    assert (started.metadata or {}).get("producer_truncated") is True
+    assert "producer_truncated" not in (everything.metadata or {})
+    assert everything.output.count("x") == 50_000
+
+
+@pytest.mark.asyncio
 async def test_completed_foreground_command_is_not_backgroundable() -> None:
     shared: dict[str, Any] = {}
     control = ToolBackgroundControl()

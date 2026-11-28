@@ -3,6 +3,20 @@ from __future__ import annotations
 from cognis.core.system_skills import get_system_skill_default
 
 
+def test_rich_skill_activates_the_private_authoring_tool_loop() -> None:
+    skill = get_system_skill_default("cognis-rich-deliverable")
+    assert skill is not None
+    assert {
+        "builtin:artifact_write",
+        "builtin:artifact_publish",
+        "builtin:artifact_get_content",
+        "builtin:artifact_read",
+        "builtin:artifact_save",
+        "builtin:write_deliverable",
+        "builtin:attach_artifact",
+    } <= set(skill["linked_tool_ids"])
+
+
 def _instructions(skill_id: str) -> str:
     skill = get_system_skill_default(skill_id)
     assert skill is not None
@@ -33,14 +47,6 @@ def test_frontend_skill_tools_exist_in_executor_inventory() -> None:
     available = {f"builtin:{tool.name}" for tool in runtime_executor_tool_definitions()}
     assert {"builtin:browser_screenshot", "builtin:bash"} <= set(skill["linked_tool_ids"])
     assert set(skill["linked_tool_ids"]) <= available
-
-
-def test_rich_deliverable_skill_validates_before_writing() -> None:
-    instructions = _instructions("cognis-rich-deliverable")
-    assert instructions.index("`validate_tool_call`") < instructions.index(
-        "exact unchanged validated arguments"
-    )
-    assert "`artifact_publish`" in instructions
 
 
 def test_orchestrator_skill_links_its_routing_tools() -> None:

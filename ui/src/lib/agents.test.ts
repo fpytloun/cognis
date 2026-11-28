@@ -309,6 +309,29 @@ describe('agent payload mapping', () => {
     });
   });
 
+  it('round-trips and clears the agent step profile', () => {
+    const form = agentToFormState({
+      agent_id: 'agent-1',
+      name: 'Agent',
+      agent_type: 'primary',
+      tools: { step_profile_id: 'office-lite', custom_flag: true }
+    } as never);
+
+    expect(form.stepProfileId).toBe('office-lite');
+    expect(formStateToPayload(form).tools).toMatchObject({
+      step_profile_id: 'office-lite',
+      custom_flag: true
+    });
+    expect(formStateToSystemOverridePayload(form).tools).toMatchObject({
+      step_profile_id: 'office-lite'
+    });
+
+    form.stepProfileId = '';
+    const cleared = formStateToPayload(form).tools as Record<string, unknown>;
+    expect(cleared).not.toHaveProperty('step_profile_id');
+    expect(cleared.custom_flag).toBe(true);
+  });
+
   it('round-trips default-off builtin tool opt-ins', () => {
     const form = agentToFormState({
       agent_id: 'agent-1',
@@ -523,7 +546,8 @@ describe('agent payload mapping', () => {
         provider_id: 'openai',
         model: 'gpt-default',
         reasoning_effort: 'medium'
-        ,fast_mode: true
+        ,fast_mode: true,
+        context_window_limit: 600000
       },
       agent_profiles: {
         fast: {
@@ -533,6 +557,7 @@ describe('agent payload mapping', () => {
           model: 'gpt-fast',
           reasoning_effort: 'low',
           fast_mode: true,
+          context_window_limit: 272000,
           system_prompt_extra: 'Be concise.',
           memory_enabled: false,
           memory_backend_options: { mode: 'proactive' },
@@ -551,6 +576,7 @@ describe('agent payload mapping', () => {
     expect(form.model).toBe('gpt-default');
     expect(form.reasoningEffort).toBe('medium');
     expect(form.fastMode).toBe('enabled');
+    expect(form.contextWindowLimit).toBe(600000);
     expect(form.agentProfiles).toEqual([
       {
         profileId: 'fast',
@@ -559,6 +585,7 @@ describe('agent payload mapping', () => {
         model: 'gpt-fast',
         reasoningEffort: 'low',
         fastMode: 'enabled',
+        contextWindowLimit: 272000,
         systemPromptExtra: 'Be concise.',
         memoryAvailability: 'disabled',
         memoryMode: 'proactive',
@@ -577,7 +604,8 @@ describe('agent payload mapping', () => {
       provider_id: 'openai',
       model: 'gpt-default',
       reasoning_effort: 'medium'
-      ,fast_mode: true
+      ,fast_mode: true,
+      context_window_limit: 600000
     });
     expect(payload.agent_profiles).toEqual({
       fast: {
@@ -587,6 +615,7 @@ describe('agent payload mapping', () => {
         model: 'gpt-fast',
         reasoning_effort: 'low',
         fast_mode: true,
+        context_window_limit: 272000,
         system_prompt_extra: 'Be concise.',
         memory_enabled: false,
         memory_backend_options: { mode: 'proactive' },

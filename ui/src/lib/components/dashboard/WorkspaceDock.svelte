@@ -1,7 +1,9 @@
 <script lang="ts">
   import X from 'lucide-svelte/icons/x';
   import MonitorDown from 'lucide-svelte/icons/monitor-down';
+  import FileText from 'lucide-svelte/icons/file-text';
   import ActivityAvatar from '$lib/components/ActivityAvatar.svelte';
+  import DeliverableIcon from '$lib/components/DeliverableIcon.svelte';
   import { portal } from '$lib/actions/portal';
   import type { Agent, Conversation } from '$lib/types/api';
   import {
@@ -478,12 +480,18 @@
           onkeydown={(event) => reorderWithKeyboard(event, window.key, title)}
           onpointerdown={(event) => startDrag(event, window.key)}
         >
+          {#if window.kind === 'artifact' || window.kind === 'deliverable'}
+            <DeliverableIcon icon={window.icon ? { ...window.icon, alt: '' } : null} class="!h-5 !w-5">
+              {#snippet fallback()}<FileText class="h-3.5 w-3.5 text-muted" aria-hidden="true" />{/snippet}
+            </DeliverableIcon>
+          {:else}
           <ActivityAvatar
             name={agent?.display_name ?? agent?.name ?? title}
             avatarUrl={agent?.avatar_url ?? null}
             class="h-5 w-5"
             state={workspaceWindowActivityState(window, conversation)}
           />
+          {/if}
           <span class="max-w-36 truncate text-[11px] leading-4 text-foreground">{title}</span>
         </button>
         <button

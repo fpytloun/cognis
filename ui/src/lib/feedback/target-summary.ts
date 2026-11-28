@@ -1,4 +1,4 @@
-import type { FeedbackEventRef, FeedbackLocator, FeedbackSourceRef, ResolvedFeedbackSource } from './types';
+import type { FeedbackEventRef, FeedbackSavedAnchor, FeedbackLocator, FeedbackSourceRef, FeedbackThread, ResolvedFeedbackSource } from './types';
 
 function sameEvent(a: FeedbackEventRef, b: FeedbackEventRef): boolean {
   return a.store === b.store && a.session_id === b.session_id && a.seq === b.seq
@@ -14,6 +14,18 @@ export function sameFeedbackSource(a: FeedbackSourceRef, b: FeedbackSourceRef): 
   return b.kind === 'work_diff' && a.activity_scope_id === b.activity_scope_id
     && sameEvent(a.source_event, b.source_event) && a.source_item_id === b.source_item_id
     && a.file_ordinal === b.file_ordinal && a.root_id === b.root_id && a.path === b.path && a.old_path === b.old_path;
+}
+
+/**
+ * The comment's anchor in the viewed revision. Comments belong to the document; the server places
+ * one written on another revision where its quote still is, or marks it outdated.
+ */
+export function viewedAnchor(thread: FeedbackThread): FeedbackSavedAnchor {
+  return thread.placement?.anchor ?? thread.anchor;
+}
+
+export function isOutdated(thread: FeedbackThread): boolean {
+  return thread.placement?.status === 'outdated';
 }
 
 export function feedbackSourceState(anchor: { source: FeedbackSourceRef; content_digest: string },

@@ -1,0 +1,40 @@
+import { getContext, setContext } from 'svelte';
+import type { ActionDefinition } from './actions';
+
+const key = Symbol('rich-viewer');
+export interface RichViewerContext {
+  exportMode: boolean;
+  tabs: Map<string, string>;
+  currentPage: () => string;
+  /** The revision whose definition the viewer renders; a followed head replaces it. */
+  revision: () => string;
+  /** Rendered revisions that received another revision's results; their custom views are retired. */
+  superseded: Set<string>;
+  /** The document's time zone, in which evaluation reads dates. */
+  timezone: () => string;
+  /** The document's declared actions, known before the lazy action runtime is configured. */
+  actions: () => Record<string, ActionDefinition>;
+  /** Document-level `number_format`; blocks layer their own override on top. */
+  numberFormat: () => unknown;
+  /**
+   * Document-wide chart colours: the live evaluation's `series_colors`, else the
+   * shown definition, from which charts derive the same map (rich-data.ts).
+   */
+  chartColors: () => { evaluated?: Record<string, number | string>; definition: unknown };
+}
+export function createRichViewerContext(
+  exportMode: boolean, currentPage: () => string, revision: () => string = () => '', timezone: () => string = () => 'UTC',
+  actions: () => Record<string, ActionDefinition> = () => ({}),
+  numberFormat: () => unknown = () => undefined,
+  chartColors: RichViewerContext['chartColors'] = () => ({ definition: undefined }),
+): RichViewerContext {
+  const context = {
+    exportMode, tabs: new Map<string, string>(), currentPage, revision, superseded: new Set<string>(), timezone, actions, numberFormat,
+    chartColors,
+  };
+  setContext(key, context);
+  return context;
+}
+export function getRichViewerContext(): RichViewerContext | undefined {
+  return getContext(key);
+}

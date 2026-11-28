@@ -60,6 +60,8 @@ def authored_block_paths(payload: dict[str, Any]) -> set[str]:
         return result
 
     queue = children({"blocks": payload.get("blocks")}, "")
+    for index, page in enumerate(payload.get("pages", [])):
+        queue.extend(children(page, f"/pages/{index}"))
     while queue:
         block, path = queue.pop()
         if len(paths) >= 100_000:

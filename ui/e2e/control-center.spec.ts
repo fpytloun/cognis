@@ -959,7 +959,7 @@ test.describe('Control Center', () => {
     const waiting = page.getByTestId('dashboard-conversation-row-waiting-attention');
     const recent = page.getByTestId('dashboard-conversation-row-recent-unread');
     await expect(active.getByTestId('activity-avatar-orbit')).toBeVisible();
-    await expect(active.getByTestId('activity-avatar-unread')).toHaveCount(0);
+    await expect(active.getByTestId('activity-avatar-unread')).toBeVisible();
     await expect(waiting.getByTestId('activity-avatar-attention')).toBeVisible();
     await expect(recent.getByTestId('activity-avatar-unread')).toBeVisible();
     await expect(active.getByText('Unread', { exact: true })).toHaveCount(0);

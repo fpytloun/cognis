@@ -1003,7 +1003,7 @@ class ChatV2RuntimeRedisRelay:
                         _METRICS.published()
                         break
                     if result in (-1, b"-1"):
-                        _drop("stale")
+                        _drop("superseded")
                         break
                     if result in (-2, b"-2"):
                         _drop("wrong_turn")
@@ -1071,7 +1071,7 @@ class ChatV2RuntimeRedisRelay:
 
     async def _schedule_receive(self, payload: bytes) -> None:
         """Start one bounded relay delivery without serializing other conversations."""
-        envelope = await self._decode_payload(payload)
+        envelope = await self._decode_routable_payload(payload)
         if envelope is None:
             return
         await self._receiver_slots.acquire()
@@ -1101,10 +1101,28 @@ class ChatV2RuntimeRedisRelay:
             self._receiver_slots.release()
 
     async def receive(self, payload: bytes) -> bool:
-        envelope = await self._decode_payload(payload)
+        envelope = await self._decode_routable_payload(payload)
         if envelope is None:
             return False
         return await self._receive_envelope(envelope)
+
+    async def _decode_routable_payload(self, payload: bytes) -> ChatV2RuntimeRelayEnvelope | None:
+        """Decode a received payload unless this controller cannot apply it."""
+        try:
+            peeked = await self._run_codec(
+                partial(_peek_wire_sync, payload, self.origin.model_dump(mode="json"))
+            )
+        except _CodecSaturated:
+            _codec("saturated")
+            _drop("codec_saturated")
+            return None
+        if peeked is not None:
+            own, conversation_id = peeked
+            if own or not self._has_subscriber(conversation_id):
+                _METRICS.received()
+                _drop("duplicate" if own else "no_subscriber")
+                return None
+        return await self._decode_payload(payload)
 
     async def _receive_envelope(self, envelope: ChatV2RuntimeRelayEnvelope) -> bool:
         _METRICS.received()
@@ -1297,12 +1315,12 @@ class ChatV2RuntimeRedisRelay:
         terminal_revisions = [revision for revision, kind in matching if kind == RelayKind.TERMINAL]
         if terminal_revisions:
             if envelope.kind == RelayKind.RUNTIME:
-                return "stale"
-            return "stale" if envelope.source_revision <= max(terminal_revisions) else None
+                return "superseded"
+            return "superseded" if envelope.source_revision <= max(terminal_revisions) else None
         if envelope.kind == RelayKind.TERMINAL:
             return None
         if matching and envelope.source_revision <= max(revision for revision, _ in matching):
-            return "stale"
+            return "superseded"
         return None
 
     def _remember(self, envelope: ChatV2RuntimeRelayEnvelope) -> None:
@@ -1452,6 +1470,44 @@ def _decode_wire_sync(payload: bytes) -> ChatV2RuntimeRelayEnvelope | None:
         return None
     _codec("compressed")
     return envelope
+
+
+def _peek_wire_sync(payload: bytes, local_origin: dict[str, Any]) -> tuple[bool, str] | None:
+    """Read only the origin and conversation of a relay payload.
+
+    Every controller receives every published envelope, including its own,
+    and nearly all of them are for conversations it does not serve. Strict
+    decoding validates the whole runtime projection, so the receiver reads
+    these two routing fields first and decodes in full only what it can apply.
+    A payload that cannot be peeked is left to the strict decoder. Payloads
+    dropped here count as received with reason ``duplicate`` or
+    ``no_subscriber`` even when they are also stale or malformed, and add no
+    codec or payload-size observation.
+    """
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        return None
+    try:
+        value = json.loads(payload)
+        if not isinstance(value, dict):
+            return None
+        if value.get("origin") == local_origin:
+            return True, ""
+        if "wire_version" in value:
+            payload_b64 = value.get("payload_b64")
+            if not isinstance(payload_b64, str):
+                return None
+            raw = _bounded_decompress(base64.b64decode(payload_b64, validate=True))
+            if raw is None:
+                return None
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                return None
+    except (RecursionError, UnicodeDecodeError, ValueError, binascii.Error):
+        return None
+    conversation_id = value.get("conversation_id")
+    if not isinstance(conversation_id, str):
+        return None
+    return False, conversation_id
 
 
 def _bounded_decompress(compressed: bytes) -> bytes | None:

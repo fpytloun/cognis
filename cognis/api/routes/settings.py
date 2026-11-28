@@ -34,6 +34,8 @@ from cognis.api.models import (
     SettingsCategoryResponse,
     SettingUpdateRequest,
     StepProfileCreateRequest,
+    StepProfileDuplicateRequest,
+    StepProfileReferencesResponse,
     StepProfileResponse,
     StepProfileUpdateRequest,
     UserPreferencesResponse,
@@ -57,10 +59,6 @@ from cognis.api.web_reconfigure import (
     web_settings_distributed_lock as _web_settings_distributed_lock,
 )
 from cognis.core.step_profile_management import StepProfileManagement
-from cognis.core.step_profiles import (
-    STEP_PROFILE_CUSTOM_SETTING_KEY,
-    STEP_PROFILE_OVERRIDES_SETTING_KEY,
-)
 from cognis.logging import get_logger
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.runtime_settings import apply_runtime_setting
@@ -171,8 +169,6 @@ async def settings_list(request: Request) -> list[SettingsCategoryResponse]:
         rows = await list_settings(session)
     grouped: dict[str, list[SettingResponse]] = defaultdict(list)
     for row in rows:
-        if row.key in {STEP_PROFILE_OVERRIDES_SETTING_KEY, STEP_PROFILE_CUSTOM_SETTING_KEY}:
-            continue
         try:
             spec = get_setting_spec(row.key, require_exposed=True)
         except ValueError:
@@ -228,15 +224,62 @@ async def settings_step_profile_update(
 
 
 @router.delete("/api/v1/settings/step-profiles/{profile_id}", response_model=StepProfileResponse)
-async def settings_step_profile_reset(request: Request, profile_id: str) -> StepProfileResponse:
+async def settings_step_profile_reset(
+    request: Request,
+    profile_id: str,
+    replacement_profile_id: str | None = None,
+) -> StepProfileResponse:
+    """Reset a system profile, or delete a custom one (moving references when asked)."""
     user = require_admin(request)
     from cognis.core.management_access import ManagementActor
 
     return StepProfileResponse.model_validate(
         await _profile_service(request).mutate(
-            ManagementActor(user.email, user.role), "reset", profile_id
+            ManagementActor(user.email, user.role),
+            "reset",
+            profile_id,
+            replacement_profile_id=replacement_profile_id,
         )
     )
+
+
+@router.post(
+    "/api/v1/settings/step-profiles/{profile_id}/duplicate", response_model=StepProfileResponse
+)
+async def settings_step_profile_duplicate(
+    request: Request,
+    profile_id: str,
+    payload: StepProfileDuplicateRequest,
+) -> StepProfileResponse:
+    """Create a custom profile with the rules of an existing one."""
+    user = require_admin(request)
+    from cognis.core.management_access import ManagementActor
+
+    return StepProfileResponse.model_validate(
+        await _profile_service(request).duplicate(
+            ManagementActor(user.email, user.role),
+            profile_id,
+            payload.profile_id.strip(),
+            payload.name,
+        )
+    )
+
+
+@router.get(
+    "/api/v1/settings/step-profiles/{profile_id}/references",
+    response_model=StepProfileReferencesResponse,
+)
+async def settings_step_profile_references(
+    request: Request, profile_id: str
+) -> StepProfileReferencesResponse:
+    """Count what uses a profile; list only the uses the caller owns."""
+    user = require_admin(request)
+    from cognis.core.management_access import ManagementActor
+
+    details = await _profile_service(request).references(
+        ManagementActor(user.email, user.role), profile_id
+    )
+    return StepProfileReferencesResponse(profile_id=profile_id, **details)
 
 
 @router.get("/api/v1/settings/{key}", response_model=SettingResponse)

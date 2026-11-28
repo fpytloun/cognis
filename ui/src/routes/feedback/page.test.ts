@@ -27,7 +27,7 @@ vi.mock('$lib/feedback/public-api', () => ({
 function access(allow_comments = true): PublicFeedbackAccess {
   return {
     share_id: crypto.randomUUID(), capability: crypto.randomUUID(), expires_at: '2099-01-01T00:00:00Z',
-    allow_comments, discussion: 'own_only', permitted_locator_kinds: ['whole'],
+    allow_comments, allow_actions: false, discussion: 'own_only', permitted_locator_kinds: ['whole'],
     source: { source_token: crypto.randomUUID(), content_digest: 'a'.repeat(64),
       content_ref: `art_${crypto.randomUUID().replace(/-/g, '')}`, title: 'Navigation source',
       format: 'plain', canonical_text: null },

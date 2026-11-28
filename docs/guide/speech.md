@@ -13,10 +13,11 @@ controller or on an assigned executor; agents never receive provider keys.
    `https://api.elevenlabs.io`; a versioned `/v1` endpoint also works.
 3. Discover and save the models. Discovery marks synthesis and transcription
    capabilities explicitly. Select a synthesis model such as
-   `eleven_multilingual_v2` for `text_to_speech`, and `scribe_v2` (or `scribe_v1`)
-   for batch `speech_to_text`. `scribe_v2_realtime` also supports live conversation
-   transcription. When selected for recordings/uploads, Cognis decodes audio
-   to bounded mono 16 kHz PCM and uses that same model's realtime protocol;
+   `eleven_multilingual_v2` for `text_to_speech`, and `scribe_v3` (or `scribe_v2`,
+   `scribe_v1`) for batch `speech_to_text`. `scribe_v3_live` and
+   `scribe_v2_realtime` also support live conversation transcription. When one
+   is selected for recordings/uploads, Cognis decodes audio to bounded mono
+   16 kHz PCM and uses that same model's realtime protocol;
    FFmpeg must be installed on the configured inference host.
    After adding discovered models, save the provider before selecting them in
    Settings → Routing → **Speech to text**. Transcription models are not offered
@@ -32,7 +33,9 @@ controller or on an assigned executor; agents never receive provider keys.
 ElevenLabs synthesis supports MP3 and PCM output. Browser playback and
 deliverable audio use MP3. Unsupported format choices fail explicitly.
 Transcription language selection is supported; prompt hints are currently
-rejected for ElevenLabs rather than silently ignored.
+rejected for ElevenLabs rather than silently ignored. Scribe requests set
+`no_verbatim`, so transcripts omit filler words and false starts (`scribe_v1`
+does not support it and stays verbatim).
 
 Other providers continue to use the existing LiteLLM speech adapter or
 OpenAI-compatible speech endpoint. They can be extended without adding another
@@ -44,11 +47,11 @@ Conversation mode and message reading can play audio while it is being generated
 
 | Provider | Streaming speech | Live transcription |
 | --- | --- | --- |
-| ElevenLabs | TTS models, including v3/v4 through Text-to-Dialogue | `scribe_v2_realtime` |
+| ElevenLabs | TTS models, including v3/v4 through Text-to-Dialogue | `scribe_v3_live`, `scribe_v2_realtime` |
 | OpenAI | `gpt-4o-mini-tts`, `tts-1`, `tts-1-hd` | `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-live-transcribe`, `gpt-transcribe` |
 
 Choose the model explicitly in the existing speech routes. Batch ElevenLabs
-models such as `scribe_v1` and `scribe_v2`, and OpenAI `whisper-1`, do not become
+models such as `scribe_v1`, `scribe_v2` and `scribe_v3`, and OpenAI `whisper-1`, do not become
 live models automatically. Other providers retain completed-recording playback.
 Ordinary composer recordings and uploaded files continue using file transcription.
 
@@ -64,7 +67,9 @@ document owner. Account or server changes stop the transport without replaying i
 Speech sessions have bounded buffers and a two-minute provider-session limit.
 Transcription is committed at the end of an utterance; partial captions are not
 submitted as messages. ElevenLabs long utterances use serialized internal commits
-before the provider's automatic segment boundary, preserving their combined text.
+placed in speech pauses (the first pause of at least 300 ms after 8 seconds) and
+cut hard only after 28 seconds of unbroken speech, before the provider's automatic
+segment boundary. Their combined text is preserved.
 Interruption discards live playback/capture; it never replays an uncertain paid
 request. A disconnected preview can leave its already-started, shared speech part
 finishing for cache reuse. It does not start another generation.

@@ -18,7 +18,7 @@
   const binding: FeedbackSurfaceBinding = {
     source: { subject_id: 'layout-subject', source_token: 'layout-source', source: { kind: 'document', content_ref: 'dlv_layout_fixture' },
       content_digest: 'layout-bytes', availability: 'available', permitted_locator_kinds: ['whole', 'rich'],
-      capabilities: { read: true, comment: true, moderate: false, dispatch: false, disclose: false },
+      capabilities: { read: true, comment: true, act: false, moderate: false, dispatch: false, disclose: false },
       canonical_text: null, context: { kind: 'standalone' }, lineage_id: null, revision: 1,
       latest_content_ref: null, title: 'Grid layout fixture', format: 'rich' },
     context: { kind: 'standalone' }, get mode() { return mode === 'comment' ? 'comment' : 'view'; },

@@ -1,11 +1,14 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import ImageLightbox from './ImageLightbox.svelte';
 const mocks = vi.hoisted(() => ({ revisions: vi.fn(), signedUrl: vi.fn() }));
 vi.mock('$lib/api/client', () => ({ api: { artifacts: mocks } }));
 
 describe('ImageLightbox', () => {
+  // The switcher is a lazy chunk; load it up front so a cold module transform cannot outlast findBy*.
+  beforeAll(async () => { await import('./RevisionSwitcher.svelte'); }, 60_000);
+
   it('discovers history for a chat image without a revision count and changes the image', async () => {
     mocks.revisions.mockResolvedValue({ revisions: [
       { artifact_id: 'art_image', revision: 2, is_latest: true },

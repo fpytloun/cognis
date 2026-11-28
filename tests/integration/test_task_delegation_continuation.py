@@ -154,6 +154,12 @@ async def test_production_delegate_restores_interrupted_continuation(
             follow_up_attempts.append(ctx.follow_up.attempt if ctx.follow_up else None)
             if ctx.follow_up is None:
                 assert len(frame_turns) == 1, "The initial child frame must not replay"
+                assert ctx.user_message == (
+                    "Complete delegated recovery\n\n"
+                    "Context:\nKeep the original runtime\n\n"
+                    "Expected output:\nComplete result"
+                )
+                assert ctx.step_definition.prompt == ctx.user_message
                 if rotate_initial:
                     ctx.session = await manager.rotate_session(
                         conversation_id=conversation_id,

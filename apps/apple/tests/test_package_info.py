@@ -41,6 +41,15 @@ class IdentityTests(unittest.TestCase):
                     ],
                 )
                 self.assertEqual(info["CognisBuildIdentity"]["flavor"], flavor)
+                for key in (
+                    "NSMicrophoneUsageDescription",
+                    "NSAudioCaptureUsageDescription",
+                    "NSCalendarsFullAccessUsageDescription",
+                    "NSLocationUsageDescription",
+                    "NSLocationWhenInUseUsageDescription",
+                ):
+                    self.assertTrue(info[key].strip(), key)
+                self.assertIn("record", info["NSMicrophoneUsageDescription"])
                 self.assertEqual("CognisAcceptanceOrigin" in info, flavor == "acceptance")
             for flavor in ("preview", "acceptance"):
                 # Inherited publisher inputs cannot make a test bundle contact a feed.

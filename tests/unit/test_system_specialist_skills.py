@@ -256,7 +256,6 @@ async def test_specialist_initialization_prompt_and_activation(
             llm=None,
             session_cache=None,
             session_manager=None,
-            compaction_threshold=0.85,
         )
         entries = assembler._compose_prefix_entries(
             agent=ctx.agent,

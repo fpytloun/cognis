@@ -6,7 +6,7 @@ import { documentCoordination, type DocumentLease } from '$lib/document-coordina
 import { feedbackApi, type FeedbackHistoryItem } from './api';
 import { FeedbackDrafts, type FeedbackDraftRecord } from './persistence';
 import { createScopedTextResolver } from './scoped-text';
-import { feedbackSourceState } from './target-summary';
+import { feedbackSourceState, viewedAnchor } from './target-summary';
 import type {
   FeedbackContext, FeedbackSourceRef, ResolvedFeedbackSource, FeedbackThread, FeedbackAnchorCandidate,
   FeedbackMode, FeedbackAnnotationAdapter, FeedbackSurfaceBinding, FeedbackEntryVersion, FeedbackPreflight, FeedbackLocator,
@@ -133,8 +133,8 @@ export class FeedbackController {
     return {
       source: state.source, context: this.context, mode: state.mode,
       completeness: state.source.availability, supported_locator_kinds: state.source.permitted_locator_kinds,
-      highlights: state.threads.map(thread => ({ thread_id: thread.thread_id, anchor_id: thread.anchor.anchor_id,
-        locator: thread.anchor.locator, category: thread.anchor.content_digest === state.source?.content_digest ? 'exact' : 'not_located', label: thread.entries[0]?.body ?? 'Comment' })),
+      highlights: state.threads.map(thread => ({ thread, anchor: viewedAnchor(thread) })).map(({ thread, anchor }) => ({ thread_id: thread.thread_id, anchor_id: anchor.anchor_id,
+        locator: anchor.locator, category: anchor.content_digest === state.source?.content_digest ? 'exact' : 'not_located', label: thread.entries[0]?.body ?? 'Comment' })),
       selected_thread_id: state.selected, accepted_candidate: state.candidate, tool: get(this.presenter.state).tool,
       onTargetChange: target => {
         this.lease.assertCurrent();
@@ -305,9 +305,10 @@ export class FeedbackController {
   async locate(thread: FeedbackThread): Promise<boolean> {
     this.lease.assertCurrent();
     const { source } = get(this.state);
-    if (source?.capabilities.read && source.availability !== 'unavailable' && feedbackSourceState(thread.anchor, source) === 'current') {
+    const anchor = viewedAnchor(thread);
+    if (source?.capabilities.read && source.availability !== 'unavailable' && feedbackSourceState(anchor, source) === 'current') {
       for (const adapter of this.adapters.values()) {
-        const result = await adapter.locate(thread.anchor.locator);
+        const result = await adapter.locate(anchor.locator);
         this.lease.assertCurrent();
         if (result.status === 'exact' || result.status === 'remapped') {
           const threads = get(this.state).threads;

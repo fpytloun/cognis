@@ -78,6 +78,44 @@ describe('api client session handling', () => {
   });
 });
 
+describe('background work reads', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  // A controller from before Ongoing work controls sends items without `actions`.
+  const oldItem = {
+    kind: 'task', work_id: 'task_1', controller_conversation_id: 'conv_a',
+    title: 'Nightly build', agent_id: 'agent', status: 'running', todos: [],
+  };
+  const oldProjection = { items: [oldItem], active_count: 1, truncated: false, generated_at: '2026-01-01T00:00:00Z' };
+
+  it('reads an old background-work response as items without controls', async () => {
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(
+      JSON.stringify({ background_work: oldProjection, background_work_changed: true, agent_direct_chats: [] }),
+      { status: 200, headers: jsonHeaders },
+    ));
+    const read = await api.conversations.backgroundWork();
+    expect(read.background_work.items).toEqual([{ ...oldItem, actions: [] }]);
+  });
+
+  it('reads an old sidebar response as items without controls', async () => {
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(
+      JSON.stringify({
+        agents: [], agent_direct_chats: [], context_types: [],
+        conversations: { items: [], next_cursor: null, has_more: false },
+        background_work: oldProjection, background_work_changed: true,
+      }),
+      { status: 200, headers: jsonHeaders },
+    ));
+    const sidebar = await api.conversations.sidebar();
+    expect(sidebar.background_work?.items).toEqual([{ ...oldItem, actions: [] }]);
+  });
+});
+
 describe('executor API client', () => {
   const originalFetch = global.fetch;
 

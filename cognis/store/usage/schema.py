@@ -6,6 +6,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import TIMESTAMP, BigInteger, Boolean, Column, String, inspect, text
 from sqlalchemy.engine import Connection
+from sqlalchemy.schema import CreateIndex
 
 from cognis.store.models import Base
 from cognis.store.usage.models import SESSION_CORRELATION_CHECK, USAGE_TABLE_NAMES
@@ -42,7 +43,9 @@ def ensure_usage_schema(connection: Connection) -> None:
     for name in USAGE_TABLE_NAMES:
         table = Base.metadata.tables[name]
         for index in table.indexes:
-            index.create(connection, checkfirst=True)
+            # By name: SQLite reflection omits expression indexes, so checkfirst
+            # would retry an existing one.
+            connection.execute(CreateIndex(index, if_not_exists=True))
 
 
 def ensure_usage_traffic(connection: Connection) -> None:

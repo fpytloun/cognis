@@ -35,14 +35,6 @@ def test_idle_checkpoint_min_events_requires_positive_integer() -> None:
 
 
 def test_compaction_settings_ranges_are_validated() -> None:
-    validate_setting_value("session.compaction_threshold", 0.3)
-    validate_setting_value("session.compaction_threshold", 0.85)
-    validate_setting_value("session.compaction_threshold", 0.99)
-    with pytest.raises(ValueError, match="between 0.3 and 0.99"):
-        validate_setting_value("session.compaction_threshold", 0.29)
-    with pytest.raises(ValueError, match="between 0.3 and 0.99"):
-        validate_setting_value("session.compaction_threshold", 1.0)
-
     validate_setting_value("session.compaction_max_input_tokens", 0)
     validate_setting_value("session.compaction_max_input_tokens", 100_000)
     with pytest.raises(ValueError, match="zero or greater"):

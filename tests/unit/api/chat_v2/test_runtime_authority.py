@@ -183,7 +183,7 @@ async def test_session_runtime_excludes_parent_admission(session_id: str, assign
     if not assigned:
         context["running"]["session_id"] = ""
     scheduler.durable_runtime_context = AsyncMock(return_value=context)
-    cache = SimpleNamespace(get_context_usage=lambda _: {"total_tokens": 12})
+    cache = SimpleNamespace(load_context_usage=AsyncMock(return_value={"total_tokens": 12}))
     runtime = await runtime_input_from_scheduler(
         conversation_id="conversation-1",
         scope_key=f"session:{session_id}",

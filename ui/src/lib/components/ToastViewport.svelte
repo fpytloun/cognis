@@ -33,9 +33,10 @@ import X from 'lucide-svelte/icons/x';
 </script>
 
 {#if $toastStore.length > 0}
+  <!-- Above dialogs and document overlays, so errors raised inside a dialog stay visible; below tooltips. -->
   <div
     aria-live="polite"
-    class="app-floating-top-overlay pointer-events-none z-[80] flex w-auto max-w-[22rem] flex-col gap-3 sm:left-auto sm:w-[22rem]"
+    class="app-floating-top-overlay pointer-events-none z-[2147483200] flex w-auto max-w-[22rem] flex-col gap-3 sm:left-auto sm:w-[22rem]"
     data-testid="toast-viewport"
   >
     {#each $toastStore as toast (toast.id)}

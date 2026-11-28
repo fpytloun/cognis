@@ -69,10 +69,21 @@ class SigningTests(unittest.TestCase):
                         call.args for call in command.call_args_list if "--force" in call.args
                     ]
                     for args in signed:
-                        self.assertEqual("--entitlements" in args, mode != "release")
-                        if mode != "release":
+                        owner = Path(args[-1]) == app
+                        # Release grants the recorder's privacy entitlements to the app only.
+                        self.assertEqual("--entitlements" in args, mode != "release" or owner)
+                        if "--entitlements" in args:
                             template = Path(args[args.index("--entitlements") + 1])
-                            self.assertEqual(plistlib.loads(template.read_bytes()), {})
+                            self.assertEqual(
+                                plistlib.loads(template.read_bytes()),
+                                {
+                                    "com.apple.security.device.audio-input": True,
+                                    "com.apple.security.personal-information.calendars": True,
+                                    "com.apple.security.personal-information.location": True,
+                                }
+                                if mode == "release"
+                                else {},
+                            )
 
     def test_development_never_becomes_release_by_fallback(self):
         self.assertEqual(sign_bundle.configuration({}), ("development", "-", ""))

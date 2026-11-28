@@ -2,17 +2,17 @@
   import '../app.css';
 
   import type { Snippet } from 'svelte';
-  import { onMount, untrack } from 'svelte';
+  import { onMount, setContext, untrack } from 'svelte';
   import { page } from '$app/stores';
   import { goto, afterNavigate, beforeNavigate } from '$app/navigation';
   import { installNativeRuntime } from '$lib/native/runtime';
   import { isNativeHost, isWorkspaceReplica, postNative, forwardNativeReference } from '$lib/native/host';
-  import { installWorkspaceBridge } from '$lib/native/workspace-runtime';
   import { startConversationWorkspace } from '$lib/dashboard/conversation-workspace-runtime';
   import { auth } from '$lib/stores/auth';
   import { startUserPreferences } from '$lib/stores/userPreferences';
   import { startAppearance } from '$lib/theme/appearance';
   import { wsClient } from '$lib/ws/client';
+  import { DOCUMENT_WATCH, type DocumentWatcher } from '$lib/components/rich/live-data';
   import { startInbox } from '$lib/stores/inbox';
   import { installOfflineSession } from '$lib/offline/session';
 
@@ -26,6 +26,13 @@
   import { viewportMetrics } from '$lib/stores/viewport';
 
   let { children }: { children: Snippet } = $props();
+  setContext<DocumentWatcher>(DOCUMENT_WATCH, (viewId, id, mode, changed) => {
+    const unsubscribe = wsClient.subscribe(event => {
+      if (event.type === 'document_changed' && event.view_id === viewId) changed(event);
+    });
+    const unwatch = wsClient.watchDocument(viewId, id, mode);
+    return () => { unwatch(); unsubscribe(); };
+  });
   const publicFeedback = $derived($page.url.pathname === '/feedback');
   let mounted = $state(false);
   onMount(() => { mounted = true; });
@@ -56,7 +63,15 @@
     const stopInbox = isNativeHost() && !isWorkspaceReplica() ? startInbox() : () => {};
     // Native main and pinned entrypoints share one authenticated runtime lifetime.
     const stopWorkspace = isNativeHost() ? startConversationWorkspace() : () => {};
-    const stopWorkspaceBridge = installWorkspaceBridge();
+    // Only the native app has a workspace bridge, so web pages never load it. It starts once the
+    // user is authenticated and replicas keep announcing themselves, so a later start is safe.
+    let stopWorkspaceBridge = () => {};
+    let disposed = false;
+    if (isNativeHost()) {
+      void import('$lib/native/workspace-runtime').then(({ installWorkspaceBridge }) => {
+        if (!disposed) stopWorkspaceBridge = installWorkspaceBridge();
+      });
+    }
     const stopAuth = isNativeHost() ? auth.subscribe((state) => {
       if (state.status === 'authenticated' && !isWorkspaceReplica()) wsClient.connect();
       else if (state.status === 'anonymous') wsClient.disconnect();
@@ -71,6 +86,7 @@
       stopNative();
       stopPreferences();
       stopAppearance();
+      disposed = true;
       stopWorkspaceBridge();
       stopInbox();
       stopAuth(); stopWorkspace();

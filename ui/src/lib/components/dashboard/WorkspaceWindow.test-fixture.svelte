@@ -9,6 +9,8 @@
     inspectorExpanded,
     inspectorControlsId,
     onToggleInspector,
+    parkWhenMinimized = false,
+    canPark = () => true,
   } = $props<{
     window: WorkspaceWindowState;
     manager: WorkspaceManager;
@@ -16,10 +18,12 @@
     inspectorExpanded?: boolean;
     inspectorControlsId?: string;
     onToggleInspector?: () => void;
+    parkWhenMinimized?: boolean;
+    canPark?: () => boolean;
   }>();
 </script>
 
-<WorkspaceWindow {window} {manager} {largeControls} {inspectorExpanded} {inspectorControlsId} {onToggleInspector}>
+<WorkspaceWindow {window} {manager} {largeControls} {inspectorExpanded} {inspectorControlsId} {onToggleInspector} {parkWhenMinimized} {canPark}>
   {#snippet children()}
     <input data-testid="workspace-child-state" value="preserved" />
   {/snippet}
