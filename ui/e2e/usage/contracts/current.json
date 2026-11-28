@@ -1,9 +1,9 @@
 {
   "format_version": 1,
-  "directory": "5802f64daaa8",
+  "directory": "c4fef443a8c1",
   "sha256": {
     "usage-query-contract.json": "46df2086e8d39de72ebc31415d30eab0f0cb14fa1152067388795a9df1de3b23",
     "usage-query-api.md": "847dc939717b0d7f592b67333f1c48504274399f25303cdcfe9871a9dcfe7876",
-    "provenance.json": "ec0d7ba5c3a0c2f709fe444baffde5235f5fce07445f4c340e9e5bc771a9771f"
+    "provenance.json": "fba2d991067e9b03ca6a7a4c2a1fc4abfe4305940eaf7ccd536bf20250e714f6"
   }
 }

@@ -22,8 +22,8 @@ from scripts import export_usage_query_contract as exporter
 ROOT = exporter.ROOT
 CONTRACTS = ROOT / "ui/e2e/usage/contracts"
 VALIDATOR = ROOT / "ui/e2e/usage/validate-fixtures.py"
-SOURCE = "5802f64daaa8003b47d2cd6491dbe568f45df25f"
-TREE = "7647c2917bc136bc354e6b8f15bd28c81bdfff2b"
+SOURCE = "c4fef443a8c1c4c08a0f6e1d8099fe11cf12ef81"
+TREE = "93b850a27d49a7ab719ec355e6fff96374a6a6e8"
 START = datetime(2026, 10, 1, tzinfo=UTC)
 models = exporter.query_models
 

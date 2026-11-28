@@ -1,7 +1,7 @@
 {
   "format_version": 1,
-  "model_source_commit": "5802f64daaa8003b47d2cd6491dbe568f45df25f",
-  "model_source_tree": "7647c2917bc136bc354e6b8f15bd28c81bdfff2b",
+  "model_source_commit": "c4fef443a8c1c4c08a0f6e1d8099fe11cf12ef81",
+  "model_source_tree": "93b850a27d49a7ab719ec355e6fff96374a6a6e8",
   "sources": {
     "cognis/core/usage/query_models.py": {
       "git_blob": "2ecf5923a84474120cdd4b4b2057a0fea4f434b4",
