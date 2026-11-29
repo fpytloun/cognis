@@ -17,6 +17,7 @@ from cognis.models.deliverable import (
     CHART_COLORS_SCHEMA,
     DASHBOARD_PRESENTATION_DESCRIPTOR,
     DASHBOARD_SKELETON,
+    METRIC_STAT_PROPERTIES_SCHEMA,
     PRODUCT_COMPARISON_BLOCK_SCHEMA,
     PULSE_DAILY_SKELETON,
     PULSE_PRESENTATION_DESCRIPTOR,
@@ -470,6 +471,10 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
         {
             "if": {"properties": {"type": {"const": "custom"}}, "required": ["type"]},
             "then": inline_schema(CustomBlock.model_json_schema()),
+        },
+        {
+            "if": {"properties": {"type": {"const": "metric"}}, "required": ["type"]},
+            "then": {"properties": METRIC_STAT_PROPERTIES_SCHEMA},
         },
         {
             "if": {"properties": {"type": {"const": "hero"}}, "required": ["type"]},
@@ -990,7 +995,9 @@ _RICH_VALUE_FORMAT_CONTRACT: dict[str, object] = {
         "metric": (
             "unit, decimals; used when the value (literal or bound) is a number. A unit "
             "that is not a unit ID stays a plain suffix label. tone (literal, bound, or a "
-            "tone column next to value in the value query row) colours the card."
+            "tone column next to value in the value query row) colours the card. A numeric "
+            "delta with delta_unit (percent or value) renders with arrow, sign and "
+            "delta_polarity colour; delta_decimals sets its decimals."
         ),
         "table_columns": (
             "columns[].unit, columns[].decimals, columns[].footer (sum, avg, min, max, "

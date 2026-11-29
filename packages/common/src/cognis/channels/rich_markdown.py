@@ -23,6 +23,7 @@ from cognis.rendering.rich_visuals import (
 from cognis.rendering.value_format import (
     format_column_value,
     format_metric_value,
+    metric_delta,
     metric_unit_spec,
     resolve_number_format,
     table_footer,
@@ -56,6 +57,7 @@ class ProjectionContext:
     rendered_source_urls: set[str] = field(default_factory=set)
     primary_urls: set[str] = field(default_factory=set)
     number_format: dict[str, Any] = field(default_factory=dict)
+    timezone: str | None = None
 
 
 class PresentationProjector(Protocol):
@@ -190,6 +192,7 @@ def render_rich_markdown(
         number_format=(
             payload["number_format"] if isinstance(payload.get("number_format"), dict) else {}
         ),
+        timezone=payload["timezone"] if isinstance(payload.get("timezone"), str) else None,
     )
     metadata = payload.get("metadata")
     presentation = (
@@ -393,13 +396,23 @@ def _render_block(
         label = _text(block.get("label")) or title
         raw_value = block.get("value")
         unit = _scalar(block.get("unit"))
-        formatted = format_metric_value(
-            block, resolve_number_format(context.number_format, block.get("number_format"))
-        )
+        metric_format = resolve_number_format(context.number_format, block.get("number_format"))
+        formatted = format_metric_value(block, metric_format)
         value = formatted if formatted is not None else _scalar(raw_value) or content
         if metric_unit_spec(block) is not None:
             unit = ""
-        delta = _scalar(block.get("delta") or block.get("trend"))
+        typed = metric_delta(block, metric_format)
+        detail = _scalar(block.get("delta_detail"))
+        raw_delta = block.get("delta")
+        if typed is not None:
+            delta = f"{typed.arrow} {typed.text}"
+        elif detail and raw_delta == 0 and not isinstance(raw_delta, bool):
+            # A zero delta explained by a detail shows, as in the viewer and the export.
+            delta = _scalar(raw_delta)
+        else:
+            delta = _scalar(raw_delta or block.get("trend"))
+        if delta and detail:
+            delta += f" ({detail})"
         description = _text(block.get("description"))
         metric = f"{label}: " if label else ""
         metric += value
@@ -478,7 +491,7 @@ def _render_block(
         description = _text(block.get("description"))
         if description:
             parts.append(description)
-        model = normalize_chart(block, context.number_format)
+        model = normalize_chart(block, context.number_format, time_zone=context.timezone)
         if model is not None:
             trend = chart_trend_text(model)
             if trend:

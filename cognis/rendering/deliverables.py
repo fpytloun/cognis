@@ -31,6 +31,7 @@ from cognis import json_codec as json
 from cognis.core.svg_sanitizer import sanitize_svg
 from cognis.rendering.chart_colors import SERIES_COLORS_KEY, SeriesColor
 from cognis.rendering.rich_visuals import (
+    DEFAULT_CHART_WIDTH,
     RICH_ICON_SYMBOLS,
     MediaResolver,
     RenderTarget,
@@ -39,15 +40,18 @@ from cognis.rendering.rich_visuals import (
     document_series_colors,
     icon_symbol,
     media_reference,
+    metric_sparkline,
     normalize_chart,
     product_criterion_text,
     product_price_text,
     render_chart_svg,
+    render_metric_sparkline_svg,
 )
 from cognis.rendering.value_format import (
     TONE_ALIASES,
     format_column_value,
     format_metric_value,
+    metric_delta,
     metric_unit_spec,
     resolve_number_format,
     table_footer,
@@ -55,7 +59,7 @@ from cognis.rendering.value_format import (
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v27"
+RENDERER_VERSION = "standalone-deliverable-v29"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
@@ -360,6 +364,8 @@ class PublicationContext:
         self.number_format: dict[str, Any] = (
             number_format if isinstance(number_format, dict) else {}
         )
+        timezone = payload.get("timezone")
+        self.timezone = timezone if isinstance(timezone, str) and timezone else "UTC"
         # An evaluated copy carries the live view's map; a static document derives it.
         evaluated_colors = payload.get(SERIES_COLORS_KEY)
         self.series_colors: dict[str, SeriesColor] = (
@@ -369,6 +375,12 @@ class PublicationContext:
         )
         self.media_resolver = media_resolver
         self.render_target = render_target
+        # CSS pixel width of the block being rendered; containers narrow it per child.
+        self.block_width = (
+            PRINT_CONTENT_WIDTH - _PULSE_PAGE_INSET
+            if self.presentation == "pulse"
+            else PRINT_CONTENT_WIDTH
+        )
         self.heading_ids: dict[int, str] = {}
         self.headings: list[HeadingEntry] = []
         self.markdown_headings: dict[int, list[tuple[int, HeadingEntry]]] = {}
@@ -1337,7 +1349,11 @@ def _render_block(
     attributes = _block_presentation_attributes(block)
     if not attributes:
         return rendered
-    return f'<div class="block-presentation"{attributes}>{rendered}</div>'
+    block_type = html.escape(str(block.get("type") or ""), quote=True)
+    return (
+        f'<div class="block-presentation block-presentation-{block_type}"{attributes}>'
+        f"{rendered}</div>"
+    )
 
 
 def _render_block_content(
@@ -1383,11 +1399,24 @@ def _render_block_content(
         columns_style = (
             _explicit_columns_style(block) if block_type in {"columns", "grid", "card_grid"} else ""
         )
-        return (
-            f'<section class="block block-{html.escape(block_type)}"{columns_style}>'
+        if context and block_type != "section" and block_type != "stack":
+            pulse = context.presentation == "pulse"
+            if _print_stacks(block, context.block_width, pulse):
+                columns_style += " data-print-stack"
+            else:
+                tracks = _track_widths(block, context.block_width - _surface_inset(block), pulse)
+                columns_style += f' data-print-tracks="{len(tracks)}"'
+        preamble = (
             f"{_eyebrow(block)}{heading}"
             f"{f'<p class="subtitle">{html.escape(subtitle)}</p>' if subtitle else ''}"
-            f"{_markdown_to_html(content)}{child_html}</section>"
+            f"{_markdown_to_html(content)}"
+        )
+        if preamble and block_type in {"columns", "grid", "card_grid"}:
+            # One full-row cell, so title and text never take a chart's grid track.
+            preamble = f'<div class="grid-preamble">{preamble}</div>'
+        return (
+            f'<section class="block block-{html.escape(block_type)}"{columns_style}>'
+            f"{preamble}{child_html}</section>"
         )
     if block_type in {"tabs", "accordion", "modal", "gallery"}:
         return _render_item_container(
@@ -1453,12 +1482,10 @@ def _render_block_content(
     if block_type == "metric":
         label = _text(block, "label") or title
         unit = _scalar_text(block.get("unit"))
-        formatted = format_metric_value(
-            block,
-            resolve_number_format(
-                context.number_format if context else None, block.get("number_format")
-            ),
+        metric_format = resolve_number_format(
+            context.number_format if context else None, block.get("number_format")
         )
+        formatted = format_metric_value(block, metric_format)
         value = formatted if formatted is not None else _scalar_text(block.get("value")) or content
         if metric_unit_spec(block) is not None:
             unit = ""
@@ -1470,7 +1497,11 @@ def _render_block_content(
         delta = _scalar_text(block.get("delta")) or _scalar_text(block.get("trend"))
         description = _text(block, "description") or _text(block, "summary") or _text(block, "dek")
         unit_html = f'<span class="metric-unit">{html.escape(unit)}</span>' if unit else ""
-        delta_html = f'<p class="metric-delta">{html.escape(delta)}</p>' if delta else ""
+        delta_html = _render_metric_delta(block, delta, metric_format)
+        sparkline_html = render_metric_sparkline_svg(
+            metric_sparkline(block, time_zone=context.timezone if context else None),
+            _METRIC_SPARKLINE_COLORS.get(tone, _METRIC_SPARKLINE_COLORS[""]),
+        )
         description_html = (
             f'<p class="metric-description">{html.escape(description)}</p>' if description else ""
         )
@@ -1479,7 +1510,7 @@ def _render_block_content(
             f'<section class="block block-metric{tone_class}">'
             f'<p class="metric-label">{html.escape(label)}{tone_html}</p>'
             f'<p class="metric-value">{html.escape(value)}{unit_html}</p>'
-            f"{delta_html}{progress_html}{description_html}{child_html}</section>"
+            f"{delta_html}{sparkline_html}{progress_html}{description_html}{child_html}</section>"
         )
     if block_type == "quote":
         byline = _text(block, "byline") or _text(block, "author")
@@ -1585,7 +1616,7 @@ def _render_block_content(
     if block_type == "chart":
         return (
             '<section class="block block-chart">'
-            f"{heading}{_render_chart(block, context.number_format if context else None, context.series_colors if context else None)}"
+            f"{heading}{_render_chart(block, context)}"
             f"{child_html}</section>"
         )
     if block_type == "mermaid":
@@ -1711,6 +1742,137 @@ def _explicit_columns(block: dict[str, Any]) -> int:
     return max(1, min(4, value)) if value > 0 else 0
 
 
+# Chart widths follow the print layout (A4 between 17 mm margins, 10pt root font),
+# which also gives the static HTML usable sizes: each chart is drawn at the CSS pixel
+# width of its column, so its 11-12px axis text is not scaled down in narrow columns.
+_PX_PER_MM = 96 / 25.4
+_PRINT_REM = 10 * 96 / 72
+PRINT_CONTENT_WIDTH = 176 * _PX_PER_MM
+# `.presentation-pulse .page` keeps its 1.25rem screen inset in print.
+_PULSE_PAGE_INSET = 1.25 * _PRINT_REM
+_PRINT_GRID_GAP = 5 * _PX_PER_MM
+_PULSE_SIDE_MIN = 42 * _PX_PER_MM
+# .chart-visual padding and block surface padding, both sides.
+_CHART_VISUAL_INSET = 2 * 0.55 * _PRINT_REM
+_SURFACE_INSET = 2 * 0.75 * _PRINT_REM
+# Padding plus the border each surface draws (outlined: 1px around, accent: .25rem left).
+_SURFACE_INSETS = {
+    "subtle": _SURFACE_INSET,
+    "outlined": _SURFACE_INSET + 2,
+    "raised": _SURFACE_INSET,
+    "accent": _SURFACE_INSET + 0.25 * _PRINT_REM,
+}
+CHART_HEIGHT = 290.0
+PULSE_CHART_HEIGHT = 190.0
+# Print grids whose tracks would give a chart less than this stack into one column.
+_MIN_PRINT_CHART_TRACK = 200.0
+
+
+def _contains_chart(value: object) -> bool:
+    if isinstance(value, dict):
+        return value.get("type") == "chart" or any(_contains_chart(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_contains_chart(item) for item in value)
+    return False
+
+
+def _child_blocks(block: dict[str, Any]) -> list[dict[str, Any]]:
+    children = (
+        block.get("blocks") if isinstance(block.get("blocks"), list) else block.get("children")
+    )
+    if not isinstance(children, list):
+        return []
+    return [child for child in children if isinstance(child, dict)]
+
+
+def _print_stacks(block: dict[str, Any], width: float, pulse: bool) -> bool:
+    """Whether a grid-like block prints as a single column because a chart in it would
+    get a cell too narrow for readable chart text."""
+
+    children = _child_blocks(block)
+    placed = _placed_widths(block, children, width, pulse)
+    return any(
+        cell < _MIN_PRINT_CHART_TRACK and _contains_chart(child)
+        for child, cell in zip(children, placed, strict=True)
+    )
+
+
+def _surface_inset(block: dict[str, Any]) -> float:
+    return _SURFACE_INSETS.get(_text(block, "surface") or "", 0.0)
+
+
+def _track_widths(block: dict[str, Any], width: float, pulse: bool) -> tuple[float, ...]:
+    """Column widths of a grid-like block in print, mirroring its CSS tracks."""
+
+    block_type = block.get("type")
+    if block_type not in {"columns", "grid", "card_grid"}:
+        return ()
+    layout = _text(block, "layout")
+    if block_type == "grid" and layout in {"split-2-1", "split-1-2"}:
+        fractions: tuple[float, ...] = (2.0, 1.0) if layout == "split-2-1" else (1.0, 2.0)
+    elif columns := _explicit_column_count(block):
+        fractions = (1.0,) * columns
+    elif block_type == "grid" and layout == "equal":
+        fractions = (1.0,)
+    elif pulse and block_type == "columns":
+        available = width - _PRINT_GRID_GAP
+        side = max(_PULSE_SIDE_MIN, available * 0.8 / 2.35)
+        return (available - side, side)
+    else:
+        # Print replaces auto-fit (which WeasyPrint lays out as one column) with two.
+        fractions = (1.0, 1.0)
+    available = width - _PRINT_GRID_GAP * (len(fractions) - 1)
+    return tuple(available * fraction / sum(fractions) for fraction in fractions)
+
+
+def _child_widths(
+    block: dict[str, Any], children: list[dict[str, Any]], width: float, pulse: bool
+) -> list[float]:
+    """Width each child is laid out in, following grid auto-placement with spans."""
+
+    if _print_stacks(block, width, pulse):
+        return [width - _surface_inset(block)] * len(children)
+    return _placed_widths(block, children, width, pulse)
+
+
+def _placed_widths(
+    block: dict[str, Any], children: list[dict[str, Any]], width: float, pulse: bool
+) -> list[float]:
+    inner = width - _surface_inset(block)
+    tracks = _track_widths(block, inner, pulse)
+    if not tracks:
+        return [inner] * len(children)
+    widths: list[float] = []
+    cursor = 0
+    for child in children:
+        span = child.get("span")
+        span = (
+            min(len(tracks), span)
+            if isinstance(span, int) and not isinstance(span, bool) and span > 1
+            else 1
+        )
+        if cursor + span > len(tracks):
+            cursor = 0
+        widths.append(sum(tracks[cursor : cursor + span]) + _PRINT_GRID_GAP * (span - 1))
+        cursor = (cursor + span) % len(tracks)
+    return widths
+
+
+def _explicit_column_count(block: dict[str, Any]) -> int:
+    """Column count forced by an inline style, or 0 when CSS decides."""
+
+    layout = _text(block, "layout")
+    if layout in {"split-2-1", "split-1-2"}:
+        return 0
+    columns = _explicit_columns(block)
+    if layout == "equal" and not columns:
+        for key in ("blocks", "items", "cards"):
+            children = block.get(key)
+            if isinstance(children, list) and children:
+                return max(1, min(4, len(children)))
+    return columns
+
+
 def _explicit_columns_style(block: dict[str, Any]) -> str:
     """Return an inline `style` attribute forcing an explicit column count.
 
@@ -1723,16 +1885,7 @@ def _explicit_columns_style(block: dict[str, Any]) -> str:
     effect in both the static/web HTML and the PDF export.
     """
 
-    layout = block.get("layout")
-    if layout in {"split-2-1", "split-1-2"}:
-        return ""
-    columns = _explicit_columns(block)
-    if layout == "equal" and not columns:
-        for key in ("blocks", "items", "cards"):
-            children = block.get(key)
-            if isinstance(children, list) and children:
-                columns = max(1, min(4, len(children)))
-                break
+    columns = _explicit_column_count(block)
     if not columns:
         return ""
     return f' style="grid-template-columns: repeat({columns}, minmax(0, 1fr))"'
@@ -2927,16 +3080,24 @@ def _render_children(
     sources: list[dict[str, Any]],
     context: PublicationContext | None,
 ) -> str:
-    children = (
-        block.get("blocks") if isinstance(block.get("blocks"), list) else block.get("children")
-    )
-    if not isinstance(children, list):
+    blocks = _child_blocks(block)
+    if not blocks:
         return ""
-    return "".join(
-        _render_block(child, sources=sources, context=context)
-        for child in children
-        if isinstance(child, dict)
-    )
+    if context is None:
+        return "".join(_render_block(child, sources=sources) for child in blocks)
+    width = context.block_width
+    rendered: list[str] = []
+    try:
+        for child, child_width in zip(
+            blocks,
+            _child_widths(block, blocks, width, context.presentation == "pulse"),
+            strict=True,
+        ):
+            context.block_width = child_width
+            rendered.append(_render_block(child, sources=sources, context=context))
+    finally:
+        context.block_width = width
+    return "".join(rendered)
 
 
 def _resolve_sources(
@@ -3654,12 +3815,55 @@ def _agenda_marker(now: datetime) -> str:
     )
 
 
-def _render_chart(
-    block: dict[str, Any],
-    number_format: dict[str, Any] | None = None,
-    series_colors: dict[str, SeriesColor] | None = None,
-) -> str:
-    model = normalize_chart(block, number_format)
+# Sparkline paint per metric tone: presentation attributes, since WeasyPrint resolves
+# no CSS custom properties inside inline SVG. Screen CSS overrides them per theme.
+_METRIC_SPARKLINE_COLORS = {
+    "": "#174f7a",
+    "positive": "#087f5b",
+    "warning": "#b45309",
+    "critical": "#b42318",
+    "info": "#0e7490",
+}
+
+
+def _render_metric_delta(block: dict[str, Any], delta: str, number_format: Any) -> str:
+    """A metric's delta: typed with arrow, sign and direction colour, or plain text.
+
+    Static output has no hover, so a ``delta_detail`` prints after the delta.
+    """
+
+    typed = metric_delta(block, number_format)
+    detail = _scalar_text(block.get("delta_detail"))
+    detail_html = (
+        f' <span class="metric-delta-detail">{html.escape(detail)}</span>' if detail else ""
+    )
+    if typed is not None:
+        return (
+            f'<p class="metric-delta typed" data-delta-tone="{typed.tone}">'
+            f'<span class="metric-delta-change"><span class="metric-delta-arrow" aria-hidden="true">'
+            f"{typed.arrow}</span>{html.escape(typed.text)}</span>{detail_html}</p>"
+        )
+    if not delta:
+        return ""
+    return f'<p class="metric-delta">{html.escape(delta)}{detail_html}</p>'
+
+
+def _render_chart(block: dict[str, Any], context: PublicationContext | None = None) -> str:
+    width = (
+        max(160.0, context.block_width - _surface_inset(block) - _CHART_VISUAL_INSET)
+        if context
+        else DEFAULT_CHART_WIDTH
+    )
+    height = None
+    if context:
+        height = PULSE_CHART_HEIGHT if context.presentation == "pulse" else CHART_HEIGHT
+    series_colors = context.series_colors if context else None
+    model = normalize_chart(
+        block,
+        context.number_format if context else None,
+        time_zone=context.timezone if context else None,
+        plot_width=width,
+    )
     description = _text(block, "description")
     source_label = _text(block, "source") or _text(block, "source_label")
     source_url = _safe_href(_text(block, "source_url"))
@@ -3695,7 +3899,13 @@ def _render_chart(
         return (
             description_html
             + f'<div class="chart-visual" aria-describedby="{description_id}">'
-            + render_chart_svg(model, font_family=_PRINT_FONT_FAMILY, series_colors=series_colors)
+            + render_chart_svg(
+                model,
+                width=width,
+                height=height,
+                font_family=_PRINT_FONT_FAMILY,
+                series_colors=series_colors,
+            )
             + "</div>"
             + f'<p class="sr-only" id="{description_id}">{accessible}</p>'
             # Provenance closes the data table; print CSS expands it after the table.
@@ -4043,7 +4253,7 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 [data-span="3"] { grid-column: span 3; }
 [data-span="4"] { grid-column: span 4; }
 .block-section-header { border-bottom: 1px solid var(--line); padding-bottom: var(--rich-space-3); }
-.block > h2 { margin: 0 0 .7rem; font-family: inherit; font-size: var(--rich-fs-2xl); line-height: var(--rich-lh-snug); }
+.block > h2, .block > .grid-preamble > h2 { margin: 0 0 .7rem; font-family: inherit; font-size: var(--rich-fs-2xl); line-height: var(--rich-lh-snug); }
 .block-callout, .block-status { border-left: .25rem solid var(--decorative); background: var(--soft); padding: var(--rich-space-3) var(--rich-space-4); }
 .block-card { position: relative; padding: .35rem 0 .8rem; }
 .block-card.card-variant-editorial, .block-card.card-variant-feature { background: linear-gradient(145deg, var(--surface-accent), var(--surface-raised) 72%); }
@@ -4091,6 +4301,22 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .block-quote footer { color: var(--muted); font-size: var(--rich-fs-sm); }
 .block-metric { display: inline-block; min-width: 10rem; margin-right: 1rem; border-top: 2px solid var(--strong-line); padding-top: .55rem; vertical-align: top; }
 .metric-label, .metric-delta { margin: 0; color: var(--subtle); font-size: var(--rich-fs-xs); }
+.metric-delta.typed .metric-delta-change { font-weight: var(--rich-fw-semibold); font-variant-numeric: tabular-nums; }
+.metric-delta-arrow { margin-right: .25em; font-size: .85em; }
+.metric-delta[data-delta-tone="positive"] .metric-delta-change { color: var(--positive); }
+.metric-delta[data-delta-tone="critical"] .metric-delta-change { color: var(--danger); }
+.metric-delta-detail { color: var(--subtle); }
+.metric-sparkline { display: block; width: 100%; height: 36px; margin-top: .45rem; }
+@media screen {
+  .metric-sparkline polyline { stroke: var(--accent); }
+  .metric-sparkline polygon, .metric-sparkline circle { fill: var(--accent); }
+  .block-metric.tone-positive .metric-sparkline polyline { stroke: var(--positive); }
+  .block-metric.tone-positive .metric-sparkline :is(polygon, circle) { fill: var(--positive); }
+  .block-metric.tone-warning .metric-sparkline polyline { stroke: var(--warning); }
+  .block-metric.tone-warning .metric-sparkline :is(polygon, circle) { fill: var(--warning); }
+  .block-metric.tone-critical .metric-sparkline polyline { stroke: var(--danger); }
+  .block-metric.tone-critical .metric-sparkline :is(polygon, circle) { fill: var(--danger); }
+}
 .metric-value { margin: .18rem 0; font-size: 1.8rem; font-weight: var(--rich-fw-bold); letter-spacing: var(--rich-ls-tighter); }
 .block-metric.tone-positive { border-top-color: var(--positive); }
 .block-metric.tone-positive .metric-value { color: var(--positive); }
@@ -4280,6 +4506,20 @@ img, svg { max-width: 100%; height: auto; }
 .block-presentation[data-layout="split-1-2"] > .block-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
 .block-presentation[data-layout="equal"] > .block-grid { grid-template-columns: 1fr; }
 .block-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .75rem 1rem; }
+/* A titled grid's heading spans the whole row instead of taking the first cell.
+   Print spans the known track count: WeasyPrint lays out `1 / -1` items as empty. */
+/* On screen the preamble's children stay grid items, as before it existed. */
+@media screen { .grid-preamble { display: contents; } }
+@media print {
+  .grid-preamble > :last-child { margin-bottom: 0; }
+  [data-print-tracks="2"] > .grid-preamble { grid-column: 1 / span 2; }
+  [data-print-tracks="3"] > .grid-preamble { grid-column: 1 / span 3; }
+  [data-print-tracks="4"] > .grid-preamble { grid-column: 1 / span 4; }
+  /* Spans wider than the print grid are clamped, as _placed_widths assumes. */
+  [data-print-tracks="2"] > :is([data-span="3"], [data-span="4"]) { grid-column: span 2; }
+  [data-print-tracks="3"] > [data-span="4"] { grid-column: span 3; }
+  [data-print-tracks="1"] > [data-span] { grid-column: auto; }
+}
 .block-grid > .block, .block-grid > .block-presentation, .block-columns > .block, .block-columns > .block-presentation, .block-card_grid > .block, .block-card_grid > .block-presentation { min-width: 0; margin-bottom: 0; }
 /* Generic (non-pulse) deliverables use sans-serif throughout (h1 { font-family:
    inherit } above), matching the app shell and the web renderer's generic
@@ -4301,7 +4541,8 @@ img, svg { max-width: 100%; height: auto; }
 .presentation-pulse .document-header .subtitle { margin-top: .4rem; font-size: .9rem; }
 .presentation-pulse .document { padding: clamp(1rem, 3vw, 2rem); box-shadow: none; }
 .presentation-pulse .block { margin-bottom: 1rem; }
-.presentation-pulse .block > h2 { padding-top: .55rem; border-top: 1px solid var(--strong-line); font-size: 1.25rem; }
+.presentation-pulse .block > .grid-preamble > h2 { font-family: Georgia, "Times New Roman", serif; }
+.presentation-pulse .block > h2, .presentation-pulse .block > .grid-preamble > h2 { padding-top: .55rem; border-top: 1px solid var(--strong-line); font-size: 1.25rem; }
 .presentation-pulse .block-grid, .presentation-pulse .block-columns, .presentation-pulse .block-card_grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 4mm 6mm; }
 .presentation-pulse .block-columns { grid-template-columns: minmax(0, 1.65fr) minmax(12rem, .85fr); }
 .presentation-pulse .block-grid > .block, .presentation-pulse .block-columns > .block, .presentation-pulse .block-card_grid > .block { min-width: 0; margin-bottom: 0; }
@@ -4459,15 +4700,23 @@ img, svg { max-width: 100%; height: auto; }
   .block-grid, .block-card_grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3mm 5mm; }
   .block-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3mm 5mm; }
   .presentation-pulse .dashboard-blocks { display: grid; grid-template-columns: repeat(4, minmax(28mm, 1fr)); gap: 3mm; }
+  /* Charts take the whole row; a 4-up cell would shrink their text (_child_widths). */
+  .presentation-pulse .dashboard-blocks > :is(.block-chart, .block-presentation-chart) { grid-column: 1 / span 4; }
   .presentation-pulse .dashboard-blocks > .block-metric { display: block; min-width: 0; width: auto; margin: 0; padding: 2mm 2.5mm; }
   .presentation-pulse .dashboard-blocks .metric-label, .presentation-pulse .dashboard-blocks .metric-value { display: block; }
   .presentation-pulse .dashboard-blocks .metric-value { overflow-wrap: normal; word-break: normal; }
   .presentation-pulse .block { margin-bottom: 2mm; }
-  .presentation-pulse .block > h2 { font-size: 12.5pt; }
+  .presentation-pulse .block > h2, .presentation-pulse .block > .grid-preamble > h2 { font-size: 12.5pt; }
   .presentation-pulse .block-figure, .presentation-pulse .block-chart, .presentation-pulse .block-metric { break-inside: avoid; }
   .presentation-pulse .card-media img { width: 100%; height: auto; max-height: 32mm; aspect-ratio: 16 / 9; object-fit: cover; }
   .presentation-pulse .block-chart { break-inside: auto; }
-  .presentation-pulse .block-chart .chart-svg { max-height: 30mm; }
+  /* Print charts are drawn at their column's pixel size (_render_chart); a tight
+     height clamp would scale their axis text down again. The page-height cap only
+     shrinks charts taller than a page, such as progress charts with many rows. */
+  .chart-svg, .presentation-pulse .block-chart .chart-svg { max-height: 230mm; }
+  /* Grids too narrow for readable charts print as one column (_print_stacks). */
+  .block-grid[data-print-stack], .block-columns[data-print-stack], .block-card_grid[data-print-stack] { grid-template-columns: minmax(0, 1fr) !important; }
+  [data-print-stack] > [data-span] { grid-column: auto; }
   .presentation-pulse .block-chart table { font-size: 6.8pt; }
   .presentation-pulse .bibliography-compact { margin-top: 3mm; padding-top: 2mm; }
   .presentation-pulse .bibliography-compact > h2 { margin-bottom: 2mm; font-size: 11pt; }

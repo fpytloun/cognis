@@ -623,7 +623,11 @@ visual is available, omit it rather than decorate or force a quota.
   hue token (`red orange amber yellow lime green teal cyan sky blue indigo violet
   purple pink rose slate black gray white`), which every theme renders in its
   own shade; prefer these. Use an exact `#rrggbb` only for brand or semantic
-  colours.
+  colours. Time series work like Grafana: give `x` as ISO dates or datetimes and a
+  line, area or sparkline chart spaces them by time. Add `time_bucket` to group
+  points (`interval` `auto` or e.g. `1d`, `1w`, `1M`, `1y`, `>1h`; `aggregate`
+  `last` for cumulative readings like an odometer, `sum` for costs; `fill`
+  `connect`, `null` or `zero`) instead of bucketing in SQL.
 - **Reference**: `code`, `kv`/`key_value`, `source_list`, `link`/`link_preview`.
 - **Emphasis**: one `callout` per deliverable, one `action` for the next step,
   `divider` only between real sections.
@@ -705,8 +709,12 @@ CSS, SVG, or placement.
   source revisions to publish a batch. Use `artifact_write` with a patch for
   JSON state objects. Use executor sessions and `save_as` for large or external
   analysis. See the Rich deliverables guide, **SQL and exploration**.
-  For a metric return one row with `value` and optional `delta` and `tone`; charts
-  return `x`, `y`, optional `series`; key_value returns `label`, `value`.
+  For a metric return one row with `value` and optional `delta`, `tone` and
+  `delta_detail`; charts return `x`, `y`, optional `series`; key_value returns
+  `label`, `value`. For a change, return a numeric `delta` and set `delta_unit`
+  (`percent` or `value`), plus `delta_polarity: lower_is_better` for costs; the
+  card adds arrow, sign and colour. An optional metric `sparkline` query (`x`,
+  `y`, with optional `sparkline_time_bucket`) draws its trend under the value.
   Publish raw numbers, never pre-formatted strings such as `470.000 Kč`: set a
   Grafana unit ID or custom notation in `unit` (`currencyCZK`, `bytes`, `ms`,
   `percent`, `suffix: Kč/m²`, `si:kW`) plus optional `decimals` on chart

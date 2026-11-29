@@ -215,7 +215,27 @@ describe('axes', () => {
     const config = neutralChartConfig(stacked([{ label: 'A', values: { '2025-01': 1 } }]));
     const dataset = config?.data.datasets[0] as unknown as Record<string, unknown>;
     expect(typeof dataset.backgroundColor).toBe('string');
-    expect(dataset.borderWidth).toBe(1);
+    expect(dataset.borderWidth).toEqual([1]);
+  });
+
+  it('draws no separator stroke for zero or empty stacked segments', () => {
+    const config = neutralChartConfig(stacked([
+      { label: 'Fuel', values: { '2022': 0, '2023': 1200 } },
+      { label: 'Service', values: { '2023': 0, '2024': 800 } },
+    ]));
+    const widths = config?.data.datasets.map((dataset) => (dataset as unknown as Record<string, unknown>).borderWidth);
+    // Labels are 2022, 2023, 2024; Fuel has no 2024 point and Service no 2022 point.
+    expect(widths).toEqual([[0, 1, 0], [0, 0, 1]]);
+  });
+
+  it('draws no stroke for zero-filled yearly buckets', () => {
+    const config = neutralChartConfig(stacked([
+      { label: 'Fuel', values: { '2021-04-01': 300, '2023-03-01': 1200 } },
+      { label: 'Tyres', values: { '2021-06-01': 0, '2023-05-01': 400 } },
+    ], { x_axis: undefined, time_bucket: { interval: '1y', aggregate: 'sum', fill: 'zero' } }));
+    const widths = config?.data.datasets.map((dataset) => (dataset as unknown as Record<string, unknown>).borderWidth);
+    // Buckets 2021, 2022 (filled with zero) and 2023.
+    expect(widths).toEqual([[1, 0, 1], [0, 0, 1]]);
   });
 });
 

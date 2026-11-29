@@ -4501,6 +4501,39 @@ def test_chart_preserves_incompatible_one_sided_y_bound(
     assert expected_endpoint in ticks
 
 
+@pytest.mark.parametrize(
+    ("count", "label", "expected"),
+    [
+        # Twelve short labels fit the default width side by side.
+        (12, "Cat {}", [f"Cat {index}" for index in range(12)]),
+        # Thirty long ones do not: a regular step, and the last label kept.
+        (30, "Category {:02d}", [f"Category {index:02d}" for index in (0, 5, 10, 15, 20, 29)]),
+    ],
+    ids=["fits", "skips"],
+)
+def test_category_axis_labels_every_slot_that_fits(
+    count: int, label: str, expected: list[str]
+) -> None:
+    model = normalize_chart(
+        _canonical_chart(
+            chart_type="bar",
+            x_axis={"type": "category"},
+            series=[
+                {
+                    "id": "value",
+                    "label": "Value",
+                    "points": [{"x": label.format(index), "y": index} for index in range(count)],
+                }
+            ],
+        )
+    )
+    assert model is not None
+
+    svg = BeautifulSoup(render_chart_svg(model), "html.parser")
+    labels = [text.get_text() for text in svg.select('.chart-axis-label[text-anchor="middle"]')]
+    assert labels == expected
+
+
 def test_currency_axis_uses_round_steps_and_room_for_the_longest_tick() -> None:
     # A family budget chart in CZK: values up to ~719 000 Kč.
     model = normalize_chart(
@@ -5394,6 +5427,9 @@ def test_normalize_chart_has_frozen_fields_and_orders_temporal_multi_series() ->
         "description",
         "number_format",
         "color_pins",
+        "grid",
+        "time_fill",
+        "time_zone",
     ]
     assert [field.name for field in fields(ChartAxis)] == [
         "type",

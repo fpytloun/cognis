@@ -1,0 +1,42 @@
+{
+  "delta": [
+    {"name": "percent up, higher is better", "locale": "cs-CZ", "block": {"delta": 17.4, "delta_unit": "percent", "delta_decimals": 1},
+     "expected": {"direction": "up", "arrow": "▲", "text": "+17,4\u00a0%", "tone": "positive"}},
+    {"name": "percent down, higher is better", "locale": "en-US", "block": {"delta": -3, "delta_unit": "percent"},
+     "expected": {"direction": "down", "arrow": "▼", "text": "−3%", "tone": "critical"}},
+    {"name": "value in a unit ID", "locale": "en-US", "block": {"value": 12000, "unit": "currencyUSD", "delta": 1250.5, "delta_unit": "value", "decimals": 0},
+     "expected": {"direction": "up", "arrow": "▲", "text": "+$1,251", "tone": "positive"}},
+    {"name": "value in free unit text, lower is better", "locale": "cs-CZ", "block": {"value": 6.4, "unit": "l/100 km", "delta": -0.3, "delta_unit": "value", "delta_polarity": "lower_is_better"},
+     "expected": {"direction": "down", "arrow": "▼", "text": "−0,3 l/100 km", "tone": "positive"}},
+    {"name": "delta_decimals override the metric's decimals", "locale": "en-US", "block": {"value": 10, "decimals": 0, "delta": 2.345, "delta_unit": "value", "delta_decimals": 2},
+     "expected": {"direction": "up", "arrow": "▲", "text": "+2.35", "tone": "positive"}},
+    {"name": "a percent delta ignores the metric's decimals", "locale": "en-US", "block": {"value": 10, "decimals": 0, "delta": 12.345, "delta_unit": "percent"},
+     "expected": {"direction": "up", "arrow": "▲", "text": "+12.35%", "tone": "positive"}},
+    {"name": "neutral polarity", "locale": "en-US", "block": {"delta": 4, "delta_unit": "percent", "delta_polarity": "neutral"},
+     "expected": {"direction": "up", "arrow": "▲", "text": "+4%", "tone": "neutral"}},
+    {"name": "zero is flat", "locale": "en-US", "block": {"delta": 0, "delta_unit": "percent"},
+     "expected": {"direction": "flat", "arrow": "●", "text": "0%", "tone": "neutral"}},
+    {"name": "a numeric delta without delta_unit stays plain", "locale": "en-US", "block": {"delta": 1}, "expected": null},
+    {"name": "a text delta stays plain", "locale": "en-US", "block": {"delta": "+1 vs last week", "delta_unit": "percent"}, "expected": null}
+  ],
+  "sparkline": [
+    {"name": "points on a time axis are spaced by time", "time_zone": "UTC",
+     "block": {"sparkline": [{"x": "2026-01-01", "y": 0}, {"x": "2026-01-02", "y": 10}, {"x": "2026-01-05", "y": 5}]},
+     "expected": [[[0, 0], [0.25, 1], [1, 0.5]]]},
+    {"name": "category points are evenly spaced", "time_zone": "UTC",
+     "block": {"sparkline": [{"x": "Q1", "y": 2}, {"x": "Q2", "y": 4}, {"x": "Q3", "y": 3}]},
+     "expected": [[[0, 0], [0.5, 1], [1, 0.5]]]},
+    {"name": "yearly buckets keep the last reading", "time_zone": "Europe/Prague",
+     "block": {"sparkline": [{"x": "2024-03-01", "y": 1000}, {"x": "2024-11-01", "y": 9000}, {"x": "2025-06-01", "y": 4000}, {"x": "2026-02-01", "y": 5000}],
+               "sparkline_time_bucket": {"interval": "1y", "aggregate": "last"}},
+     "expected": [[[0, 1], [0.5007, 0], [1, 0.2]]]},
+    {"name": "a null-filled empty bucket breaks the line", "time_zone": "UTC",
+     "block": {"sparkline": [{"x": "2026-01-01", "y": 1}, {"x": "2026-01-03", "y": 3}, {"x": "2026-01-04", "y": 2}],
+               "sparkline_time_bucket": {"interval": "1d", "aggregate": "sum", "fill": "null"}},
+     "expected": [[[0, 0]], [[0.6667, 1], [1, 0.5]]]},
+    {"name": "a flat series sits in the middle", "time_zone": "UTC",
+     "block": {"sparkline": [{"x": "a", "y": 7}]},
+     "expected": [[[0.5, 0.5]]]},
+    {"name": "no points, no sparkline", "time_zone": "UTC", "block": {"sparkline": []}, "expected": []}
+  ]
+}

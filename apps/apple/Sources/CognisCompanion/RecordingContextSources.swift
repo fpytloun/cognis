@@ -29,10 +29,15 @@ final class RecordingContextSources: ObservableObject {
 
     func setCalendar(_ enabled: Bool) {
         guard enabled else { calendarEnabled = false; calendarNote = nil; return }
-        Task { @MainActor in
-            let granted = (try? await events.requestFullAccessToEvents()) ?? false
-            calendarEnabled = granted
-            calendarNote = granted ? nil : "Calendar access is off. Allow Cognis in System Settings → Privacy & Security → Calendars."
+        // The completion-handler form keeps the non-Sendable store on the main actor; the async
+        // form is rejected by the Swift 6.1 compiler that release CI uses. EventKit calls the
+        // handler on its own queue, so it is explicitly @Sendable (nonisolated) on every
+        // toolchain and only hops to the main actor inside the task.
+        events.requestFullAccessToEvents { @Sendable granted, _ in
+            Task { @MainActor in
+                self.calendarEnabled = granted
+                self.calendarNote = granted ? nil : "Calendar access is off. Allow Cognis in System Settings → Privacy & Security → Calendars."
+            }
         }
     }
 

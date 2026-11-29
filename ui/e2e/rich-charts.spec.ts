@@ -243,6 +243,53 @@ test.describe('other chart types', () => {
     await expect(card(page, 2).locator('canvas')).toBeVisible();
     await expectClean(page, problems);
   });
+
+  test('a drawn time line has no second shape behind it, and a tap leaves nothing behind', async ({ page }) => {
+    const problems = await open(page);
+    const line = card(page, 2);
+    // Once Chart.js has drawn the series, the static loading shape is gone.
+    await expect(line.locator('.rich-chart-canvas.chart-ready')).toBeVisible();
+    await expect(line.getByTestId('rich-chart-baseline')).toHaveCount(0);
+
+    const canvas = line.locator('canvas');
+    const tooltip = line.getByTestId('rich-chart-tooltip');
+    const tapCentre = async () => {
+      await canvas.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+      const box = (await canvas.boundingBox())!;
+      const point = { x: box.x + box.width * 0.5, y: box.y + box.height * 0.5 };
+      if (isPhone(page)) await page.touchscreen.tap(point.x, point.y);
+      else await page.mouse.click(point.x, point.y);
+    };
+    await canvas.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    const height = await line.evaluate((element) => element.getBoundingClientRect().height);
+    await tapCentre();
+    await expect(tooltip).toBeVisible();
+    // The tap shows the tooltip only; nothing is added below the chart.
+    expect(await line.evaluate((element) => element.getBoundingClientRect().height)).toBe(height);
+
+    if (isPhone(page)) {
+      // A touch tooltip behaves like hover: scrolling hides it...
+      await line.evaluate((element) => {
+        // The viewer may scroll inside a panel rather than the window.
+        let scroller = element.parentElement;
+        while (scroller && !(scroller.scrollHeight > scroller.clientHeight && /auto|scroll/.test(getComputedStyle(scroller).overflowY))) {
+          scroller = scroller.parentElement;
+        }
+        const target = scroller ?? document.scrollingElement!;
+        const before = target.scrollTop;
+        target.scrollTo({ top: before - 120, behavior: 'instant' });
+        if (target.scrollTop === before) throw new Error('the page did not scroll');
+      });
+      await expect(tooltip).toBeHidden();
+      // ...and so does a tap outside the chart.
+      await tapCentre();
+      await expect(tooltip).toBeVisible();
+      const outside = (await page.getByRole('heading').first().boundingBox())!;
+      await page.touchscreen.tap(outside.x + 4, outside.y + outside.height / 2);
+      await expect(tooltip).toBeHidden();
+    }
+    await expectClean(page, problems);
+  });
 });
 
 test.describe('captures', () => {

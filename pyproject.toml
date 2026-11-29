@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-controller"
-version = "0.20.0"
+version = "0.20.1"
 description = "Decoupled control plane for AI agents"
 readme = "README.md"
 license = { text = "BUSL-1.1" }
@@ -65,7 +65,7 @@ dependencies = [
     "psutil>=6.1.0",
     "youtube-transcript-api>=1.2.0",
     "pyotp>=2.9.0",
-    "cognis-common==0.20.0",
+    "cognis-common==0.20.1",
     "zstandard>=0.23",
 ]
 
@@ -243,4 +243,4 @@ name = "Upgrade notes"
 showcontent = true
 
 [tool.cognis.changelog]
-next_version = "0.20.0"
+next_version = "0.20.2"

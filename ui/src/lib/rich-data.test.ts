@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import {
   CANONICAL_CHART_TYPES,
   CHART_SPEC_VERSION,
-  chartPointSummary,
   chartRangeOptions,
   fillEmptyTimeBuckets,
   neutralChartConfig,
@@ -139,9 +138,10 @@ describe('canonical rich chart data', () => {
     expect(config?.data.labels).toEqual(['2026-07-15']);
     expect(config?.data.datasets.map((dataset) => dataset.hidden)).toEqual([false, true]);
     expect(config?.options?.plugins?.legend).toMatchObject({ display: false, position: 'top' });
+    // The one point left in range gets half a day on either side of the time axis.
     expect(config?.options?.scales?.x).toMatchObject({
-      min: undefined,
-      max: undefined,
+      min: Date.UTC(2026, 6, 14, 12),
+      max: Date.UTC(2026, 6, 15, 12),
       title: { display: true, text: 'Date (UTC)' },
     });
     expect(config?.options?.scales?.y).toMatchObject({
@@ -207,7 +207,7 @@ describe('canonical rich chart data', () => {
     expect(normalized.series[0].stack).toBe('traffic');
   });
 
-  it('normalizes range bounds, summarizes their midpoint, and preserves bounds for Chart.js', () => {
+  it('normalizes range bounds and preserves them for Chart.js', () => {
     const normalized = normalizeChartData(
       chart({
         chart_type: 'range',
@@ -217,10 +217,6 @@ describe('canonical rich chart data', () => {
     );
 
     expect(normalized.series[0].points[0].y).toEqual([10, 20]);
-    expect(chartPointSummary(normalized, 'p95')).toEqual({
-      label: 'p95',
-      values: [{ series: 'Latency', value: [10, 20] }],
-    });
     expect(neutralChartConfig(chart({
       chart_type: 'range',
       x_axis: { type: 'category' },
@@ -229,7 +225,7 @@ describe('canonical rich chart data', () => {
   });
 
   it('resolves category tick labels and maps progress values to the horizontal scale', () => {
-    const lineConfig = neutralChartConfig(chart());
+    const lineConfig = neutralChartConfig(chart({ chart_type: 'bar' }));
     const lineX = lineConfig?.options?.scales?.x as unknown as {
       ticks: { callback: (this: { getLabelForValue(value: number): string }, value: number) => string };
     };

@@ -161,7 +161,7 @@ type LegendPosition = 'top' | 'right' | 'bottom' | 'none';
 type PaletteToken = 'default' | 'cool' | 'warm' | 'categorical';
 
 interface ChartAxis {
-  type?: AxisType;       // default: category for x, linear for y
+  type?: AxisType;       // default: linear for y; for x see "Time series" below
   label?: string | null;
   unit?: string | null;
   min?: number | null;
@@ -179,6 +179,15 @@ interface ChartSeries {
   label?: string | null; // defaults to id during normalization
   points: ChartPoint[];
   stack?: string | null; // named stack group; separate from block-level stack
+  aggregate?: BucketAggregate; // this series' time_bucket aggregate
+}
+
+type BucketAggregate = 'last' | 'first' | 'sum' | 'avg' | 'min' | 'max' | 'count';
+
+interface TimeBucket {
+  interval?: string;          // 'auto' (default), '15m', '1d', '3M', '1y' or '>1h'
+  aggregate?: BucketAggregate; // default avg
+  fill?: 'connect' | 'null' | 'zero'; // empty buckets; default connect
 }
 
 interface CanonicalChart {
@@ -189,6 +198,7 @@ interface CanonicalChart {
   title?: string;
   x_axis?: ChartAxis | null;
   y_axis?: ChartAxis | null;
+  time_bucket?: TimeBucket; // line, area, sparkline, bar, grouped_bar, stacked_bar
   stack?: boolean;      // default false
   legend_position?: LegendPosition; // default bottom
   palette_token?: PaletteToken;     // default default
@@ -208,6 +218,45 @@ x-values must parse as dates/timestamps. `source_ids`, `source`, `source_url`, a
 `observed_at` carry
 the chart's provenance/freshness metadata; they are data, not a request to fetch or
 execute anything.
+
+### Time series
+
+Time series follow Grafana. `cognis.rendering.chart_time` and
+`ui/src/lib/rich-chart-time.ts` own the rules and mirror each other.
+
+- **Time axis.** When `x_axis.type` is omitted, a line, area or sparkline chart whose
+  x values are all ISO 8601 dates or datetimes gets a time axis; any other chart
+  gets a category axis. A `time_bucket` also makes the x-axis a time axis. On a line,
+  area or sparkline chart a time axis places points proportionally to time, and each
+  series connects its own points. Tick steps come from 1 ms to 100 years, at least
+  90 px apart, aligned to the document `timezone` and labelled with Grafana's
+  levels from the step and the visible range: time (`HH:mm:ss`, `HH:mm`), day and
+  month with time, day and month, month and year, quarter (`Q1 2026`, for 3-month
+  steps) or year. Dates and months use the numeric formats of the
+  `number_format.locale` (`30. 11.` and `11/2026` in cs-CZ). When the range crosses
+  a year, the first date tick and every date tick in a new year add the year. A
+  3-month bucket is labelled as its quarter.
+  Bar charts keep one category slot per x value; an explicit `category` axis keeps
+  even spacing. Datetimes without an offset are UTC.
+- **Buckets.** `time_bucket` groups points like Grafana's `$__interval`. `interval` is
+  `auto`, a positive integer and a unit (`ms`, `s`, `m`, `h`, `d`, `w`, `M`, `y`), or
+  `>` and an interval for auto with that minimum. Auto divides the visible range by
+  the chart width in pixels (600 in static exports) and rounds the result with
+  Grafana's `roundInterval` table (10 ms to 1 y). An exact interval that would draw
+  more than 5,000 buckets is widened to the smallest multiple that fits. As in
+  Grafana, fixed intervals (`ms` to `h`) align to multiples of their length from the
+  Unix epoch in absolute time, and calendar intervals align on the document
+  timezone's calendar: days from 1970-01-01, ISO weeks on Monday, months and years
+  on the calendar, years 1 to 9999. A bucket's x is its start, labelled by its unit
+  in the document timezone (`2026`, `2026-03`, `2026-03-14`, `2026-03-14 10:15`); a
+  fixed bucket in the second pass of a repeated DST hour adds its offset
+  (`01:10 -05:00`). Both renderers accept the same ISO 8601 grammar: a date, or a
+  date and an extended or basic time with an optional fraction and offset. `aggregate` reduces a bucket's points (`last` for cumulative
+  readings such as an odometer, `sum` for amounts); a series' own `aggregate`
+  overrides it. `fill` decides empty buckets: `connect` skips them, `null` draws a
+  gap and a `–` table cell, `zero` draws 0. Range filters apply before bucketing.
+  The viewer re-buckets an auto interval when the chart width changes, so its buckets
+  can differ from a static export's.
 
 Series colours are document-wide. `ChartColor` is a hue token (`red`, `orange`,
 `amber`, `yellow`, `lime`, `green`, `teal`, `cyan`, `sky`, `blue`, `indigo`, `violet`,
@@ -297,6 +346,31 @@ It can also include scalar `status` and semantic `tone` fields.
 
 A metric can include `progress` with numeric `value`, positive numeric `max`,
 and an optional `label`. The value must be between zero and the maximum.
+
+A metric can also behave like a Grafana Stat panel. All of these fields are
+optional; without them a metric renders as before.
+
+- `delta_unit` (`percent` or `value`) makes a numeric `delta` a typed change:
+  an arrow (▲, ▼, or ● for zero), a sign and a direction colour. `percent`
+  reads `12.5` as 12.5 %; `value` formats the delta in the metric's `unit` (a
+  free-text unit follows the number). `delta_decimals` sets its decimals;
+  without it a `value` delta uses the metric's `decimals` and a `percent` delta
+  the automatic precision of other Rich percentages. A text delta, or a
+  numeric delta without `delta_unit`, stays plain text.
+- `delta_polarity` (`higher_is_better` default, `lower_is_better`, `neutral`)
+  decides whether up is green and down red, the reverse, or both neutral. It
+  and `delta_decimals` require `delta_unit`.
+- `delta_detail` is a short secondary text. The viewer shows it on hover,
+  keyboard focus or tap; static HTML, PDF and Markdown print it after the delta.
+  It can be literal, bound, or a `delta_detail` column of the value query row
+  (like `delta` and `tone`).
+- `sparkline` draws a mini chart under the value (Grafana graph mode), off by
+  default. It takes `[{x, y}]` points, or a bind or query whose rows have `x`
+  and `y` columns. It reuses the chart time axis: ISO date x values are spaced
+  by time, other x values evenly. `sparkline_time_bucket` is a chart
+  `time_bucket` for it and requires ISO date x values. The y range is the
+  data's own minimum to maximum; only empty buckets of `fill: null` break the
+  line. The line takes the metric's tone colour.
 
 Table cells can remain scalars. A typed cell contains `type` (`text`, `number`,
 `code`, `badge`, or `progress`) and a canonical scalar `value`. It can also

@@ -111,13 +111,15 @@ describe('RichDeliverable data/dashboard rendering', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Errors' }));
 
     await Promise.resolve();
-    const chartArea = screen.getByRole('button', { name: 'Interactive chart area' });
-    // Hover is the Chart.js canvas tooltip only; no readout is inserted below the chart.
-    const before = chartArea.parentElement?.parentElement?.innerHTML;
+    const chartArea = screen.getAllByRole('img', { name: 'Chart area' })[0];
+    const block = chartArea.closest('[data-rich-block-type="chart"]')!;
+    // Hover, tap and keys are the Chart.js canvas tooltip only; nothing is inserted below the chart.
+    const before = block.innerHTML;
     await fireEvent.mouseMove(chartArea, { clientX: 10, clientY: 10 });
-    expect(chartArea.parentElement?.parentElement?.innerHTML).toBe(before);
+    await fireEvent.pointerDown(chartArea, { pointerType: 'touch', clientX: 10, clientY: 10 });
     await fireEvent.click(chartArea, { clientX: 10, clientY: 10 });
-    expect(screen.getByTestId('rich-chart-pinned')).toBeTruthy();
+    await fireEvent.keyDown(chartArea, { key: 'Enter' });
+    expect(block.innerHTML).toBe(before);
 
     await fireEvent.click(screen.getAllByText('Details')[0]);
     expect(screen.getByText('API gateway: 99.98%')).toBeTruthy();
@@ -328,6 +330,62 @@ describe('RichDeliverable data/dashboard rendering', () => {
     const reading = container.querySelector('.metric-reading')!;
     expect(reading.querySelector('.rich-metric-value')?.textContent).toBe('12.00');
     expect(reading.textContent).toContain('widgets');
+  });
+
+  it('renders a typed delta with direction colour, a tap-to-open detail and a sparkline', async () => {
+    const { container } = render(RichDeliverable, {
+      payload: { number_format: { locale: 'cs-CZ' }, blocks: [{
+        type: 'metric', title: 'Nájezd', value: 16500, unit: 'km',
+        delta: -4.2, delta_unit: 'percent', delta_detail: '−720 km proti předchozím 12 měsícům',
+        sparkline: [{ x: '2024-06-01', y: 14000 }, { x: '2025-06-01', y: 16500 }],
+      }] },
+    });
+
+    await screen.findByText('Nájezd');
+    const delta = container.querySelector('button.metric-delta')!;
+    expect(delta).toHaveAttribute('data-delta-tone', 'critical');
+    expect(delta.textContent).toContain('▼−4,2\u00a0%');
+    expect(delta).toHaveAccessibleName('−4,2\u00a0%: −720 km proti předchozím 12 měsícům');
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    await fireEvent.focusIn(delta);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('−720 km proti předchozím 12 měsícům');
+    expect(container.querySelectorAll('.metric-sparkline polyline')).toHaveLength(1);
+  });
+
+  it('opens the delta detail on a touch tap and closes it on a second tap', async () => {
+    const { container } = render(RichDeliverable, {
+      payload: { blocks: [{ type: 'metric', title: 'Km', value: 1, delta: 2, delta_unit: 'percent', delta_detail: '+20 km' }] },
+    });
+
+    await screen.findByText('Km');
+    const delta = container.querySelector('button.metric-delta')!;
+    await fireEvent.pointerDown(delta, { pointerType: 'touch' });
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('+20 km');
+    await fireEvent.pointerDown(delta, { pointerType: 'touch' });
+    expect(screen.queryByRole('tooltip')).toBeNull();
+  });
+
+  it('keeps a text delta in the old markup and style', async () => {
+    const { container } = render(RichDeliverable, {
+      payload: { blocks: [{ type: 'metric', title: 'Stock', value: 3, delta: 'up vs last week' }] },
+    });
+
+    await screen.findByText('Stock');
+    expect(container.querySelector('.metric-delta-wrap')).toBeNull();
+    expect(container.querySelector('.metric-reading > em.metric-delta')).toHaveTextContent('up vs last week');
+  });
+
+  it('keeps a plain numeric delta without delta_unit as text', async () => {
+    const { container } = render(RichDeliverable, {
+      payload: { blocks: [{ type: 'metric', title: 'Stock', value: 3, delta: 1.0 }] },
+    });
+
+    await screen.findByText('Stock');
+    const delta = container.querySelector('.metric-delta')!;
+    expect(delta.tagName).toBe('EM');
+    expect(delta.textContent).toBe('+1');
+    expect(delta).not.toHaveAttribute('data-delta-tone');
+    expect(container.querySelector('.metric-sparkline')).toBeNull();
   });
 });
 

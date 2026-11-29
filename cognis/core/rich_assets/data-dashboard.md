@@ -138,6 +138,15 @@ query can return a `tone` column (`positive`, `warning`, `critical`, `info`,
 `neutral`) to color the card, for example
 `SELECT sum(amount) AS value, CASE WHEN sum(amount) > 0 THEN 'positive' ELSE 'critical' END AS tone FROM ledger`.
 
+For a Grafana Stat card, return the change as a raw number in a `delta` column
+and set `delta_unit` (`percent`: 12.5 means 12.5 %, or `value`: in the metric's
+unit); the card adds arrow, sign and colour. Set `delta_polarity:
+"lower_is_better"` for costs and consumption. A `delta_detail` column adds a
+hover/tap explanation such as the absolute change. An optional `sparkline`
+query returning `x`, `y` (with `sparkline_time_bucket`, a chart `time_bucket`)
+draws the trend under the value. Keep a text `delta` without `delta_unit` for
+remarks that are not a change.
+
 Jinja supports `sum,min,max,avg,round,selectattr,rejectattr,map,sort,groupby,unique,
 first,last,count,list`, the helpers `date_bucket`, `days_between` and `now`, and
 `*` between numbers. It reads JSON-like values only. Use SQL for sources larger

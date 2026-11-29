@@ -35,10 +35,10 @@ test.describe('rich deliverable interactive data blocks', () => {
     const card = page.locator('[data-rich-block-type="chart"]').first();
     const heightBefore = await card.evaluate((element) => element.getBoundingClientRect().height);
     await chart.hover({ position: { x: 160, y: 90 } });
-    // The canvas tooltip overlays the chart; hovering never shifts the layout.
+    // The canvas tooltip overlays the chart; hovering or clicking never shifts the layout.
     expect(await card.evaluate((element) => element.getBoundingClientRect().height)).toBe(heightBefore);
     await chart.click({ position: { x: 160, y: 90 } });
-    await expect(page.getByTestId('rich-chart-pinned')).toBeVisible();
+    expect(await card.evaluate((element) => element.getBoundingClientRect().height)).toBe(heightBefore);
 
     const incidentEntry = page.getByText('Traffic shifted');
     await incidentEntry.evaluate((element) => element.scrollIntoView({ block: 'center' }));

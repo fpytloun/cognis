@@ -50,7 +50,7 @@
         ],
         "x_axis": { "type": "time", "label": "Time", "unit": "UTC", "min": null, "max": null, "decimals": null },
         "y_axis": { "type": "linear", "label": "Rate", "unit": "req/s", "min": 0, "max": 150, "decimals": null },
-        "chartjs_x_type": "category",
+        "chartjs_x_type": "linear",
         "chartjs_y_type": "linear",
         "stack": false,
         "legend_position": "right",

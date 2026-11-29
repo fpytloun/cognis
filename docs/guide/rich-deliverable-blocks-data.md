@@ -237,6 +237,41 @@ link. Static exports print the expanded table with the same line after it.
 
 ![Line chart block](../assets/screenshots/rich-deliverables/chart-line.png)
 
+#### Time series
+
+Time series charts work like Grafana time series panels.
+
+- When every `x` of a line, area or sparkline chart is an ISO date or datetime,
+  the x-axis is a time axis and you do not have to set `x_axis.type: "time"`.
+  Points are placed by time: two readings nine days apart sit closer than two
+  readings two years apart. Tick labels follow the visible range (`10:15`,
+  `03/14`, `2026-03`, `2026`) in the document `timezone`. Bar charts and an
+  explicit `x_axis.type: "category"` keep one evenly spaced slot per value.
+- `time_bucket` groups points into fixed intervals, like Grafana's
+  `$__interval`:
+
+  | Field | Values | Default |
+  |---|---|---|
+  | `interval` | `auto`; a positive integer and `ms`, `s`, `m`, `h`, `d`, `w`, `M` or `y` (`30s`, `15m`, `6h`, `1w`, `3M`, `1y`); `>` and an interval for auto with that minimum (`>1d`) | `auto` |
+  | `aggregate` | `last`, `first`, `sum`, `avg`, `min`, `max`, `count` | `avg` |
+  | `fill` | `connect` joins the buckets around an empty one, `null` leaves a gap, `zero` draws 0 | `connect` |
+
+  `auto` picks the interval from the visible range and the chart width, so a
+  wider chart shows finer buckets. Days, weeks (from Monday), months and years
+  start on calendar boundaries in the document timezone. A series can set its own
+  `aggregate`. Use `last` for cumulative readings such as an odometer and `sum`
+  for amounts such as costs. `time_bucket` works on line, area, sparkline and bar
+  charts, and the x values must be ISO dates or datetimes.
+
+```json
+{
+  "type": "chart", "spec_version": "cognis.chart.v1", "chart_type": "line",
+  "title": "Odometer",
+  "time_bucket": {"interval": "1M", "aggregate": "last"},
+  "series": {"query": "SELECT strftime(d, '%Y-%m-%d') AS x, km AS y FROM readings ORDER BY d"}
+}
+```
+
 #### Series colours
 
 A series or donut category keeps one colour across every chart of a document,

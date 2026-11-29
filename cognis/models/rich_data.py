@@ -15,7 +15,7 @@ from cognis.rendering.rich_pages import rich_block_roots
 NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_]{0,47}$"
 ARTIFACT_PATTERN = r"^art_[0-9a-f]{32}$"
 BINDABLE_FIELDS: dict[str, dict[str, bool]] = {
-    "metric": {"value": True, "delta": True, "tone": True},
+    "metric": {"value": True, "delta": True, "tone": True, "delta_detail": True, "sparkline": True},
     "chart": {"series": True},
     "table": {"rows": True},
     "data_table": {"rows": True},

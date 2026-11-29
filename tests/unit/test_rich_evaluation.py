@@ -136,6 +136,117 @@ async def test_metric_value_query_carries_tone_and_rejects_unknown_tone(runtime,
     assert blocks["$.blocks[4]"] == {"status": "fresh", "fields": {"tone": None}, "error": None}
 
 
+async def test_metric_queries_carry_delta_detail_and_feed_a_sparkline(runtime, tmp_path) -> None:
+    sparkline = "SELECT day AS x, sum(km) AS y FROM history GROUP BY day ORDER BY day"
+    request = job(
+        tmp_path,
+        {
+            "blocks": [
+                {
+                    "type": "metric",
+                    "value": {
+                        "query": "SELECT sum(km) AS value, 25.0 AS delta, "
+                        "'+150 km vs last week' AS delta_detail FROM history"
+                    },
+                    "delta_unit": "percent",
+                    "sparkline": {"query": sparkline},
+                    "sparkline_time_bucket": {"interval": "1d", "aggregate": "sum"},
+                },
+                {"type": "metric", "value": 1, "sparkline": {"query": "SELECT 1 AS x"}},
+                {
+                    "type": "metric",
+                    "value": 1,
+                    "sparkline": {"query": "SELECT 'a' AS x, 'b' AS y"},
+                },
+                # A value row from before delta_detail existed keeps rendering.
+                {
+                    "type": "metric",
+                    "value": {"query": "SELECT 42 AS value, TRUE AS delta_detail"},
+                },
+            ]
+        },
+        b"day,km\n2026-11-02,100\n2026-11-02,50\n2026-11-03,600\n",
+        "csv",
+    )
+    blocks = (await runtime.evaluate(request))["blocks"]
+
+    assert blocks["$.blocks[0]"] == {
+        "status": "fresh",
+        "fields": {
+            "value": 750,
+            "delta": 25.0,
+            "delta_detail": "+150 km vs last week",
+            "sparkline": [{"x": "2026-11-02", "y": 150}, {"x": "2026-11-03", "y": 600}],
+        },
+        "error": None,
+    }
+    assert blocks["$.blocks[1]"]["status"] == "failed"
+    assert blocks["$.blocks[2]"]["status"] == "failed"
+    assert blocks["$.blocks[3]"] == {"status": "fresh", "fields": {"value": 42}, "error": None}
+
+
+async def test_metric_value_renders_when_its_companions_are_null(runtime, tmp_path) -> None:
+    # No previous period to compare with: the delta, its detail and tone are NULL.
+    request = job(
+        tmp_path,
+        {
+            "blocks": [
+                {
+                    "type": "metric",
+                    "value": {
+                        "query": "SELECT sum(km) AS value, NULL AS delta, "
+                        "NULL AS delta_detail, NULL AS tone FROM history"
+                    },
+                    "sparkline": {
+                        "query": "SELECT day AS x, CASE WHEN km > 60 THEN km END AS y "
+                        "FROM history ORDER BY day"
+                    },
+                },
+                {
+                    "type": "metric",
+                    "value": 1,
+                    "sparkline": {"query": "SELECT day AS x, NULL AS y FROM history"},
+                },
+                {"type": "metric", "value": 3, "delta": {"bind": "{{ none }}"}},
+                {"type": "metric", "value": {"query": "SELECT NULL AS value, 5 AS delta"}},
+            ]
+        },
+        b"day,km\n2026-11-02,100\n2026-11-03,50\n",
+        "csv",
+    )
+    blocks = (await runtime.evaluate(request))["blocks"]
+
+    assert blocks["$.blocks[0]"] == {
+        "status": "fresh",
+        "fields": {
+            "value": 150,
+            "delta": None,
+            "tone": None,
+            "sparkline": [{"x": "2026-11-02", "y": 100}],
+        },
+        "error": None,
+    }
+    assert blocks["$.blocks[1]"] == {"status": "fresh", "fields": {"sparkline": []}, "error": None}
+    assert blocks["$.blocks[2]"] == {"status": "fresh", "fields": {"delta": None}, "error": None}
+    # A NULL value still means there is nothing to show.
+    assert blocks["$.blocks[3]"]["status"] == "empty"
+
+
+async def test_bound_sparkline_rows_may_carry_other_columns(runtime, tmp_path) -> None:
+    request = job(
+        tmp_path,
+        {"blocks": [{"type": "metric", "value": 1, "sparkline": {"bind": "{{ data.history }}"}}]},
+        b'[{"x": "2026-01-01", "y": 12, "label": "Monday"}]',
+    )
+    block = (await runtime.evaluate(request))["blocks"]["$.blocks[0]"]
+
+    assert block == {
+        "status": "fresh",
+        "fields": {"sparkline": [{"x": "2026-01-01", "y": 12}]},
+        "error": None,
+    }
+
+
 @pytest.mark.parametrize(
     "expression",
     [

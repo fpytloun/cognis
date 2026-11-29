@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 <!-- towncrier release notes start -->
 
+## [0.20.1] - 2026-11-29
+
+### Added
+
+- Rich line, area and sparkline charts with ISO date or datetime x values now use a proportional time axis with Grafana-style tick labels instead of evenly spaced categories, and charts accept `time_bucket` to group points into Grafana intervals (`auto`, `15m`, `1d`, `1M`, `>1h`, …) with a `last`, `first`, `sum`, `avg`, `min`, `max` or `count` aggregate and a `connect`, `null` or `zero` fill for empty buckets.
+- Rich metric blocks can behave like a Grafana Stat panel: a numeric `delta` with `delta_unit` (`percent` or `value`) shows a direction arrow, sign and colour controlled by `delta_polarity`; `delta_detail` adds an explanation on hover or tap that exports print after the delta; and an optional `sparkline` (literal points or an `x`, `y` query, with `sparkline_time_bucket`) draws the trend under the value.
+### Fixed
+
+- Rich chart time axes label dates and months in the document locale, add the year where the range crosses into a new year and label quarterly steps and 3-month buckets as quarters. A bound metric with a NULL delta or delta detail now shows its value instead of "No data for this selection", and NULL sparkline readings are skipped. In static HTML and PDF, line series are no longer as thin as the gridlines and category axes label every category that fits.
+- Rich time-series line charts no longer draw a faded second line behind the real series, and tapping or clicking a chart no longer leaves a "Pinned datapoint" panel below it; on touch screens the chart tooltip now also hides when the page scrolls.
+- Rich charts in grids, columns and Pulse layouts keep readable axis and legend text in PDF exports and print: each chart is drawn at its column's width instead of being scaled down, grids too narrow for a readable chart print as one column, and axis labels no longer get clipped at the chart edge.
+- Rich bar and stacked bar charts no longer draw a thin sliver for zero values, including empty time buckets filled with zero, in the viewer, static HTML and PDF.
 ## [0.20.0] - 2026-11-28
 
 ### Added

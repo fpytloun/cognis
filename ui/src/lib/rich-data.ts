@@ -22,6 +22,27 @@ import {
   type ResolvedNumberFormat,
   type UnitSpec,
 } from './rich-value-format';
+import {
+  BUCKET_AGGREGATES,
+  BUCKET_FILLS,
+  DEFAULT_BUCKET_AGGREGATE,
+  DEFAULT_BUCKET_FILL,
+  DEFAULT_TIME_PLOT_WIDTH,
+  TIME_AXIS_CHART_TYPES,
+  TIME_BUCKET_CHART_TYPES,
+  bucketGrid,
+  bucketLabel,
+  bucketSeries,
+  keyInstant,
+  parseInterval,
+  parseTime,
+  resolveInterval,
+  timeTicks,
+  timeZone,
+  type BucketAggregate,
+  type BucketFill,
+  type TimeBucket,
+} from './rich-chart-time';
 
 export const CHART_SPEC_VERSION = 'cognis.chart.v1' as const;
 export const CANONICAL_CHART_TYPES = [
@@ -50,6 +71,8 @@ export interface NormalizedChartPoint {
   x: string | number;
   y: ChartYValue;
   label: string | null;
+  /** Epoch ms of a time-axis point (a bucket's start when bucketed). */
+  t?: number;
 }
 
 export interface NormalizedChartSeries {
@@ -91,16 +114,23 @@ export interface NormalizedChartData {
   numberFormat: ResolvedNumberFormat;
   /** The block's own `series_colors` pins, by series key. */
   colorPins: Record<string, string>;
+  /** Epoch ms of each label on a time x-axis. */
+  times?: number[];
+  /** `time_bucket.fill` of a bucketed chart. */
+  timeFill?: BucketFill | null;
+  /** Document IANA timezone of time-axis ticks and buckets. */
+  timeZone?: string;
+}
+
+/** Document timezone and plot width in pixels, which an auto time bucket divides the range by. */
+export interface ChartTimeOptions {
+  timeZone?: string;
+  width?: number;
 }
 
 export interface RangeOption {
   id: RichRangeId;
   label: string;
-}
-
-export interface PinnedChartPoint {
-  label: string;
-  values: { series: string; value: ChartYValue }[];
 }
 
 /** The 12 base hues of a palette on the theme; custom blocks use them as their series colours. */
@@ -218,11 +248,7 @@ function toNumber(value: unknown): number | null {
   return null;
 }
 
-function toTimestamp(value: string): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value)) return null;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
+const toTimestamp = parseTime;
 
 function dateLabel(timestamp: number): string {
   return new Date(timestamp).toISOString().slice(0, 10);
@@ -305,6 +331,11 @@ export function chartXLabel(value: string | number): string {
   return typeof value === 'number' ? numberXText(value) : value;
 }
 
+/** The point a series plots at each x label: the last one when a label repeats. */
+export function chartPointsByLabel(series: NormalizedChartSeries): Map<string, NormalizedChartPoint> {
+  return new Map(series.points.map((point) => [chartXLabel(point.x), point]));
+}
+
 function normalizeY(value: unknown, chartType: ChartType): ChartYValue | null {
   if (chartType === 'range') {
     if (!Array.isArray(value) || value.length !== 2) return null;
@@ -321,15 +352,16 @@ function yValue(value: ChartYValue): number {
 }
 
 function pointTimestamp(point: NormalizedChartPoint): number | null {
-  return typeof point.x === 'string' ? toTimestamp(point.x) : null;
+  return point.t ?? (typeof point.x === 'string' ? toTimestamp(point.x) : null);
 }
 
-function orderPoints(points: NormalizedChartPoint[], axisType: ChartAxisType): NormalizedChartPoint[] {
-  const deduplicated = Array.from(new Map(points.map((point) => [point.x, point])).values());
+/** Order a series' points; the last point of an x wins unless `keepDuplicates` keeps every reading for time buckets. */
+function orderPoints(points: NormalizedChartPoint[], axisType: ChartAxisType, keepDuplicates = false): NormalizedChartPoint[] {
+  const deduplicated = keepDuplicates ? points : Array.from(new Map(points.map((point) => [point.x, point])).values());
   if (axisType === 'category') return deduplicated;
   return deduplicated.sort((a, b) => {
     if (axisType === 'linear') return Number(a.x) - Number(b.x);
-    return (pointTimestamp(a) ?? 0) - (pointTimestamp(b) ?? 0);
+    return (a.t ?? 0) - (b.t ?? 0);
   });
 }
 
@@ -374,7 +406,8 @@ function orderedLabels(series: NormalizedChartSeries[], axisType: ChartAxisType)
  * Resolve just the x-axis type from a raw block, without full validation.
  * Used to gate chart chrome (range picker, trend baseline, point pinning)
  * that only makes sense for a real time series — never for categorical or
- * linear-numeric x-axes.
+ * linear-numeric x-axes. The default 7D/30D picker appears only for an explicit
+ * time axis, not one inferred from ISO x values or a `time_bucket`.
  */
 function resolveXAxisType(block: Record<string, unknown>): ChartAxisType {
   const value = block.x_axis;
@@ -411,10 +444,129 @@ export function chartRangeOptions(block: Record<string, unknown>): RangeOption[]
   ];
 }
 
+/** Parse a chart's `time_bucket`; null when any field is invalid. Mirrors `normalize_time_bucket`. */
+export function normalizeTimeBucket(value: unknown): TimeBucket | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => !['interval', 'aggregate', 'fill'].includes(key))) return null;
+  const { interval, aggregate, fill } = record;
+  if (interval !== undefined && interval !== null && typeof interval !== 'string') return null;
+  const spec = parseInterval(typeof interval === 'string' ? interval : 'auto');
+  if (!spec) return null;
+  if (aggregate !== undefined && aggregate !== null && !memberOf(aggregate, BUCKET_AGGREGATES)) return null;
+  if (fill !== undefined && fill !== null && !memberOf(fill, BUCKET_FILLS)) return null;
+  return {
+    interval: spec,
+    aggregate: (aggregate as BucketAggregate | null | undefined) ?? DEFAULT_BUCKET_AGGREGATE,
+    fill: (fill as BucketFill | null | undefined) ?? DEFAULT_BUCKET_FILL,
+  };
+}
+
+/**
+ * A line, area or sparkline chart without an x-axis type whose x values are all
+ * ISO dates or datetimes has a time axis. Mirrors `infers_time_axis`.
+ */
+export function infersTimeAxis(block: Record<string, unknown>): boolean {
+  const axis = block.x_axis;
+  if (axis && typeof axis === 'object' && !Array.isArray(axis) && (axis as Record<string, unknown>).type != null) {
+    return false;
+  }
+  if (!TIME_AXIS_CHART_TYPES.includes(String(block.chart_type))) return false;
+  const values = recordList(block.series).flatMap((series) => recordList(series.points).map((point) => point.x));
+  return values.length > 0 && values.every((value) => typeof value === 'string' && parseTime(value) !== null);
+}
+
+/** Aggregate every series into the chart's buckets; the full grid of a null or zero fill comes back too. */
+function bucketChartSeries(
+  series: NormalizedChartSeries[],
+  aggregates: BucketAggregate[],
+  bucket: TimeBucket,
+  zone: string,
+  width: number,
+): { series: NormalizedChartSeries[]; grid: NormalizedChartPoint[] | null } {
+  const instants = series.flatMap((item) => item.points.map((point) => point.t ?? 0));
+  if (!instants.length) return { series, grid: null };
+  const low = Math.min(...instants);
+  const high = Math.max(...instants);
+  const step = resolveInterval(bucket.interval, low, high, width);
+  const starts = bucket.fill === 'connect' ? [] : bucketGrid(low, high, step, zone);
+  // Every series of a filled grid shares the same buckets; label each one once.
+  const keys = new Map<number, [string, number]>();
+  const point = (start: number, y: number): NormalizedChartPoint => {
+    let key = keys.get(start);
+    if (!key) keys.set(start, (key = [bucketLabel(start, step, zone), keyInstant(start, step, zone)]));
+    return { x: key[0], y, label: null, t: key[1] };
+  };
+  const bucketed = series.map((item, index) => {
+    let values = bucketSeries(item.points.map((p) => [p.t ?? 0, yValue(p.y)]), step, aggregates[index], zone);
+    if (bucket.fill === 'zero') values = new Map(starts.map((start) => [start, values.get(start) ?? 0]));
+    const points = [...values].sort(([a], [b]) => a - b).map(([start, value]) => point(start, value));
+    return { ...item, points };
+  });
+  return { series: bucketed, grid: starts.length ? starts.map((start) => point(start, 0)) : null };
+}
+
+/** Plot width of a metric sparkline before its card is measured, as in static exports. */
+export const METRIC_SPARKLINE_WIDTH = 240;
+
+/** Line segments of a metric sparkline in the unit square, y pointing up. */
+export type SparklineSegments = [number, number][][];
+
+/** The sparkline chart a metric's `sparkline` points and `sparkline_time_bucket` describe. */
+export function metricSparklineChart(block: Record<string, unknown>): Record<string, unknown> | null {
+  if (!Array.isArray(block.sparkline) || !block.sparkline.length) return null;
+  return {
+    type: 'chart', spec_version: CHART_SPEC_VERSION, chart_type: 'sparkline',
+    series: [{ label: 'sparkline', points: block.sparkline }],
+    ...(block.sparkline_time_bucket != null ? { time_bucket: block.sparkline_time_bucket } : {}),
+  };
+}
+
+/**
+ * A metric's sparkline reusing the chart time axis and `time_bucket`: x is
+ * proportional to time on a time axis, else evenly spaced; y spans the data's min
+ * to max; only an empty bucket of `fill: null` breaks the line. Mirrors
+ * `metric_sparkline` in rich_visuals.py.
+ */
+export function metricSparkline(block: Record<string, unknown>, time: ChartTimeOptions = {}): SparklineSegments {
+  const chart = metricSparklineChart(block);
+  if (!chart) return [];
+  const normalized = normalizeChartData(chart, 'all', undefined, { timeZone: time.timeZone, width: time.width || METRIC_SPARKLINE_WIDTH });
+  const series = normalized.series[0];
+  if (!series) return [];
+  const timeAxis = normalized.xAxis.type === 'time';
+  const gridded = normalized.timeFill === 'null' || normalized.timeFill === 'zero';
+  const byTime = new Map<number, NormalizedChartPoint>();
+  if (gridded) for (const point of series.points) if (point.t != null && !byTime.has(point.t)) byTime.set(point.t, point);
+  const points: [number, number | null][] = gridded
+    ? (normalized.times ?? []).map((start) => {
+        const point = byTime.get(start);
+        return [start, point ? yValue(point.y) : null];
+      })
+    : series.points.map((point, index) => [timeAxis ? point.t ?? 0 : index, yValue(point.y)]);
+  const values = points.map(([, value]) => value).filter((value): value is number => value !== null);
+  if (!values.length) return [];
+  const [xLow, xHigh] = [points[0][0], points[points.length - 1][0]];
+  const [yLow, yHigh] = [Math.min(...values), Math.max(...values)];
+  const segments: SparklineSegments = [[]];
+  for (const [x, value] of points) {
+    if (value === null) {
+      if (segments[segments.length - 1].length) segments.push([]);
+      continue;
+    }
+    segments[segments.length - 1].push([
+      xHigh > xLow ? (x - xLow) / (xHigh - xLow) : 0.5,
+      yHigh > yLow ? (value - yLow) / (yHigh - yLow) : 0.5,
+    ]);
+  }
+  return segments.filter((segment) => segment.length);
+}
+
 export function normalizeChartData(
   block: Record<string, unknown>,
   activeRange: RichRangeId = 'all',
   documentNumberFormat: unknown = undefined,
+  time: ChartTimeOptions = {},
 ): NormalizedChartData {
   if (
     blockType(block) !== 'chart' ||
@@ -423,20 +575,24 @@ export function normalizeChartData(
   ) {
     return emptyChartData();
   }
-  const xAxis = normalizeAxis(block.x_axis, 'category');
+  const chartType = block.chart_type;
+  const bucket = block.time_bucket == null ? null : normalizeTimeBucket(block.time_bucket);
+  if (block.time_bucket != null && (!bucket || !TIME_BUCKET_CHART_TYPES.includes(chartType))) return emptyChartData();
+  const xAxis = normalizeAxis(block.x_axis, bucket || infersTimeAxis(block) ? 'time' : 'category');
   const yAxis = normalizeAxis(block.y_axis, 'linear');
   const legendPosition = block.legend_position ?? 'bottom';
   const paletteToken = block.palette_token ?? 'default';
   if (
     !xAxis ||
     !yAxis ||
+    (bucket && xAxis.type !== 'time') ||
     !memberOf(legendPosition, CHART_LEGEND_POSITIONS) ||
     !memberOf(paletteToken, CHART_PALETTE_TOKENS)
   ) {
     return emptyChartData();
   }
 
-  const chartType = block.chart_type;
+  const aggregates: BucketAggregate[] = [];
   let series = recordList(block.series)
     .map((item, seriesIndex): NormalizedChartSeries | null => {
       const id = text(item.id) ?? `series-${seriesIndex + 1}`;
@@ -445,14 +601,16 @@ export function normalizeChartData(
           const x = normalizeX(point.x, xAxis.type);
           const y = normalizeY(point.y, chartType);
           if (x === null || y === null) return null;
-          return { x, y, label: text(point.label) };
+          const t = xAxis.type === 'time' ? toTimestamp(String(x)) : null;
+          return t === null ? { x, y, label: text(point.label) } : { x, y, label: text(point.label), t };
         })
         .filter((point): point is NormalizedChartPoint => Boolean(point));
       if (points.length === 0) return null;
+      aggregates.push((item.aggregate ?? bucket?.aggregate ?? DEFAULT_BUCKET_AGGREGATE) as BucketAggregate);
       return {
         id,
         label: text(item.label) ?? id,
-        points: orderPoints(points, xAxis.type),
+        points: orderPoints(points, xAxis.type, Boolean(bucket)),
         stack: text(item.stack),
         unit: unitSpec(item.unit) ? text(item.unit) : null,
         decimals: decimalsValue(item.decimals),
@@ -460,12 +618,30 @@ export function normalizeChartData(
       };
     })
     .filter((item): item is NormalizedChartSeries => Boolean(item));
+  if (bucket && aggregates.some((how) => !memberOf(how, BUCKET_AGGREGATES))) return emptyChartData();
 
   if (xAxis.type === 'time') series = filterSeriesByRange(series, activeRange);
+  const zone = timeZone(time.timeZone);
+  let grid: NormalizedChartPoint[] | null = null;
+  if (bucket) ({ series, grid } = bucketChartSeries(series, aggregates, bucket, zone, time.width || DEFAULT_TIME_PLOT_WIDTH));
+  // Bucket labels such as 2026-03 do not parse as instants: order them by bucket start.
+  const labels = grid
+    ? grid.map((point) => String(point.x))
+    : bucket
+      ? Array.from(new Set(series.flatMap((item) => item.points)
+        .sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).map((point) => String(point.x))))
+      : orderedLabels(series, xAxis.type);
+  const instants = new Map<string, number>();
+  for (const point of [...(grid ?? []), ...series.flatMap((item) => item.points)]) {
+    if (point.t !== undefined && !instants.has(String(point.x))) instants.set(String(point.x), point.t);
+  }
   return {
+    ...(xAxis.type === 'time'
+      ? { times: labels.map((label) => instants.get(label) ?? 0), timeFill: bucket?.fill ?? null, timeZone: zone }
+      : {}),
     specVersion: CHART_SPEC_VERSION,
     chartType,
-    labels: orderedLabels(series, xAxis.type),
+    labels,
     series,
     xAxis,
     yAxis,
@@ -574,21 +750,6 @@ export function fillEmptyTimeBuckets(series: NormalizedChartSeries[]): Normalize
       ),
     };
   });
-}
-
-export function chartPointSummary(
-  data: Pick<NormalizedChartData, 'labels' | 'series'>,
-  label: string,
-): PinnedChartPoint {
-  return {
-    label,
-    values: data.series
-      .map((series) => {
-        const point = series.points.find((candidate) => chartXLabel(candidate.x) === label);
-        return point ? { series: series.label, value: point.y } : null;
-      })
-      .filter((item): item is { series: string; value: ChartYValue } => item !== null),
-  };
 }
 
 
@@ -877,6 +1038,49 @@ export interface ChartLayoutOptions {
   touch?: boolean;
   /** Draw the tooltip as DOM in the host instead of on the canvas. */
   externalTooltip?: (context: { chart: unknown; tooltip: unknown }) => void;
+  /** Document IANA timezone of time-axis ticks and buckets. */
+  timeZone?: string;
+  /** Chart width in pixels, which an auto time bucket divides the visible range by. */
+  width?: number;
+}
+
+/** Whether x positions are proportional to time: a line, area or sparkline on a time axis. */
+export function isTimeAxisChart(data: NormalizedChartData): boolean {
+  return data.xAxis.type === 'time' && TIME_AXIS_CHART_TYPES.includes(data.chartType) && Boolean(data.times?.length);
+}
+
+const HALF_DAY_MS = 43_200_000;
+
+/** Chart.js linear x-scale over epoch ms with Grafana-style time ticks. */
+function timeScale(data: NormalizedChartData, theme: ChartThemeColors, stacked: boolean) {
+  const times = data.times ?? [];
+  let low = Math.min(...times);
+  let high = Math.max(...times);
+  // A single instant gets half a day on either side.
+  if (low >= high) { low -= HALF_DAY_MS; high += HALF_DAY_MS; }
+  const zone = data.timeZone ?? 'UTC';
+  let labels = new Map<number, string>();
+  return {
+    type: 'linear' as const,
+    stacked,
+    min: low,
+    max: high,
+    afterBuildTicks: (scale: { width: number; ticks: { value: number }[] }) => {
+      const result = timeTicks(low, high, scale.width, zone, data.numberFormat.locale);
+      labels = new Map(result.ticks.map((tick, index) => [tick, result.labels[index]]));
+      scale.ticks = result.ticks.map((value) => ({ value }));
+    },
+    grid: { color: theme.gridColor, display: true, drawTicks: false },
+    border: { color: theme.gridColor },
+    ticks: {
+      color: theme.tickColor,
+      maxRotation: 0,
+      autoSkip: false,
+      padding: 6,
+      font: { size: 11 },
+      callback: (value: string | number) => labels.get(Number(value)) ?? '',
+    },
+  };
 }
 
 /** Marker radius per point: none on a dense series, except on isolated points. */
@@ -888,6 +1092,11 @@ function markerRadii(values: readonly (unknown | null)[], sparkline: boolean): n
     const isolated = !present(index - 1) && !present(index + 1);
     return dense && !isolated ? 0 : 3;
   });
+}
+
+/** The y of a Chart.js raw value: a number, or the y of a `{x, y}` time-axis point. */
+function rawY(raw: unknown): number {
+  return raw !== null && typeof raw === 'object' && 'y' in raw ? Number((raw as { y: unknown }).y) : Number(raw);
 }
 
 /** Series with more points than this draw no markers except on hover. */
@@ -905,8 +1114,12 @@ export function neutralChartConfig(
 ): ChartConfiguration<ChartJsType> | null {
   if (blockType(block) !== 'chart') return null;
   const compact = layout.compact ?? false;
-  const normalized = normalizeChartData(block, activeRange, documentNumberFormat);
+  const normalized = normalizeChartData(block, activeRange, documentNumberFormat, {
+    timeZone: layout.timeZone,
+    width: layout.width,
+  });
   if (normalized.series.length === 0) return null;
+  const timeAxis = isTimeAxisChart(normalized);
   const chartType = renderedChartType(normalized.chartType);
   const isArea = normalized.chartType === 'area';
   const isSparkline = normalized.chartType === 'sparkline';
@@ -954,14 +1167,19 @@ export function neutralChartConfig(
         return {
           cognisSeriesId: series.id,
           label: series.label,
-          data,
+          data: timeAxis ? data.map((y, index) => ({ x: normalized.times![index], y })) as never : data,
+          // On a time axis a series connects its own points, as in Grafana; only an
+          // empty bucket of a null fill leaves a gap.
+          ...(timeAxis ? { spanGaps: normalized.timeFill !== 'null' } : {}),
           borderColor: isDonut ? separator : stacked && chartType === 'bar' ? separator : color,
           backgroundColor: isDonut
             ? sliceColorList
             : chartType === 'bar'
               ? color
               : (context: CanvasGradientContext) => canvasGradient(context, color, 0.32),
-          borderWidth: isDonut ? 2 : chartType === 'bar' ? (stacked ? 1 : 0) : 2,
+          // A stacked segment's separator stroke would draw a hairline for a zero
+          // value, so zero and empty points get no border.
+          borderWidth: isDonut ? 2 : chartType === 'bar' ? (stacked ? data.map((y) => (y ? 1 : 0)) : 0) : 2,
           tension: 0.28,
           fill: isArea,
           pointRadius: markerRadii(data, isSparkline),
@@ -1014,12 +1232,14 @@ export function neutralChartConfig(
           ...(isDonut ? { mode: 'point' as const, intersect: true } : { mode: 'index' as const, intersect: false }),
           ...(sortedTooltip
             ? {
-                itemSort: (a: { raw: unknown }, b: { raw: unknown }) => Number(b.raw) - Number(a.raw),
+                itemSort: (a: { raw: unknown }, b: { raw: unknown }) => rawY(b.raw) - rawY(a.raw),
                 filter: (item: { dataIndex: number; datasetIndex: number }) =>
                   tooltipRows(normalized.labels[item.dataIndex]).shown.includes(item.datasetIndex),
               }
             : {}),
           callbacks: {
+            // A time scale would title the tooltip with the epoch number; show the point's label.
+            ...(timeAxis ? { title: (items: { dataIndex: number }[]) => items.length ? [normalized.labels[items[0].dataIndex]] : [] } : {}),
             labelColor: (context) => {
               const color = isDonut ? sliceColorList[context.dataIndex] : colors[context.datasetIndex];
               return { borderColor: color, backgroundColor: color, borderWidth: 0, borderRadius: 2 };
@@ -1059,10 +1279,20 @@ export function neutralChartConfig(
           },
         },
       },
-      scales: isDonut || isSparkline
+      scales: isDonut
         ? {}
-        : {
-            x: {
+        : isSparkline
+          ? (timeAxis ? { x: { ...timeScale(normalized, theme, stacked), display: false } } : {})
+          : {
+            x: timeAxis ? {
+              ...timeScale(normalized, theme, stacked),
+              title: {
+                display: Boolean(axisTitle(xAxis, false)),
+                text: axisTitle(xAxis, false),
+                color: theme.textColor,
+                font: { size: 12, weight: 600 },
+              },
+            } : {
               type: xAxis.type === 'time' ? 'category' : xAxis.type,
               beginAtZero: isProgress || xAxis.min === null,
               min: xAxis.min ?? undefined,

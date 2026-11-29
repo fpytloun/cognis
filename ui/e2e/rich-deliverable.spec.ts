@@ -511,7 +511,8 @@ test.describe('rich deliverable visual fixture', () => {
       const disclosure = document.locator('summary').filter({ hasText: 'What changed' });
       await disclosure.evaluate((element) => (element as HTMLElement).click());
       await expect(document.getByText('Expanded editorial context avoids repeating the section title and can include supporting citations.')).toBeVisible();
-      await expect(document.getByTestId('rich-chart-baseline')).toBeVisible();
+      await expect(document.locator('.rich-chart-canvas.chart-ready')).toBeVisible();
+      await expect(document.getByTestId('rich-chart-baseline')).toHaveCount(0);
       await expectNoHorizontalClipping(page);
 
       const screenshot = testInfo.outputPath(`rich-visual-system-${width}.png`);

@@ -85,7 +85,9 @@ describe('canonical chart renderer parity golden', () => {
       id: (dataset as unknown as Record<string, unknown>).cognisSeriesId,
       label: dataset.label,
       stack: dataset.stack ?? null,
-      values: dataset.data,
+      // A time axis plots `{x: epoch ms, y}` points.
+      values: (dataset.data as unknown[]).map((value) =>
+        value !== null && typeof value === 'object' && 'y' in value ? value.y : value),
     }))).toEqual(expected.series.map((series) => ({
       id: series.id,
       label: series.label,
@@ -109,9 +111,11 @@ describe('canonical chart renderer parity golden', () => {
     expect(scales?.x?.type ?? null).toBe(expected.chartjs_x_type);
     expect(scales?.y?.type ?? null).toBe(expected.chartjs_y_type);
     if (scales?.x && scales.y) {
+      // A time axis spans its points in epoch ms.
+      const times = normalized.times ?? [];
       expect(scales.x).toMatchObject({
-        min: expected.x_axis.min ?? undefined,
-        max: expected.x_axis.max ?? undefined,
+        min: expected.x_axis.type === 'time' ? Math.min(...times) : expected.x_axis.min ?? undefined,
+        max: expected.x_axis.type === 'time' ? Math.max(...times) : expected.x_axis.max ?? undefined,
         stacked: expected.chart_type === 'stacked_bar' || expected.stack,
       });
       expect(scales.y).toMatchObject({

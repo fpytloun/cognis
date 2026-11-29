@@ -57,6 +57,8 @@ def test_positive_chart_does_not_invent_negative_ticks_and_thins_dates():
                     {"x": "Sep 24 20:00", "y": 395},
                     {"x": "Sep 25 02:00", "y": 534},
                     {"x": "Sep 25 08:00", "y": 464},
+                    *({"x": f"Sep 26 {hour:02d}:00", "y": 300} for hour in range(0, 24, 4)),
+                    {"x": "Sep 27 08:00", "y": 464},
                 ],
             }
         ],
@@ -64,8 +66,8 @@ def test_positive_chart_does_not_invent_negative_ticks_and_thins_dates():
     svg = BeautifulSoup(render_chart_svg(normalize_chart(chart)), "xml")
     labels = [label.get_text() for label in svg.select(".chart-axis-label")]
     assert not any(label.startswith("-") for label in labels)
-    assert len([label for label in labels if label.startswith("Sep")]) < 7
-    assert "Sep 25 08:00" in labels
+    assert len([label for label in labels if label.startswith("Sep")]) < 14
+    assert "Sep 27 08:00" in labels
     assert "600" in labels and "0" in labels
     assert len(svg.select("polyline.chart-line")) == 1
 

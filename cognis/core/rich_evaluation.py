@@ -437,6 +437,11 @@ def _parameters(
 
 
 def _mapped(rows: list[dict[str, Any]], kind: str, key: str) -> Any:
+    if kind == "metric" and key == "sparkline":
+        if any(not {"x", "y"} <= row.keys() for row in rows):
+            raise ValueError("metric sparkline query requires x and y columns")
+        # A NULL reading (no data that day) is a missing point, not a broken sparkline.
+        return [{"x": row["x"], "y": row["y"]} for row in rows if row["y"] is not None]
     if kind == "metric":
         if not rows:
             return None
@@ -583,6 +588,13 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                                 definition["bind"],
                                 {"data": data, "params": params},
                             )
+                            if block["type"] == "metric" and key == "sparkline":
+                                bound = fields[key]
+                                if isinstance(bound, list) and all(
+                                    isinstance(row, dict) for row in bound
+                                ):
+                                    # Bound rows may carry other columns, like query rows.
+                                    fields[key] = _mapped(bound, "metric", "sparkline")
                         else:
                             rows = execute_query(connection, definition["query"], params)
                             fields[key] = _mapped(rows, block["type"], key)
@@ -591,6 +603,14 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                                 for companion in ("delta", "tone"):
                                     if companion in rows[0] and companion not in block:
                                         fields[companion] = rows[0][companion]
+                                # Optional and new: a column of another type is ignored, as it
+                                # was before delta_detail existed, instead of failing the value.
+                                detail = rows[0].get("delta_detail")
+                                if (
+                                    type(detail) in (int, float, str)
+                                    and "delta_detail" not in block
+                                ):
+                                    fields["delta_detail"] = detail
                     if fields:
                         concrete = {**block, **fields}
                         if block.get("row_key") and "rows" in fields:
@@ -601,19 +621,24 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                                 raise ValueError("row keys must be unique strings or integers")
                         if block["type"] == "metric" and any(
                             value is not None and type(value) not in (int, float, str)
-                            for value in fields.values()
+                            for key, value in fields.items()
+                            if key != "sparkline"
                         ):
                             raise ValueError("metric fields must be scalar")
                         if block["type"] == "chart":
                             _validate_canonical_chart(concrete, address, allow_empty=True)
                         else:
                             _normalize_block(concrete, address, None)
-                        # A NULL tone (bound or queried) is neutral and resolves the
-                        # field; only content fields make a block empty.
+                        # A NULL delta (no previous period), tone or delta detail, bound or
+                        # queried, and an empty sparkline resolve their field; only content
+                        # fields make a block empty.
                         empty = any(
                             value is None or value == []
                             for key, value in fields.items()
-                            if not (block["type"] == "metric" and key == "tone")
+                            if not (
+                                block["type"] == "metric"
+                                and key in {"delta", "tone", "delta_detail", "sparkline"}
+                            )
                         )
                         blocks[address] = {
                             "status": "empty" if empty else "fresh",

@@ -18,6 +18,7 @@ from jsonschema.exceptions import best_match
 from pydantic import BaseModel, field_validator
 
 from cognis import json_codec as json
+from cognis.rendering import chart_time
 from cognis.rendering.chart_colors import CHART_HUE_TOKENS, SERIES_COLORS_KEY, is_color_pin
 from cognis.rendering.rich_pages import rich_block_roots
 from cognis.rendering.rich_visuals import RICH_ICON_SYMBOLS, normalize_chart
@@ -331,6 +332,93 @@ _CHART_AXIS_SCHEMA: dict[str, Any] = {
     ]
 }
 
+_CHART_AGGREGATE_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "enum": list(chart_time.BUCKET_AGGREGATES),
+}
+
+_CHART_TIME_BUCKET_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Group points into fixed time buckets, like Grafana's $__interval, on line, area, "
+        "sparkline and bar charts. Makes the x-axis a time axis; x values must be ISO "
+        "dates or datetimes. Calendar intervals (d, w, M, y) align to the document timezone."
+    ),
+    "properties": {
+        "interval": {
+            "type": "string",
+            "pattern": chart_time.INTERVAL_PATTERN,
+            "description": chart_time.INTERVAL_DESCRIPTION
+            + ". Auto divides the visible range by the chart width in pixels.",
+        },
+        "aggregate": {
+            **_CHART_AGGREGATE_SCHEMA,
+            "description": (
+                "How a bucket reduces its points (default avg): last for cumulative "
+                "readings such as an odometer, sum for amounts such as costs."
+            ),
+        },
+        "fill": {
+            "type": "string",
+            "enum": list(chart_time.BUCKET_FILLS),
+            "description": (
+                "Empty buckets: connect (default) joins the neighbours, null leaves a "
+                "gap, zero draws 0."
+            ),
+        },
+    },
+    "additionalProperties": False,
+}
+
+METRIC_STAT_PROPERTIES_SCHEMA: dict[str, Any] = {
+    "delta_unit": {
+        "type": "string",
+        "enum": ["percent", "value"],
+        "description": (
+            "Makes a numeric delta a Grafana Stat change: arrow, sign and direction colour. "
+            "percent reads 12.5 as 12.5 %; value formats it in the metric's unit. Without "
+            "delta_unit a delta renders as plain text."
+        ),
+    },
+    "delta_polarity": {
+        "type": "string",
+        "enum": ["higher_is_better", "lower_is_better", "neutral"],
+        "description": (
+            "With delta_unit: which direction is good (default higher_is_better, green "
+            "up and red down); neutral keeps both grey."
+        ),
+    },
+    "delta_decimals": {
+        **RICH_DECIMALS_SCHEMA,
+        "description": (
+            "With delta_unit: decimals of the delta. Default: the metric's decimals for "
+            "value, automatic precision for percent."
+        ),
+    },
+    "delta_detail": {
+        "description": (
+            "Secondary delta text shown on hover or tap, e.g. '+2,450 km vs previous year'; "
+            "printed after the delta in exports. Literal, bind, or a delta_detail column "
+            "next to value in the value query row."
+        ),
+    },
+    "sparkline": {
+        "description": (
+            "Optional mini chart under the value (Grafana graph mode), off by default: "
+            "[{x, y}] points, or a query or bind whose rows have x and y columns. ISO "
+            "date x values give a time axis."
+        ),
+    },
+    "sparkline_time_bucket": {
+        **_CHART_TIME_BUCKET_SCHEMA,
+        "description": (
+            "Chart time_bucket for the sparkline: groups its points by interval; x values "
+            "must be ISO dates or datetimes."
+        ),
+    },
+}
+"""write_deliverable schema of a metric's Stat fields."""
+
 CANONICAL_CHART_BLOCK_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -350,6 +438,10 @@ CANONICAL_CHART_BLOCK_SCHEMA: dict[str, Any] = {
                     "stack": {"type": ["string", "null"]},
                     "unit": RICH_UNIT_SCHEMA,
                     "decimals": RICH_DECIMALS_SCHEMA,
+                    "aggregate": {
+                        **_CHART_AGGREGATE_SCHEMA,
+                        "description": "This series' time_bucket aggregate.",
+                    },
                     "points": {
                         "type": "array",
                         "minItems": 1,
@@ -379,8 +471,15 @@ CANONICAL_CHART_BLOCK_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
             },
         },
-        "x_axis": _CHART_AXIS_SCHEMA,
+        "x_axis": {
+            **_CHART_AXIS_SCHEMA,
+            "description": (
+                "Omitted type: time when every x of a line, area or sparkline chart is an "
+                "ISO date or datetime (proportional spacing, time ticks), else category."
+            ),
+        },
         "y_axis": _CHART_AXIS_SCHEMA,
+        "time_bucket": _CHART_TIME_BUCKET_SCHEMA,
         "stack": {"type": "boolean"},
         "legend_position": {
             "type": "string",
@@ -2784,11 +2883,21 @@ def _validate_canonical_chart(
             received=chart_type_value,
         )
     chart_type = str(chart_type_value)
+    bucketed = "time_bucket" in block
+    if bucketed:
+        _validate_time_bucket(block["time_bucket"], _json_path(path, "time_bucket"), chart_type)
     x_axis_type = _validate_chart_axis(
         block.get("x_axis"),
         _json_path(path, "x_axis"),
-        default_type="category",
+        default_type="time" if bucketed else "category",
     )
+    if bucketed and x_axis_type != "time":
+        _chart_validation_error(
+            reason="invalid_chart_time_bucket",
+            path=_json_path(_json_path(path, "x_axis"), "type"),
+            expected="'time' or omitted: time_bucket needs a time x-axis",
+            received=x_axis_type,
+        )
     _validate_chart_axis(
         block.get("y_axis"),
         _json_path(path, "y_axis"),
@@ -2811,14 +2920,25 @@ def _validate_canonical_chart(
                 expected="chart series object",
                 received=item,
             )
-        unknown = set(item) - {"id", "label", "points", "stack", "unit", "decimals"}
+        unknown = set(item) - {"id", "label", "points", "stack", "unit", "decimals", "aggregate"}
         if unknown:
             key = sorted(unknown)[0]
             _chart_validation_error(
                 reason="invalid_chart_series_field",
                 path=_json_path(series_path, key),
-                expected="one of id, label, points, stack, unit, decimals",
+                expected="one of id, label, points, stack, unit, decimals, aggregate",
                 received=item[key],
+            )
+        if "aggregate" in item and (
+            not bucketed or item["aggregate"] not in chart_time.BUCKET_AGGREGATES
+        ):
+            _chart_validation_error(
+                reason="invalid_chart_series_aggregate",
+                path=_json_path(series_path, "aggregate"),
+                expected=(
+                    f"one of {list(chart_time.BUCKET_AGGREGATES)} on a chart with time_bucket"
+                ),
+                received=item["aggregate"],
             )
         _validate_unit_fields(item, series_path)
         for key in ("id", "label", "stack"):
@@ -2893,6 +3013,135 @@ def _validate_canonical_chart(
         )
     for key in ("description", "source", "source_url", "observed_at"):
         _validate_chart_optional_string(block, path, key)
+
+
+def _validate_time_bucket(value: Any, path: str, chart_type: str) -> None:
+    if chart_type not in chart_time.TIME_BUCKET_CHART_TYPES:
+        _chart_validation_error(
+            reason="invalid_chart_time_bucket",
+            path=path,
+            expected=f"omitted for {chart_type}; time_bucket needs one of "
+            f"{list(chart_time.TIME_BUCKET_CHART_TYPES)}",
+            received=value,
+        )
+    if not isinstance(value, dict):
+        _chart_validation_error(
+            reason="invalid_chart_time_bucket",
+            path=path,
+            expected="object with optional interval, aggregate, fill",
+            received=value,
+        )
+    unknown = set(value) - {"interval", "aggregate", "fill"}
+    if unknown:
+        key = sorted(unknown)[0]
+        _chart_validation_error(
+            reason="invalid_chart_time_bucket",
+            path=_json_path(path, key),
+            expected="one of interval, aggregate, fill",
+            received=value[key],
+        )
+    interval = value.get("interval")
+    if "interval" in value and (
+        not isinstance(interval, str) or chart_time.parse_interval(interval) is None
+    ):
+        _chart_validation_error(
+            reason="invalid_chart_time_bucket_interval",
+            path=_json_path(path, "interval"),
+            expected=chart_time.INTERVAL_DESCRIPTION,
+            received=interval,
+        )
+    for key, allowed in (
+        ("aggregate", chart_time.BUCKET_AGGREGATES),
+        ("fill", chart_time.BUCKET_FILLS),
+    ):
+        if key in value and value[key] not in allowed:
+            _chart_validation_error(
+                reason=f"invalid_chart_time_bucket_{key}",
+                path=_json_path(path, key),
+                expected=f"one of {list(allowed)}",
+                received=value[key],
+            )
+
+
+def _validate_metric_stat(block: dict[str, Any], path: str, definitions: dict[str, Any]) -> None:
+    """Validate a metric's typed delta, delta detail and sparkline fields."""
+
+    from cognis.rendering.value_format import DELTA_POLARITIES, DELTA_UNITS
+
+    def fail(reason: str, key: str, expected: str, received: Any = None) -> None:
+        raise RichPayloadValidationError(
+            reason=reason, path=_json_path(path, key), expected=expected, received=received
+        )
+
+    if "delta_unit" in block and block["delta_unit"] not in DELTA_UNITS:
+        fail(
+            "invalid_metric_delta_unit",
+            "delta_unit",
+            f"one of {list(DELTA_UNITS)}",
+            block["delta_unit"],
+        )
+    for key, reason in (
+        ("delta_polarity", "invalid_metric_delta_polarity"),
+        ("delta_decimals", "invalid_metric_delta_decimals"),
+    ):
+        if key in block and "delta_unit" not in block:
+            fail(reason, key, "omitted unless delta_unit is set", block[key])
+    if "delta_polarity" in block and block["delta_polarity"] not in DELTA_POLARITIES:
+        fail(
+            "invalid_metric_delta_polarity",
+            "delta_polarity",
+            f"one of {list(DELTA_POLARITIES)}",
+            block["delta_polarity"],
+        )
+    if "delta_decimals" in block:
+        _validate_decimals(block["delta_decimals"], _json_path(path, "delta_decimals"))
+    detail = block.get("delta_detail")
+    if "delta_detail" not in definitions and not (
+        detail is None or (isinstance(detail, (str, int, float)) and not isinstance(detail, bool))
+    ):
+        fail("invalid_metric_delta_detail", "delta_detail", "text, number or null", detail)
+    if "sparkline_time_bucket" in block:
+        if "sparkline" not in block:
+            fail(
+                "invalid_metric_sparkline_time_bucket",
+                "sparkline_time_bucket",
+                "omitted unless sparkline is set",
+                block["sparkline_time_bucket"],
+            )
+        _validate_time_bucket(
+            block["sparkline_time_bucket"], _json_path(path, "sparkline_time_bucket"), "sparkline"
+        )
+    # A bound sparkline that resolved to nothing draws no sparkline.
+    if block.get("sparkline") is None or "sparkline" in definitions:
+        return
+    points = block["sparkline"]
+    if not isinstance(points, list):
+        fail("invalid_metric_sparkline", "sparkline", "list of {x, y} points", points)
+    bucketed = "sparkline_time_bucket" in block
+    for index, point in enumerate(points):
+        point_path = _json_path(_json_path(path, "sparkline"), index)
+        valid = (
+            isinstance(point, dict)
+            and set(point) == {"x", "y"}
+            and isinstance(point["x"], (str, int, float))
+            and not isinstance(point["x"], bool)
+            and isinstance(point["y"], (int, float))
+            and not isinstance(point["y"], bool)
+            and math.isfinite(point["y"])
+        )
+        if valid and bucketed:
+            valid = isinstance(point["x"], str) and chart_time.parse_time(point["x"]) is not None
+        if not valid:
+            raise RichPayloadValidationError(
+                reason="invalid_metric_sparkline",
+                path=point_path,
+                expected=(
+                    "{x: ISO date or datetime, y: number}"
+                    if bucketed
+                    else "{x: text or number, y: number}"
+                ),
+                received=point,
+            )
 
 
 def validate_chart_colors(value: Any, path: str) -> None:
@@ -3151,6 +3400,8 @@ def _normalize_block(
         _validate_key_value_block(normalized, path)
     if block_type == "metric" and "progress" in normalized:
         _validate_progress(normalized["progress"], _json_path(path, "progress"))
+    if block_type == "metric":
+        _validate_metric_stat(normalized, path, definitions)
     if block_type in {"table", "data_table"} and "rows" not in definitions:
         _validate_table_cells(normalized, path)
     _validate_value_formatting(normalized, block_type, path)

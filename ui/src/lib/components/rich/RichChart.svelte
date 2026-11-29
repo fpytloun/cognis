@@ -12,10 +12,10 @@
   import { getLiveContext } from './live-data';
   import { getRichViewerContext } from './viewer-context';
   import {
-    chartCategoryColors, chartLegendMode, chartPointSummary, chartRangeOptions, chartSeriesColors, chartSeriesHeading, chartSeriesStats,
-    chartValueText, chartXLabel, DEFAULT_CHART_THEME, documentSeriesColors, donutShares, hiddenSeriesFor, LEGEND_COLUMN_LABELS, legendColumns,
+    chartCategoryColors, chartLegendMode, chartRangeOptions, chartSeriesColors, chartSeriesHeading, chartSeriesStats,
+    chartPointsByLabel, chartValueText, chartXLabel, DEFAULT_CHART_THEME, documentSeriesColors, donutShares, hiddenSeriesFor, LEGEND_COLUMN_LABELS, legendColumns,
     MISSING_CHART_VALUE, neutralChartConfig, normalizeChartData, sortLegendRows, toggleSeriesIsolation,
-    type ChartThemeColors, type LegendColumn, type PinnedChartPoint,
+    type ChartThemeColors, type LegendColumn,
   } from '$lib/rich-data';
 
   export let block: RichBlock;
@@ -92,7 +92,6 @@
   let activeRange = 'all';
   /** Series the reader isolated in the legend; empty shows every series. */
   let selected = new Set<string>();
-  let pinnedPoint: PinnedChartPoint | null = null;
   let destroyed = false;
   let stopThemeObservation: (() => void) | undefined;
   let stopSchemeObservation: (() => void) | undefined;
@@ -107,18 +106,17 @@
     activeRange = ranges[0].id;
   }
   $: documentNumberFormat = viewer?.numberFormat();
-  $: normalized = normalizeChartData(block, activeRange, documentNumberFormat);
+  $: documentTimeZone = viewer?.timezone() ?? 'UTC';
+  // An auto time bucket follows the chart width, as Grafana's max data points do.
+  $: normalized = normalizeChartData(block, activeRange, documentNumberFormat, { timeZone: documentTimeZone, width: layoutWidth });
   $: hasData = normalized.series.length > 0;
-  $: isProgress = normalized.chartType === 'progress';
   $: isDonut = normalized.chartType === 'donut';
   $: isTimeSeries = normalized.xAxis.type === 'time';
   $: compact = layoutWidth > 0 && layoutWidth < COMPACT_WIDTH;
-  // Trend baseline and click-to-pin only make sense for a real time series
-  // rendered as a continuous shape. On categorical/linear or bar-shaped
-  // charts they produce a meaningless diagonal line and awkward "pinned"
-  // chrome (see docs/specs — rich deliverable chart correctness).
-  $: showBaseline = isTimeSeries && ['line', 'area', 'sparkline'].includes(normalized.chartType);
-  $: allowPinning = isTimeSeries;
+  // The static trend shape stands in for a continuous time series only until
+  // Chart.js draws it (or when it cannot): it is scaled to its own min and max
+  // with evenly spaced points, so beside the real axes it reads as a second line.
+  $: showBaseline = !chart && isTimeSeries && ['line', 'area', 'sparkline'].includes(normalized.chartType);
   $: hiddenSeries = hiddenSeriesFor(normalized.series.map((series) => series.id), selected);
   $: visibleSeries = normalized.series.filter((series) => !hiddenSeries.has(series.id));
   $: filtered = hiddenSeries.size > 0;
@@ -130,11 +128,12 @@
   $: shares = donutShares(normalized);
   $: legendLabels = isDonut ? normalized.labels : normalized.series.map((series) => series.label);
   $: legendMode = chartLegendMode(legendLabels, layoutWidth);
+  $: visiblePointsByLabel = visibleSeries.map(chartPointsByLabel);
   $: fallbackRows = normalized.labels.map((label) => ({
       label,
-      values: visibleSeries.map((series) => {
+      values: visibleSeries.map((series, index) => {
         // A repeated label shows its last point, the one the chart plots.
-        const value = series.points.findLast((point) => chartXLabel(point.x) === label)?.y ?? null;
+        const value = visiblePointsByLabel[index].get(label)?.y ?? null;
         return { label: series.label, text: value === null ? MISSING_CHART_VALUE : chartValueText(normalized, series, value) };
       }),
       share: shares.has(label) ? formatPercentShare(shares.get(label) ?? 0, normalized.numberFormat) : null,
@@ -156,9 +155,10 @@
   }
   $: columns = (isDonut ? ['last'] : legendColumns(normalized)) as LegendColumn[];
   const columnLabel = (column: LegendColumn) => (isDonut ? 'Value' : LEGEND_COLUMN_LABELS[column]);
+  $: donutPointsByLabel = isDonut && normalized.series[0] ? chartPointsByLabel(normalized.series[0]) : new Map() as ReturnType<typeof chartPointsByLabel>;
   $: legendRows = (isDonut
     ? normalized.labels.map((label, index): LegendRow => {
-        const raw = normalized.series[0]?.points.findLast((point) => chartXLabel(point.x) === label)?.y;
+        const raw = donutPointsByLabel.get(label)?.y;
         const amount = raw === undefined ? null : Math.abs(typeof raw === 'number' ? raw : (raw[0] + raw[1]) / 2);
         const none = { last: amount, max: null, total: null, avg: null };
         return { id: label, name: label, color: sliceColorList[index], interactive: false, stats: none,
@@ -209,17 +209,23 @@
 
   const coarsePointer = () => typeof window !== 'undefined' && (window.matchMedia?.('(pointer: coarse)').matches ?? false);
 
-  /** A tap outside the chart dismisses the tooltip a previous tap left open. */
-  function dismissTooltip(event: PointerEvent) {
-    if (!chart || wrapperEl?.contains(event.target as Node)) return;
-    chart.tooltip?.setActiveElements([], { x: 0, y: 0 });
+  /** A touch tooltip behaves like hover: a tap outside the chart or any scroll hides it. */
+  function dismissTooltipOutside(event: PointerEvent) {
+    if (wrapperEl?.contains(event.target as Node)) return;
+    dismissTooltip();
+  }
+
+  function dismissTooltip() {
+    if (!chart || !chart.tooltip?.getActiveElements().length) return;
+    chart.tooltip.setActiveElements([], { x: 0, y: 0 });
     chart.setActiveElements([]);
     chart.update('none');
   }
 
   function buildConfig(theme: ChartThemeColors, isCompact: boolean, currentBlock = block, range = activeRange, hidden = hiddenSeries) {
     return neutralChartConfig(currentBlock, range, hidden, theme, prefersReducedMotion(), documentNumberFormat,
-      { compact: isCompact, touch: coarsePointer(), externalTooltip }, chartDocumentColors(currentBlock));
+      { compact: isCompact, touch: coarsePointer(), externalTooltip, timeZone: documentTimeZone, width: layoutWidth },
+      chartDocumentColors(currentBlock));
   }
 
   /** The document map: the evaluation's, else derived from the definition, else none (a lone chart). */
@@ -239,15 +245,9 @@
       chart?.setDatasetVisibility?.(index, !hidden.has(series.id));
     });
     chart.update(prefersReducedMotion() ? 'none' : 'default');
-    if (pinnedPoint) {
-      pinnedPoint = normalized.labels.includes(pinnedPoint.label)
-        ? chartPointSummary({ labels: normalized.labels, series: normalized.series.filter(series => !hidden.has(series.id)) }, pinnedPoint.label)
-        : null;
-    }
   }
 
   $: if (chart && normalized) updateChart(block, activeRange, hiddenSeries, chartTheme, compact);
-  $: if (!allowPinning && pinnedPoint) pinnedPoint = null;
 
   function refreshTheme() {
     chartTheme = resolveChartTheme(wrapperEl);
@@ -276,8 +276,13 @@
       }
     }
     if (coarsePointer()) {
-      document.addEventListener('pointerdown', dismissTooltip);
-      stopTouchDismissal = () => document.removeEventListener('pointerdown', dismissTooltip);
+      // Capture scrolls of any container, not only the window: viewers scroll inside panels.
+      document.addEventListener('pointerdown', dismissTooltipOutside);
+      document.addEventListener('scroll', dismissTooltip, { capture: true, passive: true });
+      stopTouchDismissal = () => {
+        document.removeEventListener('pointerdown', dismissTooltipOutside);
+        document.removeEventListener('scroll', dismissTooltip, { capture: true });
+      };
     }
     mounted = true;
   });
@@ -416,41 +421,6 @@
     tooltipEl.style.top = `${Math.max(0, Math.min(top, height - box.height))}px`;
   }
 
-  function pointFromEvent(event: MouseEvent): PinnedChartPoint | null {
-    if (!canvas || normalized.labels.length === 0) return null;
-    const elements = chart?.getElementsAtEventForMode(event, 'index', { axis: isProgress ? 'y' : 'x', intersect: false }, false) ?? [];
-    const index = elements[0]?.index ?? fallbackIndexFromMouse(event);
-    const label = String(normalized.labels[index] ?? '');
-    if (!label) return null;
-    return chartPointSummary({ labels: normalized.labels, series: visibleSeries }, label);
-  }
-
-  function fallbackIndexFromMouse(event: MouseEvent): number {
-    const rect = canvas.getBoundingClientRect();
-    const size = isProgress ? rect.height : rect.width;
-    const coordinate = isProgress ? event.clientY - rect.top : event.clientX - rect.left;
-    const ratio = size > 0 ? Math.min(1, Math.max(0, coordinate / size)) : 0;
-    return Math.min(normalized.labels.length - 1, Math.max(0, Math.round(ratio * (normalized.labels.length - 1))));
-  }
-
-  function handleClick(event: MouseEvent) {
-    if (!allowPinning) return;
-    pinnedPoint = pointFromEvent(event);
-  }
-
-  function pinnedValueText(seriesLabel: string, value: PinnedChartPoint['values'][number]['value']): string {
-    const series = normalized.series.find((item) => item.label === seriesLabel) ?? null;
-    return chartValueText(normalized, series, value);
-  }
-
-  function handleKeydown(event: KeyboardEvent) {
-    if (!allowPinning) return;
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    const label = normalized.labels[normalized.labels.length - 1];
-    if (label) pinnedPoint = chartPointSummary({ labels: normalized.labels, series: visibleSeries }, label);
-  }
-
   function canRenderCanvas(target: HTMLCanvasElement): boolean {
     if (typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('jsdom')) return false;
     try {
@@ -586,20 +556,13 @@
       {/if}
     </div>
   {/if}
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex -- role and tabindex are
-       always set in lockstep below (button+0 when pinning is allowed,
-       img+-1 otherwise), so the noninteractive+tabindex combination the
-       linter flags can never actually occur at runtime. -->
   <div
     bind:this={wrapperEl}
     class:chart-ready={Boolean(chart)}
     data-chart-ready={chart ? 'true' : 'false'}
     class="rich-chart-canvas"
-    role={allowPinning ? 'button' : 'img'}
-    tabindex={allowPinning ? 0 : -1}
-    aria-label={allowPinning ? 'Interactive chart area' : 'Chart area'}
-    on:click={handleClick}
-    on:keydown={handleKeydown}
+    role="img"
+    aria-label="Chart area"
   >
     {#if showBaseline && baselinePoints}
       <svg class="rich-chart-baseline" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true" data-testid="rich-chart-baseline">
@@ -641,16 +604,6 @@
 {/if}
 <!-- Exports never expand the disclosure, so provenance follows it as a compact line. -->
 {#if hasProvenance && (exportMode || fallbackRows.length === 0)}{@render provenance()}{/if}
-
-{#if pinnedPoint}
-  <div class="rich-chart-pinned" data-testid="rich-chart-pinned">
-    <span>Pinned datapoint</span>
-    <strong>{pinnedPoint.label}</strong>
-    {#each pinnedPoint.values as item}
-      <em>{item.series}: {pinnedValueText(item.series, item.value)}</em>
-    {/each}
-  </div>
-{/if}
 
 <style>
   .rich-chart-controls {
@@ -1001,46 +954,13 @@
     width: calc(100% - 2rem);
     height: calc(100% - 2rem);
     color: color-mix(in srgb, var(--rich-accent) 72%, transparent);
-    transition: opacity .18s ease;
   }
 
   .rich-chart-baseline path { stroke: var(--rich-line); stroke-width: .25; }
   .rich-chart-baseline polyline { fill: none; stroke: currentColor; stroke-width: 1.15; stroke-linejoin: round; stroke-linecap: round; }
-  .chart-ready .rich-chart-baseline { opacity: .12; }
 
   @media (prefers-reduced-motion: reduce) {
-    .rich-chart-baseline { transition: none; }
     .chevron { transition: none; }
-  }
-
-  .rich-chart-pinned {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.55rem;
-    margin-top: 0.75rem;
-    border: 1px solid color-mix(in srgb, var(--rich-accent) 18%, transparent);
-    border-radius: 0.9rem;
-    background: var(--rich-surface-raised);
-    color: var(--rich-text-secondary);
-    padding: 0.65rem 0.75rem;
-    font-size: 0.82rem;
-  }
-
-  .rich-chart-pinned strong {
-    color: var(--rich-text);
-  }
-
-  .rich-chart-pinned span {
-    color: var(--rich-accent-soft);
-    font-size: 0.68rem;
-    font-weight: 850;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-  }
-
-  .rich-chart-pinned em {
-    font-style: normal;
   }
 
   .rich-chart-fallback {

@@ -569,6 +569,53 @@ export function formatFooterAggregate(
   return `${FOOTER_LABELS[aggregate]}: ${text}`;
 }
 
+export const DELTA_UNITS = ['percent', 'value'] as const;
+export const DELTA_POLARITIES = ['higher_is_better', 'lower_is_better', 'neutral'] as const;
+const DELTA_ARROWS = { up: '▲', down: '▼', flat: '●' } as const;
+
+/** A typed metric delta: Grafana Stat's change indicator. */
+export interface MetricDelta {
+  direction: 'up' | 'down' | 'flat';
+  arrow: string;
+  /** Signed amount, for example `+12,5 %` or `−2.450 km`. */
+  text: string;
+  /** The colour the direction earns. */
+  tone: 'positive' | 'critical' | 'neutral';
+}
+
+const wholeDecimals = (value: unknown): number | null =>
+  Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 10 ? (value as number) : null;
+
+/**
+ * The typed delta of a metric with a numeric `delta` and `delta_unit`; null for a
+ * text delta or one without `delta_unit`, which render as plain text. Mirrors
+ * `metric_delta` in value_format.py.
+ */
+export function metricDelta(
+  block: Record<string, unknown>,
+  numberFormat: ResolvedNumberFormat = DEFAULT_NUMBER_FORMAT,
+): MetricDelta | null {
+  const delta = block.delta;
+  const mode = block.delta_unit;
+  if (typeof delta !== 'number' || !Number.isFinite(delta) || !(DELTA_UNITS as readonly unknown[]).includes(mode)) return null;
+  let decimals = wholeDecimals(block.delta_decimals);
+  let amount: string;
+  if (mode === 'percent') {
+    amount = formatValue(Math.abs(delta), { unit: 'percent', decimals, numberFormat });
+  } else {
+    const spec = unitSpec(block.unit);
+    if (decimals === null) decimals = wholeDecimals(block.decimals);
+    amount = formatValue(Math.abs(delta), { unit: spec, decimals, numberFormat });
+    if (spec === null && typeof block.unit === 'string' && block.unit.trim()) amount = `${amount} ${block.unit.trim()}`;
+  }
+  const direction = delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat';
+  const polarity = block.delta_polarity ?? 'higher_is_better';
+  const good = polarity === 'higher_is_better' ? 'up' : polarity === 'lower_is_better' ? 'down' : null;
+  const tone = good === null || direction === 'flat' ? 'neutral' : direction === good ? 'positive' : 'critical';
+  const sign = direction === 'up' ? '+' : direction === 'down' ? '−' : '';
+  return { direction, arrow: DELTA_ARROWS[direction], text: `${sign}${amount}`, tone };
+}
+
 /** Format a 0–1 share as a locale percentage with up to one decimal. */
 export function formatPercentShare(share: number, numberFormat: ResolvedNumberFormat = DEFAULT_NUMBER_FORMAT): string {
   const max = Math.abs(share) * 100 >= 10 ? 0 : 1;

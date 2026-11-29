@@ -8,10 +8,11 @@ import math
 import re
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import tzinfo
 from typing import Any, Literal, Protocol
 
+from cognis.rendering import chart_time
 from cognis.rendering.chart_colors import (
     SeriesColor,
     assign_document_colors,
@@ -63,7 +64,6 @@ CANONICAL_CHART_TYPES: tuple[ChartType, ...] = (
 CHART_AXIS_TYPES: tuple[ChartAxisType, ...] = ("time", "category", "linear")
 CHART_LEGEND_POSITIONS: tuple[ChartLegendPosition, ...] = ("top", "right", "bottom", "none")
 CHART_PALETTE_TOKENS: tuple[ChartPaletteToken, ...] = ("default", "cool", "warm", "categorical")
-_TIME_X_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:T.*)?$")
 _LEGACY_CHART_TYPE_ALIASES: dict[str, ChartType] = {
     **{chart_type: chart_type for chart_type in CANONICAL_CHART_TYPES},
     "column": "bar",
@@ -247,6 +247,8 @@ class ChartPoint:
     x: str | float
     y: ChartYValue
     label: str | None
+    # Epoch milliseconds of a time-axis point (a bucket's start when bucketed).
+    t: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +292,18 @@ class ChartModel:
     number_format: NumberFormat = NumberFormat()
     # Valid ``series_colors`` pins of the block, by series key.
     color_pins: tuple[tuple[str, str], ...] = ()
+    # Every bucket of a null- or zero-filled ``time_bucket``, in time order.
+    grid: tuple[ChartPoint, ...] | None = None
+    # ``time_bucket.fill``; None when the chart is not bucketed.
+    time_fill: chart_time.BucketFill | None = None
+    # Document IANA timezone of time-axis ticks and buckets.
+    time_zone: str = "UTC"
+
+    @property
+    def time_axis(self) -> bool:
+        """Whether x positions are proportional to time (line, area, sparkline)."""
+
+        return self.x_axis.type == "time" and self.chart_type in chart_time.TIME_AXIS_CHART_TYPES
 
     @property
     def kind(self) -> ChartType:
@@ -479,11 +493,17 @@ def rich_payload_has_noncanonical_chart(
 
 
 def normalize_chart(
-    block: Mapping[str, Any], number_format: Mapping[str, Any] | None = None
+    block: Mapping[str, Any],
+    number_format: Mapping[str, Any] | None = None,
+    *,
+    time_zone: str | None = None,
+    plot_width: float = chart_time.DEFAULT_TIME_PLOT_WIDTH,
 ) -> ChartModel | None:
     """Parse the canonical ``cognis.chart.v1`` chart shape.
 
     ``number_format`` is the document default; the block's own overrides it.
+    ``time_zone`` is the document timezone and ``plot_width`` the pixel width an
+    ``auto`` time bucket interval divides the range by.
     """
 
     if block.get("type") != "chart" or block.get("spec_version") != CHART_SPEC_VERSION:
@@ -491,26 +511,55 @@ def normalize_chart(
     chart_type = block.get("chart_type")
     if chart_type not in CANONICAL_CHART_TYPES:
         return None
-    x_axis = _normalize_axis(block.get("x_axis"), default_type="category")
+    bucket = None
+    if block.get("time_bucket") is not None:
+        bucket = normalize_time_bucket(block["time_bucket"])
+        if bucket is None or chart_type not in chart_time.TIME_BUCKET_CHART_TYPES:
+            return None
+    default_x: ChartAxisType = (
+        "time" if bucket is not None or infers_time_axis(block) else "category"
+    )
+    x_axis = _normalize_axis(block.get("x_axis"), default_type=default_x)
     y_axis = _normalize_axis(block.get("y_axis"), default_type="linear")
-    if x_axis is None or y_axis is None:
+    if x_axis is None or y_axis is None or (bucket is not None and x_axis.type != "time"):
         return None
     raw_series = block.get("series")
     if not isinstance(raw_series, list) or not raw_series:
         return None
-    series = tuple(
-        normalized
+    normalized_series = [
+        (normalized, raw)
         for index, raw in enumerate(raw_series, start=1)
-        if (normalized := _normalize_series(raw, index, x_axis.type, chart_type)) is not None
-    )
-    if not series:
+        if (
+            normalized := _normalize_series(
+                raw, index, x_axis.type, chart_type, keep_duplicates=bucket is not None
+            )
+        )
+        is not None
+    ]
+    if not normalized_series:
         return None
+    series = tuple(item for item, _ in normalized_series)
+    zone_name = time_zone or "UTC"
+    grid: tuple[ChartPoint, ...] | None = None
+    if bucket is not None:
+        aggregates = [
+            (raw.get("aggregate") if isinstance(raw, Mapping) else None) or bucket.aggregate
+            for _, raw in normalized_series
+        ]
+        if any(how not in chart_time.BUCKET_AGGREGATES for how in aggregates):
+            return None
+        series, grid = _bucket_series(
+            series, bucket, aggregates, chart_time.time_zone(zone_name), plot_width
+        )
 
     legend_position = block.get("legend_position", "bottom")
     palette_token = block.get("palette_token", "default")
     if legend_position not in CHART_LEGEND_POSITIONS or palette_token not in CHART_PALETTE_TOKENS:
         return None
     return ChartModel(
+        grid=grid,
+        time_fill=bucket.fill if bucket is not None else None,
+        time_zone=zone_name,
         type="chart",
         spec_version=CHART_SPEC_VERSION,
         chart_type=chart_type,
@@ -528,6 +577,215 @@ def normalize_chart(
         number_format=resolve_number_format(number_format, block.get("number_format")),
         color_pins=tuple(sorted(color_pins(block.get("series_colors")).items())),
     )
+
+
+METRIC_SPARKLINE_WIDTH = 240.0
+"""Plot width of a metric sparkline in static exports; it divides an auto interval."""
+METRIC_SPARKLINE_HEIGHT = 36.0
+DEFAULT_CHART_WIDTH = 720.0
+"""Width of a chart rendered without a known container, in CSS pixels."""
+
+SparklineSegments = tuple[tuple[tuple[float, float], ...], ...]
+
+
+def metric_sparkline_chart(block: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The sparkline chart a metric's ``sparkline`` points and ``sparkline_time_bucket``
+    describe, or ``None`` without points."""
+
+    points = block.get("sparkline")
+    if not isinstance(points, list) or not points:
+        return None
+    chart: dict[str, Any] = {
+        "type": "chart",
+        "spec_version": CHART_SPEC_VERSION,
+        "chart_type": "sparkline",
+        "series": [{"label": "sparkline", "points": points}],
+    }
+    if block.get("sparkline_time_bucket") is not None:
+        chart["time_bucket"] = block["sparkline_time_bucket"]
+    return chart
+
+
+def metric_sparkline(
+    block: Mapping[str, Any],
+    *,
+    time_zone: str | None = None,
+    plot_width: float = METRIC_SPARKLINE_WIDTH,
+) -> SparklineSegments:
+    """A metric's sparkline as line segments in the unit square, y pointing up.
+
+    Points reuse the chart time axis and ``time_bucket``: on a time axis x is
+    proportional to time, otherwise points are evenly spaced. The y range is the
+    data's own min to max. Only an empty bucket of ``fill: null`` breaks the line.
+    Mirrors ``metricSparkline`` in ``ui/src/lib/rich-data.ts``.
+    """
+
+    chart = metric_sparkline_chart(block)
+    model = normalize_chart(chart, time_zone=time_zone, plot_width=plot_width) if chart else None
+    if model is None or not model.series:
+        return ()
+    series = model.series[0]
+    if model.grid is not None:
+        by_start = {point.t: point for point in series.points}
+        points: list[tuple[float, float | None]] = [
+            (
+                cell.t or 0.0,
+                _trend_value(by_start[cell.t].y) if cell.t in by_start else None,
+            )
+            for cell in model.grid
+        ]
+    else:
+        points = [
+            ((point.t or 0.0) if model.time_axis else float(index), _trend_value(point.y))
+            for index, point in enumerate(series.points)
+        ]
+    values = [value for _, value in points if value is not None]
+    if not values:
+        return ()
+    x_low, x_high = points[0][0], points[-1][0]
+    y_low, y_high = min(values), max(values)
+    segments: list[list[tuple[float, float]]] = [[]]
+    for x, value in points:
+        if value is None:
+            if segments[-1]:
+                segments.append([])
+            continue
+        segments[-1].append(
+            (
+                (x - x_low) / (x_high - x_low) if x_high > x_low else 0.5,
+                (value - y_low) / (y_high - y_low) if y_high > y_low else 0.5,
+            )
+        )
+    return tuple(tuple(segment) for segment in segments if segment)
+
+
+def render_metric_sparkline_svg(segments: SparklineSegments, color: str) -> str:
+    """Static SVG of a metric sparkline: a line over a faint area, full card width.
+
+    ``color`` is a presentation attribute: WeasyPrint resolves no CSS inside inline SVG.
+    """
+
+    paint = html.escape(color, quote=True)
+
+    if not segments:
+        return ""
+    width, height, pad = METRIC_SPARKLINE_WIDTH, METRIC_SPARKLINE_HEIGHT, 2.0
+
+    def at(x: float, y: float) -> str:
+        return f"{x * width:.2f},{pad + (1 - y) * (height - 2 * pad):.2f}"
+
+    parts = []
+    for segment in segments:
+        line = " ".join(at(x, y) for x, y in segment)
+        if len(segment) == 1:
+            x, y = at(*segment[0]).split(",")
+            parts.append(
+                f'<circle cx="{x}" cy="{y}" r="2" class="metric-sparkline-point" fill="{paint}"/>'
+            )
+            continue
+        area = f"{segment[0][0] * width:.2f},{height:.2f} {line} {segment[-1][0] * width:.2f},{height:.2f}"
+        parts.append(
+            f'<polygon class="metric-sparkline-area" points="{area}" '
+            f'fill="{paint}" fill-opacity="0.14"/>'
+        )
+        parts.append(
+            f'<polyline class="metric-sparkline-line" points="{line}" fill="none" '
+            f'stroke="{paint}" stroke-width="1.5" stroke-linejoin="round"/>'
+        )
+    return (
+        f'<svg class="metric-sparkline" viewBox="0 0 {width:g} {height:g}" width="100%" '
+        f'height="{height:g}" preserveAspectRatio="none" aria-hidden="true">{"".join(parts)}</svg>'
+    )
+
+
+def normalize_time_bucket(value: Any) -> chart_time.TimeBucket | None:
+    """Parse a chart's ``time_bucket``; None when any field is invalid."""
+
+    if not isinstance(value, Mapping) or set(value) - {"interval", "aggregate", "fill"}:
+        return None
+    interval = value.get("interval")
+    aggregate = value.get("aggregate")
+    fill = value.get("fill")
+    spec = chart_time.parse_interval(interval if isinstance(interval, str) else "auto")
+    if (
+        spec is None
+        or (interval is not None and not isinstance(interval, str))
+        or (aggregate is not None and aggregate not in chart_time.BUCKET_AGGREGATES)
+        or (fill is not None and fill not in chart_time.BUCKET_FILLS)
+    ):
+        return None
+    return chart_time.TimeBucket(
+        interval=spec,
+        aggregate=aggregate or chart_time.DEFAULT_BUCKET_AGGREGATE,
+        fill=fill or chart_time.DEFAULT_BUCKET_FILL,
+    )
+
+
+def infers_time_axis(block: Mapping[str, Any]) -> bool:
+    """Whether a line, area or sparkline chart without an x-axis type has only ISO
+    date or datetime x values, which makes its x-axis a time axis."""
+
+    x_axis = block.get("x_axis")
+    if isinstance(x_axis, Mapping) and x_axis.get("type") is not None:
+        return False
+    if block.get("chart_type") not in chart_time.TIME_AXIS_CHART_TYPES:
+        return False
+    raw_series = block.get("series")
+    if not isinstance(raw_series, list):
+        return False
+    values = [
+        point.get("x")
+        for series in raw_series
+        if isinstance(series, Mapping) and isinstance(series.get("points"), list)
+        for point in series["points"]
+        if isinstance(point, Mapping)
+    ]
+    return bool(values) and all(
+        isinstance(value, str) and chart_time.parse_time(value) is not None for value in values
+    )
+
+
+def _bucket_series(
+    series: tuple[ChartSeries, ...],
+    bucket: chart_time.TimeBucket,
+    aggregates: Sequence[chart_time.BucketAggregate],
+    zone: tzinfo,
+    plot_width: float,
+) -> tuple[tuple[ChartSeries, ...], tuple[ChartPoint, ...] | None]:
+    """Aggregate every series into the chart's buckets; return them and the full
+    bucket grid of a null or zero fill."""
+
+    instants = [point.t for item in series for point in item.points if point.t is not None]
+    low, high = min(instants), max(instants)
+    interval = chart_time.resolve_interval(bucket.interval, low, high, plot_width)
+    starts = chart_time.bucket_grid(low, high, interval, zone) if bucket.fill != "connect" else ()
+
+    # Every series of a filled grid shares the same buckets; label each one once.
+    keys: dict[float, tuple[str, float]] = {}
+
+    def bucket_point(start: float, value: float) -> ChartPoint:
+        key = keys.get(start)
+        if key is None:
+            key = keys[start] = (
+                chart_time.bucket_label(start, interval, zone),
+                chart_time.key_instant(start, interval, zone),
+            )
+        return ChartPoint(x=key[0], y=value, label=None, t=key[1])
+
+    grid = tuple(bucket_point(start, 0.0) for start in starts)
+    bucketed: list[ChartSeries] = []
+    for item, how in zip(series, aggregates, strict=True):
+        values = chart_time.bucket_series(
+            [(point.t, _trend_value(point.y)) for point in item.points if point.t is not None],
+            interval,
+            how,
+            zone,
+        )
+        if bucket.fill == "zero":
+            values = {start: values.get(start, 0.0) for start in starts}
+        points = tuple(bucket_point(start, value) for start, value in sorted(values.items()))
+        bucketed.append(replace(item, points=points))
+    return tuple(bucketed), grid or None
 
 
 def chart_color_names(model: ChartModel) -> tuple[str, ...]:
@@ -664,7 +922,9 @@ def _legacy_x_axis_type(series: list[dict[str, Any]]) -> ChartAxisType:
         for point in item.get("points", [])
         if isinstance(point, Mapping)
     ]
-    if values and all(isinstance(value, str) and _timestamp(value) is not None for value in values):
+    if values and all(
+        isinstance(value, str) and chart_time.parse_time(value) is not None for value in values
+    ):
         return "time"
     return "category"
 
@@ -685,11 +945,17 @@ def _upgraded_axis(value: Any, *, default_type: ChartAxisType) -> dict[str, Any]
 def render_chart_svg(
     model: ChartModel,
     *,
+    width: float = DEFAULT_CHART_WIDTH,
+    height: float | None = None,
     font_family: str | None = None,
     series_colors: Mapping[str, SeriesColor] | None = None,
 ) -> str:
     """Render canonical, deterministic SVG without browser-only dependencies.
 
+    ``width`` is the CSS pixel width the chart is laid out in, so one SVG unit is one
+    pixel and axis and legend text keep their 11-12px size in narrow columns.
+    ``height`` is the base height before legend rows are added (the kind's default
+    when omitted).
     ``font_family`` becomes a presentation attribute of the SVG: WeasyPrint does not
     inherit the document font into inline SVG, and browser CSS still overrides it.
     ``series_colors`` is the document's ``document_series_colors`` map.
@@ -697,16 +963,18 @@ def render_chart_svg(
 
     colors = chart_colors(model, series_colors)
     if model.kind == "progress":
-        return _render_progress_svg(model, font_family, colors)
+        return _render_progress_svg(model, font_family, colors, width, height)
     if model.kind == "donut":
-        return _render_donut_svg(model, font_family, colors)
+        return _render_donut_svg(model, font_family, colors, width, height)
 
     low, high, step = _chart_y_domain(model)
     ticks = _y_ticks(model, low, high, step)
     tick_labels = _fit_tick_labels(
-        model, tuple(chart_value_text(model, None, tick, compact=True) for tick in ticks)
+        model,
+        tuple(chart_value_text(model, None, tick, compact=True) for tick in ticks),
+        width,
     )
-    layout = _chart_layout(model, tick_labels)
+    layout = _chart_layout(model, tick_labels, width, height)
     x_values = _x_coordinates(model, layout)
 
     # Near the float limit the span itself overflows; halving every term keeps it finite.
@@ -745,6 +1013,8 @@ class _ChartLayout:
     bottom: float
     legend_rows: tuple[tuple[int, ...], ...]
     legend_column_width: float
+    legend_position: str
+    legend_hidden: int = 0
 
     @property
     def plot_width(self) -> float:
@@ -783,8 +1053,14 @@ _Y_TITLE_SPACE = 28.0
 _Y_TICK_GAP = 9.0
 
 
+# Narrower charts put a right legend below the plot.
+_RIGHT_LEGEND_MIN_WIDTH = 480.0
+_LEGEND_INSET = 12.0
+_MAX_LEGEND_ROWS = 12
+
 # The y-axis never takes more than this share of the width; longer ticks are shortened.
-_MAX_Y_AXIS_WIDTH = 252.0
+_MAX_Y_AXIS_SHARE = 0.35
+_MIN_Y_AXIS_WIDTH = 100.0
 
 
 def _axis_char_width(char: str) -> float:
@@ -800,11 +1076,12 @@ def _y_title_space(model: ChartModel) -> float:
     return _Y_TITLE_SPACE if _axis_title(model.y_axis, value_axis=True) else 4.0
 
 
-def _fit_tick_labels(model: ChartModel, labels: tuple[str, ...]) -> tuple[str, ...]:
+def _fit_tick_labels(model: ChartModel, labels: tuple[str, ...], width: float) -> tuple[str, ...]:
     """Shorten tick labels that would not fit the widest y-axis; the data table keeps
     the full values."""
 
-    room = _MAX_Y_AXIS_WIDTH - _y_title_space(model) - _Y_TICK_GAP
+    # Narrow charts still keep room for a short number such as "1 500" or "104 km".
+    room = max(width * _MAX_Y_AXIS_SHARE, _MIN_Y_AXIS_WIDTH) - _y_title_space(model) - _Y_TICK_GAP
     return tuple(_shorten_to_width(label, room) for label in labels)
 
 
@@ -820,11 +1097,17 @@ def _shorten_to_width(label: str, room: float) -> str:
     return kept + "…"
 
 
-def _chart_layout(model: ChartModel, tick_labels: Sequence[str] = ()) -> _ChartLayout:
-    width = 720.0
+def _chart_layout(
+    model: ChartModel,
+    tick_labels: Sequence[str] = (),
+    width: float = DEFAULT_CHART_WIDTH,
+    height: float | None = None,
+) -> _ChartLayout:
     compact = model.kind in {"sparkline", "progress"}
-    height = 180.0 if compact else 340.0
-    left = 76.0 if not compact else 24.0
+    if height is None:
+        height = 180.0 if compact else 340.0
+    # Narrow charts keep a smaller gutter; measured tick labels still widen it below.
+    left = min(76.0, width * 0.12) if not compact else 24.0
     if tick_labels:
         # Room for the longest formatted tick, plus the rotated y-axis title when there is one.
         longest = max(_axis_text_width(label) for label in tick_labels)
@@ -833,19 +1116,34 @@ def _chart_layout(model: ChartModel, tick_labels: Sequence[str] = ()) -> _ChartL
     top = 24.0
     bottom = 62.0 if not compact else 20.0
     rows: tuple[tuple[int, ...], ...] = ()
+    hidden = 0
     column_width = 0.0
     legend_entries = _legend_entries(model)
-    if model.legend_position in {"top", "bottom"}:
-        rows = _legend_rows(legend_entries, width - left - right)
-        legend_height = len(rows) * 24.0
-        minimum_plot_height = 80.0 if compact else 150.0
+    legend_position = model.legend_position
+    if legend_position == "right" and (
+        width < _RIGHT_LEGEND_MIN_WIDTH or len(legend_entries) > 2 * _MAX_LEGEND_ROWS
+    ):
+        # A side legend would squeeze a narrow plot (the viewer also moves it below),
+        # and a very long one would make the chart taller than a page; the bottom
+        # legend caps its rows.
+        legend_position = "bottom"
+    if legend_position in {"top", "bottom"}:
+        # Rows may use the full chart width, so narrow charts do not stack one item per row.
+        rows = _legend_rows(legend_entries, width - 2 * _LEGEND_INSET)
+        if len(rows) > _MAX_LEGEND_ROWS:
+            # The data table lists every entry; the legend ends with a "+N" count so
+            # the chart still fits a printed page at full size.
+            hidden = sum(len(row) for row in rows[_MAX_LEGEND_ROWS - 1 :])
+            rows = rows[: _MAX_LEGEND_ROWS - 1]
+        legend_height = (len(rows) + (1 if hidden else 0)) * 24.0
+        minimum_plot_height = 80.0 if compact else min(150.0, height / 2)
         available_plot_height = height - top - bottom - legend_height - 8.0
         height += max(0.0, minimum_plot_height - available_plot_height)
-        if model.legend_position == "top":
+        if legend_position == "top":
             top += legend_height + 8.0
         else:
             bottom += legend_height + 8.0
-    elif model.legend_position == "right":
+    elif legend_position == "right":
         default_rows = max(1, int((height - top - bottom) // 24))
         column_count = min(2, max(1, math.ceil(len(legend_entries) / default_rows)))
         max_rows = math.ceil(len(legend_entries) / column_count)
@@ -859,7 +1157,9 @@ def _chart_layout(model: ChartModel, tick_labels: Sequence[str] = ()) -> _ChartL
             width / 3,
         )
         right += len(rows) * column_width + 12.0
-    return _ChartLayout(width, height, left, right, top, bottom, rows, column_width)
+    return _ChartLayout(
+        width, height, left, right, top, bottom, rows, column_width, legend_position, hidden
+    )
 
 
 def _legend_rows(
@@ -1054,13 +1354,16 @@ def _x_coordinates(model: ChartModel, layout: _ChartLayout) -> tuple[float, ...]
     points = _ordered_points(model)
     if not points:
         return ()
+    if model.time_axis:
+        x_at = _time_scale(model, layout)[2]
+        return tuple(x_at(point.t or 0.0) for point in points)
     inset = layout.plot_width / max(2.0, len(points) * 2.0)
     start = layout.left + inset
     end = layout.left + layout.plot_width - inset
     if model.x_axis.type == "linear":
         values = [float(point.x) for point in points]
     elif model.x_axis.type == "time":
-        values = [_timestamp(str(point.x)) or 0.0 for point in points]
+        values = [(point.t or 0.0) / 1000 for point in points]
     else:
         values = [float(index) for index in range(len(points))]
     low = model.x_axis.min if model.x_axis.min is not None else min(values)
@@ -1068,6 +1371,32 @@ def _x_coordinates(model: ChartModel, layout: _ChartLayout) -> tuple[float, ...]
     if low >= high:
         return tuple((start + end) / 2 for _ in values)
     return tuple(start + (end - start) * (value - low) / (high - low) for value in values)
+
+
+_HALF_DAY_MS = 43_200_000.0
+
+
+def _time_scale(
+    model: ChartModel, layout: _ChartLayout
+) -> tuple[float, float, Callable[[float], float], float]:
+    """Time domain in epoch ms, its x mapping and the mapped width of a time axis.
+
+    The domain spans the points; a single instant gets half a day on either side.
+    """
+
+    points = _ordered_points(model)
+    instants = [point.t or 0.0 for point in points]
+    low, high = min(instants), max(instants)
+    if low >= high:
+        low, high = low - _HALF_DAY_MS, high + _HALF_DAY_MS
+    inset = layout.plot_width / max(2.0, len(points) * 2.0)
+    start = layout.left + inset
+    end = layout.left + layout.plot_width - inset
+
+    def x_at(instant: float) -> float:
+        return start + (end - start) * (instant - low) / (high - low)
+
+    return low, high, x_at, end - start
 
 
 def _axis_title(axis: ChartAxis, *, value_axis: bool = False) -> str:
@@ -1095,25 +1424,10 @@ def _append_axes(
             f'<text class="chart-axis-label" x="{layout.left - _Y_TICK_GAP:g}" y="{y + 4:.2f}" '
             f'text-anchor="end">{html.escape(tick_label)}</text>'
         )
-    label_step = max(1, math.ceil(len(model.labels) / 8))
-    selected: list[tuple[int, float, float]] = []
-    for index, (label, x) in enumerate(zip(model.labels, x_values, strict=True)):
-        # Categorical dates retain their authored, evenly spaced positions.
-        # Suppress labels that would collide, without altering the data path.
-        if index % label_step != 0 and index != len(model.labels) - 1:
-            continue
-        half_width = min(len(label), 18) * 3.25
-        if selected and x - half_width < selected[-1][1] + selected[-1][2] + 18:
-            if index != len(model.labels) - 1:
-                continue
-            selected.pop()  # Reserve the last timestamp over a nearby intermediate label.
-        selected.append((index, x, half_width))
-    for index, x, _ in selected:
-        parts.append(
-            f'<text class="chart-axis-label" x="{x:.2f}" '
-            f'y="{layout.top + layout.plot_height + 22:.2f}" text-anchor="middle">'
-            f"{html.escape(model.labels[index][:18])}</text>"
-        )
+    if model.time_axis:
+        _append_time_ticks(parts, model, layout)
+    else:
+        _append_category_ticks(parts, model, layout, x_values)
     x_title = _axis_title(model.x_axis)
     if x_title:
         parts.append(
@@ -1132,6 +1446,64 @@ def _append_axes(
         )
 
 
+def _append_time_ticks(parts: list[str], model: ChartModel, layout: _ChartLayout) -> None:
+    low, high, x_at, width = _time_scale(model, layout)
+    zone = chart_time.time_zone(model.time_zone)
+    ticks, labels = chart_time.time_ticks(low, high, width, zone, model.number_format.locale)
+    for tick, label in zip(ticks, labels, strict=True):
+        x = x_at(tick)
+        parts.append(
+            f'<line class="chart-gridline chart-gridline-x" x1="{x:.2f}" y1="{layout.top:g}" '
+            f'x2="{x:.2f}" y2="{layout.top + layout.plot_height:.2f}"/>'
+            f'<text class="chart-axis-label" x="{_label_x(x, label, layout):.2f}" '
+            f'y="{layout.top + layout.plot_height + 22:.2f}" text-anchor="middle">'
+            f"{html.escape(label)}</text>"
+        )
+
+
+# Room between category labels, as the viewer's Chart.js autoSkipPadding.
+_CATEGORY_LABEL_PADDING = 10.0
+
+
+def _append_category_ticks(
+    parts: list[str], model: ChartModel, layout: _ChartLayout, x_values: tuple[float, ...]
+) -> None:
+    # Show every label that fits, skipping a regular step otherwise, like the
+    # viewer's Chart.js autoSkip.
+    widest = max((min(len(label), 18) * 6.5 for label in model.labels), default=0.0)
+    slot = layout.plot_width / max(1, len(model.labels))
+    label_step = max(1, math.ceil((widest + _CATEGORY_LABEL_PADDING) / slot))
+    selected: list[tuple[int, float, float]] = []
+    for index, (label, x) in enumerate(zip(model.labels, x_values, strict=True)):
+        # Categorical dates retain their authored, evenly spaced positions.
+        # Suppress labels that would collide, without altering the data path.
+        if index % label_step != 0 and index != len(model.labels) - 1:
+            continue
+        half_width = min(len(label), 18) * 3.25
+        if (
+            selected
+            and x - half_width < selected[-1][1] + selected[-1][2] + _CATEGORY_LABEL_PADDING
+        ):
+            if index != len(model.labels) - 1:
+                continue
+            selected.pop()  # Reserve the last timestamp over a nearby intermediate label.
+        selected.append((index, x, half_width))
+    for index, x, _ in selected:
+        label = model.labels[index][:18]
+        parts.append(
+            f'<text class="chart-axis-label" x="{_label_x(x, label, layout):.2f}" '
+            f'y="{layout.top + layout.plot_height + 22:.2f}" text-anchor="middle">'
+            f"{html.escape(label)}</text>"
+        )
+
+
+def _label_x(x: float, label: str, layout: _ChartLayout) -> float:
+    """Centre of an x-axis label, moved inward so it never crosses the SVG edge."""
+
+    half = _axis_text_width(label) / 2
+    return min(max(x, half), max(half, layout.width - half))
+
+
 def _append_grouped_bars(
     parts: list[str],
     model: ChartModel,
@@ -1147,7 +1519,9 @@ def _append_grouped_bars(
     baseline = y_at(min(high, max(low, 0.0)))
     for series_index, series in enumerate(model.series):
         for index, value in enumerate(_series_values(model, series)):
-            if value is None:
+            # A zero bar draws nothing; the minimum height below only keeps tiny
+            # non-zero values visible.
+            if not value:
                 continue
             value_y = y_at(min(high, max(low, value)))
             x = x_values[index] - group_width / 2 + series_index * bar_width
@@ -1179,7 +1553,9 @@ def _append_stacked_bars(
         group = series.stack or "default"
         group_index = groups.index(group)
         for index, value in enumerate(_series_values(model, series)):
-            if value is None:
+            # A zero segment draws nothing; the minimum height below only keeps
+            # tiny non-zero segments visible.
+            if not value:
                 continue
             start = positive[group][index] if value >= 0 else negative[group][index]
             end = start + value
@@ -1216,11 +1592,14 @@ def _append_lines(
     colors: tuple[str, ...],
 ) -> None:
     baseline = y_at(min(high, max(low, 0.0)))
+    # On a time axis a series connects its own points, as in Grafana; only an
+    # empty bucket of a null fill breaks the line.
+    connect = model.time_axis and model.time_fill != "null"
     for series_index, series in enumerate(model.series):
         segments: list[list[tuple[float, float]]] = [[]]
         for x, value in zip(x_values, _series_values(model, series), strict=True):
             if value is None:
-                if segments[-1]:
+                if segments[-1] and not connect:
                     segments.append([])
                 continue
             segments[-1].append((x, y_at(min(high, max(low, value)))))
@@ -1246,7 +1625,10 @@ def _append_lines(
                 parts.append(
                     f'<polyline class="chart-line chart-series-{series_index % 6 + 1}" '
                     f'points="{point_text}" fill="none" '
-                    f'stroke="{colors[series_index % len(colors)]}"/>'
+                    # WeasyPrint ignores the .chart-line width rule; without these the
+                    # PDF draws series as thin as the gridlines.
+                    f'stroke="{colors[series_index % len(colors)]}" stroke-width="3" '
+                    'stroke-linecap="round" stroke-linejoin="round"/>'
                 )
 
 
@@ -1260,8 +1642,9 @@ def _append_ranges(
     offset_step = min(14.0, 540.0 / max(1, len(x_values) * len(model.series) * 2))
     for series_index, series in enumerate(model.series):
         offset = (series_index - (len(model.series) - 1) / 2) * offset_step
+        by_x = _points_by_x(series)
         for index, ordered in enumerate(_ordered_points(model)):
-            point = _point_for_x(series, ordered.x)
+            point = by_x.get(ordered.x)
             if point is None or not isinstance(point.y, tuple):
                 continue
             low_y, high_y = y_at(point.y[0]), y_at(point.y[1])
@@ -1285,25 +1668,35 @@ def _append_legend(
     layout: _ChartLayout,
     colors: tuple[str, ...],
 ) -> None:
-    if model.legend_position == "none" or not layout.legend_rows:
+    position = layout.legend_position
+    if position == "none" or not layout.legend_rows:
         return
     entries = _legend_entries(model)
-    parts.append(
-        f'<g class="chart-legend chart-legend-{model.legend_position}" '
-        f'data-position="{model.legend_position}">'
-    )
-    if model.legend_position in {"top", "bottom"}:
-        base_y = (
-            18.0
-            if model.legend_position == "top"
-            else layout.height - len(layout.legend_rows) * 24.0
-        )
+    parts.append(f'<g class="chart-legend chart-legend-{position}" data-position="{position}">')
+    if position in {"top", "bottom"}:
+        base_y = 18.0 if position == "top" else layout.height - len(layout.legend_rows) * 24.0
         for row_index, row in enumerate(layout.legend_rows):
             widths = [_legend_item_width(entries[index].label) for index in row]
-            x = layout.left + max(0.0, (layout.plot_width - sum(widths)) / 2)
+            if sum(widths) <= layout.plot_width:
+                x = layout.left + (layout.plot_width - sum(widths)) / 2
+            else:
+                x = max(_LEGEND_INSET, (layout.width - sum(widths)) / 2)
             for index, item_width in zip(row, widths, strict=True):
-                _append_legend_item(parts, entries[index], x, base_y + row_index * 24, colors)
+                _append_legend_item(
+                    parts,
+                    entries[index],
+                    x,
+                    base_y + row_index * 24,
+                    colors,
+                    layout.width - _LEGEND_INSET,
+                )
                 x += item_width
+        if layout.legend_hidden:
+            parts.append(
+                f'<text class="chart-legend-more" x="{layout.width / 2:.2f}" '
+                f'y="{base_y + len(layout.legend_rows) * 24:.2f}" text-anchor="middle">'
+                f"+{layout.legend_hidden} …</text>"
+            )
     else:
         base_x = layout.width - layout.right + 18.0
         for column, row in enumerate(layout.legend_rows):
@@ -1314,6 +1707,10 @@ def _append_legend(
                     base_x + column * layout.legend_column_width,
                     layout.top + row_index * 24,
                     colors,
+                    min(
+                        layout.width - 4.0,
+                        base_x + (column + 1) * layout.legend_column_width,
+                    ),
                 )
     parts.append("</g>")
 
@@ -1324,13 +1721,17 @@ def _append_legend_item(
     x: float,
     y: float,
     colors: tuple[str, ...],
+    right_edge: float,
 ) -> None:
     color = colors[entry.color_index % len(colors)]
     data_attribute = "data-point" if entry.point else "data-series"
+    # Legend text is 11px; the 12px axis estimate scaled down still bounds its width.
+    room = (right_edge - x - 25) * 12 / 11
+    label = _shorten_to_width(entry.label[:24], room)
     parts.append(
         f'<g class="chart-legend-item" {data_attribute}="{html.escape(entry.id, quote=True)}">'
         f'<rect x="{x:.2f}" y="{y - 9:.2f}" width="18" height="8" rx="2" fill="{color}"/>'
-        f'<text x="{x + 25:.2f}" y="{y:.2f}">{html.escape(entry.label[:24])}</text></g>'
+        f'<text x="{x + 25:.2f}" y="{y:.2f}">{html.escape(label)}</text></g>'
     )
 
 
@@ -1367,16 +1768,15 @@ def chart_rows(model: ChartModel, title: str | None = None) -> tuple[list[str], 
     if share_series is not None:
         headers.append("Share")
     rows = []
+    series_by_x = [(series, _points_by_x(series)) for series in model.series]
+    share_by_x = _points_by_x(share_series) if share_series is not None else {}
     for point, label in zip(_ordered_points(model), model.labels, strict=True):
         row = [
             label,
-            *(
-                _format_point_y(model, series, _point_for_x(series, point.x))
-                for series in model.series
-            ),
+            *(_format_point_y(model, series, by_x.get(point.x)) for series, by_x in series_by_x),
         ]
         if share_series is not None:
-            share_point = _point_for_x(share_series, point.x)
+            share_point = share_by_x.get(point.x)
             row.append(
                 format_percent_share(
                     abs(_trend_value(share_point.y)) / share_total, model.number_format
@@ -1491,21 +1891,27 @@ def _normalize_series(
     index: int,
     x_axis_type: ChartAxisType,
     chart_type: ChartType,
+    *,
+    keep_duplicates: bool = False,
 ) -> ChartSeries | None:
+    """Normalize one series; the last point of an x wins unless ``keep_duplicates``
+    keeps every reading for time buckets."""
     if not isinstance(value, Mapping):
         return None
     raw_points = value.get("points")
     if not isinstance(raw_points, list) or not raw_points:
         return None
-    points_by_x: dict[str | float, ChartPoint] = {}
-    for raw_point in raw_points:
-        point = _normalize_point(raw_point, x_axis_type, chart_type)
-        if point is not None:
-            points_by_x[point.x] = point
-    points = list(points_by_x.values())
+    normalized = [
+        point
+        for raw_point in raw_points
+        if (point := _normalize_point(raw_point, x_axis_type, chart_type)) is not None
+    ]
+    points = (
+        normalized if keep_duplicates else list({point.x: point for point in normalized}.values())
+    )
     if not points:
         return None
-    points.sort(key=lambda point: _x_sort_key(point.x, x_axis_type))
+    points.sort(key=lambda point: _x_sort_key(point, x_axis_type))
     series_id = _strict_optional_text(value.get("id")) or f"series-{index}"
     label = _strict_optional_text(value.get("label"))
     return ChartSeries(
@@ -1541,7 +1947,12 @@ def _normalize_point(
     y = _normalize_y(value.get("y"), chart_type)
     if y is None:
         return None
-    return ChartPoint(x=x, y=y, label=_strict_optional_text(value.get("label")))
+    return ChartPoint(
+        x=x,
+        y=y,
+        label=_strict_optional_text(value.get("label")),
+        t=chart_time.parse_time(str(x)) if x_axis_type == "time" else None,
+    )
 
 
 def _normalize_x(value: Any, axis_type: ChartAxisType) -> str | float | None:
@@ -1553,7 +1964,7 @@ def _normalize_x(value: Any, axis_type: ChartAxisType) -> str | float | None:
     text = _text(value)
     if not text:
         return None
-    if axis_type == "time" and _timestamp(text) is None:
+    if axis_type == "time" and chart_time.parse_time(text) is None:
         return None
     return text
 
@@ -1570,44 +1981,39 @@ def _normalize_y(value: Any, chart_type: ChartType) -> ChartYValue | None:
     return _finite_number(value)
 
 
-def _timestamp(value: str) -> float | None:
-    if _TIME_X_RE.fullmatch(value) is None:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed.timestamp()
-    except ValueError:
-        return None
-
-
-def _x_sort_key(value: str | float, axis_type: ChartAxisType) -> tuple[int, float | str]:
+def _x_sort_key(point: ChartPoint, axis_type: ChartAxisType) -> float:
     if axis_type == "time":
-        return (0, _timestamp(str(value)) or 0.0)
+        return point.t or 0.0
     if axis_type == "linear":
-        return (0, float(value))
-    return (0, "")
+        return float(point.x)
+    return 0.0
 
 
 def _ordered_points(model: ChartModel) -> tuple[ChartPoint, ...]:
+    if model.grid is not None:
+        return model.grid
     by_x: dict[str | float, ChartPoint] = {}
     for series in model.series:
         for point in series.points:
             by_x.setdefault(point.x, point)
     points = list(by_x.values())
     if model.x_axis.type != "category":
-        points.sort(key=lambda point: _x_sort_key(point.x, model.x_axis.type))
+        points.sort(key=lambda point: _x_sort_key(point, model.x_axis.type))
     return tuple(points)
 
 
-def _point_for_x(series: ChartSeries, x: str | float) -> ChartPoint | None:
-    return next((point for point in series.points if point.x == x), None)
+def _points_by_x(series: ChartSeries) -> dict[str | float, ChartPoint]:
+    """First point per x, so a zero-filled bucket grid is not rescanned per row."""
+    by_x: dict[str | float, ChartPoint] = {}
+    for point in series.points:
+        by_x.setdefault(point.x, point)
+    return by_x
 
 
 def _series_values(model: ChartModel, series: ChartSeries) -> tuple[float | None, ...]:
+    by_x = _points_by_x(series)
     return tuple(
-        _trend_value(point.y) if (point := _point_for_x(series, ordered.x)) is not None else None
+        _trend_value(point.y) if (point := by_x.get(ordered.x)) is not None else None
         for ordered in _ordered_points(model)
     )
 
@@ -1647,7 +2053,11 @@ def _text_tuple(value: Any) -> tuple[str, ...]:
 
 
 def _render_progress_svg(
-    model: ChartModel, font_family: str | None, colors: tuple[str, ...]
+    model: ChartModel,
+    font_family: str | None,
+    colors: tuple[str, ...],
+    width: float,
+    height: float | None,
 ) -> str:
     points = [
         (series_index, series, point)
@@ -1658,19 +2068,10 @@ def _render_progress_svg(
     maximum = model.y_axis.max if model.y_axis.max is not None else 100.0
     if minimum >= maximum:
         minimum, maximum = 0.0, 100.0
-    layout = _chart_layout(model)
+    layout = _chart_layout(model, (), width, height)
     minimum_plot_height = len(points) * 32.0
     if layout.plot_height < minimum_plot_height:
-        layout = _ChartLayout(
-            layout.width,
-            layout.top + layout.bottom + minimum_plot_height,
-            layout.left,
-            layout.right,
-            layout.top,
-            layout.bottom,
-            layout.legend_rows,
-            layout.legend_column_width,
-        )
+        layout = replace(layout, height=layout.top + layout.bottom + minimum_plot_height)
     parts = _svg_start(model, layout.width, layout.height, colors, font_family)
     row_height = layout.plot_height / max(1, len(points))
     track_height = min(24.0, max(8.0, row_height * 0.34))
@@ -1716,8 +2117,14 @@ def _render_progress_svg(
     return "".join(parts)
 
 
-def _render_donut_svg(model: ChartModel, font_family: str | None, colors: tuple[str, ...]) -> str:
-    layout = _chart_layout(model)
+def _render_donut_svg(
+    model: ChartModel,
+    font_family: str | None,
+    colors: tuple[str, ...],
+    width: float,
+    height: float | None,
+) -> str:
+    layout = _chart_layout(model, (), width, height)
     parts = _svg_start(model, layout.width, layout.height, colors, font_family)
     values = [[abs(_trend_value(point.y)) for point in series.points] for series in model.series]
     total = sum(sum(series_values) for series_values in values)
@@ -1741,8 +2148,9 @@ def _render_donut_svg(model: ChartModel, font_family: str | None, colors: tuple[
             outer = radius - series_index * ring_width
             inner = outer - ring_width * 0.82
             angle = -math.pi / 2
+            by_x = _points_by_x(series)
             for point_index, ordered in enumerate(_ordered_points(model)):
-                point = _point_for_x(series, ordered.x)
+                point = by_x.get(ordered.x)
                 if point is None:
                     continue
                 value = abs(_trend_value(point.y))

@@ -1,0 +1,225 @@
+{
+  "intervals": {
+    "valid": {
+      "auto": {"exact": null, "minimum": null},
+      "30s": {"exact": "30s", "minimum": null},
+      "15m": {"exact": "15m", "minimum": null},
+      "6h": {"exact": "6h", "minimum": null},
+      "2d": {"exact": "2d", "minimum": null},
+      "1w": {"exact": "1w", "minimum": null},
+      "3M": {"exact": "3M", "minimum": null},
+      "1y": {"exact": "1y", "minimum": null},
+      "250ms": {"exact": "250ms", "minimum": null},
+      ">10m": {"exact": null, "minimum": "10m"}
+    },
+    "invalid": ["", "0m", "05m", "1.5h", "5x", "month", "year", "1 h", "-1d", ">auto", ">>1h", "1Y", "1000000s", "3000y", "12200M"]
+  },
+  "auto": [
+    {"name": "one week over 600 px is 15 minutes", "interval": "auto", "span_ms": 604800000, "width": 600, "expected": "15m"},
+    {"name": "a minimum wins over a finer auto interval", "interval": ">1h", "span_ms": 604800000, "width": 600, "expected": "1h"},
+    {"name": "a coarser auto interval wins over a minimum", "interval": ">1m", "span_ms": 604800000, "width": 600, "expected": "15m"},
+    {"name": "five years over 600 px is one day", "interval": "auto", "span_ms": 157680000000, "width": 600, "expected": "1d"},
+    {"name": "five years over 100 px is one week", "interval": "auto", "span_ms": 157680000000, "width": 100, "expected": "1w"},
+    {"name": "twenty years over 300 px is one month", "interval": "auto", "span_ms": 630720000000, "width": 300, "expected": "1M"},
+    {"name": "a century over 100 px is one year", "interval": "auto", "span_ms": 3153600000000, "width": 100, "expected": "1y"},
+    {"name": "an exact interval over 5000 buckets widens to a multiple", "interval": "1m", "span_ms": 604800000, "width": 600, "expected": "3m"}
+  ],
+  "buckets": [
+    {
+      "name": "odometer by year keeps the last reading and a gap for an empty year",
+      "time_zone": "Europe/Prague",
+      "time_bucket": {"interval": "1y", "aggregate": "last", "fill": "null"},
+      "points": [["2021-05-24", 10000], ["2023-06-09", 40000], ["2024-07-23", 55000], ["2025-06-24", 70000], ["2026-08-04", 88000], ["2026-08-13", 88500], ["2026-11-27", 92000]],
+      "labels": ["2021", "2022", "2023", "2024", "2025", "2026"],
+      "values": [10000, null, 40000, 55000, 70000, 92000]
+    },
+    {
+      "name": "zero fill draws empty years as zero",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1y", "aggregate": "sum", "fill": "zero"},
+      "points": [["2021-05-24", 1], ["2021-06-01", 2], ["2023-06-09", 4]],
+      "labels": ["2021", "2022", "2023"],
+      "values": [3, 0, 4]
+    },
+    {
+      "name": "connect fill skips empty buckets",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1y", "aggregate": "max"},
+      "points": [["2021-05-24", 1], ["2021-06-01", 2], ["2023-06-09", 4]],
+      "labels": ["2021", "2023"],
+      "values": [2, 4]
+    },
+    {
+      "name": "months follow the document timezone",
+      "time_zone": "Europe/Prague",
+      "time_bucket": {"interval": "1M", "aggregate": "sum"},
+      "points": [["2026-01-15T12:00:00Z", 3], ["2026-01-31T23:30:00Z", 5], ["2026-02-10T12:00:00Z", 4]],
+      "labels": ["2026-01", "2026-02"],
+      "values": [3, 9]
+    },
+    {
+      "name": "months in UTC",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1M", "aggregate": "sum"},
+      "points": [["2026-01-15T12:00:00Z", 3], ["2026-01-31T23:30:00Z", 5], ["2026-02-10T12:00:00Z", 4]],
+      "labels": ["2026-01", "2026-02"],
+      "values": [8, 4]
+    },
+    {
+      "name": "quarters align to the calendar",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "3M", "aggregate": "count", "fill": "zero"},
+      "points": [["2026-02-15", 1], ["2026-03-31", 1], ["2026-08-01", 1]],
+      "labels": ["Q1 2026", "Q2 2026", "Q3 2026"],
+      "values": [2, 0, 1]
+    },
+    {
+      "name": "weeks start on Monday",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1w", "aggregate": "count"},
+      "points": [["2026-11-23", 1], ["2026-11-25", 1], ["2026-11-29T23:59:00Z", 1], ["2026-11-30", 1]],
+      "labels": ["2026-11-23", "2026-11-30"],
+      "values": [3, 1]
+    },
+    {
+      "name": "days follow the document timezone across a DST change",
+      "time_zone": "Europe/Prague",
+      "time_bucket": {"interval": "1d", "aggregate": "avg", "fill": "null"},
+      "points": [["2026-03-28T22:30:00Z", 2], ["2026-03-29T12:00:00Z", 4], ["2026-03-29T21:30:00Z", 6], ["2026-03-31T08:00:00Z", 8]],
+      "labels": ["2026-03-28", "2026-03-29", "2026-03-30", "2026-03-31"],
+      "values": [2, 5, null, 8],
+      "note": "22:30Z on 28 March is 23:30 CET on the 28th; 21:30Z on 29 March is 23:30 CEST on the 29th",
+      "starts": ["2026-03-27T23:00:00Z", "2026-03-28T23:00:00Z", "2026-03-29T22:00:00Z", "2026-03-30T22:00:00Z"]
+    },
+    {
+      "name": "a day whose midnight DST skipped keeps its readings",
+      "time_zone": "America/Sao_Paulo",
+      "time_bucket": {"interval": "1d", "aggregate": "sum", "fill": "zero"},
+      "points": [["2018-11-04T12:00:00Z", 1], ["2018-11-05T12:00:00Z", 2], ["2018-11-06T12:00:00Z", 4]],
+      "labels": ["2018-11-04", "2018-11-05", "2018-11-06"],
+      "values": [1, 2, 4]
+    },
+    {
+      "name": "readings at one instant all count",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1d", "aggregate": "sum"},
+      "points": [["2026-11-28T10:00:00Z", 2], ["2026-11-28T10:00:00Z", 3], ["2026-11-28T11:00:00+01", 4]],
+      "labels": ["2026-11-28"],
+      "values": [9]
+    },
+    {
+      "name": "first keeps the earliest of equal timestamps",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1d", "aggregate": "first"},
+      "points": [["2026-11-28T10:00:00Z", 2], ["2026-11-28T10:00:00Z", 3]],
+      "labels": ["2026-11-28"],
+      "values": [2]
+    },
+    {
+      "name": "fixed buckets keep order through the repeated DST hour",
+      "time_zone": "America/New_York",
+      "time_bucket": {"interval": "5m", "aggregate": "sum", "fill": "zero"},
+      "points": [["2026-11-01T01:50:00-04:00", 1], ["2026-11-01T01:10:00-05:00", 2]],
+      "labels": ["2026-11-01 01:50", "2026-11-01 01:55", "2026-11-01 01:00 -05:00", "2026-11-01 01:05 -05:00", "2026-11-01 01:10 -05:00"],
+      "values": [1, 0, 0, 0, 2],
+      "note": "the grid runs in absolute time from 05:50Z to 06:10Z"
+    },
+    {
+      "name": "fixed buckets do not invent the skipped DST hour",
+      "time_zone": "America/New_York",
+      "time_bucket": {"interval": "30m", "aggregate": "sum", "fill": "zero"},
+      "points": [["2026-03-08T01:30:00-05:00", 1], ["2026-03-08T03:30:00-04:00", 2]],
+      "labels": ["2026-03-08 01:30", "2026-03-08 03:00", "2026-03-08 03:30"],
+      "values": [1, 0, 2]
+    },
+    {
+      "name": "basic ISO times parse like extended ones",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1h", "aggregate": "sum"},
+      "points": [["2026-01-01T123000Z", 1], ["2026-01-01T12:45:00,5+00", 2], ["2026-01-01T1350+0100", 4]],
+      "labels": ["2026-01-01 12:00"],
+      "values": [7]
+    },
+    {
+      "name": "the last accepted instant in the farthest timezone ends the grid",
+      "time_zone": "Pacific/Kiritimati",
+      "time_bucket": {"interval": "1y", "aggregate": "sum", "fill": "zero"},
+      "points": [["9998-06-01", 1], ["9998-12-31T23:30:00Z", 2]],
+      "labels": ["9998", "9999"],
+      "values": [1, 2]
+    },
+    {
+      "name": "a 9999-12-31 sentinel keeps its own day in UTC",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1d", "aggregate": "sum", "fill": "zero"},
+      "points": [["9999-12-30", 1], ["9999-12-31T23:30:00Z", 2]],
+      "labels": ["9999-12-30", "9999-12-31"],
+      "values": [1, 2]
+    },
+    {
+      "name": "a clock past year 9999 lands in the last day",
+      "time_zone": "Asia/Tokyo",
+      "time_bucket": {"interval": "1d", "aggregate": "sum", "fill": "zero"},
+      "points": [["9999-12-31T12:00:00Z", 1], ["9999-12-31T23:30:00Z", 2]],
+      "labels": ["9999-12-31"],
+      "values": [3]
+    },
+    {
+      "name": "a fixed bucket starting before year 1 is labelled at year 1",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "999999h", "aggregate": "sum"},
+      "points": [["0002-01-01", 1]],
+      "labels": ["0001-01-01 00:00"],
+      "values": [1]
+    },
+    {
+      "name": "a calendar day the timezone skipped gets no bucket",
+      "time_zone": "Pacific/Apia",
+      "time_bucket": {"interval": "1d", "aggregate": "sum", "fill": "zero"},
+      "points": [["2011-12-29T12:00:00-10:00", 1], ["2011-12-31T12:00:00+14:00", 2]],
+      "labels": ["2011-12-29", "2011-12-31"],
+      "values": [1, 2]
+    },
+    {
+      "name": "a millennium bucket clamped to year 1 still reaches year 1000",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1000y", "aggregate": "sum", "fill": "zero"},
+      "points": [["0999-06-01", 1], ["1000-06-01", 2]],
+      "labels": ["0001", "1000"],
+      "values": [1, 2]
+    },
+    {
+      "name": "sub-millisecond digits are dropped, so last keeps input order",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "1s", "aggregate": "last"},
+      "points": [["2026-01-01T00:00:00.000900Z", 1], ["2026-01-01T00:00:00.000100Z", 2]],
+      "labels": ["2026-01-01 00:00:00"],
+      "values": [2]
+    },
+    {
+      "name": "quarter hours",
+      "time_zone": "UTC",
+      "time_bucket": {"interval": "15m", "aggregate": "min"},
+      "points": [["2026-11-28T10:01:00Z", 5], ["2026-11-28T10:14:59Z", 2], ["2026-11-28T10:15:00Z", 7]],
+      "labels": ["2026-11-28 10:00", "2026-11-28 10:15"],
+      "values": [2, 7]
+    }
+  ],
+  "ticks": [
+    {"name": "five years label years", "time_zone": "Europe/Prague", "low": "2021-05-24", "high": "2026-11-27", "width": 600, "labels": ["2022", "2023", "2024", "2025", "2026"]},
+    {"name": "one day labels hours", "time_zone": "UTC", "low": "2026-11-28T00:00:00Z", "high": "2026-11-29T00:00:00Z", "width": 600, "labels": ["00:00", "06:00", "12:00", "18:00", "00:00"]},
+    {"name": "two weeks label days", "time_zone": "UTC", "low": "2026-11-01", "high": "2026-11-15", "width": 600, "labels": ["11/3", "11/6", "11/9", "11/12", "11/15"]},
+    {"name": "days follow the document locale", "time_zone": "Europe/Prague", "locale": "cs-CZ", "low": "2026-03-25", "high": "2026-04-08", "width": 600, "labels": ["26. 3.", "29. 3.", "1. 4.", "4. 4.", "7. 4."]},
+    {"name": "days across a year boundary add the year to the first tick and the new year", "time_zone": "Europe/Prague", "locale": "cs-CZ", "low": "2026-12-20", "high": "2027-01-10", "width": 600, "labels": ["21. 12. 2026", "28. 12.", "4. 1. 2027"], "note": "weekly ticks start on Monday"},
+    {"name": "monthly steps within a year label dates with each year once", "time_zone": "UTC", "locale": "cs-CZ", "low": "2025-11-01", "high": "2026-03-01", "width": 600, "labels": ["1. 11. 2025", "1. 12.", "1. 1. 2026", "1. 2.", "1. 3."]},
+    {"name": "a range starting late in a year still dates its first tick", "time_zone": "UTC", "locale": "en-GB", "low": "2025-12-30", "high": "2026-01-13", "width": 600, "labels": ["01/01/2026", "04/01", "07/01", "10/01", "13/01"], "note": "en-GB pads like Intl; the first tick is already in the new year"},
+    {"name": "hours across New Year carry the year in the date", "time_zone": "UTC", "locale": "en-US", "low": "2026-12-31T00:00:00Z", "high": "2027-01-02T00:00:00Z", "width": 600, "labels": ["12/31/2026 00:00", "12/31 12:00", "1/1/2027 00:00", "1/1 12:00", "1/2 00:00"]},
+    {"name": "a 2 ms range in the repeated DST hour ends promptly", "time_zone": "America/New_York", "low": "2026-11-01T01:00:00-05:00", "high": "2026-11-01T01:00:00.002-05:00", "width": 600, "labels": ["01:00:00", "01:00:00", "01:00:00"], "note": "1 ms ticks in absolute time, though the wall reading resolves to the first 01:00, an hour earlier"},
+    {"name": "two years label months", "time_zone": "UTC", "low": "2025-01-01", "high": "2027-01-01", "width": 600, "labels": ["1/2025", "7/2025", "1/2026", "7/2026", "1/2027"]},
+    {"name": "months follow the document locale", "time_zone": "UTC", "locale": "de-DE", "low": "2025-01-01", "high": "2027-01-01", "width": 600, "labels": ["1/2025", "7/2025", "1/2026", "7/2026", "1/2027"]},
+    {"name": "Thai dates keep Gregorian years", "time_zone": "UTC", "locale": "th-TH", "low": "2025-12-30", "high": "2026-01-13", "width": 600, "labels": ["1/1/2026", "4/1", "7/1", "10/1", "13/1"]},
+    {"name": "an underscore locale tag works like a hyphenated one", "time_zone": "UTC", "locale": "cs_CZ", "low": "2026-03-25", "high": "2026-04-08", "width": 600, "labels": ["26. 3.", "29. 3.", "1. 4.", "4. 4.", "7. 4."]},
+    {"name": "a quarterly step within a year labels quarters", "time_zone": "UTC", "locale": "cs-CZ", "low": "2026-01-01", "high": "2026-10-01", "width": 360, "labels": ["Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"]},
+    {"name": "quarterly steps label quarters", "time_zone": "UTC", "locale": "cs-CZ", "low": "2025-01-01", "high": "2027-01-01", "width": 900, "labels": ["Q1 2025", "Q2 2025", "Q3 2025", "Q4 2025", "Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026", "Q1 2027"]}
+  ]
+}

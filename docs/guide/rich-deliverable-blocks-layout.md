@@ -124,6 +124,34 @@ owns presentation metadata and normalizes the canvas to `wide` and density to
 Use metric progress for bounded values. The text label and numeric ratio remain
 visible on non-visual surfaces.
 
+A metric can show a change like a Grafana Stat panel. Give a numeric `delta`
+with `delta_unit` (`percent` or `value`) to get an arrow, a sign and a colour;
+`delta_polarity: "lower_is_better"` turns the colours around for costs or
+consumption. `delta_detail` adds a hover or tap explanation, which exports print
+after the delta. `sparkline` adds a small trend line under the value:
+
+```json
+{
+  "type": "metric",
+  "label": "Nájezd za posledních 12 měsíců",
+  "value": {"query": "SELECT km AS value, change_pct AS delta, detail AS delta_detail FROM last_12_months"},
+  "unit": "km",
+  "delta_unit": "percent",
+  "delta_decimals": 1,
+  "sparkline": {"query": "SELECT day AS x, odometer AS y FROM readings ORDER BY day"},
+  "sparkline_time_bucket": {"interval": "1y", "aggregate": "last"}
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `delta_unit` | none: plain text delta | `percent` reads 12.5 as 12.5 %; `value` formats the delta in the metric's unit. |
+| `delta_polarity` | `higher_is_better` | `lower_is_better` makes down green; `neutral` keeps both directions grey. |
+| `delta_decimals` | `value`: the metric's `decimals`; `percent`: automatic precision | Decimals of the typed delta. |
+| `delta_detail` | none | Secondary text on hover or tap, printed after the delta in exports. |
+| `sparkline` | none: off | `[{x, y}]` points or a query/bind with `x`, `y` columns. |
+| `sparkline_time_bucket` | none | A chart `time_bucket` for the sparkline; x must be ISO dates. |
+
 ### Action, checklist, and incident checklist
 Purpose: turn a finding into a concrete next step or track completion. An
 incident checklist is intended for operational response.

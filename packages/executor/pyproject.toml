@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-executor"
-version = "0.20.0"
+version = "0.20.1"
 description = "Standalone remote executor for Cognis"
 readme = "README.md"
 license = { text = "BUSL-1.1" }
@@ -17,7 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "cognis-common==0.20.0",
+    "cognis-common==0.20.1",
     "duckdb==1.4.3",
     "httpx>=0.27.0",
     "pydantic>=2.0.0",

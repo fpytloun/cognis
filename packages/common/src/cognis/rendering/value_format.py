@@ -784,6 +784,68 @@ def format_metric_value(block: Mapping[str, Any], number_format: NumberFormat) -
     return format_value(value, spec, decimals=_column_decimals(block), number_format=number_format)
 
 
+DELTA_UNITS = ("percent", "value")
+DELTA_POLARITIES = ("higher_is_better", "lower_is_better", "neutral")
+DELTA_ARROWS = {"up": "▲", "down": "▼", "flat": "●"}
+
+
+@dataclass(frozen=True, slots=True)
+class MetricDelta:
+    """A typed metric delta: Grafana Stat's change indicator."""
+
+    direction: str
+    """``up``, ``down`` or ``flat``."""
+    arrow: str
+    text: str
+    """Signed amount, for example ``+12,5 %`` or ``−2.450 km``."""
+    tone: str
+    """``positive``, ``critical`` or ``neutral``: the colour the direction earns."""
+
+
+def metric_delta(block: Mapping[str, Any], number_format: NumberFormat) -> MetricDelta | None:
+    """The typed delta of a metric with a numeric ``delta`` and ``delta_unit``.
+
+    ``delta_unit: "percent"`` reads the delta in percent (``12.5`` is 12,5 %);
+    ``"value"`` formats it in the metric's ``unit``. ``delta_polarity`` (default
+    ``higher_is_better``) decides which direction is good. Returns ``None`` for a
+    text delta or one without ``delta_unit``, which render as plain text.
+    Mirrors ``metricDelta`` in ``ui/src/lib/rich-value-format.ts``.
+    """
+
+    delta = block.get("delta")
+    mode = block.get("delta_unit")
+    if not isinstance(delta, (int, float)) or isinstance(delta, bool) or mode not in DELTA_UNITS:
+        return None
+    number = float(delta)
+    if not math.isfinite(number):
+        return None
+    decimals = _column_decimals({"decimals": block.get("delta_decimals")})
+    if mode == "percent":
+        amount = format_value(
+            abs(number), "percent", decimals=decimals, number_format=number_format
+        )
+    else:
+        spec = metric_unit_spec(block)
+        if decimals is None:
+            decimals = _column_decimals(block)
+        amount = format_value(abs(number), spec, decimals=decimals, number_format=number_format)
+        unit = block.get("unit")
+        if spec is None and isinstance(unit, str) and unit.strip():
+            amount = f"{amount} {unit.strip()}"
+    direction = "up" if number > 0 else "down" if number < 0 else "flat"
+    polarity = block.get("delta_polarity", "higher_is_better")
+    good = {"higher_is_better": "up", "lower_is_better": "down"}.get(polarity)
+    tone = (
+        "neutral"
+        if good is None or direction == "flat"
+        else "positive"
+        if direction == good
+        else "critical"
+    )
+    sign = {"up": "+", "down": "−", "flat": ""}[direction]
+    return MetricDelta(direction, DELTA_ARROWS[direction], f"{sign}{amount}", tone)
+
+
 def table_footer(
     columns: Sequence[Mapping[str, Any]],
     rows: Sequence[Sequence[Any]],
@@ -846,6 +908,11 @@ class _LocaleData:
     currency_pattern: str
     compact: Mapping[str, Mapping[str, str]]
     compact_currency: Mapping[str, Mapping[str, str]]
+
+
+def babel_locale(tag: str) -> Locale:
+    """The Babel locale of a ``number_format.locale`` tag, parsed as numbers parse it."""
+    return _locale_data(tag).locale
 
 
 @lru_cache(maxsize=64)
