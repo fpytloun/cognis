@@ -1,13 +1,17 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { api } from '$lib/api/client';
+  import { api, ApiError } from '$lib/api/client';
+  import TrashedResourceNotice from './TrashedResourceNotice.svelte';
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import ResourceReader from './ResourceReader.svelte';
   import { readerPresentation, type LibraryItem, type LibraryKind } from '$lib/library';
 
-  let { kind, ref, onClose, onChanged }: { kind: LibraryKind; ref: string; onClose: () => void; onChanged?: (item: LibraryItem) => void } = $props();
+  let { kind, ref, onClose, onChanged, onTrashed }: {
+    kind: LibraryKind; ref: string; onClose: () => void; onChanged?: (item: LibraryItem) => void; onTrashed?: () => void;
+  } = $props();
   let item = $state<LibraryItem | null>(null);
   let error = $state('');
+  let trashed = $state<ApiError | null>(null);
   let retry = $state(0);
   let dirty = $state(false);
   let busy = $state(false);
@@ -21,18 +25,20 @@
     const type = kind;
     void retry;
     let cancelled = false;
-    item = null; error = '';
+    item = null; error = ''; trashed = null;
     void api.library.item(type, id).then((value) => {
       if (!cancelled) item = value;
     }).catch((caught) => {
-      if (!cancelled) error = caught instanceof Error ? caught.message : 'Resource unavailable.';
+      if (cancelled) return;
+      if (caught instanceof ApiError && caught.code === 'in_trash') trashed = caught;
+      else error = caught instanceof Error ? caught.message : 'Resource unavailable.';
     });
     return () => { cancelled = true; };
   });
 </script>
 
 {#snippet reader(loaded: LibraryItem, fullscreen: boolean)}
-  {#key loaded.id}<ResourceReader item={loaded} {fullscreen} onClose={close} onDirtyChange={(value) => { dirty = value; }} onBusyChange={(value) => { busy = value; }} onRevision={(updated) => { item = updated; onChanged?.(updated); }} />{/key}
+  {#key loaded.id}<ResourceReader item={loaded} {fullscreen} onClose={close} {onTrashed} onDirtyChange={(value) => { dirty = value; }} onBusyChange={(value) => { busy = value; }} onRevision={(updated) => { item = updated; onChanged?.(updated); }} />{/key}
 {/snippet}
 
 {#if item && presentation === 'fullscreen'}
@@ -46,6 +52,8 @@
   <div class="h-full min-h-0" data-testid="library-resource-modal" data-presentation={presentation}>
     {#if item}
       {@render reader(item, false)}
+    {:else if trashed}
+      <TrashedResourceNotice error={trashed} onRestored={() => { retry += 1; }} />
     {:else if error}
       <div role="alert"><p class="text-danger">{error}</p><button class="min-h-11 text-accent" onclick={() => retry++}>Retry</button></div>
     {:else}<p role="status" class="text-sm text-muted">Loading resource…</p>{/if}

@@ -15,6 +15,13 @@ PROGRAM_TOOL_SEARCH_MAX_RESULTS = 50
 # nested-result input budget below. Older executors keep receiving the
 # model-facing previews of nested results.
 PROGRAM_FULL_RESULTS_PROTOCOL = "program-full-results-v1"
+# Advertised by executors that run a program in a PEP 723 dependency environment,
+# serve helper modules from memory and inject per-call secret environment
+# variables (skill program tools).
+PROGRAM_ENVIRONMENTS_PROTOCOL = "program-environments-v1"
+# Preparing a dependency environment has its own deadline, outside the
+# program's wall time.
+PROGRAM_ENVIRONMENT_PREPARE_SECONDS = 300
 # Nested tool results one program run may take in, counted with
 # ``encode_program_value``. They stay in the kernel and never reach the model.
 PROGRAM_INPUT_BUDGET_BYTES = 32 * 1024 * 1024
@@ -120,6 +127,22 @@ class ProgramEventMetadata(ProgramModel):
     kernel_generation: StrictInt = Field(ge=1)
 
 
+class ProgramEnvironment(ProgramModel):
+    """A dependency environment a program runs in, keyed by its requirements."""
+
+    key: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    requirements: list[StrictStr] = Field(min_length=1, max_length=256)
+    requires_python: StrictStr | None = Field(default=None, max_length=256)
+
+
+class ProgramModule(ProgramModel):
+    """A helper module served to the kernel's importer from memory."""
+
+    name: StrictStr = Field(min_length=1, max_length=256)
+    filename: StrictStr = Field(min_length=1, max_length=1024)
+    source: StrictStr
+
+
 class ProgramExecutionRequest(ProgramModel):
     """Outer request sent by the controller to an executor."""
 
@@ -139,6 +162,12 @@ class ProgramExecutionRequest(ProgramModel):
     tool_manifest_digest: StrictStr | None = Field(default=None, min_length=1, max_length=256)
     limits: ProgramLimits = Field(default_factory=ProgramLimits)
     mode: Literal["interactive", "workflow"] = "interactive"
+    # Skill program tools only (``PROGRAM_ENVIRONMENTS_PROTOCOL``).
+    environment: ProgramEnvironment | None = None
+    requires_python: StrictStr | None = Field(default=None, max_length=256)
+    modules: list[ProgramModule] = Field(default_factory=list, max_length=256)
+    # Set only in the fresh kernel's process environment; never serialized.
+    secret_env: dict[StrictStr, StrictStr] = Field(default_factory=dict, exclude=True, repr=False)
 
     @field_validator("description")
     @classmethod

@@ -265,6 +265,31 @@ async def test_one_owner_conversation_per_reader_and_lineage_across_revisions(ch
 
 
 @pytest.mark.asyncio
+async def test_an_admitted_chat_message_counts_as_reading_the_document(chat):
+    from cognis.core.content_access import ContentAccessRecorder
+    from cognis.store.models import ContentAccessRow
+
+    h, _, client = chat
+    row = await publish(h)
+    recorder = ContentAccessRecorder(h.factory)
+    await recorder.start()
+    try:
+        sent = await client.post(
+            url(row, "/messages"), headers={"x-test-user": OWNER}, json=message()
+        )
+        assert sent.status_code == 200, sent.text
+        await recorder.flush()
+    finally:
+        await recorder.stop()
+    async with h.factory() as db:
+        rows = (await db.execute(select(ContentAccessRow))).scalars().all()
+    # The admitted turn hands the document to the agent.
+    assert {(item.kind, item.lineage_id, item.last_actor_kind) for item in rows} == {
+        ("deliverable", row.lineage_id, "agent")
+    }
+
+
+@pytest.mark.asyncio
 async def test_reader_message_is_untrusted_input_in_the_owner_context(chat):
     h, _, client = chat
     row = await publish(h)
@@ -719,6 +744,39 @@ async def test_agent_actions_use_normal_admission_as_the_reader(chat):
 
 
 @pytest.mark.asyncio
+async def test_chat_revision_cannot_turn_a_photo_grant_into_a_document_grant(chat):
+    h, service, client = chat
+    tree = await h.source(b'{"people": []}', "application/json", "tree.json")
+    body = payload(allow_revisions=True)
+    body["data_sources"] = {"tree": {"artifact": tree.source.content_ref}}
+    body["params"] = {"person": {"type": "text", "max_length": 16, "transient": True}}
+    body["blocks"].append(
+        {
+            "type": "person_profile",
+            "param": "person",
+            "person": {"bind": "{{ data.tree.people }}"},
+            "image_purpose": "family",
+        }
+    )
+    row = await publish(h, body)
+    conversation_id, turn = await _bound_conversation(h, client, row, {"x-test-user": OWNER})
+    # The same purpose name as a document grant reaches the owner's PDFs and larger files.
+    widened = await service.handle(
+        ToolCall(
+            call_id=uuid4().hex,
+            name="document_revise",
+            arguments={
+                "summary": "Documents",
+                "patch": [{"op": "add", "path": "/blocks/1/document_purpose", "value": "family"}],
+            },
+        ),
+        conversation_id,
+        turn,
+    )
+    assert json.loads(widened.output)["code"] == "new_reference"
+
+
+@pytest.mark.asyncio
 async def test_agent_revisions_go_through_supersedes_and_keep_capabilities(chat):
     h, service, client = chat
     row = await publish(h, payload(allow_revisions=True))
@@ -982,6 +1040,13 @@ async def test_agent_writes_declared_sources_with_head_cas(chat):
     assert parquet["revisions"]["bags"]["revision"] == 2
     sample = json.loads((await read("bags"))["content"])["tables"][0]["sample"]
     assert {item["name"]: item["rating"] for item in sample} == {"Kenya": 4, "Peru": 5}
+    # The reader's authority admits these edits, so SQL sees the reader as the caller.
+    error, caller = await run(
+        "data_sql",
+        sources={"bags": (await read("bags"))["head"]},
+        sql="SELECT current_actor() AS caller",
+    )
+    assert not error and caller["rows"] == [{"caller": f"user:{OTHER}"}]
     # The writer's footer metadata survives the edit.
     async with h.factory() as db:
         written_bags = await get_artifact_lineage_head(db, bags.source.content_ref)

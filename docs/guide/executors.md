@@ -224,6 +224,37 @@ steps instead use a fresh `StepRun` scope; each new run starts without prior
 kernel variables. See the [interactive PTC guide](tools-and-skills.md#programmatic-tool-calling-ptc)
 and [workflow program steps](workflows.md#program-steps-ptc).
 
+### Skill program tools
+
+[Cognis-native tool files](tools-and-skills.md#cognis-native-tool-files)
+(`<name>.cognis.py`) run in the same program runtime, so they need it enabled on
+the selected executor. Each call gets a fresh kernel in the scope
+`skill-tool:<call_id>`, discarded afterwards; its ledger record keeps the call
+from ever running again.
+
+Tools that declare PEP 723 dependencies or `requires-python`, import helper
+modules, or declare credentials need an executor that advertises `program-environments-v1` at
+connect. An older executor keeps running program tools without them and
+answers the others with `program_runtime_outdated`; update and restart it.
+
+Dependency environments live under
+`$COGNIS_DATA_DIR/program_environments/<owner digest>/<environment digest>/`
+(default `~/.cognis`). The digest covers the declared requirements,
+`requires-python`, the executor's Python version and platform; an implicit
+`ipykernel` pinned to the executor's own version is added, because the kernel
+runs on the environment's interpreter. Preparation uses `uv` when available
+(otherwise `venv` and `pip`), runs `pip check` with one clean repair, is
+serialized with `flock` across executor processes, and has its own five-minute
+deadline. The first call installs; every later call with the same key reuses
+the environment until it is deleted. Installation needs the package indexes the
+executor's `uv` or `pip` is configured for and can run package build code. The
+executor never falls back to its own interpreter: a failed preparation returns
+`program_environment_unavailable` and no code runs. To reclaim space, delete an
+environment directory while no program tool runs; the next call recreates it.
+
+Credential values are set only in the environment of the call's kernel, and the
+executor redacts them from everything that leaves it.
+
 ## Where to manage executors
 
 Open `Settings` and use the executors section to inspect:

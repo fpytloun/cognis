@@ -685,6 +685,8 @@ async def handle_controller_executor_websocket(websocket: WebSocket) -> None:
                         is_error=True,
                         outcome_certainty="unknown",
                     ).model_dump(mode="json")
+                if binding.expected_generation is None:
+                    binding.expected_generation = generation
                 if len(program_rpc_waiters) >= BRIDGE_MAX_PROGRAM_RPCS:
                     return ProgramToolValue(
                         text="Nested program bridge capacity is exhausted.",
@@ -850,9 +852,12 @@ async def handle_controller_executor_websocket(websocket: WebSocket) -> None:
                             if isinstance(runtime_metadata, dict)
                             else None
                         )
+                        # The executor checks the caller's expected_generation and may
+                        # start a fresh kernel at a new one, so child calls bind to
+                        # the generation they first report.
                         registered_program_binding = ProgramRuntimeBinding.model_validate(
                             binding_data
-                        )
+                        ).model_copy(update={"expected_generation": None})
                         if (
                             registered_program_binding.executor_id != executor_id
                             or registered_program_binding.executor_instance_id

@@ -1,39 +1,30 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from sqlalchemy import select
 
-from cognis.core.tool_output_store import (
-    FilesystemToolOutputBackend,
-    ToolOutputIntegrityError,
-    ToolOutputStore,
-)
+from cognis.core.tool_output_store import ToolOutputIntegrityError, ToolOutputStore
+from cognis.store.models import ArtifactRecordRow
 
 
-@pytest.mark.asyncio
-async def test_filesystem_save_replaces_atomically_and_round_trips(tmp_path) -> None:
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path))
+async def test_save_that_fails_read_back_leaves_no_bytes_or_row(
+    tool_output_store: ToolOutputStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def altered_load(*args: object, **kwargs: object) -> tuple[bytes, str]:
+        return b"tampered", "text/plain"
 
-    await store.save("call_atomic", "old")
-    await store.save("call_atomic", "new")
-
-    result = await store.read("call_atomic")
-    assert result is not None
-    assert result.content == "1: new"
-    assert not list((tmp_path / "tool-outputs").glob("*.tmp"))
-
-
-@pytest.mark.asyncio
-async def test_store_does_not_confirm_output_when_round_trip_changes(tmp_path) -> None:
-    backend = FilesystemToolOutputBackend(tmp_path)
-    store = ToolOutputStore(backend)
-    original_load = backend.load
-
-    await backend.save("call_hash", "old")
-
-    async def altered_load(call_id: str) -> str | None:
-        value = await original_load(call_id)
-        return "tampered" if value is not None else None
-
-    backend.load = altered_load  # type: ignore[method-assign]
+    monkeypatch.setattr(tool_output_store._artifacts, "async_load", altered_load)
     with pytest.raises(ToolOutputIntegrityError):
-        await store.save("call_hash", "new", anchors=[{"anchor": "x"}])
+        await tool_output_store.save("call_hash", "new", anchors=[{"anchor": "x"}])
+
+    async with tool_output_store._session_factory() as session:
+        rows = (await session.execute(select(ArtifactRecordRow))).scalars().all()
+    assert rows == []
+    leftovers = [
+        path
+        for path in (tmp_path / "artifacts").rglob("*")
+        if path.is_file() and path.name != ".metadata.json"
+    ]
+    assert leftovers == []

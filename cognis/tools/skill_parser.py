@@ -13,6 +13,8 @@ import yaml
 
 from cognis.logging import get_logger
 from cognis.models.skill import (
+    PROGRAM_RECIPE_MODE,
+    SKILL_TOOL_FILE_SUFFIX,
     SkillExportData,
     SkillToolRecipe,
     SkillToolSpec,
@@ -123,6 +125,12 @@ def _parse_tool_specs(raw_tools: Any) -> list[SkillToolSpec]:
         if not isinstance(raw, dict):
             logger.warning("Skipping non-dict tool spec in skill frontmatter")
             continue
+        raw_recipe = raw.get("recipe")
+        if isinstance(raw_recipe, dict) and raw_recipe.get("mode") == PROGRAM_RECIPE_MODE:
+            raise ValueError(
+                f"Tool '{raw.get('name')}': program tools are declared by a "
+                f"<name>{SKILL_TOOL_FILE_SUFFIX} skill asset, not in tools"
+            )
         try:
             recipe = None
             raw_recipe = raw.get("recipe")

@@ -27,7 +27,13 @@ from cognis.core.workflow_engine import WorkflowEngine
 from cognis.models.channel import ChannelCapabilities
 from cognis.models.session import EventAppendResult
 from cognis.models.task import TaskDelivery, TaskModel, TaskStatus, validate_task_delivery
-from cognis.models.workflow import CompletionDeliveryPolicy, WorkflowState
+from cognis.models.workflow import (
+    CompletionDeliveryPolicy,
+    StepDefinition,
+    ToolCallStepConfig,
+    Workflow,
+    WorkflowState,
+)
 from cognis.store.app_channels import app_channel_id, ensure_app_channels
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
@@ -43,14 +49,17 @@ from cognis.store.queries import (
     create_deliverable,
     create_schedule,
     create_session,
+    create_step_run,
     create_task,
     create_user,
     get_channel_account,
     get_schedule,
     get_task,
+    origin_session_is_in_active_scope,
     set_session_intaris_session_id,
     update_channel_account,
     update_conversation_active_session,
+    update_deliverable_status,
     update_schedule,
     update_task_fields,
 )
@@ -571,6 +580,89 @@ async def test_app_outcome_falls_back_without_readable_success_result(
 
 
 @pytest.mark.asyncio
+async def test_optional_run_deliverable_is_presented_not_inlined(
+    outcome_runtime, tmp_path, monkeypatch
+):
+    """A scheduled task whose optional run wrote a deliverable shows that deliverable."""
+    runtime = outcome_runtime
+    store = ArtifactStore(ArtifactStoreConfig(path=str(tmp_path / "artifacts")))
+    monkeypatch.setattr(runtime.workflow, "_agent_loop", SimpleNamespace(artifact_store=store))
+    workflow = Workflow(
+        workflow_id="wf-handler",
+        name="Handler",
+        steps=[
+            StepDefinition(
+                name="due",
+                type="tool_call",
+                tool_call=ToolCallStepConfig(tool="data_sql", args={}),
+            ),
+            StepDefinition(name="act", type="run", require_deliverable=False),
+        ],
+    )
+    async with runtime.factory() as db:
+        await update_channel_account(
+            db,
+            app_channel_id("owner@example.com", "agent-outcomes"),
+            preferred_for_task_delivery=True,
+        )
+        await create_task(
+            db,
+            task_id="task-outcomes",
+            title="Restore service health",
+            created_by="owner@example.com",
+            agent_id="agent-outcomes",
+            source_type="scheduler",
+            completion_mode_family="auto",
+        )
+        step_run = await create_step_run(
+            db,
+            task_id="task-outcomes",
+            step_name="act",
+            step_type="run",
+            agent_id="agent-outcomes",
+            require_deliverable=False,
+            status="approved",
+        )
+        deliverable = await create_deliverable(
+            db,
+            step_run_id=step_run.step_run_id,
+            content="Two items need your decision.",
+            title="Handler report",
+            attempt_number=1,
+            artifact_store=store,
+        )
+        await update_deliverable_status(db, deliverable.deliverable_id, status="approved")
+        await db.commit()
+    state = WorkflowState(
+        step_outputs={
+            "due": {"summary": "2 due", "outputs": {"due": 2}},
+            "act": {
+                "summary": "Handled 2 due items.",
+                "content": "Two items need your decision.",
+                "deliverable_id": deliverable.deliverable_id,
+            },
+        }
+    )
+    task = outcome_task(status="completed", mode="auto", source_type="scheduler")
+    task.result_summary = "Handled 2 due items."
+    task.result_data = await runtime.workflow._build_result_data(task, state, workflow)
+
+    await runtime.workflow._deliver_task_result(task)
+
+    recorded = runtime.guardrails.record_events.call_args.kwargs["events"]
+    assert [event.data.get("event") for event in recorded] == [
+        "task_result",
+        "assistant_deliverable",
+    ]
+    assert recorded[0].data["outcome_context"]["final_deliverable_id"] == (
+        deliverable.deliverable_id
+    )
+    assert recorded[1].data["deliverable_id"] == deliverable.deliverable_id
+    assert recorded[1].data["task_outcome"]["task_id"] == "task-outcomes"
+    assert not [event for event in recorded if event.type == "assistant_message"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
 async def test_inbox_delivery_is_idempotent_and_never_starts_turn(outcome_runtime, status):
     runtime = outcome_runtime
@@ -592,6 +684,54 @@ async def test_inbox_delivery_is_idempotent_and_never_starts_turn(outcome_runtim
     await runtime.workflow._deliver_task_result(task)
     async with runtime.factory() as db:
         assert await db.scalar(select(func.count()).select_from(InboxNotificationRow)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "default"])
+async def test_task_created_by_a_task_step_delivers_to_preferred_channel(outcome_runtime, mode):
+    runtime = outcome_runtime
+    async with runtime.factory() as db:
+        await update_channel_account(db, "signal-outcomes", preferred_for_task_delivery=True)
+        step_conversation = await create_conversation(
+            db, user_email="owner@example.com", agent_id="agent-outcomes", context_type="task"
+        )
+        step_session = await create_session(
+            db,
+            conversation_id=step_conversation.conversation_id,
+            user_email="owner@example.com",
+            agent_id="agent-outcomes",
+        )
+        await db.commit()
+    # As create_task stores a task created from a task step: the parent task and
+    # the creating step's session, which belongs to no delivery conversation.
+    task = outcome_task(
+        status="completed" if mode == "direct" else "failed",
+        mode=mode,
+        source_type="task",
+        source_ref="task-parent",
+        source_session_id=step_session.session_id,
+    )
+
+    await runtime.workflow._deliver_task_result(task)
+
+    if mode == "direct":
+        call = runtime.channel.deliver_task_to_conversation.call_args
+        assert call is not None
+        assert call.args[0] == runtime.external.conversation_id
+        assert "Task completed:" in call.kwargs["content"]
+        return
+    # The agent-handled outcome must pass the scheduler's origin-scope admission
+    # for the preferred-channel conversation.
+    (follow_up,) = [
+        event for event in runtime.events if event.type == EventType.FOLLOW_UP_TURN_REQUESTED
+    ]
+    assert follow_up.data["conversation_id"] == runtime.external.conversation_id
+    async with runtime.factory() as db:
+        assert await origin_session_is_in_active_scope(
+            db,
+            conversation_id=runtime.external.conversation_id,
+            origin_session_id=follow_up.data["origin_session_id"],
+        )
 
 
 @pytest.mark.asyncio

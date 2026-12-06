@@ -6,7 +6,7 @@
   import Check from 'lucide-svelte/icons/check';
 
   let { options, value, onchange, label = 'Target', disabled = false }: {
-    options: { value: string; modelId: string; providerId: string; label: string }[];
+    options: { value: string; modelId: string; providerId: string; label: string; access?: string }[];
     value: string;
     onchange: (value: string) => void;
     label?: string;
@@ -105,7 +105,7 @@
             onpointermove={() => active = index}
             class={`flex w-full items-center justify-between gap-2 rounded p-2 text-left ${active === index ? 'bg-inset' : 'hover:bg-raised'}`}>
             <span class="min-w-0"><span class="block truncate text-sm font-medium">{option.modelId}</span>
-              <span class="block truncate text-xs text-muted">{option.providerId}</span></span>
+              <span class="block truncate text-xs text-muted">{option.providerId}{option.access ? ` · ${option.access}` : ''}</span></span>
             {#if option.value === value}<Check size={16} class="shrink-0 text-success" />{/if}
           </button>
         {:else}

@@ -1,6 +1,6 @@
 import { getContext, setContext } from 'svelte';
 import { writable, type Writable } from 'svelte/store';
-import type { RichDataResponse, RichDeliverablePayload, RichParameter } from '$lib/rich-deliverable';
+import type { RichDataResponse, RichDataWire, RichDeliverablePayload, RichParameter } from '$lib/rich-deliverable';
 import type { RichDetails } from './details';
 
 export interface LiveState {
@@ -46,13 +46,15 @@ export interface DocumentChange { head_id: string | null; heads: Record<string, 
 export interface DocumentDataClient {
   details?(): Promise<RichDetails>;
   /** Evaluates one `pages` page, or the whole document when `page` is omitted. */
-  evaluate(params: Record<string, unknown>, page?: string): Promise<RichDataResponse>;
+  evaluate(params: Record<string, unknown>, page?: string): Promise<RichDataWire>;
   definition(): Promise<{ deliverable_id: string; rich_payload: RichDeliverablePayload }>;
   watch(changed: (event: DocumentChange) => void): () => void;
   customSource?(artifactId: string): Promise<{ artifact_id: string; source: string }>;
 }
 export const DOCUMENT_DATA_CLIENT = Symbol('rich-data-client');
-export type DocumentWatcher = (viewId: string, id: string, mode: 'follow' | 'pinned', changed: (event: DocumentChange) => void) => () => void;
+export type DocumentWatcher = (
+  viewId: string, id: string, mode: 'follow' | 'pinned', changed: (event: DocumentChange) => void, accessorConversationId?: string,
+) => () => void;
 export const DOCUMENT_WATCH = Symbol('rich-document-watch');
 const key = Symbol('rich-live-data');
 export function createLiveContext(definitions: Record<string, RichParameter> = {}): LiveContext {

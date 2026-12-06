@@ -19,12 +19,13 @@ from cognis.api.common import require_current_user
 from cognis.api.user_preferences import theme_family_for_user
 from cognis.core.audio_context import document_audio_context
 from cognis.core.audio_jobs import AudioJobService
+from cognis.core.content_access import note_content_access, note_contents_access
 from cognis.core.feedback.primitives import Actor, FeedbackError
 from cognis.core.feedback.service import FeedbackService
 from cognis.core.feedback.sources import SOURCE_ADAPTER, SourceEvidence
 from cognis.core.feedback.submissions import DispatchCommand
 from cognis.core.public_document_audio import public_audio_job, public_audio_request
-from cognis.core.rich_data import data_service
+from cognis.core.rich_data import data_service, for_viewer
 from cognis.core.speech_models import (
     AudioJobCreate,
     AudioJobView,
@@ -50,6 +51,7 @@ from cognis.models.rich_data import DeliverableDataResponse, RichDefinitionRespo
 from cognis.models.rich_details import RichDetailsResponse
 from cognis.rendering.deliverables import render_standalone_shell
 from cognis.store import feedback_models as rows
+from cognis.store.content_liveness import deliverable_row_is_readable
 
 
 class FeedbackRoute(APIRoute):
@@ -167,6 +169,7 @@ async def public_rich_definition(request: Request) -> RichDefinitionResponse:
     actor, share = await public_source(request)
     _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
     assert head.rich_payload is not None
+    note_content_access("deliverable", head.deliverable_id, "public")
     return RichDefinitionResponse(
         deliverable_id=head.deliverable_id, title=head.title or "", rich_payload=head.rich_payload
     )
@@ -179,6 +182,7 @@ async def public_rich_details(request: Request) -> RichDetailsResponse:
 
     actor, share = await public_source(request)
     _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
+    note_content_access("deliverable", head.deliverable_id, "public")
     async with request.app.state.session_factory() as session:
         return await rich_details(session, head, viewer_email=None)
 
@@ -188,6 +192,7 @@ async def public_rich_data(
     request: Request,
     params: str = Query(default="{}", max_length=16384),
     page: str | None = Query(default=None, max_length=64),
+    choices: Literal["shared"] | None = None,
 ) -> DeliverableDataResponse:
     from cognis.core.evaluation_runtime import EvaluationError
 
@@ -200,9 +205,14 @@ async def public_rich_data(
     actor, share = await public_source(request)
     _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
     try:
-        return await data_service(request.app.state.session_factory).evaluate(
+        evaluated = await data_service(request.app.state.session_factory).evaluate(
             head, supplied, page=page
         )
+        note_content_access("deliverable", head.deliverable_id, "public")
+        note_contents_access(
+            "artifact", (item.artifact_id for item in evaluated.source_vector.values()), "public"
+        )
+        return for_viewer(evaluated, choices == "shared")
     except EvaluationError as exc:
         if str(exc) != "invalid_page":
             raise
@@ -222,6 +232,7 @@ async def public_custom_source(artifact_id: str, request: Request) -> CustomSour
         )
     except CustomSourceUnavailable as exc:
         raise FeedbackError(404, "not_found", "Custom block source unavailable") from exc
+    note_content_access("artifact", artifact_id, "public")
     return CustomSourceResponse(artifact_id=artifact_id, source=source)
 
 
@@ -252,6 +263,7 @@ async def public_document_events(request: Request) -> Any:
     row = await resolve()
     if row is None:
         raise FeedbackError(404, "not_found", "Document is unavailable")
+    note_content_access("deliverable", row.deliverable_id, "public")
     return await _document_stream(request, row, resolve, time.time() + 3600)
 
 
@@ -741,9 +753,10 @@ async def public_document_download(
 
     async with service(request).sources.factory() as db:
         row = await db.get(DeliverableRow, share.source["content_ref"])
-    if row is None:
+    if row is None or not deliverable_row_is_readable(row):
         raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
     await hydrate_deliverable_payload(row, request.app.state.artifact_store)
+    note_content_access("deliverable", row.deliverable_id, "public")
     if format == "html":
         return await _single_html_response(request, row, cache_control="no-store")
     data = (
@@ -770,6 +783,7 @@ async def source_content(request: Request) -> dto.PublicContentResponse:
     )
     if evidence.content_digest != share.content_digest:
         raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
+    _note_shared_source(share)
     content = evidence.text
     if evidence.format == "html":
         content = evidence.data.decode("utf-8")
@@ -783,6 +797,12 @@ async def source_content(request: Request) -> dto.PublicContentResponse:
             service(request).sources.factory, share.owner_email
         ),
     )
+
+
+def _note_shared_source(share: Any) -> None:
+    """A comment-link reader opened the exact shared revision."""
+    ref = str(share.source["content_ref"])
+    note_content_access("deliverable" if ref.startswith("dlv_") else "artifact", ref, "public")
 
 
 def source_mime(format_: str) -> str:
@@ -802,6 +822,7 @@ async def source_bytes(request: Request, download: bool = False) -> Response:
     )
     if evidence.content_digest != share.content_digest:
         raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
+    _note_shared_source(share)
     data = evidence.data
     mime = evidence.mime_type or source_mime(evidence.format)
     if download and share.source["content_ref"].startswith("dlv_"):
@@ -812,7 +833,7 @@ async def source_bytes(request: Request, download: bool = False) -> Response:
 
             async with request.app.state.session_factory() as db:
                 row = await db.get(DeliverableRow, share.source["content_ref"])
-            if row is None:
+            if row is None or not deliverable_row_is_readable(row):
                 raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
             await hydrate_deliverable_payload(row, request.app.state.artifact_store)
             return await _single_html_response(request, row, cache_control="no-store")
@@ -839,6 +860,7 @@ async def viewer(request: Request) -> Response:
     )
     if evidence.content_digest != share.content_digest:
         raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
+    _note_shared_source(share)
     payload = evidence.rich_payload or {
         "blocks": [{"type": "markdown", "content": evidence.text or ""}]
     }

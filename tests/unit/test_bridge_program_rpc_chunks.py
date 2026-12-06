@@ -301,6 +301,31 @@ async def _run_program(requester: ForwardedExecutorConnection, program: _Program
 
 
 @pytest.mark.asyncio
+async def test_forwarded_program_with_a_lost_kernel_generation_reaches_its_tools() -> None:
+    async with _program_cluster() as cluster:
+        requester = cluster.requester()
+        program = _program(
+            cluster,
+            requester,
+            "value = await cognis.tools.date_arithmetic(\n"
+            "    datetime='2026-11-19T08:00:00+00:00', operation='add', days=1\n"
+            ")\n"
+            "await cognis.emit({'text': value.text})",
+            lambda _params: _value("2026-11-20T08:00:00+00:00"),
+        )
+        # The caller still names the generation of a kernel that is gone, so the
+        # executor starts a new one and its nested calls carry the new generation.
+        program.call.runtime_metadata["program_runtime"] = program.binding.model_copy(
+            update={"expected_generation": 41}
+        ).model_dump(mode="json")
+        try:
+            result = await _run_program(requester, program)
+        finally:
+            await requester.close()
+    assert result == {"text": "2026-11-20T08:00:00+00:00"}
+
+
+@pytest.mark.asyncio
 async def test_kernel_reads_a_nested_result_larger_than_one_bridge_frame() -> None:
     text = _text(_KERNEL_CHARS)
     async with _program_cluster() as cluster:

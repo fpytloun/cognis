@@ -47,11 +47,12 @@ export class CommentWorkspace {
       this.state.update(state => ({ ...state, active: state.active === owner ? null : state.active, revision: state.revision + 1 }));
     };
   }
+  /** A source's target, composer or thread replaces the list, also when that source is already active. */
   claim(owner: FeedbackController): void {
-    const previous = get(this.state).active;
-    if (previous === owner) return;
+    const { active: previous, list } = get(this.state);
+    if (previous === owner && !list) return;
     this.state.update(state => ({ ...state, active: owner, list: false }));
-    previous?.presenter.close();
+    if (previous !== owner) previous?.presenter.close();
   }
   setEnabled(enabled: boolean): void {
     if (enabled && !this.canComment()) return;

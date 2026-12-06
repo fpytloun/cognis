@@ -205,6 +205,11 @@
   {#each groups as category (category.name)}
     <Card class="p-4 sm:p-5">
       <h3 class="text-lg font-semibold capitalize text-strong">{category.name}</h3>
+      {#if category.name === 'content'}
+        <p class="mt-1 text-sm text-secondary">
+          The rules themselves live in Library → Lifecycle rules. <a class="text-accent hover:underline" href="/library?lib_tab=rules&lib_rules=instance">Manage lifecycle rules</a>
+        </p>
+      {/if}
       <div class="mt-4 space-y-5">
         {#each category.sections as section (`${category.name}:${section.name}`)}
           <section aria-labelledby={sectionId(category.name, section.name)} class="space-y-3">

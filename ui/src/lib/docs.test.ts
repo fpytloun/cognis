@@ -73,6 +73,13 @@ describe('embedded docs registry', () => {
     expect((await loadDocsOverviewContent()).content).toContain('](/docs/work-feedback)');
   });
 
+  it('embeds the Journal guide and links it from the overview', async () => {
+    const guide = await getEmbeddedDoc('journal');
+    expect(guide?.title).toBe('Journal');
+    expect(guide?.content).toContain('## Set up a journal');
+    expect((await loadDocsOverviewContent()).content).toContain('](/docs/journal)');
+  });
+
   it('rewrites internal relative doc links to supported embedded or repo targets', async () => {
     const docsOverview = await loadDocsOverviewContent();
     expect(docsOverview.content).toContain('/blob/main/docs/specs/README.md');

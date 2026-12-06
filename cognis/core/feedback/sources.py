@@ -31,12 +31,13 @@ from cognis.core.project_access import (
     resolve_project_role_by_id,
 )
 from cognis.models import feedback as dto
-from cognis.models.deliverable import DeliverableStatus
 from cognis.store import feedback_models as rows
+from cognis.store.content_liveness import artifact_row_is_live, deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
+from cognis.store.document_locks import hold_content
 from cognis.store.document_people import direct_grant, person_may_read_document
 from cognis.store.models import ArtifactRecordRow, Conversation, DeliverableRow, Session, StepRun
-from cognis.store.queries import get_deliverable_lineage_head
+from cognis.store.queries import get_artifact_lineage_head, get_deliverable_lineage_head
 
 SOURCE_ADAPTER: TypeAdapter[dto.FeedbackSourceRef] = TypeAdapter(dto.FeedbackSourceRef)
 CONTEXT_ADAPTER: TypeAdapter[dto.FeedbackContext] = TypeAdapter(dto.FeedbackContext)
@@ -236,14 +237,13 @@ class Sources:
             # Exact reads include historical states; only lineage heads must be live.
             return bool(
                 document
-                and document.status in DeliverableStatus
+                and deliverable_row_is_readable(document)
                 and (await person_may_read_document(db, document, email))
             )
         artifact = await db.get(ArtifactRecordRow, content_ref)
         return bool(
             artifact
-            and artifact.deleted_at is None
-            and artifact.status not in {"deleted", "expired", "deleting"}
+            and artifact_row_is_live(artifact)
             and (artifact.expires_at is None or aware(artifact.expires_at) > datetime.now(UTC))
             and (await person_may_read_document(db, artifact, email))
         )
@@ -286,23 +286,17 @@ class Sources:
                 artifact = await db.get(ArtifactRecordRow, source.content_ref)
                 if (
                     artifact is None
-                    or artifact.deleted_at is not None
-                    or artifact.status in {"deleted", "expired", "deleting"}
+                    or not artifact_row_is_live(artifact)
                     or artifact.namespace == "feedback"
                     or (artifact.expires_at and aware(artifact.expires_at) <= datetime.now(UTC))
                     or not artifact.owner_email
                     or not (await person_may_read_document(db, artifact, email))
                 ):
                     raise FeedbackError(404, "not_found", "Document is unavailable")
-                latest = await db.scalar(
-                    select(ArtifactRecordRow.artifact_id)
-                    .where(
-                        ArtifactRecordRow.lineage_id == artifact.lineage_id,
-                        ArtifactRecordRow.deleted_at.is_(None),
-                    )
-                    .order_by(ArtifactRecordRow.revision.desc())
-                    .limit(1)
+                artifact_head = await get_artifact_lineage_head(
+                    db, artifact.lineage_id or artifact.artifact_id
                 )
+                latest = artifact_head.artifact_id if artifact_head is not None else None
                 document, step = None, None
                 if artifact.session_id:
                     step = await db.scalar(
@@ -421,6 +415,12 @@ class Sources:
                 select(rows.FeedbackSubjectRow).where(rows.FeedbackSubjectRow.source_key == key)
             )
             if subject is None:
+                # A subject on an exact revision keeps that revision from Trash:
+                # hold it so a Trash of it and this subject never both commit.
+                if isinstance(evidence.source, dto.DocumentSourceRef) and await hold_content(
+                    db, exact=[evidence.source.content_ref]
+                ):
+                    raise FeedbackError(404, "not_found", "Document is unavailable")
                 subject = rows.FeedbackSubjectRow(
                     subject_id=identifier("fbs"),
                     source_key=key,

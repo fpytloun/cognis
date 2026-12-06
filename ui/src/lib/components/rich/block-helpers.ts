@@ -17,6 +17,8 @@ export type ColumnDef = {
   wrap?: boolean;
   /** Widest the column grows, in characters. */
   max_width?: number;
+  /** A click on the cell sets this text param to the row's `value` column (opens a person). */
+  link?: { param: string; value: string };
 };
 
 export function objectList(value: unknown): Record<string, unknown>[] {
@@ -122,6 +124,9 @@ export function tableColumns(block: RichBlock, currentRows: Record<string, unkno
           footer: isFooterAggregate(record.footer) ? record.footer : undefined,
           wrap: typeof record.wrap === 'boolean' ? record.wrap : undefined,
           max_width: typeof record.max_width === 'number' ? record.max_width : undefined,
+          link: record.link && typeof record.link === 'object' && typeof (record.link as Record<string, unknown>).param === 'string'
+            && typeof (record.link as Record<string, unknown>).value === 'string'
+            ? record.link as { param: string; value: string } : undefined,
         };
       })
       .filter((col) => col.key);

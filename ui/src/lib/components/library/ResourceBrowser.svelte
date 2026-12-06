@@ -14,6 +14,10 @@
   import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
   import ResourceBranch from './ResourceBranch.svelte';
+  import StorageAnalysis from './StorageAnalysis.svelte';
+  import TrashView from './TrashView.svelte';
+  import LifecycleRulesView from './LifecycleRulesView.svelte';
+  import StorageStrip from './StorageStrip.svelte';
   import ViewMenu from './ViewMenu.svelte';
   import ResourceModal from './ResourceModal.svelte';
   import NewArtifactModal from './NewArtifactModal.svelte';
@@ -29,7 +33,7 @@
   import TimeRangePicker from '$lib/components/ui/TimeRangePicker.svelte';
   import { addDays, browserTimeRangeLocale, localToday } from '$lib/time-range';
   import { favoriteRevision } from '$lib/document-favorites';
-  import { formatLabel, type LibraryFilters, type LibraryGrouping, type LibraryGroup, type LibraryItem } from '$lib/library';
+  import { formatLabel, type LibraryFilters, type LibraryGrouping, type LibraryGroup, type LibraryItem, type LibraryKind } from '$lib/library';
 
   let { projectId }: { projectId?: string } = $props();
   const selectedRef = $derived(page.url.searchParams.get('lib_item') ?? '');
@@ -84,6 +88,18 @@
   });
   const param = (name: string) => page.url.searchParams.get(`lib_${name}`) ?? '';
   const kind = $derived(param('kind') === 'artifact' ? 'artifact' : 'deliverable');
+  // Analysis and Trash are views of their own; they are not saved with the browsing preferences.
+  const view = $derived(['analysis', 'trash', 'rules'].includes(param('tab')) ? param('tab') as 'analysis' | 'trash' | 'rules' : null);
+  const analysis = $derived(view === 'analysis');
+  const isAdmin = $derived($auth.user?.role === 'admin');
+  // Lifecycle rules: Mine for everyone, Instance for admins (lib_rules=instance).
+  const rulesScope = $derived(isAdmin && param('rules') === 'instance' ? 'instance' : 'user');
+  function openRulesScope(scope: 'user' | 'instance') {
+    const url = new URL(page.url);
+    if (scope === 'instance') url.searchParams.set('lib_rules', 'instance');
+    else url.searchParams.delete('lib_rules');
+    void goto(url, { keepFocus: true, noScroll: true });
+  }
   // A project-scoped browser has no project level, so the project groupings fall back to the list.
   const grouping = $derived((((projectId ? ['conversation'] : ['project', 'conversation', 'project_conversation']).includes(param('group')) ? param('group') : 'none')) as LibraryGrouping);
   const levels = $derived(grouping === 'project_conversation' ? ['project', 'conversation'] as const : grouping === 'none' ? [] : [grouping] as ('project' | 'conversation')[]);
@@ -149,6 +165,7 @@
     if (name === 'kind') {
       url.searchParams.delete('lib_format');
       url.searchParams.delete('lib_origin');
+      url.searchParams.delete('lib_tab');
     }
     await goto(url, { keepFocus: true, noScroll: true, replaceState: name === 'q' });
   }
@@ -197,6 +214,18 @@
     url.searchParams.set('lib_item_kind', item.kind);
     void goto(url, { noScroll: true, keepFocus: true });
   }
+  function openView(tab: 'analysis' | 'trash' | 'rules') {
+    const url = new URL(page.url);
+    url.searchParams.set('lib_tab', tab);
+    void goto(url, { keepFocus: true, noScroll: true });
+  }
+  const openAnalysis = () => openView('analysis');
+  function openStored(kind: LibraryKind, id: string) {
+    const url = new URL(page.url);
+    url.searchParams.set('lib_item', id);
+    url.searchParams.set('lib_item_kind', kind);
+    void goto(url, { noScroll: true, keepFocus: true });
+  }
   function openRecording(id: string) {
     const url = new URL(page.url);
     url.searchParams.set('lib_kind', 'artifact');
@@ -234,10 +263,14 @@
 </script>
 
 <div class="min-w-0 space-y-3" data-testid="resource-browser">
+  {#if !view}<StorageStrip scope={projectId ? `project:${projectId}` : 'mine'} onOpen={openAnalysis} />{/if}
   <div class="flex items-end justify-between gap-3 border-b border-separator">
-    <AccessibleTabs tabs={[{ id: 'deliverable', label: 'Deliverables' }, { id: 'artifact', label: 'Files' }]} activeId={kind}
-      idPrefix="library-kind" ariaLabel="Resource type" divider={false} edgeFade={false} onChange={(id) => change('kind', id)} />
-    <div class="mb-1.5 flex min-w-0 items-center gap-3">
+    <!-- The tabs scroll sideways on narrow screens so the actions stay in reach. -->
+    <div class="min-w-0 flex-1">
+      <AccessibleTabs tabs={[{ id: 'deliverable', label: 'Deliverables' }, { id: 'artifact', label: 'Files' }, { id: 'analysis', label: 'Analysis' }, { id: 'trash', label: 'Trash' }, { id: 'rules', label: 'Lifecycle rules' }]} activeId={view ?? kind}
+        idPrefix="library-kind" ariaLabel="Resource type" divider={false} edgeFade={false} onChange={(id) => id === 'analysis' || id === 'trash' || id === 'rules' ? openView(id) : change('kind', id)} />
+    </div>
+    <div class="mb-1.5 flex shrink-0 items-center gap-3">
       <span class="hidden truncate text-xs text-quiet lg:block">Latest revision of each document</span>
       {#if $auth.user?.role !== 'viewer'}
         {#if canRecord}<Button variant="secondary" size="sm" class="gap-2" aria-label="Record audio" onclick={() => { recording = { account }; }}><MicVocal size={16} aria-hidden="true" /><span class="hidden md:inline">Record</span></Button>{/if}
@@ -252,6 +285,19 @@
       <Button variant="secondary" size="sm" onclick={() => { recording = { account, draft }; }}>Review</Button>
     </div>
   {/each}
+  {#if analysis}
+  <div class="min-w-0" role="tabpanel" id="library-kind-panel-analysis" aria-labelledby="library-kind-tab-analysis">
+    <StorageAnalysis {projectId} isAdmin={$auth.user?.role === 'admin'} onOpen={openStored} />
+  </div>
+  {:else if view === 'trash'}
+  <div class="min-w-0" role="tabpanel" id="library-kind-panel-trash" aria-labelledby="library-kind-tab-trash">
+    <TrashView {projectId} onOpen={openStored} />
+  </div>
+  {:else if view === 'rules'}
+  <div class="min-w-0" role="tabpanel" id="library-kind-panel-rules" aria-labelledby="library-kind-tab-rules">
+    <LifecycleRulesView scope={rulesScope} {isAdmin} readOnly={$auth.user?.role === 'viewer'} onScope={openRulesScope} />
+  </div>
+  {:else}
   <div class="flex items-center gap-2">
     <label class="relative block min-w-0 flex-1">
       <span class="sr-only">Search titles and filenames</span>
@@ -312,9 +358,10 @@
   <div class="min-w-0 overflow-hidden rounded-xl border border-separator bg-canvas/25" role="tabpanel" id={`library-kind-panel-${kind}`} aria-labelledby={`library-kind-tab-${kind}`}>
     {#if scope && readyScope === scope}{#key `${revision}:${filters.favorites ? $favoriteRevision : ''}`}<ResourceBranch {filters} levels={[...levels]} onOpen={openResource} />{/key}{:else}<p role="status" class="p-5 text-sm text-muted">Loading preferences…</p>{/if}
   </div>
+  {/if}
 </div>
 {#if page.url.searchParams.get('lib_item') && ['deliverable', 'artifact'].includes(page.url.searchParams.get('lib_item_kind') ?? '')}
-  <ResourceModal ref={selectedRef} kind={selectedKind} onClose={closeResource} onChanged={changed} />
+  <ResourceModal ref={selectedRef} kind={selectedKind} onClose={closeResource} onChanged={changed} onTrashed={() => { revision++; }} />
 {/if}
 {#if uploading}<UploadRecordingModal {projectId} onClose={() => { uploading = false; }} onUploaded={(recording) => { uploading = false; openRecording(recording.recording_id); }} />{/if}
 <!-- Signing out or switching accounts unmounts the recorder, which ends capture and stops its upload. -->

@@ -124,7 +124,8 @@ async def test_event_bus_auto_removes_repeatedly_failing_handler() -> None:
 
 
 @pytest.mark.asyncio
-async def test_event_bus_keeps_resilient_handler_after_repeated_failures() -> None:
+@pytest.mark.parametrize("one_type", [False, True], ids=["all_types", "one_type"])
+async def test_event_bus_keeps_resilient_handler_after_repeated_failures(one_type: bool) -> None:
     bus = EventBus()
     fail = True
     received: list[Event] = []
@@ -134,7 +135,10 @@ async def test_event_bus_keeps_resilient_handler_after_repeated_failures() -> No
             raise RuntimeError("dependency unavailable")
         received.append(event)
 
-    bus.subscribe_all(infrastructure_handler, resilient=True)
+    if one_type:
+        bus.subscribe(EventType.TASK_CREATED, infrastructure_handler, resilient=True)
+    else:
+        bus.subscribe_all(infrastructure_handler, resilient=True)
     for _ in range(5):
         await bus.publish(Event(type=EventType.TASK_CREATED, data={}))
 

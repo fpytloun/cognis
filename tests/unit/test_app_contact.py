@@ -843,3 +843,63 @@ async def test_contact_attachment_reads_are_bound_to_published_recipient_and_lif
         assert (await client.get(url)).status_code == 404
     async with env.factory() as db:
         assert await queries.get_active_agent_grant(db, "contact-agent", RECIPIENT) is None
+
+
+async def test_contact_receipt_for_a_document_mirror_closes_with_the_document(
+    contact_env, recipient_app
+):
+    import httpx
+    import sqlalchemy as sa
+
+    from cognis.store.models import DeliverableRow
+
+    env = contact_env
+    outbox, _ = await enqueue(env, managed=False)
+    async with env.factory() as db:
+        document = DeliverableRow(
+            deliverable_id=f"dlv_{uuid.uuid4().hex}",
+            owner_email=OWNER,
+            storage_object_id=uuid.uuid4().hex,
+            content_mime="text/markdown",
+            content_hash="0" * 64,
+            format="markdown",
+            status="delivered",
+        )
+        db.add(document)
+        await queries.create_artifact_record(
+            db,
+            artifact_id=document.deliverable_id,
+            namespace="contact-test",
+            object_id=uuid.uuid4().hex,
+            filename="report.md",
+            owner_email=OWNER,
+            purpose="conversation_deliverable",
+            kind="file",
+            mime_type="text/markdown",
+            size_bytes=4,
+            status="attached",
+            conversation_id=env.source.conversation_id,
+        )
+        await db.commit()
+    await env.service.deliver(outbox.delivery_id)
+    # Sends before native document attachments published the mirror as a file.
+    async with env.factory() as db:
+        row = await db.get(ChannelDeliveryOutboxRow, outbox.delivery_id)
+        row.attachments_json = [{"artifact_id": document.deliverable_id, "filename": "report.md"}]
+        await db.commit()
+    url = (
+        f"/api/v1/app-contacts/messages/{outbox.delivery_id}"
+        f"/attachments/{document.deliverable_id}/bytes"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=recipient_app), base_url="http://test"
+    ) as client:
+        assert (await client.get(url)).status_code == 200
+        async with env.factory() as db:
+            await db.execute(
+                sa.update(DeliverableRow)
+                .where(DeliverableRow.deliverable_id == document.deliverable_id)
+                .values(status="parked")
+            )
+            await db.commit()
+        assert (await client.get(url)).status_code == 404

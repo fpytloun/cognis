@@ -1915,6 +1915,43 @@ async def test_handle_tool_execute_allows_degraded_runtime() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mcp_structured_content_reaches_the_controller() -> None:
+    from cognis.models.tool import ExecutorCapabilities, ToolCall
+    from cognis.providers.executor.websocket import WebSocketExecutorConnection
+
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+    await runner._handle_configure(ws, "cfg-1", {"enabled_tools": ["read"], "config": {}})
+    activity = {"events": [{"objectId": "t1", "eventType": "completed"}], "hasMore": False}
+
+    async def _handler(_: dict[str, object], context: object) -> ToolResult:
+        del context
+        return ToolResult(output="Activity: 1 event", structured_content=activity)
+
+    runner._tool_handlers["read"] = _handler
+    ws.sent.clear()
+    await runner._handle_tool_execute(
+        ws,
+        "tool-1",
+        {
+            "call_id": "call-1",
+            "tool_name": "read",
+            "arguments": {"file_path": "/tmp/file", "offset": 1, "limit": 1},
+            "runtime_metadata": _contract_metadata(runner, "read"),
+        },
+    )
+    connection = WebSocketExecutorConnection(SimpleNamespace(), "remote", ExecutorCapabilities())
+    connection.rpc_call = AsyncMock(return_value=ws.sent[-1]["result"])
+
+    result = await connection.tool_execute(
+        ToolCall(call_id="call-1", name="read", arguments={}), timeout_seconds=5
+    )
+
+    assert result.output == "Activity: 1 event"
+    assert result.structured_content == activity
+
+
+@pytest.mark.asyncio
 async def test_handle_tool_execute_classifies_dependency_circuit_error() -> None:
     runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
     ws = DummyWebSocket()
@@ -2012,6 +2049,37 @@ async def test_handle_tool_execute_classifies_mcp_errors(
     assert result["metadata"]["mcp_auth_error"] is authorization_required
     assert result["metadata"]["authorization_required"] is authorization_required
     assert result["metadata"]["status_code"] == status_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("phase", "certainty"), [("call_tool", "unknown"), ("connect", None)])
+async def test_mcp_timeout_reports_an_unknown_outcome_only_for_a_sent_call(
+    phase: str, certainty: str | None
+) -> None:
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+    await runner._handle_configure(ws, "cfg-1", {"enabled_tools": ["read"], "config": {}})
+
+    async def _handler(_: dict[str, object], context: object) -> ToolResult:
+        del context
+        raise MCPClientError("todoist", phase, "timed out", error_class="timeout", timed_out=True)
+
+    runner._tool_handlers["read"] = _handler
+    ws.sent.clear()
+    await runner._handle_tool_execute(
+        ws,
+        "tool-1",
+        {
+            "call_id": "call-1",
+            "tool_name": "read",
+            "arguments": {"file_path": "/tmp/file", "offset": 1, "limit": 1},
+            "runtime_metadata": _contract_metadata(runner, "read"),
+        },
+    )
+
+    result = ws.sent[-1]["result"]
+    assert result["is_error"] is True
+    assert result["metadata"].get("outcome_certainty") == certainty
 
 
 @pytest.mark.asyncio

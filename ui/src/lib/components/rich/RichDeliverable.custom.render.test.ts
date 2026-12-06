@@ -48,6 +48,14 @@ let held: Promise<void> | null = null;
 let runs: Record<string, unknown>[] = [];
 let actionOptions: Record<string, Record<string, unknown[]>> | null = null;
 let dataDown = false;
+
+/** Like the evaluator: each choice list is sent once and inputs name it by index. */
+function wireOptions(options: Record<string, Record<string, unknown[]>>) {
+  const sets: unknown[][] = [];
+  const indexes = Object.fromEntries(Object.entries(options).map(([action, inputs]) => [action,
+    Object.fromEntries(Object.entries(inputs).map(([input, choices]) => [input, sets.push(choices) - 1]))]));
+  return { action_choices: indexes, action_choice_sets: sets };
+}
 let degraded = false;
 let sourceFree = false;
 
@@ -74,7 +82,7 @@ beforeEach(() => {
     if (sourceFree) {
       return Response.json({
         deliverable_id: answered, params: {}, source_vector: {}, options: {}, invalid_params: [], blocks: {},
-        ...(degraded ? {} : { default_params: {}, action_options: { log: {} }, action_defaults: { log: {} } }),
+        ...(degraded ? {} : { default_params: {}, action_choices: { log: {} }, action_defaults: { log: {} } }),
         evaluated_at: '2026-11-26T10:00:00Z', evaluator_version: 'rich-data-2',
       });
     }
@@ -82,7 +90,7 @@ beforeEach(() => {
     // a degraded result (here: evaluation failed, blocks kept stale) carries none of it.
     const evaluated = degraded ? {} : {
       default_params: { process: 'All' },
-      action_options: { log: {}, ask: {}, ...(newer ? { log: { roast: ['Newer choice'] } } : actionOptions ?? {}) },
+      ...wireOptions({ log: {}, ask: {}, ...(newer ? { log: { roast: ['Newer choice'] } } : actionOptions ?? {}) }),
       action_defaults: { log: newer ? { grams: 55 } : {}, ask: {} },
     };
     return Response.json({
@@ -305,6 +313,22 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
     })), { timeout: 5000 });
     expect(JSON.stringify(posted)).not.toContain('dlv_' + 'f'.repeat(32));
     expect(await screen.findByText(/Ask the roaster · Failed: Source revision conflict/)).toBeTruthy();
+  });
+
+  it('passes the document check text of a refused run to the view', async () => {
+    render(RichDeliverable, { props: { payload, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });
+    const { frame, send } = await connectedFrame();
+    await waitFor(() => expect(posted.at(-1)).toMatchObject({ state: { data: { stock: 640 } } }));
+    activate();
+    frame.tabIndex = 0;
+    frame.focus();
+    send({ type: 'run_action', request: 1, name: 'log', inputs: { grams: 20 } });
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Confirm action' })).getByRole('button', { name: 'Confirm and run' }));
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ type: 'reply', request: 1, ok: true })));
+    runs = [{ run_id: 'run_7', status: 'failed', error: 'Zásoba nesmí klesnout pod nulu.', error_source: 'document' }];
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({
+      type: 'action', run: { request: 1, status: 'failed', run_id: 'run_7', error: 'Zásoba nesmí klesnout pod nulu.' },
+    })), { timeout: 5000 });
   });
 
   it('keeps one confirmation per view and cancels it when the view closes', async () => {

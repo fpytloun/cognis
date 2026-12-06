@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from cognis.core.attachment_utils import user_attachment_ids
 from cognis.core.canonical_history import (
     CanonicalHistoryUnavailable,
     read_complete_history,
@@ -20,6 +21,7 @@ from cognis.core.session_cache import CachedEvent, drop_prompt_token_calibration
 from cognis.core.session_event_types import INTARIS_APPENDABLE_EVENT_TYPES
 from cognis.logging import get_logger
 from cognis.models.session import SessionEvent
+from cognis.store.queries import record_chat_attachments
 
 logger = get_logger(__name__)
 
@@ -64,6 +66,7 @@ async def fork_session_events(
     *,
     providers: Any,
     session_cache: Any,
+    session_factory: Any,
     source_cognis_session_id: str | None,
     source_intaris_session_id: str | None,
     target_session: Any,
@@ -82,6 +85,9 @@ async def fork_session_events(
 
     Prefix events are not copied as ordinary history. They are re-emitted as
     the target session's immutable prefix with an explicit context snapshot.
+    Files attached to copied user messages are recorded as attachments of the
+    target's chat before the history is published, so the copy is a use of them
+    a Trash sees.
     """
 
     target_intaris_id = target_session.intaris_session_id or target_session.session_id
@@ -219,6 +225,13 @@ async def fork_session_events(
             },
         )
     source_events = appendable_source_events
+    attached = {
+        ref for event in source_events for ref in user_attachment_ids(event.type, event.data)
+    }
+    if attached:
+        async with session_factory() as db:
+            await record_chat_attachments(db, target_session.conversation_id, attached)
+            await db.commit()
 
     has_context = bool(source_events or prefix_entries)
 
@@ -383,7 +396,14 @@ def _rebased_event_data(
             entries.append({**item, "seq": target})
         return {**data, "entries": entries}
     anchor = data.get("before_user_seq")
-    if event_type == "lifecycle" and data.get("event") == "context_preamble" and anchor is not None:
+    if (
+        event_type == "lifecycle"
+        and data.get("event") == "context_preamble"
+        and anchor is not None
+        # A rotation-carried anchor names a sequence in the rotated-from
+        # session; the copied carried events keep those source sequences.
+        and data.get("compaction_tail") is not True
+    ):
         target = sequence_map.get(int(anchor))
         if target is None:
             raise CanonicalHistoryUnavailable("Fork preamble anchor is outside the copy")

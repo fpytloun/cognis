@@ -21,6 +21,7 @@ from cognis.models.program import (
 )
 from cognis.models.tool import ToolCall, ToolDefinition, ToolResult, ToolSource
 from cognis.tools.builtin.artifact_tools import ARTIFACT_WRITE_TOOL
+from cognis.tools.builtin.orchestration import UPDATE_WORKFLOW_TOOL
 from cognis.tools.executor.definitions import WEB_SEARCH_TOOL
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 
@@ -426,7 +427,9 @@ async def test_program_child_uses_normal_controller_path_and_live_linkage() -> N
 
     replay = await loop._handle_program_tool_rpc(child_connection, cancelled_params)
     assert replay["text"] == "Program child call was cancelled."
-    assert replay["outcome_certainty"] == "unknown"
+    # The cancelled search changed nothing, so its failure is a known outcome.
+    assert replay["outcome_certainty"] == "known"
+    assert result_events[-1]["outcome_certainty"] == "known"
     assert loop.execute_controller_tool.await_count == 2
 
 
@@ -497,6 +500,80 @@ async def test_program_child_arguments_are_validated_before_dispatch() -> None:
     assert response["outcome_certainty"] == "known"
     assert "did not match the expected schema" in response["text"]
     assert invocation.admitted == 0
+
+
+@pytest.mark.asyncio
+async def test_program_update_workflow_accepts_get_workflow_output() -> None:
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=UPDATE_WORKFLOW_TOOL))
+    plan = build_effective_program_plan(registry)
+    descriptor = plan.tools[0]
+    parent_call_id = uuid.uuid4().hex
+    execution_id = uuid.uuid4().hex
+    scope_id = uuid.uuid4().hex
+    connection = SimpleNamespace(executor_id="executor-1", executor_instance_id="instance-1")
+    invocation = _ProgramInvocation(
+        context=SimpleNamespace(),
+        parent_call=ToolCall(
+            call_id=parent_call_id,
+            name="python_execute",
+            arguments={},
+            execution_scope_id=scope_id,
+        ),
+        connection=connection,
+        program_context=ProgramRuntimeBinding(
+            program_id=parent_call_id,
+            execution_id=execution_id,
+            scope_id=scope_id,
+            expected_generation=1,
+            description="Edit a workflow.",
+            tool_manifest_digest=plan.plan_hash,
+            executor_id="executor-1",
+            executor_instance_id="instance-1",
+        ),
+        program_plan=plan,
+        # No call budget: a call that passes validation stops at the budget.
+        max_calls=0,
+        max_concurrency=1,
+    )
+    loop = AgentLoop.__new__(AgentLoop)
+    loop._program_invocations = {parent_call_id: invocation}
+    loop._program_invocations_lock = asyncio.Lock()
+    loop._get_tool_registry = lambda _context: registry
+    loop._get_classified_tool_registry = lambda _context, current: current
+    # A step exactly as get_workflow returns it, nulls included.
+    child = ProgramToolCall(
+        program_id=parent_call_id,
+        execution_id=execution_id,
+        kernel_generation=1,
+        sequence=1,
+        tool_id=descriptor.tool_id,
+        schema_hash=descriptor.schema_hash,
+        arguments={
+            "workflow_id": "wf-1",
+            "description": None,
+            "steps": [
+                {
+                    "name": "due",
+                    "type": "tool_call",
+                    "prompt": None,
+                    "tool_call": {"tool": "web_fetch", "args": {}, "summary": None},
+                }
+            ],
+        },
+    )
+
+    response = await loop._handle_program_tool_rpc(
+        connection,
+        {
+            **child.model_dump(mode="json"),
+            "scope_id": scope_id,
+            "executor_id": "executor-1",
+            "executor_instance_id": "instance-1",
+        },
+    )
+
+    assert response["text"] == "Program tool-call budget exhausted."
 
 
 @pytest.mark.asyncio
@@ -708,10 +785,227 @@ async def test_program_with_a_thousand_tool_inventory_discovers_and_calls_lazily
 
 
 @pytest.mark.asyncio
-async def test_program_output_parse_failure_preserves_unknown_child_outcome() -> None:
+@pytest.mark.parametrize(
+    ("schema", "output", "expected_data", "error", "tool_error"),
+    [
+        (
+            {
+                "type": "object",
+                "properties": {"result": {"type": "string"}},
+                "required": ["result"],
+                "x-fastmcp-wrap-result": True,
+            },
+            "Successfully retrieved calendar events",
+            None,
+            None,
+            False,
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"result": {"type": "string"}},
+                "required": ["result"],
+                "x-fastmcp-wrap-result": True,
+            },
+            '{"result":"literal text"}',
+            None,
+            None,
+            False,
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"result": {"type": "string"}},
+                "required": ["result"],
+                "x-fastmcp-wrap-result": True,
+            },
+            "Calendar unavailable",
+            None,
+            "Calendar unavailable",
+            True,
+        ),
+        (
+            {"type": "object", "properties": {"count": {"type": "integer"}}},
+            '{"count": 3}',
+            {"count": 3},
+            None,
+            False,
+        ),
+        (
+            {"type": "object", "properties": {"count": {"type": "integer"}}},
+            '{"count": "three"}',
+            None,
+            "did not match",
+            False,
+        ),
+        ({"type": "object"}, "not JSON", None, "not valid JSON", False),
+        # A failed call reports the tool's own error, not a schema complaint.
+        (
+            {"type": "object", "properties": {"count": {"type": "integer"}}},
+            "Upstream service unavailable",
+            None,
+            "Upstream service unavailable",
+            True,
+        ),
+    ],
+)
+async def test_program_mcp_output_schema(
+    schema: dict[str, Any], output: str, expected_data: Any, error: str | None, tool_error: bool
+) -> None:
+    response, invocation = await _program_child_response(
+        schema,
+        ToolResult(
+            output=output,
+            is_error=tool_error,
+            metadata={"outcome_certainty": "unknown", "content_trust": "untrusted"},
+        ),
+    )
+
+    assert response["is_error"] is (error is not None)
+    assert response["outcome_certainty"] == "unknown"
+    if error is not None:
+        assert error in response["text"]
+    else:
+        assert response["data"] == expected_data
+        assert response["text"] == output
+        assert response["format"] == ("text" if expected_data is None else "structured")
+        assert response["trust"] == "untrusted"
+    assert invocation.uncertain is True
+
+
+_ACTIVITY_SCHEMA = {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "events": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "objectType": {"type": "string"},
+                    "objectId": {"type": "string"},
+                    "eventType": {"type": "string"},
+                    "eventDate": {"type": "string"},
+                },
+                "required": ["objectType", "objectId", "eventType", "eventDate"],
+            },
+        },
+        "totalCount": {"type": "number"},
+        "hasMore": {"type": "boolean"},
+        "appliedFilters": {"type": "object"},
+    },
+    "required": ["events", "totalCount", "hasMore", "appliedFilters"],
+}
+_ACTIVITY = {
+    "events": [
+        {
+            "objectType": "task",
+            "objectId": "t1",
+            "eventType": "completed",
+            "eventDate": "2026-12-04T08:00:00Z",
+        }
+    ],
+    "totalCount": 1,
+    "hasMore": False,
+    "appliedFilters": {"objectType": "task", "eventType": "completed"},
+}
+_ACTIVITY_TEXT = (
+    "Activity: tasks: 1 (completed)\nPreview: t1 completed\n"
+    '{"events": [{"objectType": "task", "objectId": "t1"'
+)
+_WRAPPED_TEXT_SCHEMA = {
+    "type": "object",
+    "properties": {"result": {"type": "string"}},
+    "required": ["result"],
+    "x-fastmcp-wrap-result": True,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schema", "output", "structured", "truncated", "expected_data", "error"),
+    [
+        # A human preview with the typed result in structuredContent.
+        (_ACTIVITY_SCHEMA, _ACTIVITY_TEXT, _ACTIVITY, False, _ACTIVITY, None),
+        # The typed result stays complete when the text preview is truncated.
+        (_ACTIVITY_SCHEMA, _ACTIVITY_TEXT, _ACTIVITY, True, _ACTIVITY, None),
+        # Without a declared schema the structured result is still the data.
+        (None, "1 event", _ACTIVITY, False, _ACTIVITY, None),
+        # A draft-07 schema is applied as draft-07 (tuple ``items``).
+        (
+            {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "range": {"type": "array", "items": [{"type": "string"}, {"type": "string"}]}
+                },
+                "required": ["range"],
+            },
+            "Range: 2026-12-01..2026-12-04",
+            {"range": ["2026-12-01", "2026-12-04"]},
+            False,
+            {"range": ["2026-12-01", "2026-12-04"]},
+            None,
+        ),
+        # FastMCP wrapped text stays text.
+        (_WRAPPED_TEXT_SCHEMA, "Done", {"result": "Done"}, False, None, None),
+        # Plain text without structured content.
+        (None, "plain text", None, False, None, None),
+        # A typed result that breaks the declared schema is an error.
+        (
+            _ACTIVITY_SCHEMA,
+            "Activity: none",
+            {"totalCount": 0, "hasMore": False, "appliedFilters": {}},
+            False,
+            None,
+            "did not match",
+        ),
+    ],
+)
+async def test_program_mcp_structured_content(
+    schema: dict[str, Any] | None,
+    output: str,
+    structured: dict[str, Any] | None,
+    truncated: bool,
+    expected_data: Any,
+    error: str | None,
+) -> None:
+    response, _invocation = await _program_child_response(
+        schema,
+        ToolResult(
+            output=output,
+            metadata={"content_trust": "untrusted", "agent_visible_truncated": truncated},
+            structured_content=structured,
+        ),
+        full_results=True,
+    )
+
+    assert response["is_error"] is (error is not None)
+    if error is not None:
+        assert error in response["text"]
+    else:
+        assert response["data"] == expected_data
+        assert response["text"] == output
+        assert response["truncated"] is truncated
+        assert response["format"] == ("text" if expected_data is None else "structured")
+        assert response["trust"] == "untrusted"
+
+
+async def _program_child_response(
+    schema: dict[str, Any] | None,
+    result: ToolResult,
+    *,
+    full_results: bool = False,
+    read_only: bool = False,
+    flushed: list[dict[str, Any]] | None = None,
+    fail_result_append: bool = False,
+    dispatch_error: Exception | None = None,
+) -> tuple[dict[str, Any], _ProgramInvocation]:
     payload = WEB_SEARCH_TOOL.model_dump(mode="python")
     payload["source"]["type"] = "intaris_mcp"
-    payload["output_schema"] = {"type": "object"}
+    payload["read_only"] = read_only
+    payload["output_schema"] = schema
     payload["descriptor"] = None
     payload["native_operations"] = None
     definition = ToolDefinition.model_validate(payload)
@@ -727,6 +1021,7 @@ async def test_program_output_parse_failure_preserves_unknown_child_outcome() ->
     connection = SimpleNamespace(
         executor_id=executor_id,
         executor_instance_id=executor_instance_id,
+        program_full_results=full_results,
     )
     invocation = _ProgramInvocation(
         context=SimpleNamespace(
@@ -762,15 +1057,22 @@ async def test_program_output_parse_failure_preserves_unknown_child_outcome() ->
     loop._get_tool_registry = lambda _context: registry
     loop._get_classified_tool_registry = lambda _context, current: current
     loop._record_execution_evidence = lambda *_args, **_kwargs: None
-    loop.execute_controller_tool = AsyncMock(
-        return_value=ToolResult(
-            output="not JSON",
-            is_error=False,
-            metadata={"outcome_certainty": "unknown"},
-        )
+    loop.execute_controller_tool = (
+        AsyncMock(side_effect=dispatch_error)
+        if dispatch_error is not None
+        else AsyncMock(return_value=result)
     )
-    loop.persist_controller_tool_output = AsyncMock(side_effect=lambda _ctx, _call, result: result)
-    loop._flush_events_incremental = AsyncMock()
+    loop.persist_controller_tool_output = AsyncMock(
+        side_effect=lambda _ctx, _call, current: current
+    )
+
+    async def flush(_ctx: Any, events: list[Any], *, reason: str) -> None:
+        if fail_result_append and reason == "program_tool_result":
+            raise RuntimeError("The event store rejected the append.")
+        if flushed is not None:
+            flushed.extend(dict(event.data) for event in events)
+
+    loop._flush_events_incremental = flush
     loop.tool_router = SimpleNamespace(
         update_program_approval_status=lambda *_args, **_kwargs: None
     )
@@ -791,13 +1093,106 @@ async def test_program_output_parse_failure_preserves_unknown_child_outcome() ->
             "scope_id": scope_id,
             "executor_id": executor_id,
             "executor_instance_id": executor_instance_id,
+            "value_trust": True,
         },
+    )
+    return response, invocation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read_only", "metadata", "certainty"),
+    [
+        # A mutation whose delivery the executor could not confirm stays unknown.
+        (False, {"code": "tool_outcome_ambiguous", "uncertain": True}, "unknown"),
+        (False, {"outcome_certainty": "unknown"}, "unknown"),
+        # A write that timed out may still have happened.
+        (False, {"code": "tool_execution_timeout"}, "unknown"),
+        # A read has no effect to reconcile, so the program may catch its failure.
+        (True, {"code": "tool_outcome_ambiguous", "uncertain": True}, "known"),
+        (True, {"outcome_certainty": "unknown"}, "known"),
+        (True, {"code": "tool_execution_timeout"}, "known"),
+        (False, {}, "known"),
+    ],
+)
+async def test_program_child_failure_is_uncertain_only_for_a_mutation(
+    read_only: bool, metadata: dict[str, Any], certainty: str
+) -> None:
+    response, invocation = await _program_child_response(
+        None,
+        ToolResult(output="The call failed.", is_error=True, metadata=metadata),
+        read_only=read_only,
     )
 
     assert response["is_error"] is True
+    assert response["text"] == "The call failed."
+    assert response["outcome_certainty"] == certainty
+    assert invocation.uncertain is (certainty == "unknown")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dispatch_error",
+    # The read returned, or the dispatch itself failed after its call record.
+    [None, RuntimeError("The executor dropped the call.")],
+)
+async def test_program_child_whose_result_was_not_recorded_stays_unresolved(
+    dispatch_error: Exception | None,
+) -> None:
+    response, invocation = await _program_child_response(
+        None,
+        ToolResult(output="found"),
+        read_only=True,
+        fail_result_append=True,
+        dispatch_error=dispatch_error,
+    )
+
+    # Its call is on record but its result is not: the program must not
+    # complete as if the call were settled.
+    assert response["is_error"] is True
     assert response["outcome_certainty"] == "unknown"
-    assert "not valid JSON" in response["text"]
     assert invocation.uncertain is True
+
+
+@pytest.mark.asyncio
+async def test_failed_read_whose_failure_was_recorded_is_catchable() -> None:
+    flushed: list[dict[str, Any]] = []
+
+    response, invocation = await _program_child_response(
+        None,
+        ToolResult(output="unused"),
+        read_only=True,
+        flushed=flushed,
+        dispatch_error=RuntimeError("The executor dropped the call."),
+    )
+
+    assert response["is_error"] is True
+    assert response["outcome_certainty"] == "known"
+    assert invocation.uncertain is False
+    results = [event for event in flushed if event.get("is_error") is True]
+    assert [event["outcome_certainty"] for event in results] == ["known"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_program_child_audit_records_a_schema_failure_as_an_error(read_only: bool) -> None:
+    flushed: list[dict[str, Any]] = []
+
+    response, invocation = await _program_child_response(
+        {"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]},
+        ToolResult(output='{"count": "many"}'),
+        read_only=read_only,
+        flushed=flushed,
+    )
+
+    assert response["is_error"] is True
+    assert "did not match" in response["text"]
+    # The audit shows the error the program received, not the tool's success.
+    assert [event["is_error"] for event in flushed if "program_error" in event] == [True]
+    # A write that returned an unreadable result must be reconciled, not retried.
+    expected = "known" if read_only else "unknown"
+    assert response["outcome_certainty"] == expected
+    assert invocation.uncertain is (not read_only)
 
 
 @pytest.mark.asyncio

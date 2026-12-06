@@ -175,6 +175,26 @@ describe('skill form helpers', () => {
     ]);
   });
 
+  it('leaves program tools derived from .cognis.py files out of the editable tools', () => {
+    const skill = makeSkill();
+    skill.current_version!.tools = [
+      ...(skill.current_version!.tools ?? []),
+      {
+        name: 'count_items',
+        description: 'Count the open items.',
+        read_only: true,
+        parameters: { type: 'object', properties: {} },
+        recipe: { mode: 'program', entry: 'tools/count_items.cognis.py', program: {} }
+      }
+    ];
+
+    const payload = formStateToSkillPayload(skillToFormState(skill));
+
+    expect((payload.tools as Array<{ name: string }>).map((tool) => tool.name)).toEqual([
+      'publish_release'
+    ]);
+  });
+
   it('validates missing names and required recipe entries', () => {
     const form = createEmptySkillForm();
     form.instructions = 'hello';

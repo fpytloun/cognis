@@ -460,6 +460,7 @@ class HookSubsessions:
                     await fork_session_events(
                         providers=runtime.providers,
                         session_cache=runtime.session_cache,
+                        session_factory=runtime.session_factory,
                         source_cognis_session_id=source.session_id,
                         source_intaris_session_id=source.intaris_session_id,
                         target_session=child,

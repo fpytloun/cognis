@@ -122,12 +122,26 @@
   const cardAnchors = $derived.by(() => {
     const rowOfItem = new Map<string, string>();
     for (const row of rows) for (const id of timelineRowItemIds(row)) rowOfItem.set(id, rowRenderKey(row));
+    const loadedIndex = new Map<string, number>();
+    knownItems.forEach((item: ChatV2TimelineItem, index: number) => loadedIndex.set(item.id, index));
+    const first = items.length ? (loadedIndex.get(items[0].id) ?? 0) : 0;
+    const last = items.length ? (loadedIndex.get(items[items.length - 1].id) ?? knownItems.length - 1) : -1;
     const byRow = new Map<string, SideThread[]>();
     const tail: SideThread[] = [];
     for (const thread of sideCards) {
-      const key = thread.after_item_id ? rowOfItem.get(thread.after_item_id) : undefined;
-      if (key === undefined) tail.push(thread);
-      else byRow.set(key, [...(byRow.get(key) ?? []), thread]);
+      const anchor = thread.after_item_id ? loadedIndex.get(thread.after_item_id) : undefined;
+      if (anchor === undefined) {
+        tail.push(thread);
+        continue;
+      }
+      // A loaded anchor outside the mounted window renders once the window
+      // reaches it; a hidden anchor follows the nearest rendered row before it.
+      if (anchor < first || anchor > last) continue;
+      let key: string | undefined;
+      for (let index = anchor; key === undefined && index >= first; index -= 1) {
+        key = rowOfItem.get(knownItems[index].id);
+      }
+      if (key !== undefined) byRow.set(key, [...(byRow.get(key) ?? []), thread]);
     }
     return { byRow, tail };
   });

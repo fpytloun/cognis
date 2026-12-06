@@ -30,6 +30,7 @@ from markdown.inlinepatterns import InlineProcessor  # type: ignore[import-untyp
 from cognis import json_codec as json
 from cognis.core.svg_sanitizer import sanitize_svg
 from cognis.rendering.chart_colors import SERIES_COLORS_KEY, SeriesColor
+from cognis.rendering.rich_pages import LIVE_BLOCK_STATIC_NOTES, live_block_static_note
 from cognis.rendering.rich_visuals import (
     DEFAULT_CHART_WIDTH,
     RICH_ICON_SYMBOLS,
@@ -59,7 +60,7 @@ from cognis.rendering.value_format import (
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v29"
+RENDERER_VERSION = "standalone-deliverable-v31"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
@@ -349,6 +350,7 @@ class PublicationContext:
     ) -> None:
         metadata = payload.get("metadata")
         self.metadata = metadata if isinstance(metadata, dict) else {}
+        self.language = payload.get("language")
         self.presentation = _class_token(
             payload.get("type", self.metadata.get("presentation")), fallback="default"
         )
@@ -1658,6 +1660,17 @@ def _render_block_content(
             '<section class="block block-custom">'
             f"{heading}{_render_card_media(block, context=context)}{body}</section>"
         )
+    if block_type == "person_profile":
+        # A profile is the live viewer's side panel for a selected person, not page content.
+        return ""
+    if block_type in LIVE_BLOCK_STATIC_NOTES:
+        fallback = _text(block, "fallback")
+        body = (
+            _markdown_to_html(fallback)
+            if fallback
+            else f'<p class="action-note">{html.escape(live_block_static_note(block_type, context.language if context else None))}</p>'
+        )
+        return f'<section class="block block-{block_type}">{heading}{body}</section>'
     return f'<section class="block block-{html.escape(block_type)}">{heading}{_markdown_to_html(content) if content else _render_key_values(block)}{child_html}</section>'
 
 

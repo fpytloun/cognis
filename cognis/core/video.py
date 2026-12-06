@@ -59,6 +59,14 @@ if TYPE_CHECKING:
     from cognis.core.video_transfer import ExecutorVideoAdapter
 
 
+def video_input_ids(request: VideoRequest) -> list[str]:
+    """Artifacts a video request reads: reference images and the source video."""
+    refs = [ref.artifact_id for ref in request.references]
+    if request.source_artifact_id:
+        refs.append(request.source_artifact_id)
+    return sorted(set(refs))
+
+
 def _connection_binding(binding: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value for key, value in binding.items() if key not in {"usage_origin", "usage_settled"}
@@ -463,6 +471,7 @@ class VideoService:
                     "idempotency_key": create.idempotency_key,
                     "request_hash": request_hash,
                     "request_artifact_id": request_id,
+                    "input_artifact_ids": video_input_ids(request),
                     "operation": request.operation,
                     "provider_id": binding["provider_id"],
                     "model": binding["model"],

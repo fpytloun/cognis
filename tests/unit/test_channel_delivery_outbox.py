@@ -14,6 +14,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine as create_sync_engine
 from sqlalchemy import inspect
 
+from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.channels import delivery as delivery_module
 from cognis.channels.constants import CHANNEL_TOOL_CONVERSATION_PREFIX
 from cognis.channels.delivery import (
@@ -41,6 +42,7 @@ from cognis.store.queries import (
     create_channel_account,
     create_channel_delivery_outbox,
     create_conversation,
+    create_deliverable,
     create_managed_conversation_link,
     create_session,
     create_task,
@@ -49,6 +51,7 @@ from cognis.store.queries import (
     get_artifact_record,
     get_channel_delivery_outbox,
     get_channel_delivery_outbox_for_source,
+    get_deliverable,
     get_managed_conversation_link_for_target,
     list_channel_delivery_outbox_stale_sending,
     mark_channel_delivery_chunk_inflight,
@@ -1167,6 +1170,140 @@ async def test_direct_task_delivery_uses_outbox_and_resumes_partial_failure(
 
 
 @pytest.mark.asyncio
+async def test_non_live_deliverable_is_neither_sent_nor_made_live_again(
+    tmp_path: Path,
+) -> None:
+    engine, factory = await _database(tmp_path)
+    store = ArtifactStore(
+        ArtifactStoreConfig(
+            path=str(tmp_path / "files"),
+            base_url="http://delivery.test",
+            signing_secret="delivery-test-signing-secret",
+        )
+    )
+    try:
+        async with factory() as session:
+            await create_agent(
+                session, agent_id="agent-real", owner_email="user@example.com", name="Agent"
+            )
+            conversation = await create_conversation(
+                session,
+                user_email="user@example.com",
+                agent_id="agent-real",
+                context_type="matrix",
+                context_ref="matrix:acct-real:room-real",
+                context_data={
+                    "channel_type": "matrix",
+                    "account_id": "acct-real",
+                    "chat_id": "room-real",
+                },
+                title="Matrix",
+            )
+            document = await create_deliverable(
+                session,
+                conversation_id=conversation.conversation_id,
+                content="Quarterly numbers",
+                title="Report",
+                artifact_store=store,
+            )
+            document.status = "parked"
+            await session.commit()
+
+        class _Adapter:
+            capabilities = ChannelCapabilities(supports_idempotent_send=True)
+
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def send_message(self, message: OutboundMessage) -> str:
+                self.calls.append(message.content)
+                return f"event-{len(self.calls)}"
+
+        adapter = _Adapter()
+        manager = _Manager(adapter)
+        manager._artifact_store = store
+        service = ChannelDeliveryService(
+            session_factory=factory,
+            event_bus=EventBus(),
+            channel_manager_ref=lambda: manager,
+        )
+        status = await service.deliver_task_to_conversation(
+            conversation.conversation_id,
+            task_id="task-parked",
+            content="Summary: quarterly numbers",
+            deliverable_id=document.deliverable_id,
+        )
+
+        assert status == ChannelDeliveryStatus.SENT
+        sent = "\n".join(adapter.calls)
+        assert "quarterly numbers" not in sent.lower()
+        assert "no longer available" in sent
+        async with factory() as session:
+            row = await get_deliverable(session, document.deliverable_id)
+            assert row is not None and row.status == "parked"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_deliverable_summary_is_not_sent_when_its_status_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, factory = await _database(tmp_path)
+    try:
+        async with factory() as session:
+            await create_agent(
+                session, agent_id="agent-real", owner_email="user@example.com", name="Agent"
+            )
+            conversation = await create_conversation(
+                session,
+                user_email="user@example.com",
+                agent_id="agent-real",
+                context_type="matrix",
+                context_ref="matrix:acct-real:room-real",
+                context_data={
+                    "channel_type": "matrix",
+                    "account_id": "acct-real",
+                    "chat_id": "room-real",
+                },
+                title="Matrix",
+            )
+            await session.commit()
+
+        class _Adapter:
+            capabilities = ChannelCapabilities(supports_idempotent_send=True)
+
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def send_message(self, message: OutboundMessage) -> str:
+                self.calls.append(message.content)
+                return f"event-{len(self.calls)}"
+
+        async def _lookup_fails(*_args: object, **_kwargs: object) -> None:
+            raise ConnectionError("database unavailable")
+
+        monkeypatch.setattr("cognis.store.queries.get_deliverable", _lookup_fails)
+        adapter = _Adapter()
+        service = ChannelDeliveryService(
+            session_factory=factory,
+            event_bus=EventBus(),
+            channel_manager_ref=lambda: _Manager(adapter),
+        )
+        status = await service.deliver_task_to_conversation(
+            conversation.conversation_id,
+            task_id="task-unreadable",
+            content="Summary: quarterly numbers",
+            deliverable_id="dlv-unreadable",
+        )
+
+        assert status != ChannelDeliveryStatus.SENT
+        assert adapter.calls == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_outbox_recovery_resumes_text_chunk_after_media_chunk_failure(
     tmp_path: Path,
 ) -> None:
@@ -1672,6 +1809,32 @@ async def test_partial_attachment_materialization_retries_without_duplicate_text
     engine, factory = await _database(tmp_path)
     try:
         await _outbox(factory, delivery_id="cdel-attachments")
+        async with factory() as session:
+            await create_agent(
+                session, agent_id="agent-real", owner_email="user@example.com", name="Agent"
+            )
+            await create_conversation(
+                session,
+                conversation_id="conv-real",
+                user_email="user@example.com",
+                agent_id="agent-real",
+                context_type="matrix",
+                title="Matrix",
+            )
+            await create_deliverable(
+                session,
+                conversation_id="conv-real",
+                deliverable_id="dlv-attachments",
+                content="Final result",
+                artifact_store=ArtifactStore(
+                    ArtifactStoreConfig(
+                        path=str(tmp_path / "files"),
+                        base_url="http://delivery.test",
+                        signing_secret="delivery-test-signing-secret",
+                    )
+                ),
+            )
+            await session.commit()
 
         class _Adapter:
             capabilities = ChannelCapabilities(max_message_length=4000)

@@ -491,8 +491,8 @@ async def compose_workflow_plan(
                 "step_profile_id, and when skill-defined tools are required you should use inline "
                 "step_profile.tool_overrides.include for those tool names. "
                 + (
-                    "A program step may be proposed only as an untrusted candidate; do not execute "
-                    "or schedule it until an owner reviews and accepts the pinned code/config."
+                    "A program step runs as written when the task or schedule starts; keep its "
+                    "tools read-only unless the request needs writes (program.allow_side_effects)."
                     if allow_program_steps
                     else "Do not create program steps; this runtime has not enabled python_execute."
                 )

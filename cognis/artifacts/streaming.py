@@ -279,12 +279,15 @@ class EncodingStreamWriter:
         self.compressor: Any = None
         self.received = 0
         self.stored = 0
+        self.raw_outcome = "low_ratio"
 
     def _choose(self, buffered: bytes) -> None:
         # Decide from exactly the first STREAM_SAMPLE_BYTES, independent of chunking.
         sample = buffered[: codec.STREAM_SAMPLE_BYTES]
-        encoded = codec.compress_bytes(sample)
-        if codec.is_worth_storing(len(sample), len(encoded)):
+        if codec.has_compressed_signature(sample[: codec.SIGNATURE_BYTES]):
+            self.raw_outcome = codec.ALREADY_COMPRESSED
+            self.inner = self.open_writer(None)
+        elif codec.is_worth_storing(len(sample), len(codec.compress_bytes(sample))):
             self.inner = self.open_writer(codec.ZSTD)
             self.compressor = codec.stream_compressor(self.expected_size)
         else:
@@ -329,7 +332,7 @@ class EncodingStreamWriter:
         if self.compressor is not None:
             codec.record_write(self.namespace, codec.ZSTD, self.received, self.stored)
         else:
-            codec.record_write(self.namespace, "low_ratio")
+            codec.record_write(self.namespace, self.raw_outcome)
 
     async def abort(self) -> None:
         """Abort the chosen backend writer, if any bytes reached it."""

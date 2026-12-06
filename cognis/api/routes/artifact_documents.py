@@ -15,6 +15,7 @@ from cognis.api.routes.deliverables import DeliverableShareOptions, _public_base
 from cognis.core import artifact_authoring as authoring
 from cognis.core import document_people
 from cognis.core import document_sharing as sharing
+from cognis.core.content_access import note_content_access
 from cognis.core.deliverable_links import DeliverableShareUnavailable
 from cognis.core.feedback.primitives import FeedbackError
 from cognis.core.image_variants import avatar_image_url
@@ -168,11 +169,13 @@ async def edit_source(request: Request, ref: str) -> authoring.EditableArtifact:
     """Never use truncated preview content as an edit source."""
     owner = _author(request)
     try:
-        return await authoring.editable_content(
+        editable = await authoring.editable_content(
             request.app.state.session_factory, request.app.state.artifact_store, owner, ref
         )
     except (ValueError, LookupError, ArtifactRevisionError) as exc:
         raise _error(exc) from exc
+    note_content_access("artifact", editable.artifact_id, "person")
+    return editable
 
 
 @router.post("/artifacts/{ref}/revisions", response_model=LibraryItem)

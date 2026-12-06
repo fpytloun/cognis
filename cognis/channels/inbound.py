@@ -1764,7 +1764,7 @@ class InboundPipeline:
                     if guard is not None and not await guard(session):
                         await session.rollback()
                         return [], len(message.media)
-                    await manager._artifact_store.async_save(  # noqa: SLF001
+                    stored_bytes = await manager._artifact_store.async_save(  # noqa: SLF001
                         "attachments",
                         artifact_id,
                         filename,
@@ -1783,6 +1783,7 @@ class InboundPipeline:
                         kind=kind.value,
                         mime_type=content_type,
                         size_bytes=len(content),
+                        stored_bytes=stored_bytes,
                         status="attached",
                         conversation_id=conversation_id,
                         message_role="user",

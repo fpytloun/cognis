@@ -295,8 +295,8 @@ async def test_workflow_deliverable_writes_still_supersede(task_continuation_db)
         assert first.status == "superseded"
         replacement_id = replacement.deliverable_id
         await session.commit()
-    with pytest.raises(FileNotFoundError):
-        await store.async_load("deliverables", "dlv_owner", "content.md")
+    # The replaced draft keeps its payload until the Trash sweep finds it unused.
+    await store.async_load("deliverables", "dlv_owner", "content.md")
     content, _ = await store.async_load("deliverables", replacement_id, "content.md")
     assert content == b"Revised step output"
 

@@ -41,6 +41,17 @@ describe('shared native selection lifecycle', () => {
     expect(binding.onTargetChange).toHaveBeenLastCalledWith(expect.objectContaining({ label: 'Selected text' }));
     action.destroy(); root.remove();
   });
+  it('waits for the end of a drag that was already under way when it mounted', async () => {
+    // The pointerdown happened before the lazily loaded selection code existed.
+    const { root, map, binding, action } = setup();
+    document.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', buttons: 1, bubbles: true }));
+    await selection(root, 0, 17);
+    expect(map).not.toHaveBeenCalled();
+    document.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', button: 0, bubbles: true }));
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    expect(binding.onTargetChange).toHaveBeenLastCalledWith(expect.objectContaining({ label: 'Selected text' }));
+    action.destroy(); root.remove();
+  });
   it('ignores clicks/Enter and observes backward and touch-handle selection changes without accepting', async () => {
     const { root, map, binding, action } = setup();
     root.dispatchEvent(new MouseEvent('click')); root.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));

@@ -314,6 +314,7 @@ async def test_read_transaction_released_while_dependency_stalls(
         async def artifact(*args):
             return SimpleNamespace(
                 status="attached",
+                purpose="artifact_publish",
                 content_hash=None,
                 namespace="artifacts",
                 object_id="audit",

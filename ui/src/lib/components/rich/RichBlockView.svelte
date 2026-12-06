@@ -12,6 +12,8 @@
   import DashboardBlock from './blocks/DashboardBlock.svelte';
   import DisclosureBlock from './blocks/DisclosureBlock.svelte';
   import DividerBlock from './blocks/DividerBlock.svelte';
+  import MapOffline from './map/MapOffline.svelte';
+  import CalendarOffline from './calendar/CalendarOffline.svelte';
   import FigureBlock from './blocks/FigureBlock.svelte';
   import RichBlockView from './RichBlockView.svelte';
   import GridBlock from './blocks/GridBlock.svelte';
@@ -41,6 +43,16 @@
   // Image-heavy blocks load on demand to keep the standalone entry small.
   $: mediaComponent = type === 'product_comparison' ? import('./blocks/ProductComparisonBlock.svelte')
     : type === 'gallery' ? import('./blocks/GalleryBlock.svelte') : null;
+  // Genealogy blocks render their own loading and empty states; the profile is an overlay.
+  $: genealogyComponent = viewer?.exportMode ? null
+    : type === 'family_tree' ? import('./genealogy/FamilyTreeBlock.svelte')
+    : type === 'person_profile' ? import('./genealogy/PersonProfileBlock.svelte')
+    : type === 'person_grid' ? import('./genealogy/PersonGridBlock.svelte')
+    : type === 'photo_grid' ? import('./genealogy/PhotoGridBlock.svelte')
+    : type === 'map' ? import('./map/MapBlock.svelte')
+    : type === 'calendar' ? import('./calendar/CalendarBlock.svelte') : null;
+  // Live-only blocks: their rows never reach exports, which print the block's fallback instead.
+  const GENEALOGY_TYPES = ['family_tree', 'person_profile', 'person_grid', 'photo_grid', 'map', 'calendar'];
   // Research, decision, agenda and checklist renderers are bundled with the app viewer. The
   // standalone page loads the ones a document uses before it shows it; only a block whose
   // renderer is not loaded yet waits here.
@@ -64,6 +76,22 @@
   {:catch}
     <CustomFallback {block} {mediaUrlFor} notice="The interactive view could not be loaded." />
   {/await}
+{:else if GENEALOGY_TYPES.includes(type)}
+  {#if genealogyComponent}
+    {#await genealogyComponent}
+      {#if type !== 'person_profile'}<div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading"><span>Loading…</span></div>{/if}
+    {:then component}
+      <svelte:component this={component.default} {block} {mediaUrlFor} />
+    {:catch}
+      <p role="status" data-rich-block-error>This block could not be loaded. Reload the page to try again.</p>
+    {/await}
+  {:else if type === 'map'}
+    <MapOffline {block} {mediaUrlFor} />
+  {:else if type === 'calendar'}
+    <CalendarOffline {block} {mediaUrlFor} />
+  {:else if type !== 'person_profile'}
+    <CustomFallback {block} {mediaUrlFor} />
+  {/if}
 {:else}
 {#if block.__data_status === 'stale'}
   <p role="status">Data is stale · {String(block.__data_error ?? 'Evaluation failed')} · {String(block.__source_time ?? '')}</p>
@@ -133,7 +161,7 @@
     dataBlockType="action"
   />
 {:else if type === 'dashboard' || type === 'status' || type === 'status_grid'}
-  <DashboardBlock {block} type={type} />
+  <DashboardBlock {block} {sources} type={type} {mediaUrlFor} />
 {:else if type === 'kv' || type === 'key_value'}
   <KeyValueBlock {block} {type} />
 {:else if type === 'timeline' || type === 'steps'}

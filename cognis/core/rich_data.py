@@ -20,7 +20,7 @@ from pathlib import Path
 from time import monotonic, perf_counter
 from typing import Any
 
-from cognis.core.evaluation_runtime import EvaluationError, EvaluationRuntime
+from cognis.core.evaluation_runtime import MAX_RESULT_BYTES, EvaluationError, EvaluationRuntime
 from cognis.core.rich_sources import resolve_sources
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.models.rich_data import (
@@ -29,6 +29,7 @@ from cognis.models.rich_data import (
     SourceRevision,
     block_definitions,
 )
+from cognis.models.rich_live import LIVE_BLOCKS, photo_refs
 from cognis.rendering.chart_colors import SERIES_COLORS_KEY
 from cognis.rendering.rich_visuals import document_series_colors
 
@@ -77,6 +78,33 @@ def _write_atomically(path: Path, content: bytes) -> None:
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
+
+
+def for_viewer(result: DeliverableDataResponse, shared_choices: bool) -> DeliverableDataResponse:
+    """The data response a viewer reads: shared choice lists only when it asks for them.
+
+    Viewers loaded before shared lists (open tabs during a deploy) read one list
+    per input in `action_options`. Expanding them is bounded like the evaluator's
+    own result, so it never returns more than such a viewer got before. Remove
+    this form in the release after the one that introduced shared lists.
+    """
+    if shared_choices:
+        return result
+    sizes = [
+        len(json.dumps(choices, separators=(",", ":"))) for choices in result.action_choice_sets
+    ]
+    expanded = sum(
+        sizes[index] for inputs in result.action_choices.values() for index in inputs.values()
+    )
+    if expanded > MAX_RESULT_BYTES:
+        raise EvaluationError("evaluation_output_limit")
+    options = {
+        action: {name: result.action_choice_sets[index] for name, index in inputs.items()}
+        for action, inputs in result.action_choices.items()
+    }
+    return result.model_copy(
+        update={"action_options": options, "action_choices": {}, "action_choice_sets": []}
+    )
 
 
 def data_service(session_factory: Any) -> RichDataService:
@@ -271,6 +299,32 @@ class RichDataService:
                 await self._release(pinned)
                 await asyncio.to_thread(directory.cleanup)
 
+    async def sources_containing(self, sources: list[Any], needles: list[str]) -> set[str]:
+        """Needles that occur in any value of these source revisions, searched in the worker."""
+        async with self.runtime.admit() as execute:
+            directory = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="cognis-find-")
+            entries: list[_Staged] = []
+            try:
+                if sum(row.size_bytes or 0 for row in sources) > 128_000_000:
+                    raise EvaluationError("evaluation_input_limit")
+                descriptors = {}
+                for index, row in enumerate(sources):
+                    entry, _ = await self._stage(row)
+                    entries.append(entry)
+                    descriptors[f"source_{index}"] = {"path": entry.path, "format": entry.format}
+                result = await execute(
+                    {
+                        "operation": "find_strings",
+                        "sources": descriptors,
+                        "needles": needles,
+                        "directory": directory.name,
+                    }
+                )
+                return set(result["found"])
+            finally:
+                await self._release(entries)
+                await asyncio.to_thread(directory.cleanup)
+
     async def sql_job(
         self,
         sources: dict[str, Any],
@@ -338,12 +392,14 @@ class RichDataService:
         inputs: dict[str, Any] | None = None,
         page: str | None = None,
         timeout: float | None = None,
+        viewer_email: str | None = None,
     ) -> DeliverableDataResponse:
         """Caller authorizes the deliverable first; source authority is always fresh.
 
         ``page`` evaluates only that page of a ``pages`` document (plus the header
         block a viewer shows above it); ``None`` evaluates the whole document.
-        ``timeout`` replaces the runtime's per-job default.
+        ``timeout`` replaces the runtime's per-job default. ``viewer_email`` is the
+        authenticated reader, bound only in family tree ``home`` queries.
         """
         if page is not None:
             from cognis.rendering.rich_pages import rich_page_roots
@@ -361,6 +417,7 @@ class RichDataService:
                 action=action,
                 inputs=inputs,
                 page=page,
+                viewer_email=viewer_email,
             )
         if action is None:
             response.series_colors = document_series_colors(
@@ -388,8 +445,12 @@ class RichDataService:
         action: str | None = None,
         inputs: dict[str, Any] | None = None,
         page: str | None = None,
+        viewer_email: str | None = None,
     ) -> DeliverableDataResponse:
         payload = row.rich_payload
+        # Only a family tree's home query reads the reader, so only such documents
+        # evaluate (and cache) per reader.
+        viewer = (viewer_email or "").lower() if _reads_viewer(payload) else ""
         now = datetime.now(UTC).isoformat()
         vector = {}
         stages: dict[str, float] = {}
@@ -464,6 +525,7 @@ class RichDataService:
                 "action": action,
                 "inputs": inputs or {},
                 "page": page,
+                "viewer_email": viewer,
             }
             prepared = await execute(job)
             stage_done("parameters")
@@ -474,7 +536,8 @@ class RichDataService:
                     source_vector=vector,
                     params=canonical,
                     options=prepared["options"],
-                    action_options=prepared["action_options"],
+                    action_choices=prepared["action_choices"],
+                    action_choice_sets=prepared["action_choice_sets"],
                     action_defaults=prepared["action_defaults"],
                     inputs=prepared["inputs"],
                     blocks={},
@@ -488,6 +551,7 @@ class RichDataService:
                     canonical,
                     EVALUATOR_VERSION,
                     page,
+                    viewer,
                 ]
             )
             old = self._cache.get(cache_key)
@@ -495,7 +559,7 @@ class RichDataService:
                 self._cache.move_to_end(cache_key)
                 stages["response_cache"] = 1
                 return old[2].model_copy(deep=True)
-            good_key = _key([row.deliverable_id, canonical, page])
+            good_key = _key([row.deliverable_id, canonical, page, viewer])
             try:
                 evaluated = await execute(
                     {
@@ -538,7 +602,8 @@ class RichDataService:
                 source_vector=vector,
                 params=canonical,
                 options=prepared["options"],
-                action_options=prepared.get("action_options", {}),
+                action_choices=prepared.get("action_choices", {}),
+                action_choice_sets=prepared.get("action_choice_sets", []),
                 action_defaults=prepared.get("action_defaults", {}),
                 default_params=prepared["default_params"],
                 invalid_params=prepared["invalid_params"],
@@ -598,7 +663,9 @@ class RichDataService:
                     }
                 )
                 canonical = prepared["params"]
-                previous = self._good.get(_key([row.deliverable_id, canonical, page]))
+                # Options never depend on the reader (only a tree's home query does), so
+                # any reader's candidate may locate the selection; its rows stay per reader.
+                previous = self._good.get(_key([row.deliverable_id, canonical, page, viewer]))
             blocks = {}
             for path in _bound_blocks(payload, page):
                 last = (
@@ -658,15 +725,43 @@ class RichDataService:
             )
 
 
+def _reads_viewer(payload: Any) -> bool:
+    return isinstance(payload, dict) and any(
+        block.get("type") == "family_tree" and "home" in block
+        for block in _bound_blocks(payload).values()
+    )
+
+
 def evaluated_payload(payload: dict[str, Any], response: DeliverableDataResponse) -> dict[str, Any]:
     """Apply transient values to a copy for UI/export; definitions remain immutable."""
     result = copy.deepcopy(payload)
-    result["media_manifest"] = {**result.get("media_manifest", {}), **response.media_manifest}
+    bound = _bound_blocks(result)
+    # Genealogy rows and photos stay in the live viewer: exports show the blocks' fallback,
+    # so a photo only a genealogy block shows never enters an exported file.
+    live_only = {
+        "media_" + ref.removeprefix("art_")
+        for path, block in bound.items()
+        if block.get("type") in LIVE_BLOCKS and path in response.blocks
+        for ref in photo_refs(block["type"], response.blocks[path].fields)
+    } - {
+        "media_" + cell.removeprefix("art_")
+        for path, block in bound.items()
+        if block.get("type") == "data_table" and path in response.blocks
+        for column in block.get("columns", [])
+        if isinstance(column, dict) and column.get("format") == "image"
+        for row in response.blocks[path].fields.get("rows", [])
+        if isinstance(row, dict) and isinstance(cell := row.get(column.get("key")), str)
+    }
+    result["media_manifest"] = {
+        **result.get("media_manifest", {}),
+        **{key: item for key, item in response.media_manifest.items() if key not in live_only},
+    }
     # Static renderers colour charts with the evaluation's document map.
     result[SERIES_COLORS_KEY] = dict(response.series_colors)
-    for path, block in _bound_blocks(result).items():
-        if block.get("type") == "custom":
-            # Static views never run custom code; they render its declared fallback.
+    for path, block in bound.items():
+        if block.get("type") == "custom" or block.get("type") in LIVE_BLOCKS:
+            # Static views never run custom code or show a family's rows; they render the
+            # declared fallback.
             continue
         data = response.blocks.get(path)
         if data and data.status in {"fresh", "stale"}:

@@ -7,6 +7,8 @@
   import Button from '$lib/components/ui/Button.svelte';
   import ResourceRow from './ResourceRow.svelte';
   import ResourceBranch from './ResourceBranch.svelte';
+  import DeleteResourceDialog from './DeleteResourceDialog.svelte';
+  import { announceTrashed } from '$lib/library-trash';
   import type { LibraryFilters, LibraryGroup, LibraryItem } from '$lib/library';
   import { foldsRuns, groupLabel, runLabel } from '$lib/library-runs';
 
@@ -25,6 +27,7 @@
   let error = $state('');
   let cursor = $state<string | null>(null);
   let generation = 0;
+  let deleting = $state<LibraryItem | null>(null);
   // The plain "By project" view keeps its folders closed; trees open down to the matching files.
   const searching = $derived(!!filters.q?.trim() && (levels.length > 1 || levels[0] === 'conversation' || levels[0] === 'run'));
   const storageKey = () => `cognis.library.folders:${JSON.stringify([filters, levels])}`;
@@ -110,7 +113,18 @@
       {/if}
     </div>
   {/each}
-  {#each items as item (item.id)}<ResourceRow {item} {onOpen} runStart={datedItems ? runLabel(item.run_at ?? item.created_at) : ''} />{/each}
+  {#each items as item (item.id)}<ResourceRow {item} {onOpen} onDelete={(target) => { deleting = target; }} runStart={datedItems ? runLabel(item.run_at ?? item.created_at) : ''} />{/each}
+  {#if deleting}
+    {@const target = deleting}
+    <DeleteResourceDialog kind={target.kind} id={target.id} name={target.title || 'this item'} onClose={() => { deleting = null; }}
+      onDeleted={(result) => {
+        // `target` is derived from `deleting`: read it before clearing.
+        const removed = target.id;
+        deleting = null;
+        items = items.filter((item) => item.id !== removed);
+        announceTrashed(result, () => void load());
+      }} />
+  {/if}
   {#if error}
     <div role="alert" class="p-5 text-sm text-danger">{error} <button class="ml-2 underline" onclick={() => load(items.length > 0 || groups.length > 0)}>Retry</button></div>
   {:else if loading}

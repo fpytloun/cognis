@@ -31,6 +31,7 @@ from cognis.core.trusted_evidence import (
 from cognis.models.artifact import ArtifactKind, AttachmentRef
 from cognis.models.channel import ChannelDeliveryDescriptor
 from cognis.models.retry import RetryReason
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.coordination import Lease, database_now, database_now_expression
 from cognis.store.models import (
     ArtifactRecordRow,
@@ -2060,7 +2061,7 @@ class DirectTurnStore:
             now: datetime | None = None
             for durable in payload.attachments:
                 record = records_by_id.get(durable.artifact_id)
-                if record is None or record.status == "deleted" or record.deleted_at is not None:
+                if record is None or not artifact_row_is_live(record):
                     raise PermanentDirectTurnPayloadError(
                         f"Attachment is unavailable: {durable.artifact_id}"
                     )

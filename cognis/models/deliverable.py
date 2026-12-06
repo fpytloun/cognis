@@ -1145,8 +1145,16 @@ SUPPORTED_RICH_BLOCK_TYPES = {
     "source_list",
     "code",
     "custom",
+    "map",
+    "calendar",
+    "family_tree",
+    "person_profile",
+    "person_grid",
+    "photo_grid",
 }
 
+# Languages of the labels the viewer itself writes into blocks (genealogy blocks).
+RICH_LANGUAGES = ("cs", "en")
 _CHILD_BLOCK_KEYS = ("blocks", "children")
 _ITEM_BACKED_BLOCK_TYPES = {"accordion", "gallery", "modal", "tabs"}
 _ARRAY_OBJECT_KEYS = {"assets", "sources", "datasets", "exports"}
@@ -3301,6 +3309,29 @@ def _normalize_block(
     normalized["type"] = block_type
     if block_type == "custom":
         normalized = _normalize_custom_block(normalized, path)
+    if block_type in {"map", "calendar"}:
+        from pydantic import ValidationError
+
+        from cognis.models.rich_calendar import CalendarBlock
+        from cognis.models.rich_map import MapBlock
+
+        model = MapBlock if block_type == "map" else CalendarBlock
+        try:
+            normalized = model.model_validate(normalized).model_dump(
+                mode="json", exclude_defaults=True, by_alias=True
+            )
+        except ValidationError as exc:
+            error = exc.errors()[0]
+            field_path = path
+            for part in error["loc"][:2]:
+                field_path = _json_path(field_path, part)
+            raise RichPayloadValidationError(
+                reason=f"invalid_{block_type}_block",
+                path=field_path,
+                expected=str(error["msg"]).removeprefix("Value error, "),
+            ) from exc
+    if block_type in {"family_tree", "person_profile", "person_grid", "photo_grid"}:
+        normalized = _normalize_genealogy_block(normalized, path)
     from cognis.models.rich_data import BINDABLE_FIELDS, block_definitions, field_definition
 
     definitions = {}
@@ -3603,6 +3634,27 @@ def _normalize_custom_block(block: dict[str, Any], path: str) -> dict[str, Any]:
             expected=str(error["msg"]).removeprefix("Value error, "),
         ) from exc
     return model.model_dump(mode="json", exclude_defaults=True)
+
+
+def _normalize_genealogy_block(block: dict[str, Any], path: str) -> dict[str, Any]:
+    from pydantic import ValidationError
+
+    from cognis.models.rich_genealogy import GENEALOGY_BLOCK_ADAPTER
+
+    try:
+        model = GENEALOGY_BLOCK_ADAPTER.validate_python(block)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        location = [part for part in error["loc"] if isinstance(part, (str, int))][1:]
+        field_path = path
+        for part in location[:2]:
+            field_path = _json_path(field_path, part)
+        raise RichPayloadValidationError(
+            reason=f"invalid_{block['type']}_block",
+            path=field_path,
+            expected=str(error["msg"]).removeprefix("Value error, "),
+        ) from exc
+    return model.model_dump(mode="json", exclude_defaults=True, by_alias=True)
 
 
 def _normalize_hero_badges(value: Any, path: str) -> list[str | dict[str, str]]:
@@ -4037,6 +4089,13 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
         _validate_number_format(normalized["number_format"], "$.number_format")
     if "chart_colors" in normalized:
         validate_chart_colors(normalized["chart_colors"], "$.chart_colors")
+    if "language" in normalized and normalized["language"] not in RICH_LANGUAGES:
+        raise RichPayloadValidationError(
+            reason="invalid_rich_language",
+            path="$.language",
+            expected=f"one of {list(RICH_LANGUAGES)} or omitted (the reader's browser language)",
+            received=normalized["language"],
+        )
     document_counts = _Counts()
     if "pages" in normalized:
         from cognis.models.rich_data import NAME_PATTERN

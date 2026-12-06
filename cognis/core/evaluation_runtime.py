@@ -29,7 +29,19 @@ PASSED_ERRORS = frozenset({INVALID_PARAMETERS, SOURCE_REWRITE_UNSUPPORTED})
 
 
 class EvaluationError(ValueError):
-    """Safe analytics error category; never includes source bytes or SQL."""
+    """Safe analytics error category; never includes source bytes.
+
+    ``message`` carries only a statement's own bounded error() text. ``details`` is
+    a data_sql failure for its caller: DuckDB's class, the failing statement and, for
+    parser, catalog and binder errors of a statement without parameters, its text.
+    """
+
+    def __init__(
+        self, code: str, message: str | None = None, details: dict[str, Any] | None = None
+    ) -> None:
+        super().__init__(code)
+        self.message = message
+        self.details = details
 
 
 @dataclass
@@ -122,7 +134,9 @@ class EvaluationRuntime:
                     raise EvaluationError("evaluation_worker_lost")
                 result = json.loads(output)
                 if "error" in result:
-                    raise EvaluationError(result["error"])
+                    raise EvaluationError(
+                        result["error"], result.get("message"), result.get("details")
+                    )
                 return result["value"]
         except TimeoutError as exc:
             if worker:

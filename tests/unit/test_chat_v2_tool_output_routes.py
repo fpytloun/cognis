@@ -199,14 +199,16 @@ def test_real_scoped_tool_output_routes_authorize_and_page_exactly(
                 other_step.intaris_session_id = "intaris-other-owner"
                 await db.commit()
 
-            for prefix, call_id in (
-                ("tree-a", "call_saved"),
-                ("tree-b", "call_second_saved"),
-                ("tree-c", "call_other_saved"),
+            for prefix, call_id, owner, conversation_id in (
+                ("tree-a", "call_saved", "owner@example.com", "conv-owned"),
+                ("tree-b", "call_second_saved", "owner@example.com", "conv-second"),
+                ("tree-c", "call_other_saved", "other@example.com", "conv-other-owner"),
             ):
                 await app.state.tool_output_store.save(
                     call_id,
                     "\n".join(f"{prefix}-line-{index}" for index in range(1, 1002)),
+                    owner_email=owner,
+                    conversation_id=conversation_id,
                 )
 
         anyio.run(_seed)

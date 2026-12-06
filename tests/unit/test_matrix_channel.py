@@ -92,24 +92,46 @@ class _SyncClient:
 
 
 class _ProfileSyncClient:
+    """Fake homeserver holding uploaded media and the bot's current avatar."""
+
     def __init__(self, *, put_status_codes: list[int] | None = None) -> None:
         self.post_calls: list[tuple[str, bytes | None, dict[str, str] | None]] = []
         self.put_calls: list[tuple[str, dict[str, Any] | None]] = []
         self.put_status_codes = put_status_codes or []
+        self.media: dict[str, bytes] = {}
+        self.avatar_url: str | None = None
+
+    async def get(self, path: str, **kwargs: Any) -> httpx.Response:
+        del kwargs
+        request = httpx.Request("GET", f"https://matrix.example.org{path}")
+        if path.endswith("/avatar_url"):
+            if self.avatar_url is None:
+                return httpx.Response(404, json={"errcode": "M_NOT_FOUND"}, request=request)
+            return httpx.Response(200, json={"avatar_url": self.avatar_url}, request=request)
+        prefix = "/_matrix/client/v1/media/download/example.org/"
+        media_id = path.removeprefix(prefix)
+        if path.startswith(prefix) and media_id in self.media:
+            return httpx.Response(200, content=self.media[media_id], request=request)
+        return httpx.Response(404, json={"errcode": "M_NOT_FOUND"}, request=request)
 
     async def post(self, path: str, **kwargs: Any) -> httpx.Response:
         self.post_calls.append((path, kwargs.get("content"), kwargs.get("headers")))
+        media_id = f"avatar-{len(self.post_calls)}"
+        self.media[media_id] = kwargs["content"]
         request = httpx.Request("POST", f"https://matrix.example.org{path}")
         return httpx.Response(
             200,
-            json={"content_uri": f"mxc://example.org/avatar-{len(self.post_calls)}"},
+            json={"content_uri": f"mxc://example.org/{media_id}"},
             request=request,
         )
 
     async def put(self, path: str, **kwargs: Any) -> httpx.Response:
-        self.put_calls.append((path, kwargs.get("json")))
+        body = kwargs.get("json")
+        self.put_calls.append((path, body))
         request = httpx.Request("PUT", f"https://matrix.example.org{path}")
         status_code = self.put_status_codes.pop(0) if self.put_status_codes else 200
+        if status_code == 200 and path.endswith("/avatar_url") and body:
+            self.avatar_url = body["avatar_url"]
         return httpx.Response(status_code, json={}, request=request)
 
 
@@ -218,6 +240,31 @@ async def test_sync_profile_skips_unchanged_avatar_and_display_name_updates() ->
         {"displayname": "Renamed Bot"},
     )
     assert len(client.put_calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_restarted_adapter_keeps_avatar_already_on_homeserver() -> None:
+    client = _ProfileSyncClient()
+    profile = AgentProfile(
+        name="Cognis Bot",
+        avatar_bytes=b"avatar",
+        avatar_content_type="image/png",
+    )
+    first = _adapter()
+    first._client = client  # type: ignore[assignment] # noqa: SLF001
+    await first.sync_profile(profile)
+    assert client.avatar_url == "mxc://example.org/avatar-1"
+
+    restarted = _adapter()
+    restarted._client = client  # type: ignore[assignment] # noqa: SLF001
+    await restarted.sync_profile(profile)
+
+    assert len(client.post_calls) == 1
+    assert client.avatar_url == "mxc://example.org/avatar-1"
+
+    await restarted.sync_profile(profile.model_copy(update={"avatar_bytes": b"new-avatar"}))
+    assert len(client.post_calls) == 2
+    assert client.avatar_url == "mxc://example.org/avatar-2"
 
 
 @pytest.mark.asyncio

@@ -61,6 +61,14 @@ export function statusPresentation(status: string): StatusPresentation {
     case 'stale': return presentation('Stale', '–', 'unknown');
     case 'disabled': return presentation('Disabled', '–', 'unknown');
     case 'cancelled': return presentation('Cancelled', '–', 'unknown');
+    // Library Trash: restorable, so neutral rather than an error.
+    case 'in_trash': return presentation('In Trash', '·', 'unknown');
+    // Lifecycle rules: a rule's state and how its run ended.
+    case 'rule_active': return presentation('Active', '✓', 'success');
+    case 'rule_monitor': return presentation('Monitor', '◔', 'info');
+    case 'rule_disabled': return presentation('Off', '–', 'unknown');
+    case 'run_capped': return presentation('Stopped at the limit', '!', 'warning');
+    case 'run_not_ready': return presentation('Waiting for indexing', '·', 'unknown');
     // Recordings.
     case 'awaiting_audio': return presentation('Waiting for audio', '·', 'unknown');
     case 'transcribing': return presentation('Transcribing', '↻', 'info');

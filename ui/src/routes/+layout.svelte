@@ -26,11 +26,11 @@
   import { viewportMetrics } from '$lib/stores/viewport';
 
   let { children }: { children: Snippet } = $props();
-  setContext<DocumentWatcher>(DOCUMENT_WATCH, (viewId, id, mode, changed) => {
+  setContext<DocumentWatcher>(DOCUMENT_WATCH, (viewId, id, mode, changed, accessorConversationId) => {
     const unsubscribe = wsClient.subscribe(event => {
       if (event.type === 'document_changed' && event.view_id === viewId) changed(event);
     });
-    const unwatch = wsClient.watchDocument(viewId, id, mode);
+    const unwatch = wsClient.watchDocument(viewId, id, mode, accessorConversationId);
     return () => { unwatch(); unsubscribe(); };
   });
   const publicFeedback = $derived($page.url.pathname === '/feedback');

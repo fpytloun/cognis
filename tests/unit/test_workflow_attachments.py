@@ -93,7 +93,9 @@ def test_metadata_remains_bounded_and_inline_template_is_unavailable():
         output="Published",
         attachments=[{"artifact_id": "art_checkpoint", "content_b64": "YQ=="}],
     )
-    context = WorkflowEngine._deterministic_tool_result_context(result, raw_output=None)
+    context = WorkflowEngine._deterministic_tool_result_context(
+        result, raw_output=None, output_schema=None
+    )
     assert (
         WorkflowRenderer().render_native(
             "{{ result.attachments[0].artifact_id }}", {"result": context}
@@ -105,7 +107,9 @@ def test_metadata_remains_bounded_and_inline_template_is_unavailable():
             "{{ result.attachments[0].content_b64 }}", {"result": context}
         )
     result.attachments[0]["filename"] = "x" * (MAX_CONTEXT_STRING_BYTES + 1)
-    context = WorkflowEngine._deterministic_tool_result_context(result, raw_output=None)
+    context = WorkflowEngine._deterministic_tool_result_context(
+        result, raw_output=None, output_schema=None
+    )
     with pytest.raises(WorkflowRenderError, match="string exceeds size limit"):
         WorkflowRenderer().render_native(
             {"artifact_id": "{{ result.attachments[0].artifact_id }}"}, {"result": context}

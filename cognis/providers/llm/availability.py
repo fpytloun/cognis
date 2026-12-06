@@ -123,6 +123,10 @@ return {'ok', state.generation, token, '0'}
 """
 
 
+def _account_index_key(account: str) -> str:
+    return f"cognis:inference:limit-index:{account}"
+
+
 class InferenceAvailability:
     """Shared circuit admission with an in-memory single-replica implementation."""
 
@@ -130,11 +134,32 @@ class InferenceAvailability:
         self._redis = redis if redis is not None and redis.configured else None
         self._states: dict[str, _State] = {}
         self._blocks: dict[str, float] = {}
+        self._account_limits: dict[str, set[str]] = {}
         self._lock = asyncio.Lock()
 
-    async def limit(self, key: str, *, block_seconds: float = 0) -> float:
-        """Shared known rate/quota reset, independent of route circuit policy."""
+    async def limit(
+        self, key: str, *, block_seconds: float = 0, account: str | None = None
+    ) -> float:
+        """Shared known rate/quota reset, independent of route circuit policy.
+
+        A new block recorded with ``account`` is indexed under that account so a
+        later account-level observation can lift it (``clear_account_limits``).
+        """
         if self._redis is not None:
+            if account and block_seconds > 0:
+                # Index before the block exists, so a clear can never miss it.
+                indexed = await self._redis.eval(
+                    """
+redis.call('SADD', KEYS[1], ARGV[1])
+local ttl = math.ceil(tonumber(ARGV[2]) * 1000)
+if redis.call('PTTL', KEYS[1]) < ttl then redis.call('PEXPIRE', KEYS[1], ttl) end
+return 'ok'
+""",
+                    keys=[_account_index_key(account)],
+                    args=[key, block_seconds],
+                )
+                if indexed not in {"ok", b"ok"}:
+                    raise RedisUnavailableError("Inference limit index unavailable")
             result = await self._redis.eval(
                 """
 local clock = redis.call('TIME')
@@ -160,9 +185,52 @@ return {'ok', tostring(math.max(0, until_time - now))}
         async with self._lock:
             now = time.monotonic()
             self._blocks = {k: end for k, end in self._blocks.items() if end > now}
+            self._account_limits = {
+                name: live
+                for name, keys in self._account_limits.items()
+                if (live := keys & self._blocks.keys())
+            }
             if block_seconds:
                 self._blocks[key] = max(self._blocks.get(key, 0), now + block_seconds)
+                if account:
+                    self._account_limits.setdefault(account, set()).add(key)
             return max(0, self._blocks.get(key, 0) - now)
+
+    async def clear_account_limits(self, account: str) -> int:
+        """Lift known resets for one account after it is observed to be usable again.
+
+        Clears the account's quota block and every indexed target block. A block
+        recorded concurrently after the index read stays until its reset.
+        """
+        if self._redis is not None:
+            raw = await self._redis.eval(
+                "return redis.call('SMEMBERS', KEYS[1])", keys=[_account_index_key(account)]
+            )
+            if not isinstance(raw, (list, tuple)):
+                raise RedisUnavailableError("Inference limit index unavailable")
+            members = [v.decode() if isinstance(v, bytes) else str(v) for v in raw]
+            cleared = 0
+            for key in {account, *members}:
+                deleted = await self._redis.eval(
+                    "return redis.call('DEL', KEYS[1])", keys=[f"cognis:inference:limit:{key}"]
+                )
+                if not isinstance(deleted, int):
+                    # Keep the index so a later observation can still lift the block.
+                    raise RedisUnavailableError("Inference limit state unavailable")
+                cleared += deleted
+            if members:
+                await self._redis.eval(
+                    "return redis.call('SREM', KEYS[1], unpack(ARGV))",
+                    keys=[_account_index_key(account)],
+                    args=members,
+                )
+            return cleared
+        async with self._lock:
+            now = time.monotonic()
+            keys = {account, *self._account_limits.pop(account, set())}
+            return sum(
+                1 for key in keys if (end := self._blocks.pop(key, None)) is not None and end > now
+            )
 
     @staticmethod
     def key(*, target_fingerprint: str, policy: RecoveryPolicy, scope: str) -> str:

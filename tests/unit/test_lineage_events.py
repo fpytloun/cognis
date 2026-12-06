@@ -65,7 +65,7 @@ async def test_savepoints_publish_only_outer_committed_changes(
             mime_type="application/json",
             size_bytes=1,
             kind="file",
-            status="active",
+            status="attached",
         )
         for identifier in identifiers
     ]
@@ -160,6 +160,7 @@ async def test_commit_publishes_locally_and_postgres_notifies_only_on_commit(lin
             "kind": "lineage_changed",
             "scope": {"lineage_id": identifier},
             "revision": identifier,
+            "committed_here": True,
         }
         if listener:
             signal = await asyncio.wait_for(remote.get(), 2)
@@ -258,7 +259,7 @@ async def test_postgres_refreshes_a_watch_on_another_controller(lineage_db) -> N
                 lineage_id=identifier,
                 revision=1,
                 owner_email="owner@example.com",
-                status="active",
+                status="attached",
                 owner_agent_id=agent_id,
                 conversation_id=conversation.conversation_id,
                 namespace="tests",
@@ -325,7 +326,7 @@ async def test_postgres_refreshes_a_watch_on_another_controller(lineage_db) -> N
                     lineage_id=identifier,
                     revision=2,
                     owner_email="owner@example.com",
-                    status="active",
+                    status="attached",
                     owner_agent_id=agent_id,
                     conversation_id=conversation.conversation_id,
                     namespace="tests",

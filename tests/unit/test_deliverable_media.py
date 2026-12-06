@@ -861,6 +861,64 @@ async def test_private_media_enforces_managed_descendant_accessor_scope(
 
 
 @pytest.mark.asyncio
+async def test_followed_definition_follows_managed_descendant_accessor_scope(
+    task_continuation_db,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed_managed_rich_deliverable(task_continuation_db)
+    async with task_continuation_db() as session:
+        session.add(
+            Agent(agent_id="agent-live-sibling", owner_email="owner@example.com", name="Sibling")
+        )
+        await session.flush()
+        await create_conversation(
+            session,
+            "owner@example.com",
+            "agent-live-sibling",
+            "agent_work",
+            conversation_id="conv-live-sibling",
+        )
+        await create_deliverable(
+            session,
+            deliverable_id="dlv_managed_live_read",
+            conversation_id="conv-grandchild",
+            content="Fallback",
+            format="rich",
+            rich={"blocks": [{"type": "markdown", "content": "Managed"}]},
+            artifact_store=task_continuation_db.artifact_store,
+        )
+        await create_deliverable(
+            session,
+            deliverable_id="dlv_managed_live_head",
+            conversation_id="conv-grandchild",
+            content="Fallback",
+            format="rich",
+            rich={"blocks": [{"type": "markdown", "content": "Managed head"}]},
+            supersedes_deliverable_id="dlv_managed_live_read",
+            artifact_store=task_continuation_db.artifact_store,
+        )
+        await session.commit()
+
+    # The viewer of the first revision follows the lineage to its head.
+    url = "/api/v1/deliverables/dlv_managed_live_read/definition"
+    with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
+        allowed = client.get(url, params={"accessor_conversation_id": "conv-controller"})
+        authoring = client.get(url, params={"accessor_conversation_id": "conv-grandchild"})
+        unscoped = client.get(url)
+        sibling = client.get(url, params={"accessor_conversation_id": "conv-live-sibling"})
+    with _client(task_continuation_db, monkeypatch, email="other@example.com") as client:
+        other_user = client.get(url, params={"accessor_conversation_id": "conv-controller"})
+
+    assert allowed.status_code == 200
+    assert allowed.json()["deliverable_id"] == "dlv_managed_live_head"
+    assert authoring.status_code == 200
+    assert authoring.json()["deliverable_id"] == "dlv_managed_live_head"
+    assert unscoped.status_code == 404
+    assert sibling.status_code == 404
+    assert other_user.status_code == 404
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mime_type", "content", "reason"),
     [
@@ -1113,3 +1171,81 @@ async def test_artifact_editorial_card_renders_private_public_and_pdf(
     assert private_media.content == public_media.content == _png()
     assert pdf.status_code == 200
     assert pdf.content.startswith(b"%PDF")
+
+
+@pytest.mark.asyncio
+async def test_custom_source_of_unpublished_managed_output_stays_with_its_owner(
+    task_continuation_db,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core.artifact_revisions import ContentActor, write_artifact_document
+    from cognis.store.project_queries import upsert_project_agent
+    from cognis.store.queries import create_project, create_project_grant
+
+    factory = task_continuation_db
+    await _seed_managed_rich_deliverable(factory)
+    async with factory() as session:
+        project = await create_project(session, owner_email="owner@example.com", name="Family")
+        await upsert_project_agent(
+            session,
+            project_id=project.project_id,
+            agent_id="agent-grandchild",
+            added_by="owner@example.com",
+        )
+        await create_project_grant(
+            session,
+            project_id=project.project_id,
+            granted_by="owner@example.com",
+            grantee_user_email="other@example.com",
+            permission="member",
+        )
+        await create_conversation(
+            session,
+            "other@example.com",
+            "agent-grandchild",
+            "agent_direct",
+            conversation_id="conv-reader",
+        )
+        await session.commit()
+    source, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=ContentActor("owner@example.com", "agent-grandchild", "conv-grandchild", None),
+        content=b"<p>Tree</p>",
+        filename="tree.html",
+        mime_type="text/html",
+        kind="file",
+        purpose="artifact_write",
+    )
+    async with factory() as session:
+        await create_deliverable(
+            session,
+            deliverable_id="dlv_managed_custom",
+            conversation_id="conv-grandchild",
+            content="Fallback",
+            format="rich",
+            rich={
+                "blocks": [
+                    {"type": "custom", "title": "Tree", "source_artifact": source.artifact_id}
+                ]
+            },
+            artifact_store=factory.artifact_store,
+            project_id=project.project_id,
+        )
+        await session.commit()
+
+    url = f"/api/v1/deliverables/dlv_managed_custom/custom-sources/{source.artifact_id}"
+    with _client(factory, monkeypatch, email="owner@example.com") as client:
+        owner = client.get(url, params={"accessor_conversation_id": "conv-controller"})
+    with _client(factory, monkeypatch, email="other@example.com") as client:
+        reader_document = client.get(
+            "/api/v1/deliverables/dlv_managed_custom/definition",
+            params={"accessor_conversation_id": "conv-reader"},
+        )
+        reader = client.get(url, params={"accessor_conversation_id": "conv-reader"})
+
+    assert owner.status_code == 200
+    assert owner.json()["source"] == "<p>Tree</p>"
+    # The reader's own project conversation reaches the document, never its source bytes.
+    assert reader_document.status_code == 200
+    assert reader.status_code == 404

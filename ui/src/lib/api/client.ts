@@ -4,11 +4,18 @@ import type { EntityKind, PalettePage } from '$lib/palette/model';
 import type { VideoJob, VideoPolicy } from '$lib/video';
 import type { UserDataDeleteResult } from '$lib/user-data-deletion';
 import type { AudioJob } from '$lib/types/api';
-import { libraryQuery, type LibraryFilters, type LibraryKind, type LibraryItem, type LibraryPage, type LibraryGroupsPage, type LibraryGroupBy } from '$lib/library';
+import {
+  libraryQuery, type LibraryFilters, type LibraryKind, type LibraryItem, type LibraryPage, type LibraryGroupsPage, type LibraryGroupBy,
+  type StorageBreakdown, type StorageDimension, type StorageGrowth, type StorageLineageOrder, type StorageLineages, type StorageScope, type StorageSummary,
+  type DeletionImpact, type RestoreResult, type TrashEntry, type TrashPage, type TrashResult, type TrashScope,
+} from '$lib/library';
+import type {
+  LifecycleRule, LifecycleRuleInput, LifecycleRulePreview, LifecycleRunItemPage, LifecycleRunPage, PreviewRequest, RuleLevel,
+} from '$lib/library-rules';
 import type { AgentHook, HookAssignment, HookDefinition, HookRun } from '$lib/hooks';
 import { documentCoordination, StaleDocumentError } from '$lib/document-coordination';
 import { hostAllowsObservation } from '$lib/native/host';
-import type { InferenceRoute, InferenceRouteConfig } from '$lib/inference-routes';
+import type { InferenceRoute, InferenceRouteConfig, InferenceRouteScope } from '$lib/inference-routes';
 import { reportError } from '$lib/errors';
 import { fetchWithTimeout, withRequestDeadline, readJsonWithSignal, cancelResponseOnAbort, isFetchTimeoutError, isReplayableBody } from '$lib/api/fetch';
 import { auth } from '$lib/stores/auth';
@@ -566,6 +573,9 @@ export const api = {
     favorite(kind: LibraryKind, id: string, favorite: boolean): Promise<LibraryItem> {
       return request(`/api/v1/library/items/${kind}/${encodeURIComponent(id)}/favorite`, { method: 'PUT', body: JSON.stringify({ favorite }) });
     },
+    labels(kind: LibraryKind, id: string, labels: Record<string, string>, expected_version: string): Promise<LibraryItem> {
+      return request(`/api/v1/library/items/${kind}/${encodeURIComponent(id)}/labels`, { method: 'PUT', body: JSON.stringify({ labels, expected_version }) });
+    },
     list(filters: LibraryFilters, cursor?: string, limit?: number): Promise<LibraryPage> {
       return request(`/api/v1/library/items?${libraryQuery({ ...filters, cursor, limit })}`);
     },
@@ -577,6 +587,72 @@ export const api = {
     },
     content(id: string): Promise<Deliverable> {
       return request(`/api/v1/library/deliverables/${encodeURIComponent(id)}/content`);
+    },
+    deletionImpact(kind: LibraryKind, id: string, scope: TrashScope = 'document'): Promise<DeletionImpact> {
+      return request(`/api/v1/library/items/${kind}/${encodeURIComponent(id)}/deletion-impact?${new URLSearchParams({ scope })}`);
+    },
+    trash(kind: LibraryKind, id: string, body: { scope: TrashScope; include_exclusive_dependencies: boolean; impact_digest: string }): Promise<TrashResult> {
+      return request(`/api/v1/library/items/${kind}/${encodeURIComponent(id)}/trash`, { method: 'POST', body: JSON.stringify(body) });
+    },
+    trashList(options: { projectId?: string | null; cursor?: string } = {}, limit = 50): Promise<TrashPage> {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (options.projectId) params.set('project_id', options.projectId);
+      if (options.cursor) params.set('cursor', options.cursor);
+      return request(`/api/v1/library/trash?${params}`);
+    },
+    restore(trashId: string): Promise<RestoreResult> {
+      return request(`/api/v1/library/trash/${encodeURIComponent(trashId)}/restore`, { method: 'POST' });
+    },
+    deleteNow(trashId: string): Promise<TrashEntry> {
+      return request(`/api/v1/library/trash/${encodeURIComponent(trashId)}`, { method: 'DELETE' });
+    },
+    rules: {
+      list(level: 'user' | 'applicable' | 'instance'): Promise<LifecycleRule[]> {
+        return request(`/api/v1/content-lifecycle/rules?${new URLSearchParams({ level })}`);
+      },
+      create(rule: LifecycleRuleInput): Promise<LifecycleRule> {
+        return request('/api/v1/content-lifecycle/rules', { method: 'POST', body: JSON.stringify(rule) });
+      },
+      update(ruleId: string, rule: LifecycleRuleInput, expectedRevision: number): Promise<LifecycleRule> {
+        return request(`/api/v1/content-lifecycle/rules/${encodeURIComponent(ruleId)}`, {
+          method: 'PUT', body: JSON.stringify({ rule, expected_revision: expectedRevision }),
+        });
+      },
+      remove(ruleId: string, expectedRevision: number): Promise<void> {
+        const params = new URLSearchParams({ expected_revision: String(expectedRevision) });
+        return request(`/api/v1/content-lifecycle/rules/${encodeURIComponent(ruleId)}?${params}`, { method: 'DELETE' });
+      },
+      reorder(level: RuleLevel, ruleIds: string[]): Promise<LifecycleRule[]> {
+        return request('/api/v1/content-lifecycle/rules/order', { method: 'PUT', body: JSON.stringify({ level, rule_ids: ruleIds }) });
+      },
+      preview(body: PreviewRequest): Promise<LifecycleRulePreview> {
+        // A preview only reads, so it leaves in-flight metadata reads alone.
+        return request('/api/v1/content-lifecycle/rules/preview', { method: 'POST', body: JSON.stringify(body), readOnly: true });
+      },
+      runs(ruleId: string, cursor?: string): Promise<LifecycleRunPage> {
+        const params = new URLSearchParams({ limit: '20' });
+        if (cursor) params.set('cursor', cursor);
+        return request(`/api/v1/content-lifecycle/rules/${encodeURIComponent(ruleId)}/runs?${params}`);
+      },
+      runItems(runId: string, cursor?: string): Promise<LifecycleRunItemPage> {
+        const params = new URLSearchParams({ limit: '50' });
+        if (cursor) params.set('cursor', cursor);
+        return request(`/api/v1/content-lifecycle/runs/${encodeURIComponent(runId)}/items?${params}`);
+      },
+    },
+    storage: {
+      summary(scope: StorageScope): Promise<StorageSummary> {
+        return request(`/api/v1/library/storage/summary?${new URLSearchParams({ scope })}`);
+      },
+      breakdown(scope: StorageScope, dimension: StorageDimension): Promise<StorageBreakdown> {
+        return request(`/api/v1/library/storage/breakdown?${new URLSearchParams({ scope, dimension })}`);
+      },
+      lineages(scope: StorageScope, order: StorageLineageOrder, limit = 10): Promise<StorageLineages> {
+        return request(`/api/v1/library/storage/lineages?${new URLSearchParams({ scope, order, limit: String(limit) })}`);
+      },
+      growth(scope: StorageScope, days = 30): Promise<StorageGrowth> {
+        return request(`/api/v1/library/storage/growth?${new URLSearchParams({ scope, days: String(days) })}`);
+      },
     },
   },
   auth: {
@@ -2693,14 +2769,14 @@ export const api = {
     list(): Promise<{ routes: InferenceRoute[] }> {
       return request('/api/v1/inference-routes');
     },
-    create(config: InferenceRouteConfig): Promise<InferenceRoute> {
+    create(config: InferenceRouteConfig, ownerScope: InferenceRouteScope): Promise<InferenceRoute> {
       return request('/api/v1/inference-routes', {
-        method: 'POST', body: JSON.stringify(config)
+        method: 'POST', body: JSON.stringify({...config, owner_scope: ownerScope})
       });
     },
-    update(route: InferenceRoute, config: InferenceRouteConfig): Promise<InferenceRoute> {
+    update(route: InferenceRoute, config: InferenceRouteConfig, ownerScope: InferenceRouteScope): Promise<InferenceRoute> {
       return request(`/api/v1/inference-routes/${encodeURIComponent(route.route_id)}`, {
-        method: 'PUT', body: JSON.stringify({config, expected_revision: route.revision})
+        method: 'PUT', body: JSON.stringify({config, expected_revision: route.revision, owner_scope: ownerScope})
       });
     },
     remove(route: InferenceRoute): Promise<{deleted: boolean}> {

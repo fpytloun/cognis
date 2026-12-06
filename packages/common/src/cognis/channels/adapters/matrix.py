@@ -860,9 +860,15 @@ class MatrixAdapter(BaseChannelAdapter):
                 self._display_name = profile.effective_name
                 changed = True
             if profile.avatar_bytes and profile.avatar_content_type:
-                avatar_signature = hashlib.sha256(
-                    profile.avatar_content_type.encode() + b"\0" + profile.avatar_bytes
-                ).hexdigest()
+                avatar_signature = hashlib.sha256(profile.avatar_bytes).hexdigest()
+                # A new adapter instance starts without the cached signature, so
+                # compare with the avatar already on the homeserver. Every avatar
+                # change emits a member event in each joined room.
+                if (
+                    self._synced_avatar_signature != avatar_signature
+                    and await self._current_avatar_signature() == avatar_signature
+                ):
+                    self._synced_avatar_signature = avatar_signature
                 if self._synced_avatar_signature != avatar_signature:
                     upload_resp = await self._client.post(
                         "/_matrix/media/v3/upload",
@@ -891,6 +897,39 @@ class MatrixAdapter(BaseChannelAdapter):
                 extra={"extra_data": {"account_id": self.account_id}},
                 exc_info=True,
             )
+
+    async def _current_avatar_signature(self) -> str | None:
+        """Return the SHA-256 of the avatar currently set on the homeserver."""
+        if self._client is None:
+            return None
+        resp = await self._client.get(f"/_matrix/client/v3/profile/{self._user_id}/avatar_url")
+        if resp.status_code == 404:
+            return None
+        self._raise_for_status(resp, "Matrix avatar lookup failed")
+        avatar_url = resp.json().get("avatar_url")
+        if not isinstance(avatar_url, str) or not avatar_url:
+            return None
+        media = await self._download_mxc(avatar_url)
+        # Purged media cannot match; let the caller replace it with a fresh upload.
+        if media is None or media.status_code == 404:
+            return None
+        self._raise_for_status(media, "Matrix avatar download failed")
+        return hashlib.sha256(media.content).hexdigest()
+
+    async def _download_mxc(self, mxc_url: str) -> httpx.Response | None:
+        if self._client is None or not mxc_url.startswith("mxc://"):
+            return None
+        _, rest = mxc_url.split("mxc://", 1)
+        try:
+            server_name, media_id = rest.split("/", 1)
+        except ValueError:
+            return None
+        # Prefer the authenticated media endpoint (MSC3916 / Synapse ≥1.95).
+        # Fall back to the legacy unauthenticated path for older homeservers.
+        resp = await self._client.get(f"/_matrix/client/v1/media/download/{server_name}/{media_id}")
+        if resp.status_code == 404:
+            resp = await self._client.get(f"/_matrix/media/v3/download/{server_name}/{media_id}")
+        return resp
 
     async def send_typing(self, chat_id: str) -> None:
         """Send typing indicator."""
@@ -1063,23 +1102,16 @@ class MatrixAdapter(BaseChannelAdapter):
         message: InboundMessage,
         attachment: MediaAttachment,
     ) -> tuple[bytes, str, str] | None:
-        if self._client is None or not attachment.url or not attachment.url.startswith("mxc://"):
+        if not attachment.url:
             return None
-        _, rest = attachment.url.split("mxc://", 1)
-        try:
-            server_name, media_id = rest.split("/", 1)
-        except ValueError:
+        resp = await self._download_mxc(attachment.url)
+        if resp is None:
             return None
-        # Prefer the authenticated media endpoint (MSC3916 / Synapse ≥1.95).
-        # Fall back to the legacy unauthenticated path for older homeservers.
-        resp = await self._client.get(f"/_matrix/client/v1/media/download/{server_name}/{media_id}")
-        if resp.status_code == 404:
-            resp = await self._client.get(f"/_matrix/media/v3/download/{server_name}/{media_id}")
         self._raise_for_status(resp, "Matrix attachment download failed")
         return (
             resp.content,
             attachment.mime_type or resp.headers.get("content-type", "application/octet-stream"),
-            attachment.filename or media_id,
+            attachment.filename or attachment.url.rsplit("/", 1)[-1],
         )
 
     def _remember_event_id(self, event_id: str) -> bool:

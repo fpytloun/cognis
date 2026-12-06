@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from cognis.core.chat_modes import has_read_operation
 from cognis.models.program import (
     PROGRAM_TOOL_SEARCH_MAX_RESULTS,
     ProgramToolDescriptor,
@@ -104,7 +105,9 @@ def program_tool_exclusion_reason(
         return "tool source is not controller-governable"
     if workflow and definition.category in {"memory", "knowledgebase"}:
         return "model-backed tools are not available to workflow programs"
-    if read_only_required and definition.read_only is not True:
+    # A read-only plan admits a tool with a read operation; each call is then
+    # held to a read operation when it is dispatched.
+    if read_only_required and not has_read_operation(definition):
         return "tool is not marked read-only"
     if exclude_model_invoking and (
         definition.name in _MODEL_INVOKING_NAMES

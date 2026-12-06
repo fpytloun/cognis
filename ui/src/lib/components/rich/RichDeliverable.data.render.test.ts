@@ -352,6 +352,36 @@ describe('RichDeliverable data/dashboard rendering', () => {
     expect(container.querySelectorAll('.metric-sparkline polyline')).toHaveLength(1);
   });
 
+  const containedMetric = {
+    type: 'metric', title: 'Spotřeba', value: 49.2, unit: 'massg', tone: 'positive', description: 'Průměr za 7 dní',
+    delta: -3.5, delta_unit: 'percent', delta_polarity: 'lower_is_better', delta_detail: '−1,8 g proti minulému týdnu',
+    sparkline: [{ x: '2026-11-01', y: 52 }, { x: '2026-11-15', y: 50.5 }, { x: '2026-11-29', y: 49.2 }],
+  };
+  it.each([
+    ['top level', containedMetric],
+    ['dashboard', { type: 'dashboard', title: 'Přehled', blocks: [containedMetric] }],
+    ['grid', { type: 'grid', blocks: [containedMetric] }],
+    ['columns', { type: 'columns', blocks: [containedMetric] }],
+    ['stack', { type: 'stack', blocks: [containedMetric] }],
+    ['section', { type: 'section', title: 'Přehled', blocks: [containedMetric] }],
+  ])('renders a metric inside %s with its unit, typed delta and sparkline', async (_, block) => {
+    const { container } = render(RichDeliverable, {
+      payload: { number_format: { locale: 'cs-CZ' }, blocks: [block] },
+    });
+
+    await screen.findByText('Spotřeba');
+    const metric = container.querySelector('.rich-metric')!;
+    expect(metric).toHaveClass('tone-positive');
+    expect(metric.querySelector('.rich-metric-value')?.textContent).toBe('49,2\u00a0g');
+    const delta = metric.querySelector('button.metric-delta')!;
+    expect(delta).toHaveAttribute('data-delta-tone', 'positive');
+    expect(delta.textContent).toContain('▼−3,5\u00a0%');
+    expect(delta).toHaveAccessibleName('−3,5\u00a0%: −1,8 g proti minulému týdnu');
+    expect(metric.querySelectorAll('.metric-sparkline polyline')).toHaveLength(1);
+    expect(metric.querySelector('p')).toHaveTextContent('Průměr za 7 dní');
+    expect(container.querySelector('.rich-block-list details')).toBeNull();
+  });
+
   it('opens the delta detail on a touch tap and closes it on a second tap', async () => {
     const { container } = render(RichDeliverable, {
       payload: { blocks: [{ type: 'metric', title: 'Km', value: 1, delta: 2, delta_unit: 'percent', delta_detail: '+20 km' }] },

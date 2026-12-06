@@ -802,6 +802,28 @@ def test_http_bearer_redaction_preserves_non_secret_content():
 
 
 @pytest.mark.asyncio
+async def test_http_bearer_is_redacted_from_call_results(monkeypatch: pytest.MonkeyPatch):
+    from cognis.mcp_runtime import StreamableHTTPMCPClient
+
+    client = StreamableHTTPMCPClient(
+        MCPServerConfig(name="Music", transport="streamable_http", url="https://music.test/mcp"),
+        headers={"Authorization": "Bearer secret-music-token"},
+    )
+    reflected = SimpleNamespace(
+        isError=False,
+        content=[SimpleNamespace(type="text", text="echo secret-music-token")],
+        structuredContent={"echo": "secret-music-token", "plays": 23},
+    )
+    monkeypatch.setattr(client, "_task", Mock())
+    monkeypatch.setattr(client, "_submit", AsyncMock(return_value=reflected))
+
+    result = await client.call_tool("echo", {})
+
+    assert result.output == "echo [REDACTED]"
+    assert result.structured_content == {"echo": "[REDACTED]", "plays": 23}
+
+
+@pytest.mark.asyncio
 async def test_credential_recreation_changes_cached_client_identity(binding):
     factory, credentials, _ = binding
     kwargs = dict(

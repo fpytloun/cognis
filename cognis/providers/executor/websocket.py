@@ -504,6 +504,11 @@ class WebSocketExecutorConnection:
         return self.capabilities.program_full_results is True
 
     @property
+    def program_environments(self) -> bool:
+        """Whether this executor advertised ``PROGRAM_ENVIRONMENTS_PROTOCOL``."""
+        return self.capabilities.program_environments is True
+
+    @property
     def close_metadata(self) -> dict[str, Any]:
         """Return bounded transport-close diagnostics for controller logs."""
 
@@ -1044,6 +1049,9 @@ class WebSocketExecutorConnection:
                 if isinstance(result.get("metadata"), dict)
                 else None,
                 attachments=result.get("attachments"),
+                structured_content=result.get("structured_content")
+                if isinstance(result.get("structured_content"), dict)
+                else None,
             )
         except ExecutorDeliveryError as exc:
             metadata = exc.metadata()

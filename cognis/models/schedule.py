@@ -17,6 +17,8 @@ class ScheduleType(StrEnum):
     CRON = "cron"
     INTERVAL = "interval"
     ONE_SHOT = "one_shot"
+    # Fires only on artifact triggers and precheck wake times.
+    TRIGGER = "trigger"
 
 
 class ScheduleRunStatus(StrEnum):
@@ -202,4 +204,6 @@ def describe_schedule(schedule: ScheduleModel) -> str:
         return describe_interval(schedule.interval_seconds)
     if schedule.schedule_type == ScheduleType.ONE_SHOT and schedule.one_shot_at:
         return f"Once at {schedule.one_shot_at.strftime('%Y-%m-%d %H:%M %Z')}"
+    if schedule.schedule_type == ScheduleType.TRIGGER:
+        return "When its documents change"
     return "Unknown schedule"

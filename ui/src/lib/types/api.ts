@@ -3153,6 +3153,18 @@ export interface Schedule {
   last_run_status: string | null;
   consecutive_errors: number;
   disabled_reason: string | null;
+  /** Runs the workflow's leading deterministic steps before creating a task. */
+  precheck: boolean;
+  last_checked_at: string | null;
+  last_check_outcome: 'idle' | 'dispatched' | 'failed' | 'bypassed' | null;
+  last_check_summary: string | null;
+  consecutive_check_errors: number;
+  /** Idle checks since the last fire that created a task. */
+  idle_checks_since_run: number;
+  /** Artifact or deliverable lineages whose new revision runs the precheck. */
+  trigger_lineages: string[];
+  /** A requested check that has not started yet. */
+  recheck_requested_at: string | null;
   created_by: string;
   created_at: string | null;
   updated_at: string | null;

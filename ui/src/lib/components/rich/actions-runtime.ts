@@ -37,6 +37,8 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
     savedTimers.set(pendingId, setTimeout(() => drop(pendingId), SAVED_MS));
   }
   function failure(run: ActionRun): string {
+    // The document's own check explains itself; refreshing would not change its answer.
+    if (run.error_source === 'document' && run.error) return run.error;
     return `${run.error || 'The run did not complete.'} ${REFRESH_HINT}`;
   }
   // A completed run is only shown as saved once a data load that started after the completion was applied.

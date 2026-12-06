@@ -8,6 +8,9 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import ValidationError
+
+from cognis.core.history_replay import recorded_tool_output
 from cognis.models.session import (
     EventAppendResult,
     EventPaginationError,
@@ -303,6 +306,38 @@ async def read_canonical_tool_pairs(
     return {
         call_id: (call_events.get(call_id), result_events.get(call_id)) for call_id in tool_names
     }
+
+
+def raw_output_digest(raw_output: str) -> str:
+    """Content-free identity of a raw tool output, recorded beside its canonical result."""
+    return hashlib.sha256(raw_output.encode("utf-8")).hexdigest()
+
+
+def canonical_tool_result(event: dict[str, Any]) -> ToolResult:
+    """Rebuild the settled result one canonical tool_result event records.
+
+    Events keep the model-visible output (``result``; ``output`` in older and
+    recovery-appended events), not the raw full output. ``has_full_output`` and
+    ``recovery_call_id`` locate the full copy in the tool output store.
+    """
+    data = event["data"]
+    output = recorded_tool_output(data)
+    if output is None:
+        raise CanonicalToolHistoryError("canonical tool_result has no recorded output")
+    metadata = dict(data["metadata"]) if isinstance(data.get("metadata"), dict) else {}
+    for key in ("has_full_output", "recovery_call_id", "tool_output_artifact_id"):
+        if key in data:
+            metadata.setdefault(key, data[key])
+    try:
+        return ToolResult(
+            output=output,
+            is_error=data.get("is_error") is True,
+            duration_ms=data.get("duration_ms"),
+            metadata=metadata,
+            attachments=data.get("attachments"),
+        )
+    except ValidationError as exc:
+        raise CanonicalToolHistoryError("canonical tool_result is malformed") from exc
 
 
 async def restore_missing_tool_call(

@@ -44,7 +44,12 @@ async def task_control_access_error(
     task: Task,
     control_task_id: str | None,
 ) -> str | None:
-    """Revalidate primary-owner chat authority without treating a UI marker as a grant."""
+    """Revalidate primary-owner chat authority without treating a UI marker as a grant.
+
+    A task step of the owner's own primary agent has the same owner scope.
+    """
+    if access.workflow_step and control_task_id is None:
+        return await _task_step_access_error(session, access=access, task=task)
     if (
         not access.is_root_owner_primary_chat
         or access.task_id
@@ -95,7 +100,51 @@ async def task_control_access_error(
         or (chat.context_data or {}).get("task_id") != task.task_id
     ):
         return "task_control_binding_revoked"
-    for project_id in {chat.project_id, task.project_id} - {None}:
+    return await _task_project_access_error(
+        session, access=access, task=task, project_ids={chat.project_id, task.project_id}
+    )
+
+
+async def _task_step_access_error(
+    session: AsyncSession, *, access: RuntimeAccessContext, task: Task
+) -> str | None:
+    if (
+        not access.task_id
+        or not access.step_run_id
+        or not access.user_email
+        or access.user_email != access.agent_owner_email
+        or access.agent_type != "primary"
+        or access.parent_session_id is not None
+        or access.delegation_mode
+    ):
+        return "task_control_owner_task_step_required"
+    agent = await get_agent(session, str(access.agent_id))
+    if (
+        agent is None
+        or agent.owner_email != access.user_email
+        or agent.agent_type != "primary"
+        or agent.is_system
+        or agent.status != "active"
+    ):
+        return "task_control_agent_access_denied"
+    running_task = await get_task(session, access.task_id)
+    if running_task is None or running_task.created_by != access.user_email:
+        return "task_control_owner_task_step_required"
+    if task.created_by != access.user_email:
+        return "task_control_task_access_denied"
+    return await _task_project_access_error(
+        session, access=access, task=task, project_ids={task.project_id}
+    )
+
+
+async def _task_project_access_error(
+    session: AsyncSession,
+    *,
+    access: RuntimeAccessContext,
+    task: Task,
+    project_ids: set[str | None],
+) -> str | None:
+    for project_id in project_ids - {None}:
         project, role = await resolve_project_role_by_id(
             session, str(project_id), str(access.user_email)
         )

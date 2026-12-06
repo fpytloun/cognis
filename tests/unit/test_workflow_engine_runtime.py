@@ -2150,6 +2150,105 @@ async def test_execute_run_step_marks_step_run_failed_when_agent_loop_raises(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "rendered", "error"),
+    [
+        ("Handle {{ steps.due.outputs.items | tojson }}.", 'Handle ["a", "b"].', None),
+        ("Handle everything due.", None, None),
+        ("Handle {{ steps.due.outputs.items | nosuchfilter }}.", None, "could not be rendered"),
+    ],
+)
+async def test_execute_run_step_renders_prompt_with_earlier_step_outputs(
+    monkeypatch: pytest.MonkeyPatch, prompt: str, rendered: str | None, error: str | None
+) -> None:
+    engine = _build_engine()
+    state = WorkflowState(
+        step_outputs={"due": {"summary": "2 due", "outputs": {"items": ["a", "b"]}}}
+    )
+    task = TaskModel(
+        task_id="task-1",
+        title="Task",
+        created_by="user@example.com",
+        agent_id="agent-1",
+        workflow_state=state,
+    )
+    step_def = StepDefinition(name="act", type="run", prompt=prompt, require_deliverable=False)
+    workflow = Workflow(workflow_id="wf:test", name="Test", steps=[step_def])
+    agent = SimpleNamespace(
+        agent_id="agent-1",
+        agent_type="primary",
+        owner_email="user@example.com",
+        is_system=False,
+        agent_profiles={},
+        default_agent_profile_id=None,
+        llm_config=None,
+    )
+    session = SimpleNamespace(
+        session_id="sess-1",
+        intaris_session_id="sess-1",
+        user_email="user@example.com",
+        parent_session_id=None,
+        delegation_mode="primary",
+        status="active",
+    )
+    seen: list[StepContext] = []
+
+    async def _run_step(ctx: StepContext, **kwargs: object) -> StepOutput:
+        del kwargs
+        seen.append(ctx)
+        return StepOutput(summary="done")
+
+    async def _none(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+    async def _step_run(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args, kwargs
+        return SimpleNamespace()
+
+    async def _runtime(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args, kwargs
+        return SimpleNamespace(
+            tool_registry=None,
+            rebuild_tool_registry=None,
+            executor_connection=None,
+            executor_environment=None,
+            refresh_executor_pool=None,
+            runtime_info=None,
+            cleanup=lambda: asyncio.sleep(0),
+        )
+
+    monkeypatch.setattr(engine, "_resolve_step_agents", AsyncMock(return_value=(agent, agent)))
+    monkeypatch.setattr(
+        engine,
+        "_reuse_or_create_step_session",
+        AsyncMock(return_value=(SimpleNamespace(conversation_id="conv-1"), session, False)),
+    )
+    monkeypatch.setattr(
+        engine,
+        "_create_step_session",
+        AsyncMock(return_value=(SimpleNamespace(conversation_id="conv-1"), session)),
+    )
+    monkeypatch.setattr(engine, "_resolve_step_runtime", _runtime)
+    monkeypatch.setattr(engine._agent_loop, "run_step", _run_step, raising=False)
+    monkeypatch.setattr("cognis.core.workflow_engine.get_latest_step_run_for_task_step", _none)
+    monkeypatch.setattr("cognis.core.workflow_engine.create_step_run", _step_run)
+    monkeypatch.setattr("cognis.core.workflow_engine.update_step_run", AsyncMock(return_value=True))
+
+    output, _step_run_id = await engine._execute_run_step(task, step_def, state, workflow)
+
+    assert output is not None
+    if error is not None:
+        assert seen == []
+        assert error in (output.error or "")
+        assert "'act'" in (output.error or "")
+    else:
+        assert output.error is None
+        assert seen[0].rendered_step_prompt == rendered
+        # The owner's template stays the step instruction.
+        assert seen[0].step_definition.prompt == prompt
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("recovering", [False, True])
 @pytest.mark.parametrize(
     ("require_deliverable", "original_error"),

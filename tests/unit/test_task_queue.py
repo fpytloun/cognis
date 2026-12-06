@@ -79,6 +79,8 @@ async def _bootstrap_db(tmp_path: object) -> tuple[object, object]:
     [
         ("owner_configured", None, "owner_configured"),
         ("owner_configured", "agent-1", "agent_composed"),
+        ("owner_delegated", "agent-1", "owner_delegated"),
+        (None, "agent-1", "agent_composed"),
         (None, None, None),
     ],
 )
@@ -108,7 +110,9 @@ async def test_task_creation_origin_round_trip(tmp_path, origin, creator, expect
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["deleted", "agent_edit", "owner_edit", "matched"])
+@pytest.mark.parametrize(
+    "scenario", ["deleted", "agent_edit", "delegated_edit", "owner_edit", "matched"]
+)
 async def test_agent_workflow_edit_revokes_schedule_and_detached_task_origin(tmp_path, scenario):
     from cognis.core.workflow_management import create_user_workflow, update_user_workflow
     from cognis.core.workflow_step_scope import WorkflowStepScope, refresh_scope_origin
@@ -153,7 +157,11 @@ async def test_agent_workflow_edit_revokes_schedule_and_detached_task_origin(tmp
                 session_factory=factory,
                 owner_email="user@test.com",
                 workflow_id=workflow.workflow_id,
-                agent_composed=scenario != "owner_edit",
+                # delegated_edit: the owner's own agent acting for the owner.
+                editing_agent_id=None if scenario == "owner_edit" else "agent-1",
+                editor_origin=(
+                    "owner_delegated" if scenario == "delegated_edit" else "agent_composed"
+                ),
                 payload={
                     "steps": [
                         {
@@ -168,6 +176,10 @@ async def test_agent_workflow_edit_revokes_schedule_and_detached_task_origin(tmp
             schedule = await get_schedule(db, "sched_origin")
             if scenario in {"deleted", "agent_edit"}:
                 assert schedule.creation_origin == "agent_composed"
+            if scenario == "delegated_edit":
+                # Still granting, now attributed to the agent that wrote the definition.
+                assert schedule.creation_origin == "owner_delegated"
+                assert schedule.configured_by_agent_id == "agent-1"
             row = await create_task(
                 db,
                 task_id="task_stale_origin",
@@ -189,7 +201,8 @@ async def test_agent_workflow_edit_revokes_schedule_and_detached_task_origin(tmp
             current = await WorkflowRegistry(factory).get(workflow.workflow_id)
             state = pin_effective_workflow(WorkflowState(), current)
         task.workflow_state = state
-        scope_task, reason = await refresh_scope_origin(task, factory)
+        scope_origin = await refresh_scope_origin(task, factory)
+        scope_task, reason = scope_origin.task, scope_origin.reason
         expected = "owner_configured" if scenario == "matched" else "agent_composed"
         assert scope_task.creation_origin == expected
         assert reason == (
@@ -270,6 +283,36 @@ async def test_agent_workflow_edit_revokes_schedule_and_detached_task_origin(tmp
             )
             assert result.metadata["evaluation"]["decision"] == "escalate"
             executor.tool_execute.assert_not_awaited()
+        if scenario == "delegated_edit":
+            # A run pinned to the agent's definition is authorized by that agent.
+            current = await WorkflowRegistry(factory).get(workflow.workflow_id)
+            task.workflow_state = pin_effective_workflow(WorkflowState(), current)
+            fresh = await refresh_scope_origin(task, factory)
+            assert fresh.reason is None
+            assert fresh.task.creation_origin == "owner_delegated"
+            assert fresh.authorizing_agent_id == "agent-1"
+            # The owner then replaces the agent's definition: it stays granting,
+            # and no agent is named as the author of the owner's code.
+            await update_user_workflow(
+                session_factory=factory,
+                owner_email="user@test.com",
+                workflow_id=workflow.workflow_id,
+                payload={
+                    "steps": [
+                        {
+                            "name": "inspect",
+                            "type": "tool_call",
+                            "tool_call": {"tool": "bash", "args": {"command": "date"}},
+                        }
+                    ]
+                },
+            )
+            current = await WorkflowRegistry(factory).get(workflow.workflow_id)
+            task.workflow_state = pin_effective_workflow(WorkflowState(), current)
+            fresh = await refresh_scope_origin(task, factory)
+            assert fresh.reason is None
+            assert fresh.task.creation_origin == "owner_delegated"
+            assert fresh.authorizing_agent_id is None
     finally:
         await engine.dispose()
 
@@ -414,6 +457,31 @@ async def test_ready_publication_observes_committed_state(tmp_path: object) -> N
         assert await queue._try_transition_to_ready(task_id)
         publish.assert_awaited_once()
         assert queue._wake_event.is_set()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_submit_persists_initial_workflow_state(tmp_path: object) -> None:
+    engine, factory = await _bootstrap_db(tmp_path)
+    try:
+        queue = TaskQueue(
+            session_factory=factory,
+            workflow_engine=AsyncMock(),
+            workflow_registry=WorkflowRegistry(factory),
+            event_bus=EventBus(),
+        )
+        state = WorkflowState(current_step_index=2)
+        task = await queue.submit(
+            created_by="user@test.com",
+            agent_id="agent-1",
+            title="Seeded submission",
+            workflow_state=state,
+        )
+        assert task.workflow_state == state
+        async with factory() as session:
+            row = await get_task(session, task.task_id)
+            assert row.workflow_state == state.model_dump(mode="json")
     finally:
         await engine.dispose()
 
@@ -1293,6 +1361,10 @@ async def test_rerun_task_clones_terminal_task_with_dependencies(tmp_path: objec
                 step_profile_id="office-lite",
                 task_id="task_original",
             )
+            original.result_data = {
+                "vars": {"journal": "art_1"},
+                "final_content": "Old result",
+            }
             await add_task_dependency(session, original.task_id, dependency.task_id, required=False)
             await session.commit()
 
@@ -1357,6 +1429,8 @@ async def test_rerun_task_clones_terminal_task_with_dependencies(tmp_path: objec
             assert cloned.working_directory == "/tmp/workspace/subdir"
             # A rerun keeps the task's step profile, including a hard boundary.
             assert cloned.step_profile_id == "office-lite"
+            # Schedule vars are inputs: the rerun keeps them, not the old result.
+            assert cloned.result_data == {"vars": {"journal": "art_1"}}
             assert cloned.status == "ready"
             assert len(dependencies) == 1
             assert dependencies[0].depends_on == "task_dependency"

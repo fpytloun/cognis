@@ -30,8 +30,13 @@ async def resolve_sources(
             )
         ).all()
     }
-    lineages = {r.lineage_id or r.artifact_id for r in declared.values()}
-    # Include tombstones: deleting a head must not resurrect its predecessor.
+    # A declared ID whose row is gone still names its lineage when it was the
+    # lineage root (lineage IDs are root IDs), so thinning the root breaks nothing.
+    lineages = {r.lineage_id or r.artifact_id for r in declared.values()} | {
+        d["artifact"] for d in declarations.values() if d["artifact"] not in declared
+    }
+    # Rank every row, trashed and tombstoned ones too: a head that is in Trash or
+    # deleted must not resurrect its predecessor (a head goes only with its document).
     ranked = (
         sa.select(
             ArtifactRecordRow.artifact_id,
@@ -70,11 +75,10 @@ async def resolve_sources(
     result: dict[str, ArtifactRecordRow] = {}
     for name, declaration in declarations.items():
         base = declared.get(declaration["artifact"])
-        lineage = (base.lineage_id or base.artifact_id) if base else None
+        lineage = (base.lineage_id or base.artifact_id) if base else declaration["artifact"]
         row = by_id.get(declaration["pinned"]) if declaration.get("pinned") else heads.get(lineage)
         authorized = (
             row is not None
-            and base is not None
             and (row.lineage_id or row.artifact_id) == lineage
             and await artifact_authorized_for_conversation(
                 session,

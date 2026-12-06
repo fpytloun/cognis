@@ -23,6 +23,8 @@ from cognis.core.speech_models import (
     SpeechRequest,
 )
 from cognis.logging import get_logger
+from cognis.store.content_liveness import artifact_row_is_live
+from cognis.store.document_locks import hold_content
 from cognis.store.models import AudioJobRow
 from cognis.store.queries import get_artifact_record
 
@@ -120,6 +122,10 @@ class AudioJobService:
         )
         try:
             async with self.sessions() as session:
+                # A running job uses its source: a Trash of it and this job never
+                # both commit.
+                if await hold_content(session, exact=[request.source_ref]):
+                    raise PermissionError("Document not found")
                 session.add(row)
                 await session.commit()
         except IntegrityError:
@@ -158,9 +164,9 @@ class AudioJobService:
                 else None
             )
         for record in records:
-            if record and record.owner_email == owner and record.status != "deleted":
+            if record and record.owner_email == owner and artifact_row_is_live(record):
                 parts.append(await self.speech.part(record))
-        if script and script.owner_email == owner and script.status != "deleted":
+        if script and script.owner_email == owner and artifact_row_is_live(script):
             script_url = await self.speech.artifacts.async_get_public_url(
                 script.namespace, script.object_id, script.filename
             )

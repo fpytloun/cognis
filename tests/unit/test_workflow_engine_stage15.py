@@ -1695,6 +1695,106 @@ async def test_preferred_channel_delivery_falls_back_to_agent_direct_chat(
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_direct_result_does_not_republish_the_summary_of_a_non_live_document(
+    tmp_path: object,
+) -> None:
+    engine, session_factory = await _runtime(tmp_path)
+    guardrails = _Guardrails()
+    artifact_store = ArtifactStore(
+        ArtifactStoreConfig(
+            path=str(tmp_path / "artifacts-parked"),
+            base_url="http://testserver",
+            signing_secret="test-secret",
+        )
+    )
+    workflow_engine = WorkflowEngine(
+        session_factory=session_factory,
+        providers=SimpleNamespace(guardrails=guardrails),
+        agent_loop=SimpleNamespace(artifact_store=artifact_store),
+        step_evaluator=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        event_bus=EventBus(),
+        pause_waiter=SimpleNamespace(),
+    )
+
+    async with session_factory() as session:
+        await create_user(
+            session, email="user@example.com", name="User", password_hash="hash", role="user"
+        )
+        await create_agent(
+            session, agent_id="agent-1", owner_email="user@example.com", name="Agent"
+        )
+        conversation = await create_conversation(
+            session, user_email="user@example.com", agent_id="agent-1", context_type="web"
+        )
+        root_session = await create_session(
+            session,
+            conversation_id=conversation.conversation_id,
+            user_email="user@example.com",
+            agent_id="agent-1",
+        )
+        await set_session_intaris_session_id(session, root_session.session_id, "intaris-parked")
+        await update_conversation_active_session(
+            session, conversation.conversation_id, root_session.session_id
+        )
+        await create_task(
+            session,
+            task_id="task-parked",
+            created_by="user@example.com",
+            agent_id="agent-1",
+            title="Background task",
+            status="completed",
+        )
+        step_run = await create_step_run(
+            session,
+            task_id="task-parked",
+            step_name="deliver",
+            step_type="run",
+            agent_id="agent-1",
+        )
+        deliverable = await create_deliverable(
+            session,
+            step_run_id=step_run.step_run_id,
+            deliverable_id="dlv_parked",
+            content="Quarterly numbers",
+            format="markdown",
+            artifact_store=artifact_store,
+        )
+        deliverable.status = "parked"
+        await session.commit()
+
+    await workflow_engine._deliver_task_result_default(
+        TaskModel(
+            task_id="task-parked",
+            title="Background task",
+            description="",
+            status=TaskStatus.COMPLETED,
+            priority=0,
+            created_by="user@example.com",
+            agent_id="agent-1",
+            source_type="api",
+            workflow_id=None,
+            result_summary="Done",
+            # The engine stores the document summary in both fields.
+            result_data={
+                "final_deliverable_id": "dlv_parked",
+                "final_content": "Summary: quarterly numbers",
+                "final_content_summary": "Summary: quarterly numbers",
+            },
+        ),
+        conversation.conversation_id,
+        direct=True,
+    )
+
+    published = repr([events for _session, events in guardrails.recorded])
+    assert guardrails.recorded, "expected the task outcome to be recorded"
+    assert "quarterly numbers" not in published.lower()
+    assert "assistant_deliverable" not in published
+    await engine.dispose()
+
+
 async def _runtime(tmp_path: object):
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/cognis.db")
     async with engine.begin() as conn:

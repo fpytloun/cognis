@@ -53,14 +53,24 @@ runtime context cannot create a controller binding.
 ## Provenance and projection
 
 Nullable `tasks.creation_origin` and `schedules.creation_origin` are controller
-metadata. API/UI creation records `owner_configured`; agent creation records
-`agent_composed`. Scheduler admission copies the persisted schedule origin.
-Agent schedule edits demote the origin. Historical NULL origins are not inferred
-from ownership and produce non-granting `agent_composed` declarations. These
-fields are not accepted from task or schedule request bodies or tool schemas.
+metadata. API/UI creation records `owner_configured`. Agent creation records
+`owner_delegated` when the owner's own primary agent acts in the owner's root
+chat in a turn the owner's authenticated input started
+(`agent_creation_origin`), otherwise `agent_composed`. Both `owner_configured`
+and `owner_delegated` declare `authorized_by: "owner_configured"`; the wire
+contract is unchanged. Scheduler admission copies the persisted schedule
+origin. An agent schedule edit, or an agent replacing a task's workflow,
+re-derives the origin the same way and records the agent in
+`configured_by_agent_id` (audit only, on tasks and schedules). Historical NULL
+origins are not inferred from ownership and produce non-granting
+`agent_composed` declarations. These fields are not accepted from task or
+schedule request bodies or tool schemas.
 
-Agent edits to a referenced workflow atomically demote dependent schedules and
-tasks. The engine rechecks persisted task and schedule origin after pinning to
+An agent edit to a referenced workflow atomically re-derives dependent
+schedules and tasks: an agent that does not act for the owner demotes them;
+the owner's own agent keeps granting ones granting as `owner_delegated` and is
+recorded as their configuring agent. An owner edit keeps their origin and
+clears that agent attribution. The engine rechecks persisted task and schedule origin after pinning to
 avoid trusting a detached scheduler snapshot captured before that edit.
 Missing source schedules (including deleted one-shot schedules), demoted schedule
 origins, and current schedule workflow definitions that differ from the pinned

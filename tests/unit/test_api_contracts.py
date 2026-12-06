@@ -191,6 +191,37 @@ def test_document_chat_contracts_match_ui_types() -> None:
     assert ui_fields("DocumentChatMessage") == set(DocumentChatMessageRequest.model_fields)
 
 
+def test_action_run_ui_type_reads_only_response_fields() -> None:
+    from pydantic import ValidationError
+
+    from cognis.models.rich_actions import ActionRunResponse
+
+    source = Path("ui/src/lib/components/rich/actions.ts").read_text()
+    body = re.search(r"export interface ActionRun \{(.*?)\n\}", source, re.S)
+    assert body is not None
+    declared = re.sub(r"\{[^{}]*\}", "", re.sub(r"/\*.*?\*/", "", body.group(1), flags=re.S))
+    fields = set(re.findall(r"(\w+)\??:", declared))
+    assert "error_source" in fields
+    assert fields <= set(ActionRunResponse.model_fields)
+    run = {
+        "run_id": "run_1",
+        "lineage_id": "dlv_1",
+        "deliverable_id": "dlv_1",
+        "action": "add",
+        "triggered_by": "user:reader@example.com",
+        "surface": "link",
+        "status": "failed",
+        "error": "Osoba už má vlastního otce.",
+        "created_at": datetime(2026, 12, 3, tzinfo=UTC),
+    }
+    assert ActionRunResponse.model_validate(run).error_source is None
+    assert ActionRunResponse.model_validate({**run, "error_source": "document"}).error_source == (
+        "document"
+    )
+    with pytest.raises(ValidationError):
+        ActionRunResponse.model_validate({**run, "error_source": "engine"})
+
+
 def test_context_window_preview_contract_matches_producer_and_ui() -> None:
     from cognis.core.context_window_preview import context_window_options
     from cognis.models.agent import MIN_CONTEXT_WINDOW_LIMIT, AgentLLMConfig, AgentRuntimeProfile
@@ -2094,6 +2125,120 @@ def test_library_contracts() -> None:
         LibraryFilters.model_validate({"origin": "upload"})
 
 
+def test_library_storage_contracts_match_routes_and_ui_types() -> None:
+    """Storage routes return the core models; the TypeScript mirror has the same fields."""
+    from fastapi import FastAPI
+
+    from cognis.api.routes import library as library_routes
+    from cognis.core import storage_stats
+
+    app = FastAPI()
+    app.include_router(library_routes.router)
+    paths = app.openapi()["paths"]
+    for path, model in (
+        ("/api/v1/library/storage/summary", "StorageSummary"),
+        ("/api/v1/library/storage/breakdown", "StorageBreakdown"),
+        ("/api/v1/library/storage/lineages", "StorageLineages"),
+        ("/api/v1/library/storage/growth", "StorageGrowth"),
+    ):
+        schema = paths[path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        assert schema == {"$ref": f"#/components/schemas/{model}"}
+        params = {param["name"] for param in paths[path]["get"]["parameters"]}
+        assert "scope" in params
+    source = Path("ui/src/lib/library.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name} \{{(.*?)\n\}}", source, re.S)
+        assert body is not None, name
+        declared = re.sub(r"/\*.*?\*/", "", body.group(1), flags=re.S)
+        return set(re.findall(r"^\s+(\w+)\??:", declared, re.M))
+
+    for name in (
+        "StorageCategory",
+        "StorageInventoryReport",
+        "StorageSummary",
+        "StorageBreakdownRow",
+        "StorageBreakdownOther",
+        "StorageBreakdown",
+        "StorageLineage",
+        "StorageLineages",
+        "StorageGrowthDay",
+        "StorageSnapshotDay",
+        "StorageGrowth",
+    ):
+        assert ui_fields(name) == set(getattr(storage_stats, name).model_fields), name
+    listed = {name for name, field in LibraryItem.model_fields.items() if not field.exclude}
+    assert ui_fields("LibraryItem") == listed
+    summary = storage_stats.StorageSummary(
+        scope="mine",
+        computed_at=datetime(2026, 12, 4, tzinfo=UTC),
+        objects=0,
+        original_bytes=0,
+        stored_bytes=0,
+        measured_objects=0,
+        measured_original_bytes=0,
+        categories=[
+            storage_stats.StorageCategory(
+                category=name,
+                objects=0,
+                original_bytes=0,
+                stored_bytes=0,
+                measured_objects=0,
+                measured_original_bytes=0,
+            )
+            for name in ("head", "older", "temporary")
+        ],
+    ).model_dump(mode="json")
+    assert summary["computed_at"] == "2026-12-04T00:00:00Z"
+    # Before the first inventory there is no measurement time and no report.
+    assert (summary["inventory_at"], summary["inventory"]) == (None, None)
+    with pytest.raises(ValidationError):
+        storage_stats.StorageCategory(
+            category="trash",
+            objects=0,
+            original_bytes=0,
+            stored_bytes=0,
+            measured_objects=0,
+            measured_original_bytes=0,
+        )
+    item = LibraryItem.model_validate(
+        {
+            "id": "art_contract_upload",
+            "kind": "artifact",
+            "format": "image/png",
+            "created_at": "2026-10-17T06:00:00Z",
+            "updated_at": "2026-10-17T06:00:00Z",
+            "status": "temporary",
+            "origin": "user",
+        }
+    ).model_dump(mode="json")
+    assert (item["revision_count"], item["lineage_original_bytes"]) == (None, None)
+    from cognis.core.content_labels import EMPTY_LABELS_VERSION
+
+    assert (item["labels"], item["labels_version"], item["last_accessed_at"]) == (
+        {},
+        EMPTY_LABELS_VERSION,
+        None,
+    )
+    labelled = LibraryItem.model_validate(
+        {
+            **item,
+            "labels": {"app": "journal"},
+            "labels_version": "0123456789abcdef",
+            "last_accessed_at": "2026-12-04T08:00:00Z",
+        }
+    ).model_dump(mode="json")
+    assert labelled["last_accessed_at"] == "2026-12-04T08:00:00Z"
+    breakdown = storage_stats.StorageBreakdown(
+        scope="mine",
+        computed_at=datetime(2026, 12, 4, tzinfo=UTC),
+        dimension="access_age",
+        rows=[storage_stats.StorageBreakdownRow(key="never", objects=1, original_bytes=10)],
+        access_tracking_started_at=datetime(2026, 12, 1, tzinfo=UTC),
+    ).model_dump(mode="json")
+    assert breakdown["access_tracking_started_at"] == "2026-12-01T00:00:00Z"
+
+
 def test_deliverable_icon_contract_is_shared_by_listing_and_metadata() -> None:
     """Library rows, deliverable metadata and revision summaries carry one icon shape."""
     from cognis.api.models import DeliverableRevisionSummary
@@ -2490,3 +2635,406 @@ def test_side_thread_contract_matches_producers_and_ui() -> None:
     assert SideThread.model_validate(started.data["thread"]).kind == "btw"
     with pytest.raises(ValidationError):
         SideThreadCreateRequest.model_validate({"kind": "btw", "anchor": None, "quote": "x"})
+
+
+def test_trash_service_models_represent_every_entry_and_denial() -> None:
+    from cognis.api.common import api_exception
+    from cognis.api.models import ErrorResponse
+    from cognis.core.content_lifecycle import (
+        ContentInUseError,
+        ContentUseItem,
+        TrashEntry,
+        entry_view,
+        in_use_message,
+    )
+    from cognis.store.models import ContentTrashRow
+
+    now = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
+    for state, actor_kind in (
+        ("trashed", "person"),
+        ("restored", "agent"),
+        ("purged", "rule"),
+    ):
+        row = ContentTrashRow(
+            trash_id="trash_1",
+            kind="deliverable",
+            lineage_id="dlv_1",
+            scope="document",
+            owner_email="alice@example.com",
+            project_id=None,
+            title=None,
+            item_count=2,
+            original_bytes=10,
+            stored_bytes=None,
+            actor_kind=actor_kind,
+            actor_email="alice@example.com" if actor_kind != "rule" else None,
+            actor_agent_id="author" if actor_kind == "agent" else None,
+            rule_id="rule_1" if actor_kind == "rule" else None,
+            chat_attachments_allowed=actor_kind == "rule",
+            state=state,
+            trashed_at=now,
+            purge_after=now + timedelta(days=7),
+            restored_at=now if state == "restored" else None,
+            purged_at=now if state == "purged" else None,
+            object_keys=["deliverables/dlv_1"],
+        )
+        view = entry_view(row)
+        assert TrashEntry.model_validate(view.model_dump(mode="json")) == view
+
+    uses = [
+        ContentUseItem(
+            target_id="art_1",
+            user_kind="document",
+            ref_kind="media",
+            blocking=True,
+            user_id="dlv_2",
+            title="Report",
+            owner_email="alice@example.com",
+        ),
+        ContentUseItem(
+            target_id="art_1",
+            user_kind="knowledgebase",
+            ref_kind="knowledgebase",
+            blocking=True,
+            owner_email="bob@example.com",
+        ),
+    ]
+    denial = ContentInUseError(in_use_message("art_1", uses), uses)
+    body = api_exception(denial.status, denial.code, denial.message, details=denial.details).detail
+    error = ErrorResponse.model_validate({"error": body}).error
+    assert (error.code, error.details) == ("in_use", denial.details)
+    assert [ContentUseItem.model_validate(item) for item in error.details["in_use"]] == uses
+    assert error.message == (
+        "art_1 is in use and cannot be deleted. Used by: document 'Report' (dlv_2), "
+        "1 knowledgebase of bob@example.com. Remove these uses first."
+    )
+
+
+def test_trash_routes_return_the_service_models_and_match_the_ui_types() -> None:
+    """Delete and Trash routes return the core models; the TypeScript mirror has their fields."""
+    from fastapi import FastAPI
+
+    from cognis.api.common import api_exception
+    from cognis.api.models import ErrorResponse
+    from cognis.api.routes import library as library_routes
+    from cognis.core import content_lifecycle
+
+    app = FastAPI()
+    app.include_router(library_routes.router)
+    paths = app.openapi()["paths"]
+    item = "/api/v1/library/items/{kind}/{ref}"
+    for path, method, status, model in (
+        (f"{item}/deletion-impact", "get", "200", "DeletionImpact"),
+        (f"{item}/trash", "post", "201", "TrashResult"),
+        ("/api/v1/library/trash", "get", "200", "TrashPage"),
+        ("/api/v1/library/trash/{trash_id}/restore", "post", "200", "RestoreResult"),
+        ("/api/v1/library/trash/{trash_id}", "delete", "202", "TrashEntry"),
+    ):
+        response = paths[path][method]["responses"][status]
+        assert response["content"]["application/json"]["schema"] == {
+            "$ref": f"#/components/schemas/{model}"
+        }, path
+    request = app.openapi()["components"]["schemas"]["TrashRequest"]
+    assert set(request["properties"]) == {
+        "scope",
+        "include_exclusive_dependencies",
+        "impact_digest",
+    }
+
+    source = Path("ui/src/lib/library.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name} \{{([^\n]*)\}}$", source, re.M) or re.search(
+            rf"export interface {name} \{{(.*?)\n\}}", source, re.S
+        )
+        assert body is not None, name
+        declared = re.sub(r"/\*.*?\*/", "", body.group(1), flags=re.S)
+        return set(re.findall(r"(?:^|[{;\n])\s*(\w+)\??:", declared))
+
+    for name in (
+        "TrashedItem",
+        "ContentUseItem",
+        "DeletionImpact",
+        "TrashEntry",
+        "TrashResult",
+        "RestoreResult",
+        "TrashPage",
+    ):
+        assert ui_fields(name) == set(getattr(content_lifecycle, name).model_fields), name
+    # ``in_trash`` carries only the deadline and, for restorers, the entry; never the owner.
+    assert ui_fields("TrashedContent") == {"purge_after", "trash_id"}
+    state = content_lifecycle.TrashedContent(
+        ref="dlv_1",
+        message="dlv_1 is in Trash, restorable until 2026-12-12 09:00 UTC.",
+        purge_after=datetime(2026, 12, 12, 9, tzinfo=UTC),
+        trash_id=None,
+    )
+    body = api_exception(
+        404,
+        "in_trash",
+        state.message,
+        details=state.model_dump(mode="json", include={"purge_after", "trash_id"}),
+    ).detail
+    error = ErrorResponse.model_validate({"error": body}).error
+    assert error.details == {"purge_after": "2026-12-12T09:00:00Z", "trash_id": None}
+
+
+def test_lifecycle_rule_service_models_represent_every_producer() -> None:
+    from cognis.api.common import api_exception
+    from cognis.api.models import ErrorResponse
+    from cognis.core.content_lifecycle_rule_service import (
+        LifecyclePreviewRequest,
+        LifecycleRuleError,
+        LifecycleRulePreview,
+        LifecycleRuleView,
+        LifecycleRunItemPage,
+        LifecycleRunPage,
+        PreviewGroup,
+        PreviewSample,
+        UseCount,
+        _redacted_view,
+        _run_view,
+    )
+    from cognis.core.content_lifecycle_rules import LifecycleRuleInput
+    from cognis.store.models import ContentLifecycleRunRow
+
+    now = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
+    instance = LifecycleRuleInput.model_validate(
+        {
+            "level": "instance",
+            "mode": "default",
+            "name": "Big unused exports",
+            "conditions": {
+                "all": [
+                    {"field": "size_bytes", "op": "gt", "value": 50_000_000},
+                    {"not": {"field": "owner_email", "op": "eq", "value": "bob@example.com"}},
+                ]
+            },
+            "action": {"type": "trash_documents"},
+        }
+    )
+    user = LifecycleRuleInput.model_validate(
+        {
+            "name": "Thin the journal",
+            "state": "active",
+            "conditions": {"field": "label.app", "op": "eq", "value": "journal"},
+            "action": {
+                "type": "trash_revisions",
+                "keep_all_younger_than": "1d",
+                "daily_for": 14,
+                "monthly_for": 12,
+                "timezone": "Europe/Prague",
+            },
+        }
+    )
+    counts = dict.fromkeys(
+        (
+            "matched",
+            "planned",
+            "trashed",
+            "would_trash",
+            "bytes",
+            "stored_bytes",
+            "skipped_in_use",
+            "skipped_held",
+            "skipped_not_ready",
+            "skipped_changed",
+            "failed",
+            "capped",
+            "regex_timeouts",
+            "items_truncated",
+            "duration_ms",
+        ),
+        1,
+    )
+    runs = [
+        _run_view(
+            ContentLifecycleRunRow(
+                run_id=f"lcrun_{outcome}",
+                sweep_id="lcs_1",
+                rule_id="lcr_1",
+                rule_revision=2,
+                level="instance",
+                owner_email=None,
+                state=state,
+                action="trash_documents",
+                outcome=outcome,
+                started_at=now,
+                finished_at=now,
+                **counts,
+            )
+        )
+        for outcome, state in (
+            ("completed", "active"),
+            ("capped", "active"),
+            ("not_ready", "monitor"),
+        )
+    ]
+    page = LifecycleRunPage(runs=runs, next_cursor=f"{now.isoformat()}|lcrun_1")
+    assert LifecycleRunPage.model_validate_json(page.model_dump_json()) == page
+
+    views = [
+        LifecycleRuleView(
+            rule_id="lcr_1",
+            level=data.level,
+            owner_email=owner,
+            mode=data.mode,
+            state=data.state,
+            name=data.name,
+            position=0,
+            conditions=data.conditions,
+            action=data.action,
+            revision=2,
+            monitor_since=monitor_since,
+            activation_allowed_at=now + timedelta(days=7) if monitor_since else None,
+            editable=True,
+            created_by="admin@example.com",
+            created_at=now,
+            updated_by="admin@example.com",
+            updated_at=now,
+            last_run=runs[0],
+            trashed_this_month=4,
+        )
+        for data, owner, monitor_since in (
+            (instance, None, now),
+            (user, "alice@example.com", None),
+        )
+    ]
+    # The read-only view a person gets of an instance rule that names owners.
+    views.append(_redacted_view(views[0]))
+    assert (views[-1].conditions, views[-1].conditions_redacted) == (None, True)
+    for view in views:
+        assert LifecycleRuleView.model_validate(json.loads(view.model_dump_json())) == view
+    assert json.loads(views[0].model_dump_json())["conditions"]["all"][1] == {
+        "not": {
+            "field": "owner_email",
+            "op": "eq",
+            "value": "bob@example.com",
+            "case_insensitive": False,
+        }
+    }
+
+    for request in (
+        {"rule": user.model_dump(mode="json", by_alias=True)},
+        {"rule_id": "lcr_1", "scope": "instance"},
+        {"rule": instance.model_dump(mode="json", by_alias=True), "rule_id": "lcr_1"},
+    ):
+        parsed = LifecyclePreviewRequest.model_validate(request)
+        assert LifecyclePreviewRequest.model_validate_json(parsed.model_dump_json()) == parsed
+        assert parsed.scope == request.get("scope", "mine")
+    with pytest.raises(ValidationError):
+        LifecyclePreviewRequest.model_validate({"scope": "mine"})
+
+    preview = LifecycleRulePreview(
+        scope="instance",
+        rule_id=None,
+        computed_at=now,
+        ready=False,
+        matched=3,
+        planned=3,
+        would_trash=1,
+        original_bytes=10,
+        stored_bytes=0,
+        skipped_in_use=1,
+        skipped_held=1,
+        regex_timeouts=0,
+        samples=[
+            PreviewSample(
+                content_kind="artifact",
+                lineage_id="art_1",
+                target_id="art_1",
+                revision=None,
+                title=None,
+                owner_email="bob@example.com",
+                action="trash_documents",
+                decision=decision,
+                original_bytes=10,
+                stored_bytes=None,
+                uses=[UseCount(user_kind="document", ref_kind="media", count=2)]
+                if decision == "in_use"
+                else [],
+            )
+            for decision in ("would_trash", "in_use", "held")
+        ],
+        groups=[
+            PreviewGroup(
+                owner_email="bob@example.com",
+                content_kind="artifact",
+                purpose="artifact_write",
+                items=3,
+                would_trash=1,
+                original_bytes=10,
+                stored_bytes=0,
+            )
+        ],
+    )
+    assert LifecycleRulePreview.model_validate_json(preview.model_dump_json()) == preview
+    items = LifecycleRunItemPage.model_validate(
+        {
+            "items": [
+                {
+                    "item_id": f"lcrun_1:{index:06d}",
+                    "run_id": "lcrun_1",
+                    "content_kind": "deliverable",
+                    "lineage_id": "dlv_1",
+                    "target_id": "dlv_2",
+                    "owner_email": "bob@example.com",
+                    "action": "trash_revisions",
+                    "outcome": outcome,
+                    "reason": None,
+                    "uses": [],
+                    "trash_id": None,
+                    "revision": 2,
+                    "original_bytes": 10,
+                    "created_at": now.isoformat(),
+                }
+                for index, outcome in enumerate(
+                    (
+                        "trashed",
+                        "would_trash",
+                        "blocked_in_use",
+                        "held",
+                        "not_ready",
+                        "changed",
+                        "failed",
+                    )
+                )
+            ],
+            "next_cursor": None,
+        }
+    )
+    assert LifecycleRunItemPage.model_validate_json(items.model_dump_json()) == items
+
+    refusal = LifecycleRuleError(
+        409,
+        "monitor_required",
+        "Monitor first.",
+        {"activation_allowed_at": (now + timedelta(days=7)).isoformat()},
+    )
+    body = api_exception(
+        refusal.status, refusal.code, refusal.message, details=refusal.details
+    ).detail
+    error = ErrorResponse.model_validate({"error": body}).error
+    assert (error.code, error.details) == ("monitor_required", refusal.details)
+    # The person's read-only view of an instance rule carries no run figures.
+    assert (views[-1].last_run, views[-1].trashed_this_month) == (None, None)
+
+
+def test_lifecycle_rule_route_requests_round_trip() -> None:
+    from cognis.api.routes.content_lifecycle_rules import (
+        LifecycleRuleOrderRequest,
+        LifecycleRuleUpdateRequest,
+    )
+
+    rule = {
+        "name": "Old images",
+        "state": "active",
+        "conditions": {"field": "kind", "op": "eq", "value": "image"},
+        "action": {"type": "trash_documents"},
+    }
+    update = LifecycleRuleUpdateRequest.model_validate({"rule": rule, "expected_revision": 3})
+    assert LifecycleRuleUpdateRequest.model_validate_json(update.model_dump_json()) == update
+    order = LifecycleRuleOrderRequest.model_validate({"level": "instance", "rule_ids": ["lcr_1"]})
+    assert order.model_dump() == {"level": "instance", "rule_ids": ["lcr_1"]}
+    with pytest.raises(ValidationError):
+        LifecycleRuleUpdateRequest.model_validate({"rule": rule, "expected_revision": 0})

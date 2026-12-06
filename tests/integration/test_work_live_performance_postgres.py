@@ -231,7 +231,7 @@ async def _seed_rows(client: TestClient) -> None:
                     'file',
                     'text/plain',
                     128,
-                    'ready',
+                    'attached',
                     now(),
                     now(),
                     CASE

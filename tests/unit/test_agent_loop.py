@@ -115,6 +115,7 @@ from cognis.core.step_profiles import (
     step_profile_selects_tool,
 )
 from cognis.core.task_execution import StaleTaskExecutionOwner, TaskExecutionFence
+from cognis.core.tool_output_store import SavedToolOutput
 from cognis.core.tool_result_settlement import (
     CanonicalToolRepairUnavailable,
     canonical_tool_continuation_events,
@@ -4433,14 +4434,23 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
     tmp_path: Path,
 ) -> None:
     from cognis.core.context import events_to_messages
-    from cognis.core.tool_output_store import FilesystemToolOutputBackend, ToolOutputStore
     from cognis.tools.builtin.tool_output import handle_tool_output_tool
+    from tests.unit.conftest import (
+        TOOL_OUTPUT_CONVERSATION,
+        TOOL_OUTPUT_OWNER,
+        make_tool_output_store,
+    )
 
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path), ttl_hours=1, max_size_mb=1)
+    store = await make_tool_output_store(tmp_path)
     older_events: list[dict[str, Any]] = []
     for i in range(85):
         call_id = f"call_child_{i}"
-        await store.save(call_id, f"Full output for {call_id}")
+        await store.save(
+            call_id,
+            f"Full output for {call_id}",
+            owner_email=TOOL_OUTPUT_OWNER,
+            conversation_id=TOOL_OUTPUT_CONVERSATION,
+        )
         older_events.extend(
             [
                 {
@@ -4463,7 +4473,12 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
                 },
             ]
         )
-    await store.save("saved_preview", "Full source for the recent preview")
+    await store.save(
+        "saved_preview",
+        "Full source for the recent preview",
+        owner_email=TOOL_OUTPUT_OWNER,
+        conversation_id=TOOL_OUTPUT_CONVERSATION,
+    )
     completed: list[tuple[str, str | None, str | None]] = []
     failed: list[str] = []
     published: list[object] = []
@@ -4670,7 +4685,12 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
     assert len(advertised_ids) == 83
     assert set(advertised_ids) == {"saved_preview", *(f"call_child_{i}" for i in range(3, 85))}
     for call_id in advertised_ids:
-        result = await handle_tool_output_tool("read_tool_output", {"call_id": call_id}, store)
+        result = await handle_tool_output_tool(
+            "read_tool_output",
+            {"call_id": call_id},
+            store,
+            conversation_id=TOOL_OUTPUT_CONVERSATION,
+        )
         assert not result.is_error
         expected = (
             "Full source for the recent preview"
@@ -8321,6 +8341,67 @@ async def test_agent_conversation_wait_settlement_wins_simultaneous_input_race(
 
 
 @pytest.mark.asyncio
+async def test_agent_conversation_wait_reports_deliverable_reference_not_its_body(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-deliverable.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller = await _create_background_work_base(session_factory)
+    async with session_factory() as db_session:
+        link = await _create_managed_link_for_background_work(
+            db_session,
+            controller.conversation_id,
+            title="Target",
+            target_conversation_id="conv-target",
+        )
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="running",
+            active_turn_id="turn-child",
+        )
+        await db_session.commit()
+
+    settled = TurnResult(
+        conversation_id="conv-target",
+        session_id="conv-target-session",
+        message_id="msg-child",
+        turn_id="turn-child",
+        final_content="# Design\n\nFull deliverable body.",
+        final_deliverable_id="dlv_0123456789abcdef0123456789abcdef",
+        final_deliverable_title="Design",
+        final_message="I published the design.",
+    )
+
+    class _SettledScheduler(_IdleWaitScheduler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active_turns["conv-target"] = "turn-child"
+
+        async def wait_for_turn(self, *_args: object, **_kwargs: object) -> object:
+            return settled
+
+    agent_loop = _background_work_agent_loop(session_factory, _SettledScheduler())
+    result = await agent_loop._handle_managed_conversation_tool(
+        ToolCall(
+            call_id="call-deliverable",
+            name="agent_conversation_wait",
+            arguments={"conversation_id": "conv-target", "timeout_seconds": 1},
+        ),
+        ctx=_background_work_ctx(controller.conversation_id),
+    )
+    payload = json.loads(result.output)
+
+    assert payload["turn"]["final_content"] == (
+        "Deliverable: dlv_0123456789abcdef0123456789abcdef (Design)\n\nI published the design."
+    )
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_parallel_joined_wait_returns_settled_child_and_yields_running_sibling(
     tmp_path: Path,
 ) -> None:
@@ -11724,11 +11805,88 @@ def test_task_primary_surface_exposes_restricted_joined_orchestration() -> None:
     assert "delegate" in by_name
     assert "agent_conversation_create" in by_name
     assert "agent_conversation_set_profile" not in by_name
-    assert "create_task" not in by_name
-    assert "create_workflow" not in by_name
     assert (
         "wait" not in by_name["agent_conversation_create"]["function"]["parameters"]["properties"]
     )
+    # Task and workflow management is search-only in task steps.
+    assert not {"create_task", "create_workflow", "update_task"} & by_name.keys()
+    deferred = {
+        tool.name for tool in loop._build_controller_tool_exposure(ctx).deferred_definitions
+    }
+    assert {
+        "create_task",
+        "update_task",
+        "cancel_task",
+        "list_tasks",
+        "get_task",
+        "create_workflow",
+        "update_workflow",
+        "delete_workflow",
+        "list_workflows",
+        "get_workflow",
+    } <= deferred
+    assert "compose_and_run_workflow" not in deferred
+
+    # A primary agent another user shared keeps only the status reads.
+    ctx.agent = AgentDefinition(agent_id="agent-1", owner_email="other@example.com", name="Agent")
+    shared = loop._build_controller_tool_exposure(ctx)
+    shared_names = {tool.name for tool in [*shared.definitions, *shared.deferred_definitions]}
+    assert {"list_tasks", "get_task"} <= shared_names
+    assert not {"create_task", "cancel_task", "create_workflow"} & shared_names
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        ResolvedStepProfile(
+            profile_id="custom:contained",
+            mode=StepProfileMode.HARD,
+            config=StepProfileConfig(tool_overrides=StepToolOverrides(include=["delegate"])),
+        ),
+        ResolvedStepProfile(
+            profile_id="custom:no-management",
+            mode=StepProfileMode.SOFT,
+            config=StepProfileConfig(
+                all_tools=True,
+                tool_overrides=StepToolOverrides(exclude=["create_task", "create_workflow"]),
+            ),
+        ),
+    ],
+    ids=["hard", "soft-exclude"],
+)
+@pytest.mark.asyncio
+async def test_task_step_profile_removes_task_management(profile: ResolvedStepProfile) -> None:
+    loop = object.__new__(AgentLoop)
+    ctx = StepContext(
+        step_definition=StepDefinition(name="task", type="run", prompt=""),
+        session=_SessionStub(session_id="sess-1", intaris_session_id="sess-1"),
+        conversation=ConversationModel(
+            conversation_id="conv-1",
+            user_email="user@example.com",
+            agent_id="agent-1",
+            context=ConversationContext(type="task", ref="task-1"),
+        ),
+        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        policy=WORKFLOW_POLICY,
+        task_id="task-1",
+        orchestration_mode=OrchestrationMode.TASK_PRIMARY,
+        tool_registry=ToolRegistry(),
+    )
+    ctx.tool_profile = profile
+
+    exposure = loop._build_controller_tool_exposure(ctx)
+    visible = {tool.name for tool in [*exposure.definitions, *exposure.deferred_definitions]}
+    assert "create_task" not in visible
+    assert "create_workflow" not in visible
+    assert "delegate" in visible
+
+    result = await loop._handle_orchestration_tool(
+        ToolCall(call_id="call-1", name="create_task", arguments={"title": "Follow-up"}),
+        ctx=ctx,
+        events_to_record=[],
+    )
+    assert result.is_error
+    assert result.metadata["code"] == "tool_not_in_profile"
 
 
 def test_async_orchestration_does_not_end_task_primary_step() -> None:
@@ -14598,7 +14756,7 @@ def test_static_surface_reduces_schemas_without_losing_managed_controls() -> Non
     previous_names = {tool.name for tool in previous_default_surface}
     reduced_names = {tool.name for tool in reduced_surface}
 
-    assert len(deferred_builtin_names) == 37
+    assert len(deferred_builtin_names) == 38
     assert previous_names & deferred_builtin_names == deferred_builtin_names
     assert not reduced_names & deferred_builtin_names
     assert sum(
@@ -16498,6 +16656,152 @@ async def test_direct_empty_response_reprompts_instead_of_failing_step() -> None
     assert fake_llm.calls[1][-1]["role"] == "system"
     assert "previous response was empty" in str(fake_llm.calls[1][-2]["content"])
     assert fake_llm.calls[1][-2]["role"] == "system"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context_type,enclosed", [("web", False), ("web", True), ("signal", False)]
+)
+async def test_final_markdown_reply_persists_only_authorized_image_attachments(
+    tmp_path: Path, context_type: str, enclosed: bool
+) -> None:
+    from cognis.api.chat_v2.event_store import RawSessionEvent
+    from cognis.api.chat_v2.normalizer import normalize_session_events
+    from cognis.api.chat_v2.projector import project_timeline
+    from cognis.api.chat_v2.schemas import MessageTimelineItem
+
+    allowed = "art_" + "1" * 32
+    denied = "art_" + "2" * 32
+    example = "art_" + "3" * 32
+    reply = (
+        f"```markdown\nExample:\n```text\ninner example\n```\n\n![Overview]({allowed})\n```"
+        if enclosed
+        else (
+            f"![Overview]({allowed})\n\n![Duplicate]({allowed})\n\n![Unavailable]({denied})"
+            f"\n\n`![Example]({example})`\n\n[Plain link]({example})"
+            f"\n\n```\n![Fenced example]({example})\n```"
+        )
+    )
+
+    class ImageReplyLLM(_SingleTextLLM):
+        async def stream_generate(self, messages: list[dict[str, object]], **_: object):
+            yield {"choices": [{"delta": {"content": reply}}]}
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'markdown-attachments.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller = await _create_background_work_base(session_factory)
+    async with session_factory() as db:
+        child = await create_conversation(db, "user@example.com", "controller-agent", "agent_work")
+        child_session = await create_session(
+            db, child.conversation_id, "user@example.com", "controller-agent"
+        )
+        await create_managed_conversation_link(
+            db,
+            user_email="user@example.com",
+            controller_agent_id="controller-agent",
+            controller_conversation_id=controller.conversation_id,
+            controller_session_id="controller-session",
+            target_agent_id="controller-agent",
+            target_conversation_id=child.conversation_id,
+            target_session_id=child_session.session_id,
+            title="Dashboard screenshots",
+        )
+        for ref, owner in (
+            (allowed, "controller-agent"),
+            (example, "controller-agent"),
+            (denied, "target-agent"),
+        ):
+            await queries.create_artifact_record(
+                db,
+                artifact_id=ref,
+                namespace="artifacts",
+                object_id=ref,
+                filename="screenshot.png",
+                owner_email="user@example.com",
+                owner_agent_id=owner,
+                conversation_id=child.conversation_id if ref != denied else None,
+                session_id=child_session.session_id if ref != denied else None,
+                purpose="artifact_publish",
+                kind="image",
+                mime_type="image/png",
+                size_bytes=123,
+                status="attached",
+            )
+        await db.commit()
+    guardrails = _RecordingGuardrails()
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=ImageReplyLLM(), guardrails=guardrails),
+        session_manager=_NoopSessionManager(session_factory),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="controller-session",
+            intaris_session_id="controller-session",
+            conversation_id=controller.conversation_id,
+            mnemory_session_id=None,
+            user_email="user@example.com",
+            agent_id="controller-agent",
+        ),
+        conversation=SimpleNamespace(
+            conversation_id=controller.conversation_id,
+            user_email="user@example.com",
+            context=ConversationContext(type=context_type),
+        ),
+        agent=AgentDefinition(
+            agent_id="controller-agent", owner_email="user@example.com", name="Controller"
+        ),
+        policy=CHAT_POLICY,
+        controller_tool_surface=CONTROLLER_TOOL_SURFACE_DIRECT_CHAT,
+        user_message="Show the dashboard screenshot.",
+        turn_id="turn-1",
+    )
+
+    try:
+        output = await agent_loop.run_step(ctx)
+    finally:
+        await engine.dispose()
+
+    assert output is not None
+    assert output.error is None
+    assert output.content == reply
+    expected_ids = [allowed] if context_type == "web" and not enclosed else []
+    assert [item["artifact_id"] for item in output.attachments] == expected_ids
+    stored = [
+        RawSessionEvent(
+            store_id="intaris",
+            session_id="controller-session",
+            seq=seq,
+            type=event.type,
+            data=event.data,
+        )
+        for seq, event in enumerate(guardrails.recorded_events, 1)
+        if event.type == "assistant_message"
+    ]
+    messages = project_timeline(normalize_session_events(stored).events).timeline.items
+    assert len(messages) == 1
+    assert isinstance(messages[0], MessageTimelineItem)
+    assert messages[0].content == reply
+    assert [item.artifact_id for item in messages[0].attachments] == expected_ids
+
+
+def test_markdown_image_outside_fence_before_final_code_span() -> None:
+    from cognis.core.markdown_attachments import markdown_image_artifact_refs
+
+    ref = "art_" + "1" * 32
+    assert markdown_image_artifact_refs(
+        f"```text\nExample\n```\n\n![Image]({ref})\n\n```done```"
+    ) == [ref]
 
 
 @pytest.mark.asyncio
@@ -23999,27 +24303,11 @@ async def test_get_task_tool_rejects_cross_user_task_even_for_system_agent(
 
 
 @pytest.mark.asyncio
-async def test_controller_tool_output_store_persists_anchored_outputs() -> None:
-    class _Store:
-        def __init__(self) -> None:
-            self.saved: list[tuple[str, str, list[dict[str, object]] | None]] = []
+async def test_controller_tool_output_store_persists_anchored_outputs(tmp_path: Path) -> None:
+    from cognis.store.models import ArtifactRecordRow
+    from tests.unit.conftest import make_tool_output_store
 
-        async def save(
-            self,
-            call_id: str,
-            output: str,
-            *,
-            anchors: list[dict[str, object]] | None = None,
-            anchor_manifest: dict[str, object] | None = None,
-        ) -> list[dict[str, object]]:
-            assert anchor_manifest is not None
-            self.saved.append((call_id, output, anchors))
-            return anchors or []
-
-        async def exists(self, call_id: str) -> bool:
-            return any(saved_call_id == call_id for saved_call_id, _output, _anchors in self.saved)
-
-    store = _Store()
+    store = await make_tool_output_store(tmp_path)
     agent_loop = AgentLoop(
         providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(),
@@ -24033,7 +24321,14 @@ async def test_controller_tool_output_store_persists_anchored_outputs() -> None:
         pause_waiter=PauseWaiter(),
         tool_output_store=store,
     )
-
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(session_id="sess-1", user_email="owner@example.com"),
+        conversation=SimpleNamespace(conversation_id="conv-1"),
+        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        policy=CHAT_POLICY,
+    )
+    candidate = {"source_type": "remote_url", "url": "https://remote.invalid/not-controller-owned"}
     result = ToolResult(
         output="preview",
         metadata={
@@ -24045,205 +24340,42 @@ async def test_controller_tool_output_store_persists_anchored_outputs() -> None:
                     "kind": "overview",
                     "start_line": 1,
                     "end_line": 2,
-                    "artifact_candidate": {
-                        "source_type": "remote_url",
-                        "url": "https://remote.invalid/not-controller-owned",
-                    },
+                    "artifact_candidate": candidate,
                 }
             ],
         },
     )
 
-    persisted, anchors = await agent_loop._save_tool_output_if_available(
-        "call-1", result, "web_fetch"
+    persisted, anchors, artifact_id = await agent_loop._save_tool_output_if_available(
+        ctx, "call-1", result, "web_fetch"
     )
 
     assert persisted is True
     assert anchors[0]["anchor"] == "overview"
-    assert anchors[0]["artifact_candidate"] == {
-        "source_type": "remote_url",
-        "url": "https://remote.invalid/not-controller-owned",
-    }
-    assert store.saved[0][0:2] == ("call-1", "[[overview]]\nFull output")
-    saved_anchor = (store.saved[0][2] or [])[0]
+    assert anchors[0]["artifact_candidate"] == candidate
+    async with store._session_factory() as session:
+        row = await session.get(ArtifactRecordRow, artifact_id)
+    assert row is not None
+    assert (row.source_tool_call_id, row.owner_email, row.conversation_id, row.session_id) == (
+        "call-1",
+        "owner@example.com",
+        "conv-1",
+        "sess-1",
+    )
+    saved_anchor = row.anchor_manifest["anchors"][0]
     assert saved_anchor["anchor_id"].startswith("anc_")
     assert saved_anchor["format"] == "text"
-    assert saved_anchor["locator"] == {
-        "type": "stored_lines",
-        "start_line": 1,
-        "end_line": 2,
-    }
+    assert saved_anchor["locator"] == {"type": "stored_lines", "start_line": 1, "end_line": 2}
+    assert await store.fetch("call-1", conversation_id="conv-1") == "[[overview]]\nFull output"
 
 
 @pytest.mark.asyncio
-async def test_controller_does_not_promote_unconfirmed_anchor_manifest() -> None:
-    class _Store:
-        async def save(
-            self,
-            call_id: str,
-            output: str,
-            *,
-            anchors: list[dict[str, object]] | None = None,
-            anchor_manifest: dict[str, object] | None = None,
-        ) -> list[dict[str, object]]:
-            del call_id, output, anchors, anchor_manifest
-            return []
-
-        async def exists(self, call_id: str) -> bool:
-            del call_id
-            return True
-
-    agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
-        session_manager=_NoopSessionManager(),
-        session_cache=_NoopSessionCache(),
-        context_assembler=_FakeContextAssembler(),
-        compaction_strategy=SimpleNamespace(),
-        tool_router=SimpleNamespace(),
-        remember_queue=_NoopRememberQueue(),
-        event_bus=_NoopEventBus(),
-        session_lock=SessionLock(),
-        pause_waiter=PauseWaiter(),
-        tool_output_store=_Store(),
-    )
-    result = ToolResult(
-        output="preview",
-        metadata={
-            "stored_output": "full",
-            "output_anchors": [
-                {"anchor": "result:1", "kind": "result", "start_line": 1, "end_line": 1}
-            ],
-        },
-    )
-
-    persisted, anchors = await agent_loop._save_tool_output_if_available(
-        "call-unconfirmed", result, "search"
-    )
-
-    assert persisted is True
-    assert anchors == []
-
-
-@pytest.mark.asyncio
-async def test_tool_output_artifact_uses_store_ttl_and_records_metadata(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_failed_tool_output_save_reports_no_saved_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class _ArtifactStore:
-        def __init__(self) -> None:
-            self.saved: list[tuple[str, str, str, bytes, str, str | None]] = []
-            self.deleted: list[tuple[str, str]] = []
+    from tests.unit.conftest import make_tool_output_store
 
-        @staticmethod
-        def generate_id(prefix: str) -> str:
-            return f"{prefix}_123"
-
-        async def async_save(
-            self,
-            namespace: str,
-            object_id: str,
-            filename: str,
-            content: bytes,
-            content_type: str,
-            owner_email: str | None = None,
-        ) -> None:
-            self.saved.append((namespace, object_id, filename, content, content_type, owner_email))
-
-        async def async_delete_object(self, namespace: str, object_id: str) -> None:
-            self.deleted.append((namespace, object_id))
-
-    class _ToolOutputStore:
-        ttl_seconds = 3600
-
-    class _Session:
-        async def __aenter__(self) -> _Session:
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
-            del args
-
-        async def commit(self) -> None:
-            return None
-
-    records: list[dict[str, object]] = []
-
-    async def _create_record(session: object, **kwargs: object) -> object:
-        del session
-        records.append(kwargs)
-        return SimpleNamespace()
-
-    monkeypatch.setattr("cognis.store.queries.create_artifact_record", _create_record)
-    artifact_store = _ArtifactStore()
-    agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
-        session_manager=_NoopSessionManager(),
-        session_cache=_NoopSessionCache(),
-        context_assembler=_FakeContextAssembler(),
-        compaction_strategy=SimpleNamespace(),
-        tool_router=SimpleNamespace(artifact_store=artifact_store),
-        remember_queue=_NoopRememberQueue(),
-        event_bus=_NoopEventBus(),
-        session_lock=SessionLock(),
-        pause_waiter=PauseWaiter(),
-        session_factory=lambda: _Session(),
-        tool_output_store=_ToolOutputStore(),
-    )
-    ctx = StepContext(
-        step_definition=StepDefinition(name="direct", type="run", prompt=""),
-        session=_SessionStub(session_id="sess-1", user_email="user@example.com"),
-        conversation=SimpleNamespace(conversation_id="conv-1"),
-        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
-        policy=CHAT_POLICY,
-    )
-
-    artifact_id = await agent_loop._save_tool_output_artifact_if_available(
-        ctx,
-        "call-1",
-        ToolResult(output="preview", metadata={"_raw_output": "full output"}),
-    )
-
-    assert artifact_id == "toolout_123"
-    assert artifact_store.saved[0][:4] == (
-        "tool-outputs",
-        "toolout_123",
-        "call-1.txt",
-        b"full output",
-    )
-    record = records[0]
-    assert record["artifact_id"] == "toolout_123"
-    assert record["purpose"] == "tool_output"
-    assert record["session_id"] == "sess-1"
-    assert record["conversation_id"] == "conv-1"
-    assert record["message_role"] == "tool"
-    expires_in = (record["expires_at"] - datetime.now(UTC)).total_seconds()
-    assert 0 < expires_in <= 3600
-
-
-@pytest.mark.asyncio
-async def test_tool_output_artifact_cleanup_on_record_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    deleted: list[tuple[str, str]] = []
-
-    class _ArtifactStore:
-        @staticmethod
-        def generate_id(prefix: str) -> str:
-            return f"{prefix}_orphan"
-
-        async def async_save(self, *args: object, **kwargs: object) -> None:
-            del args, kwargs
-
-        async def async_delete_object(self, namespace: str, object_id: str) -> None:
-            deleted.append((namespace, object_id))
-
-    class _Session:
-        async def __aenter__(self) -> _Session:
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
-            del args
-
-        async def commit(self) -> None:
-            return None
+    store = await make_tool_output_store(tmp_path)
 
     async def _create_record(*args: object, **kwargs: object) -> object:
         del args, kwargs
@@ -24256,30 +24388,33 @@ async def test_tool_output_artifact_cleanup_on_record_failure(
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
         compaction_strategy=SimpleNamespace(),
-        tool_router=SimpleNamespace(artifact_store=_ArtifactStore()),
+        tool_router=SimpleNamespace(),
         remember_queue=_NoopRememberQueue(),
         event_bus=_NoopEventBus(),
         session_lock=SessionLock(),
         pause_waiter=PauseWaiter(),
-        session_factory=lambda: _Session(),
-        tool_output_store=SimpleNamespace(ttl_seconds=3600),
+        tool_output_store=store,
     )
     ctx = StepContext(
         step_definition=StepDefinition(name="direct", type="run", prompt=""),
-        session=_SessionStub(session_id="sess-1", user_email="user@example.com"),
+        session=_SessionStub(session_id="sess-1", user_email="owner@example.com"),
         conversation=SimpleNamespace(conversation_id="conv-1"),
         agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
         policy=CHAT_POLICY,
     )
 
-    artifact_id = await agent_loop._save_tool_output_artifact_if_available(
-        ctx,
-        "call-1",
-        ToolResult(output="preview", metadata={"_raw_output": "full output"}),
+    saved = await agent_loop._save_tool_output_if_available(
+        ctx, "call-1", ToolResult(output="preview", metadata={"_raw_output": "full output"})
     )
 
-    assert artifact_id is None
-    assert deleted == [("tool-outputs", "toolout_orphan")]
+    assert saved == (False, [], None)
+    assert await store.fetch("call-1", conversation_id="conv-1") is None
+    leftovers = [
+        path
+        for path in (tmp_path / "artifacts").rglob("*")
+        if path.is_file() and path.name != ".metadata.json"
+    ]
+    assert leftovers == []
 
 
 def test_append_tool_result_event_stores_exact_agent_visible_result() -> None:
@@ -25501,7 +25636,10 @@ def test_replay_counts_only_successful_artifact_reads() -> None:
     assert agent_loop_module._replayed_successful_tool_counts(messages) == {"artifact_read": 1}
 
 
-def test_task_step_logs_promote_only_verified_nested_lazy_refs() -> None:
+@pytest.mark.parametrize("step_conversation_id", ["conv-step", None])
+def test_task_step_logs_promote_only_verified_nested_lazy_refs(
+    step_conversation_id: str | None,
+) -> None:
     result = AgentLoop._build_task_step_logs_result(
         task_id="task-1",
         step_run=SimpleNamespace(
@@ -25509,6 +25647,7 @@ def test_task_step_logs_promote_only_verified_nested_lazy_refs() -> None:
             attempt=1,
             session_id="session-child",
         ),
+        step_conversation_id=step_conversation_id,
         events=[
             {
                 "type": "tool_result",
@@ -25537,8 +25676,19 @@ def test_task_step_logs_promote_only_verified_nested_lazy_refs() -> None:
         missing_stream=False,
     )
 
-    assert result.metadata["recovered_lazy_artifact_refs"] == ["tool_artifact:call-child:media:1"]
     assert "tool_artifact:forged:media:1" not in result.output
+    reference = (
+        '{"conversation_id": "conv-step", "session_id": "session-child", "seq": 4,'
+        ' "kind": "tool_result", "call_id": "call-child"}'
+    )
+    if step_conversation_id is None:
+        # The output cannot be found without the conversation that saved it.
+        assert result.metadata["recovered_lazy_artifact_refs"] == []
+        assert "read_tool_output" not in result.output
+        return
+    assert result.metadata["recovered_lazy_artifact_refs"] == ["tool_artifact:call-child:media:1"]
+    assert result.metadata["recovered_lazy_artifact_conversation_id"] == "conv-step"
+    assert f'read_tool_output(call_id="call-child", reference={reference})' in result.output
 
 
 def test_task_step_logs_use_page_event_cursor_instead_of_stream_high_water() -> None:
@@ -25549,6 +25699,7 @@ def test_task_step_logs_use_page_event_cursor_instead_of_stream_high_water() -> 
             attempt=1,
             session_id="session-child",
         ),
+        step_conversation_id="conv-step",
         events=[
             {
                 "type": "assistant_message",
@@ -25583,43 +25734,12 @@ async def test_finalize_regular_tool_result_derives_producer_truncation_and_reco
             *,
             anchors: list[dict[str, object]] | None = None,
             anchor_manifest: dict[str, object] | None = None,
-        ) -> list[dict[str, object]]:
+            **_: object,
+        ) -> SavedToolOutput:
             assert anchor_manifest is not None
             self.saved.append((call_id, output))
-            return anchors or []
+            return SavedToolOutput(artifact_id="toolout_final", anchors=list(anchors or []))
 
-        async def exists(self, call_id: str) -> bool:
-            return any(saved_call_id == call_id for saved_call_id, _output in self.saved)
-
-    class _ArtifactStore:
-        @staticmethod
-        def generate_id(prefix: str) -> str:
-            return f"{prefix}_final"
-
-        async def async_save(self, *args: object, **kwargs: object) -> None:
-            del args, kwargs
-
-        async def async_delete_object(self, *args: object, **kwargs: object) -> None:
-            del args, kwargs
-
-    class _Session:
-        async def __aenter__(self) -> _Session:
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
-            del args
-
-        async def commit(self) -> None:
-            return None
-
-    async def _create_record(session: object, **kwargs: object) -> object:
-        del session, kwargs
-        return SimpleNamespace()
-
-    import cognis.store.queries as queries
-
-    original_create_record = queries.create_artifact_record
-    queries.create_artifact_record = _create_record
     recorded_events: list[SessionEvent] = []
 
     class _SessionCache(_NoopSessionCache):
@@ -25632,81 +25752,77 @@ async def test_finalize_regular_tool_result_derives_producer_truncation_and_reco
             del session, append_result
             recorded_events.extend(events)
 
-    try:
-        store = _Store()
-        agent_loop = AgentLoop(
-            providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
-            session_manager=_NoopSessionManager(),
-            session_cache=_SessionCache(),
-            context_assembler=_FakeContextAssembler(),
-            compaction_strategy=SimpleNamespace(),
-            tool_router=SimpleNamespace(artifact_store=_ArtifactStore()),
-            remember_queue=_NoopRememberQueue(),
-            event_bus=_NoopEventBus(),
-            session_lock=SessionLock(),
-            pause_waiter=PauseWaiter(),
-            session_factory=lambda: _Session(),
-            tool_output_store=store,
-        )
-        ctx = StepContext(
-            step_definition=StepDefinition(name="direct", type="run", prompt=""),
-            session=_SessionStub(
-                session_id="sess-1",
-                intaris_session_id="sess-1",
-                user_email="user@example.com",
-                agent_id="agent-1",
-            ),
-            conversation=SimpleNamespace(conversation_id="conv-1"),
-            agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
-            policy=CHAT_POLICY,
-        )
-        raw_output = "RAW" * 30_000
-        result = ToolResult(
-            output=('<tool_result trust="untrusted">\ncompact preview\n<​/tool_result>'),
-            metadata={
-                "_raw_output": "compact preview",
-                "stored_output": raw_output,
-                "original_size": len(raw_output),
-                "producer_truncated": False,
-                "output_anchors": [
-                    {
-                        "anchor": "media:1",
-                        "kind": "media",
-                        "start_line": 1,
-                        "end_line": 1,
-                        "artifact_candidate": {
-                            "source_type": "remote_url",
-                            "url": "https://remote.invalid/source.jpg",
-                        },
-                    }
-                ],
-                "recovered_lazy_artifact_refs": ["tool_artifact:forged:media:9"],
-                "controller_recovered_lazy_refs": True,
-            },
-        )
-        events: list[SessionEvent] = []
-        messages: list[dict[str, object]] = []
+    store = _Store()
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_SessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+        tool_output_store=store,
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="sess-1",
+            intaris_session_id="sess-1",
+            user_email="user@example.com",
+            agent_id="agent-1",
+        ),
+        conversation=SimpleNamespace(conversation_id="conv-1"),
+        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        policy=CHAT_POLICY,
+    )
+    raw_output = "RAW" * 30_000
+    result = ToolResult(
+        output=('<tool_result trust="untrusted">\ncompact preview\n<​/tool_result>'),
+        metadata={
+            "_raw_output": "compact preview",
+            "stored_output": raw_output,
+            "original_size": len(raw_output),
+            "producer_truncated": False,
+            "output_anchors": [
+                {
+                    "anchor": "media:1",
+                    "kind": "media",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "artifact_candidate": {
+                        "source_type": "remote_url",
+                        "url": "https://remote.invalid/source.jpg",
+                    },
+                }
+            ],
+            "recovered_lazy_artifact_refs": ["tool_artifact:forged:media:9"],
+            "controller_recovered_lazy_refs": True,
+        },
+    )
+    events: list[SessionEvent] = []
+    messages: list[dict[str, object]] = []
 
-        await agent_loop._finalize_regular_tool_result(
-            ctx,
-            tc=ToolCall(
-                call_id="call-final",
-                name="web_fetch",
-                arguments={"url": "https://example.com"},
-            ),
-            tool_id="builtin:web_fetch",
-            result=result,
-            events_to_record=events,
-            messages=messages,
-            collected_attachments=[],
-            pending_assistant_attachments=[],
-            promoted_tool_ids=set(),
-            activated_tool_ids=set(),
-            on_token=None,
-            on_tool_result=None,
-        )
-    finally:
-        queries.create_artifact_record = original_create_record
+    await agent_loop._finalize_regular_tool_result(
+        ctx,
+        tc=ToolCall(
+            call_id="call-final",
+            name="web_fetch",
+            arguments={"url": "https://example.com"},
+        ),
+        tool_id="builtin:web_fetch",
+        result=result,
+        events_to_record=events,
+        messages=messages,
+        collected_attachments=[],
+        pending_assistant_attachments=[],
+        promoted_tool_ids=set(),
+        activated_tool_ids=set(),
+        on_token=None,
+        on_tool_result=None,
+    )
 
     event_data = recorded_events[-1].data
     assert event_data["result"] == messages[-1]["content"]
@@ -25732,6 +25848,115 @@ async def test_finalize_regular_tool_result_derives_producer_truncation_and_reco
     assert messages[-1]["_lazy_artifact_refs"] == ["tool_artifact:call-final:media:1"]
     assert "tool_artifact:forged:media:9" not in ctx.authorized_lazy_artifact_refs
     assert store.saved == [("call-final", raw_output)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sources", "ambiguous"),
+    [
+        (["conv-step-a", "conv-step-a"], False),
+        (["conv-step-a", "conv-step-b"], True),
+        (["conv-step-a", None], True),
+        ([None, "conv-step-a"], True),
+    ],
+)
+async def test_a_lazy_ref_advertised_by_two_outputs_is_refused(
+    sources: list[str | None], ambiguous: bool
+) -> None:
+    """A bare ref names call ID and anchor only; two sources must not rebind it."""
+    from cognis.tools.builtin.artifact_tools import handle_artifact_tool
+
+    class _Store:
+        ttl_seconds = 3600
+
+        async def save(self, call_id: str, output: str, **kwargs: object) -> SavedToolOutput:
+            return SavedToolOutput(
+                artifact_id=f"toolout-{call_id}", anchors=list(kwargs.get("anchors") or [])
+            )
+
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+        tool_output_store=_Store(),
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="sess-1",
+            intaris_session_id="sess-1",
+            user_email="user@example.com",
+            agent_id="agent-1",
+        ),
+        conversation=SimpleNamespace(
+            conversation_id="conv-1",
+            context=SimpleNamespace(type="web", ref=None, platform_data={}),
+        ),
+        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        policy=CHAT_POLICY,
+    )
+    ref = "tool_artifact:call-x:media:1"
+    anchor = {
+        "anchor": "media:1",
+        "kind": "media",
+        "start_line": 1,
+        "end_line": 1,
+        "artifact_candidate": {"source_type": "remote_url", "url": "https://example.org/a.png"},
+    }
+    for index, source in enumerate(sources):
+        if source is None:
+            # The chat's own output under the same call ID.
+            tc = ToolCall(call_id="call-x", name="web_fetch", arguments={})
+            metadata: dict[str, object] = {
+                "stored_output": "RAW" * 30_000,
+                "output_anchors": [anchor],
+            }
+        else:
+            tc = ToolCall(call_id=f"logs-{index}", name="get_task_step_logs", arguments={})
+            metadata = {
+                "recovered_lazy_artifact_refs": [ref],
+                "recovered_lazy_artifact_conversation_id": source,
+                "controller_recovered_lazy_refs": True,
+            }
+        await agent_loop._finalize_regular_tool_result(
+            ctx,
+            tc=tc,
+            tool_id=f"builtin:{tc.name}",
+            result=ToolResult(output="preview", metadata=metadata),
+            events_to_record=[],
+            messages=[],
+            collected_attachments=[],
+            pending_assistant_attachments=[],
+            promoted_tool_ids=set(),
+            activated_tool_ids=set(),
+            on_token=None,
+            on_tool_result=None,
+        )
+
+    runtime_metadata = agent_loop._tool_runtime_metadata(ctx)  # noqa: SLF001
+    assert ref in runtime_metadata["authorized_lazy_artifact_refs"]
+    if not ambiguous:
+        assert runtime_metadata["lazy_artifact_ref_conversations"] == {ref: "conv-step-a"}
+        return
+    result = await handle_artifact_tool(
+        "artifact_read",
+        {"artifact_id": ref},
+        llm=None,
+        # The ref is refused before any store or database access.
+        artifact_store=SimpleNamespace(),
+        session_factory=SimpleNamespace(),
+        user_email="user@example.com",
+        runtime_metadata=runtime_metadata,
+    )
+    assert result.is_error
+    assert "ambiguous" in result.output
 
 
 @pytest.mark.asyncio
@@ -25815,13 +26040,11 @@ async def test_finalize_producer_preview_without_fuller_copy_offers_no_recovery(
             *,
             anchors: list[dict[str, object]] | None = None,
             anchor_manifest: dict[str, object] | None = None,
-        ) -> list[dict[str, object]]:
+            **_: object,
+        ) -> SavedToolOutput:
             del anchor_manifest
             self.saved.append((call_id, output))
-            return anchors or []
-
-        async def exists(self, call_id: str) -> bool:
-            return any(saved_call_id == call_id for saved_call_id, _output in self.saved)
+            return SavedToolOutput(artifact_id=f"toolout_{call_id}", anchors=list(anchors or []))
 
     recorded_events: list[SessionEvent] = []
 
@@ -25991,13 +26214,10 @@ async def test_tool_output_helper_results_recover_via_helper_call_id() -> None:
             *,
             anchors: list[dict[str, object]] | None = None,
             anchor_manifest: dict[str, object] | None = None,
-        ) -> list[dict[str, object]]:
-            del call_id, output, anchor_manifest
-            return anchors or []
-
-        async def exists(self, call_id: str) -> bool:
-            del call_id
-            return True
+            **_: object,
+        ) -> SavedToolOutput:
+            del output, anchor_manifest
+            return SavedToolOutput(artifact_id=f"toolout_{call_id}", anchors=list(anchors or []))
 
     agent_loop = AgentLoop(
         providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),

@@ -267,8 +267,12 @@ async def handle_tool_output_tool(
     intaris: Any = None,
     user_email: str | None = None,
     current_session: CurrentSessionEvents | None = None,
+    conversation_id: str,
 ) -> ToolResult:
     """Dispatch a tool output exploration call.
+
+    ``conversation_id`` is the caller's conversation: a saved output is found
+    only in its lineage, so a reused call ID never reads another one's output.
 
     ``current_session`` locates the requested call in the caller's current
     session. It lets ``read_tool_output`` fall back to the recorded event when
@@ -288,7 +292,7 @@ async def handle_tool_output_tool(
         # ``column`` is the cursor of a recorded-event page: continue on the
         # event even when this replica has a saved copy.
         if part == "result" and store is not None and "column" not in arguments:
-            stored = await _handle_read(arguments, store)
+            stored = await _handle_read(arguments, store, conversation_id)
             if not stored.is_error or current_session is None or not current_session.seqs:
                 return stored
         if current_session is not None and current_session.seqs:
@@ -317,13 +321,13 @@ async def handle_tool_output_tool(
     if store is None:
         return ToolResult(output="Tool output store not available.", is_error=True)
     if tool_name == "read_tool_output":
-        return await _handle_read(arguments, store)
+        return await _handle_read(arguments, store, conversation_id)
     if tool_name == "search_tool_output":
-        return await _handle_search(arguments, store)
+        return await _handle_search(arguments, store, conversation_id)
     if tool_name == "list_tool_output_anchors":
-        return await _handle_list_anchors(arguments, store)
+        return await _handle_list_anchors(arguments, store, conversation_id)
     if tool_name == "read_tool_output_anchor":
-        return await _handle_read_anchor(arguments, store)
+        return await _handle_read_anchor(arguments, store, conversation_id)
     return ToolResult(output=f"Unknown tool output tool: {tool_name}", is_error=True)
 
 
@@ -607,7 +611,13 @@ async def _handle_historical_read(
         storage_id = tool_event_storage_id(data, call_id)
         if storage_id is None:
             return ToolResult(output="Historical event not found or unavailable.", is_error=True)
-        stored = await store.read(storage_id, offset=offset, limit=limit)
+        # The reference was authorized above; read in its conversation's lineage.
+        stored = await store.read(
+            storage_id,
+            conversation_id=reference["conversation_id"],
+            offset=offset,
+            limit=limit,
+        )
         if stored is not None:
             metadata.update(
                 source="stored_output",
@@ -696,6 +706,7 @@ def _historical_page(
 async def _handle_read(
     arguments: dict[str, Any],
     store: ToolOutputStore,
+    conversation_id: str,
 ) -> ToolResult:
     call_id = arguments.get("call_id")
     if not isinstance(call_id, str) or not call_id:
@@ -704,7 +715,7 @@ async def _handle_read(
     offset = int(arguments.get("offset", 1))
     limit = int(arguments.get("limit", 200))
 
-    result = await store.read(call_id, offset=offset, limit=limit)
+    result = await store.read(call_id, conversation_id=conversation_id, offset=offset, limit=limit)
     if result is None:
         return ToolResult(
             output=f"No stored output found for call_id '{call_id}'. "
@@ -729,6 +740,7 @@ async def _handle_read(
 async def _handle_search(
     arguments: dict[str, Any],
     store: ToolOutputStore,
+    conversation_id: str,
 ) -> ToolResult:
     call_id = arguments.get("call_id")
     if not isinstance(call_id, str) or not call_id:
@@ -740,7 +752,9 @@ async def _handle_search(
 
     context_lines = int(arguments.get("context_lines", 3))
 
-    result = await store.search(call_id, pattern, context_lines=context_lines)
+    result = await store.search(
+        call_id, pattern, conversation_id=conversation_id, context_lines=context_lines
+    )
     if result is None:
         return ToolResult(
             output=f"No stored output found for call_id '{call_id}'.",
@@ -770,12 +784,14 @@ async def _handle_search(
     return ToolResult(output=output, metadata=_recovery_metadata(call_id, output))
 
 
-async def _handle_list_anchors(arguments: dict[str, Any], store: ToolOutputStore) -> ToolResult:
+async def _handle_list_anchors(
+    arguments: dict[str, Any], store: ToolOutputStore, conversation_id: str
+) -> ToolResult:
     call_id = arguments.get("call_id")
     if not isinstance(call_id, str) or not call_id:
         return ToolResult(output="call_id is required.", is_error=True)
 
-    anchors = await store.list_anchors(call_id)
+    anchors = await store.list_anchors(call_id, conversation_id=conversation_id)
     if anchors is None:
         return ToolResult(
             output=f"No stored output found for call_id '{call_id}'.",
@@ -802,6 +818,7 @@ async def _handle_list_anchors(arguments: dict[str, Any], store: ToolOutputStore
 async def _handle_read_anchor(
     arguments: dict[str, Any],
     store: ToolOutputStore,
+    conversation_id: str,
 ) -> ToolResult:
     call_id = arguments.get("call_id")
     if not isinstance(call_id, str) or not call_id:
@@ -816,11 +833,12 @@ async def _handle_read_anchor(
     result = await store.read_anchor(
         call_id,
         anchor,
+        conversation_id=conversation_id,
         before_lines=before_lines,
         after_lines=after_lines,
     )
     if result is None:
-        anchors = await store.list_anchors(call_id)
+        anchors = await store.list_anchors(call_id, conversation_id=conversation_id)
         if anchors is None:
             return ToolResult(
                 output=f"No stored output found for call_id '{call_id}'.",

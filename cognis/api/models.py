@@ -2420,6 +2420,9 @@ class CreateScheduleRequest(BaseModel):
     interaction_mode_override: InteractionModeOverride | None = "none"
     step_profile_id: str | None = Field(default=None, max_length=80)
     session_policy: SessionPolicy = Field(default_factory=SessionPolicy)
+    precheck: bool = False
+    # Artifact or deliverable lineages whose new head revision requests a precheck.
+    trigger_lineages: list[str] | None = None
 
     @field_validator("agent_profile_id", "workflow_id", "project_id", "skill_id", mode="before")
     @classmethod
@@ -2431,6 +2434,7 @@ class CreateScheduleRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_schedule_type(self) -> CreateScheduleRequest:
         self.task_template.pop("created_by_agent_id", None)
+        _validate_schedule_vars(self.task_template)
         if "session_policy" in self.task_template:
             self.task_template["session_policy"] = SessionPolicy.model_validate(
                 self.task_template["session_policy"] or {}
@@ -2448,6 +2452,12 @@ class CreateScheduleRequest(BaseModel):
                 "missing_one_shot_at", "one_shot_at required for one_shot schedules"
             )
         return self
+
+
+def _validate_schedule_vars(task_template: dict[str, Any]) -> None:
+    """Template vars, read by workflows as ``vars.<name>``, are one JSON object."""
+    if "vars" in task_template and not isinstance(task_template["vars"], dict):
+        raise PydanticCustomError("invalid_vars", "task_template.vars must be an object")
 
 
 class UpdateScheduleRequest(BaseModel):
@@ -2475,6 +2485,9 @@ class UpdateScheduleRequest(BaseModel):
     interaction_mode_override: InteractionModeOverride | None = None
     step_profile_id: str | None = Field(default=None, max_length=80)
     session_policy: SessionPolicy | None = None
+    precheck: bool | None = None
+    # An empty list removes the triggers.
+    trigger_lineages: list[str] | None = None
 
     @field_validator("agent_profile_id", "workflow_id", "project_id", "skill_id", mode="before")
     @classmethod
@@ -2487,6 +2500,7 @@ class UpdateScheduleRequest(BaseModel):
     def _strip_reserved_task_template_fields(self) -> UpdateScheduleRequest:
         if self.task_template is not None:
             self.task_template.pop("created_by_agent_id", None)
+            _validate_schedule_vars(self.task_template)
             if "session_policy" in self.task_template:
                 self.task_template["session_policy"] = SessionPolicy.model_validate(
                     self.task_template["session_policy"] or {}
@@ -2525,6 +2539,17 @@ class ScheduleResponse(BaseModel):
     last_run_status: str | None = None
     consecutive_errors: int = 0
     disabled_reason: str | None = None
+    # Runs the workflow's leading deterministic steps before creating a task.
+    precheck: bool = False
+    last_checked_at: datetime | None = None
+    last_check_outcome: Literal["idle", "dispatched", "failed", "bypassed"] | None = None
+    last_check_summary: str | None = None
+    consecutive_check_errors: int = 0
+    # Idle checks since the last fire that created a task.
+    idle_checks_since_run: int = 0
+    trigger_lineages: list[str] = Field(default_factory=list)
+    # A requested check that has not started yet.
+    recheck_requested_at: datetime | None = None
     created_by: str
     created_at: datetime | None = None
     updated_at: datetime | None = None

@@ -22,6 +22,11 @@ from cognis.api.models import (
 )
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.schedule_management import (
+    next_fire_for_update,
+    timing_changed,
+    validated_trigger_lineages,
+)
 from cognis.core.step_profile_management import require_step_profile
 from cognis.core.workflow_management import (
     get_attached_skill_workflow_source,
@@ -31,6 +36,7 @@ from cognis.models.agent import AgentDefinition
 from cognis.models.schedule import ScheduleModel as _ScheduleModel
 from cognis.models.schedule import describe_schedule
 from cognis.models.workflow import CompletionDeliveryPolicy
+from cognis.store.document_locks import ContentUnavailableError
 from cognis.store.queries import (
     create_schedule,
     delete_schedule,
@@ -206,6 +212,14 @@ def _row_to_response(
         last_run_status=_effective_last_run_status(row, latest_task_run),
         consecutive_errors=row.consecutive_errors,
         disabled_reason=row.disabled_reason,
+        precheck=row.precheck,
+        last_checked_at=row.last_checked_at,
+        last_check_outcome=row.last_check_outcome,
+        last_check_summary=row.last_check_summary,
+        consecutive_check_errors=row.consecutive_check_errors,
+        idle_checks_since_run=row.idle_checks_since_run,
+        trigger_lineages=list(row.trigger_lineages or []),
+        recheck_requested_at=row.recheck_requested_at,
         created_by=row.created_by,
         created_at=row.created_at,
         updated_at=row.updated_at,
@@ -323,6 +337,8 @@ async def create_schedule_route(
             "validation_error",
             "Specify either workflow_id or skill_id, not both",
         )
+    if body.precheck and body.workflow_id is None:
+        raise api_exception(400, "validation_error", "precheck requires a workflow_id")
 
     # Validate agent exists and caller can use it
     async with request.app.state.session_factory() as db:
@@ -339,6 +355,17 @@ async def create_schedule_route(
 
     async with request.app.state.session_factory() as db:
         await _validate_workflow_access(db, request, body.workflow_id, project_id=body.project_id)
+        try:
+            trigger_lineages = await validated_trigger_lineages(
+                db,
+                body.trigger_lineages,
+                schedule_type=body.schedule_type,
+                precheck=body.precheck,
+                owner_email=user.email,
+                agent_id=body.agent_id,
+            )
+        except ValueError as exc:
+            raise api_exception(400, "validation_error", str(exc)) from exc
     await _validate_project_access(request, body.project_id)
 
     if body.skill_id is not None:
@@ -406,35 +433,40 @@ async def create_schedule_route(
         task_template["session_policy"] = body.session_policy.model_dump()
 
     async with request.app.state.session_factory() as db:
-        row = await create_schedule(
-            db,
-            name=body.name,
-            description=body.description,
-            schedule_type=body.schedule_type,
-            cron_expr=body.cron_expr,
-            interval_seconds=body.interval_seconds,
-            one_shot_at=body.one_shot_at,
-            timezone=body.timezone,
-            agent_id=body.agent_id,
-            agent_profile_id=body.agent_profile_id,
-            workflow_id=body.workflow_id,
-            project_id=body.project_id,
-            skill_id=body.skill_id,
-            task_template=task_template,
-            enabled=body.enabled,
-            max_concurrent_runs=body.max_concurrent_runs,
-            delete_after_run=body.delete_after_run,
-            retry_failed_tasks=body.retry_failed_tasks,
-            fail_paused_task_on_next_fire=body.fail_paused_task_on_next_fire,
-            completion_mode_family=body.completion_mode_family,
-            allow_silent_completion=body.allow_silent_completion,
-            on_finish_instructions=body.on_finish_instructions,
-            interaction_mode_override=body.interaction_mode_override,
-            step_profile_id=body.step_profile_id,
-            next_fire_at=next_fire,
-            created_by=user.email,
-            creation_origin="owner_configured",
-        )
+        try:
+            row = await create_schedule(
+                db,
+                name=body.name,
+                description=body.description,
+                schedule_type=body.schedule_type,
+                cron_expr=body.cron_expr,
+                interval_seconds=body.interval_seconds,
+                one_shot_at=body.one_shot_at,
+                timezone=body.timezone,
+                agent_id=body.agent_id,
+                agent_profile_id=body.agent_profile_id,
+                workflow_id=body.workflow_id,
+                project_id=body.project_id,
+                skill_id=body.skill_id,
+                task_template=task_template,
+                enabled=body.enabled,
+                max_concurrent_runs=body.max_concurrent_runs,
+                delete_after_run=body.delete_after_run,
+                retry_failed_tasks=body.retry_failed_tasks,
+                fail_paused_task_on_next_fire=body.fail_paused_task_on_next_fire,
+                completion_mode_family=body.completion_mode_family,
+                allow_silent_completion=body.allow_silent_completion,
+                on_finish_instructions=body.on_finish_instructions,
+                interaction_mode_override=body.interaction_mode_override,
+                step_profile_id=body.step_profile_id,
+                next_fire_at=next_fire,
+                created_by=user.email,
+                creation_origin="owner_configured",
+                precheck=body.precheck,
+                trigger_lineages=trigger_lineages,
+            )
+        except ContentUnavailableError as exc:
+            raise api_exception(400, "validation_error", str(exc)) from exc
         await db.commit()
         # Re-read to get all defaults
         reloaded_row = await get_schedule(db, row.schedule_id)
@@ -538,6 +570,10 @@ async def update_schedule_route(
                 project_id=effective_project_id,
             )
         if (
+            body.precheck if body.precheck is not None else existing.precheck
+        ) and effective_workflow_id is None:
+            raise api_exception(400, "validation_error", "precheck requires a workflow_id")
+        if (
             body.agent_id is not None
             and body.workflow_id is None
             and body.skill_id is None
@@ -570,11 +606,27 @@ async def update_schedule_route(
                 raise api_exception(400, "invalid_cron", f"Invalid cron expression: {exc}") from exc
 
         fields = body.model_dump(exclude_unset=True)
+        if "precheck" in fields and fields["precheck"] is None:
+            del fields["precheck"]  # null leaves the setting unchanged
+        if "trigger_lineages" in fields and fields["trigger_lineages"] is None:
+            del fields["trigger_lineages"]
+        try:
+            fields["trigger_lineages"] = await validated_trigger_lineages(
+                db,
+                fields.get("trigger_lineages", existing.trigger_lineages),
+                schedule_type=body.schedule_type or existing.schedule_type,
+                precheck=bool(fields.get("precheck", existing.precheck)),
+                owner_email=user.email,
+                agent_id=body.agent_id or existing.agent_id,
+            )
+        except ValueError as exc:
+            raise api_exception(400, "validation_error", str(exc)) from exc
         if fields.get("enabled") is False:
             fields["disabled_reason"] = "disabled_by_user"
         elif fields.get("enabled") is True:
             fields["disabled_reason"] = None
             fields["consecutive_errors"] = 0
+            fields["consecutive_check_errors"] = 0
         if body.agent_id is not None and "agent_profile_id" not in body.model_fields_set:
             fields["agent_profile_id"] = None
         if body.skill_id is not None:
@@ -613,16 +665,18 @@ async def update_schedule_route(
                 await _load_latest_task_run(request, schedule_id, created_by=user.email),
             )
 
+        if timing_changed(existing, fields):
+            fields["next_fire_at"] = next_fire_for_update(existing, fields)
         try:
             row = await update_schedule(db, schedule_id, **fields)
         except ValueError as exc:
             raise api_exception(400, "validation_error", str(exc)) from exc
         await db.commit()
 
-    # Notify scheduler to recompute next_fire_at
+    # The edit committed its next fire; the timer only needs to re-evaluate.
     scheduler = getattr(request.app.state, "scheduler", None)
     if scheduler is not None:
-        await scheduler.notify_schedule_changed(schedule_id)
+        scheduler.wake()
     if fields.get("enabled") is False:
         await request.app.state.notification_service.resolve_schedule_action(
             schedule_id, user_email=user.email, reason="schedule_decommissioned"
@@ -729,6 +783,7 @@ async def enable_schedule_route(
             enabled=True,
             disabled_reason=None,
             consecutive_errors=0,
+            consecutive_check_errors=0,
         )
         await db.commit()
 

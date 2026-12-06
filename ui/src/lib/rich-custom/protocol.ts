@@ -8,6 +8,7 @@
  */
 import type { RichParameter } from '$lib/rich-deliverable';
 import type { ActionDefinition, ActionInput } from '$lib/components/rich/actions';
+import { cropRegion } from '$lib/components/rich/image-crop';
 
 export const CUSTOM_CHANNEL = 'cognis-custom/1';
 export const CUSTOM_FRAME_PATH = '/api/v1/deliverables/custom-frame';
@@ -188,6 +189,7 @@ function inputValid(input: ActionInput, value: unknown, options: unknown[] | nul
         ? Array.isArray(value) && value.every(item => scalarChoice(item, options))
         : scalarChoice(value, options);
     case 'datetime': return typeof value === 'string' && value.length <= 64 && !Number.isNaN(Date.parse(value));
+    case 'image_crop': return (value === null && input.required === false) || cropRegion(value) !== null;
     // A view gives absolute ranges, so the confirmation shows the interval that will run.
     case 'date_range': return dateRange(value, (input as { max_span_days?: number }).max_span_days, zone, false);
     default: return false;

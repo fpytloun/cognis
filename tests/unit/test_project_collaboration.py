@@ -2638,7 +2638,7 @@ def test_shared_reader_snapshot_strips_owner_runtime_and_work(
                         kind="file",
                         mime_type="text/plain",
                         size_bytes=3,
-                        status="persistent",
+                        status="attached",
                         conversation_id=conversation_id,
                     )
                 await session.commit()

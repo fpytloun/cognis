@@ -222,6 +222,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_task_escalation_timeout_column)
         await conn.run_sync(_ensure_task_creator_agent_column)
         await conn.run_sync(_ensure_workflow_creation_origin)
+        await conn.run_sync(_ensure_configuring_agent_columns)
         await conn.run_sync(_ensure_task_session_policy_column)
         await conn.run_sync(_ensure_task_control_conversation_column)
         await conn.run_sync(_ensure_conversation_lineage_columns)
@@ -272,6 +273,23 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         from cognis.store.content_revision_schema import ensure_content_revision_schema
 
         await conn.run_sync(ensure_content_revision_schema)
+        from cognis.store.content_metadata_schema import ensure_content_metadata
+
+        await conn.run_sync(ensure_content_metadata)
+        from cognis.store.content_trash_schema import (
+            ensure_chat_attachments,
+            ensure_content_trash,
+            ensure_trash_chat_flag,
+            mark_chat_attachments_backfilled_if_new,
+        )
+
+        await conn.run_sync(ensure_content_trash)
+        await conn.run_sync(ensure_chat_attachments)
+        await conn.run_sync(ensure_trash_chat_flag)
+        await conn.run_sync(mark_chat_attachments_backfilled_if_new)
+        from cognis.store.content_lifecycle_rules_schema import ensure_content_lifecycle_rules
+
+        await conn.run_sync(ensure_content_lifecycle_rules)
         from cognis.store.palette_indexes import (
             ensure_palette_indexes,
             ensure_palette_task_run_index,
@@ -290,6 +308,10 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_controller_instances_table)
         await conn.run_sync(_ensure_direct_turn_requests_table)
         await conn.run_sync(_ensure_schedule_fires_table)
+        await conn.run_sync(_ensure_schedule_precheck)
+        await conn.run_sync(_ensure_schedule_triggers)
+        await conn.run_sync(_ensure_artifact_tool_output_manifest)
+        await conn.run_sync(_ensure_storage_stored_bytes)
         await conn.run_sync(_ensure_channel_recipient_intents_table)
         await conn.run_sync(ensure_app_channels)
         await conn.run_sync(ensure_app_contact_schema)
@@ -394,8 +416,8 @@ def _ensure_direct_turn_requests_table(sync_conn: object) -> None:
     cast(Any, DirectTurnRequestRow.__table__).create(bind=sync_conn, checkfirst=True)
 
 
-# Settings without a reader any more; migration 194 deletes the same rows.
-_RETIRED_SETTING_KEYS = ("session.compaction_threshold",)
+# Settings without a reader any more; migrations 194 and 212 delete the same rows.
+_RETIRED_SETTING_KEYS = ("session.compaction_threshold", "content.lifecycle_min_age_days")
 
 
 def _remove_retired_settings(sync_conn: object) -> None:
@@ -415,6 +437,116 @@ def _ensure_schedule_fires_table(sync_conn: object) -> None:
     cast(Any, ScheduleFireRow.__table__).create(bind=sync_conn, checkfirst=True)
     cast(Any, ScheduleCatchupStateRow.__table__).create(bind=sync_conn, checkfirst=True)
     cast(Any, ChannelAccountOperationRow.__table__).create(bind=sync_conn, checkfirst=True)
+
+
+def _ensure_schedule_triggers(sync_conn: object) -> None:
+    """Add schedule artifact triggers and the pending re-check (migration 204)."""
+    connection = _as_connection(sync_conn)
+    columns = {column["name"] for column in cast(Any, inspect(connection)).get_columns("schedules")}
+    timestamp = (
+        "TIMESTAMP WITH TIME ZONE" if connection.dialect.name == "postgresql" else "TIMESTAMP"
+    )
+    for name, ddl in (("trigger_lineages", "JSON"), ("recheck_requested_at", timestamp)):
+        if name not in columns:
+            connection.execute(text(f"ALTER TABLE schedules ADD COLUMN {name} {ddl}"))
+
+
+def _ensure_artifact_tool_output_manifest(sync_conn: object) -> None:
+    """Add the tool-output anchor manifest and call-ID index (migration 205)."""
+    connection = _as_connection(sync_conn)
+    inspector = cast(Any, inspect(connection))
+    if "artifacts" not in inspector.get_table_names():
+        return
+    if "anchor_manifest" not in {column["name"] for column in inspector.get_columns("artifacts")}:
+        connection.execute(text("ALTER TABLE artifacts ADD COLUMN anchor_manifest JSON"))
+    if "ix_artifacts_source_call" not in {
+        index["name"] for index in inspector.get_indexes("artifacts")
+    }:
+        connection.execute(
+            text("CREATE INDEX ix_artifacts_source_call ON artifacts (source_tool_call_id)")
+        )
+
+
+def _ensure_storage_stored_bytes(sync_conn: object) -> None:
+    """Add stored-byte columns and the snapshot scope index (migration 206).
+
+    ``create_all`` creates ``storage_usage_daily`` itself on databases without it.
+    """
+    connection = _as_connection(sync_conn)
+    inspector = cast(Any, inspect(connection))
+    tables = set(inspector.get_table_names())
+    for table in ("artifacts", "deliverables"):
+        if table not in tables:
+            continue
+        if "stored_bytes" not in {column["name"] for column in inspector.get_columns(table)}:
+            connection.execute(text(f"ALTER TABLE {table} ADD COLUMN stored_bytes BIGINT"))
+    if "storage_usage_daily" in tables and "ix_storage_usage_daily_scope" not in {
+        index["name"] for index in inspector.get_indexes("storage_usage_daily")
+    }:
+        connection.execute(
+            text(
+                "CREATE INDEX ix_storage_usage_daily_scope "
+                "ON storage_usage_daily (scope_kind, scope_id, day)"
+            )
+        )
+
+
+def _ensure_schedule_precheck(sync_conn: object) -> None:
+    """Add schedule precheck state and the idle fire status (migration 203)."""
+    connection = _as_connection(sync_conn)
+    inspector = cast(Any, inspect(connection))
+    schedule_columns = {column["name"] for column in inspector.get_columns("schedules")}
+    timestamp = (
+        "TIMESTAMP WITH TIME ZONE" if connection.dialect.name == "postgresql" else "TIMESTAMP"
+    )
+    for name, ddl in (
+        ("precheck", "BOOLEAN NOT NULL DEFAULT false"),
+        ("last_checked_at", timestamp),
+        ("last_check_outcome", "VARCHAR"),
+        ("last_check_summary", "TEXT"),
+        ("consecutive_check_errors", "INTEGER NOT NULL DEFAULT 0"),
+        ("idle_checks_since_run", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in schedule_columns:
+            connection.execute(text(f"ALTER TABLE schedules ADD COLUMN {name} {ddl}"))
+    if "precheck" not in {column["name"] for column in inspector.get_columns("schedule_fires")}:
+        connection.execute(text("ALTER TABLE schedule_fires ADD COLUMN precheck JSON"))
+    status_check = next(
+        (
+            check["sqltext"]
+            for check in inspector.get_check_constraints("schedule_fires")
+            if check["name"] == "ck_schedule_fires_status"
+        ),
+        None,
+    )
+    if status_check is None or "'idle'" in status_check:
+        return
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+
+    # SQLite rebuilds the table to change a check constraint, dropping its triggers.
+    triggers = (
+        list(
+            connection.execute(
+                text(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND tbl_name='schedule_fires' AND sql IS NOT NULL"
+                )
+            ).scalars()
+        )
+        if connection.dialect.name == "sqlite"
+        else []
+    )
+    with Operations(MigrationContext.configure(connection)).batch_alter_table(
+        "schedule_fires"
+    ) as batch:
+        batch.drop_constraint("ck_schedule_fires_status", type_="check")
+        batch.create_check_constraint(
+            "ck_schedule_fires_status",
+            "status IN ('claimed', 'dispatched', 'skipped', 'failed', 'idle')",
+        )
+    for trigger in triggers:
+        connection.exec_driver_sql(trigger)
 
 
 def _ensure_channel_recipient_intents_table(sync_conn: object) -> None:
@@ -987,6 +1119,19 @@ def _ensure_workflow_creation_origin(sync_conn: object) -> None:
             column["name"] for column in inspector.get_columns(table)
         }:
             connection.execute(text(f"ALTER TABLE {table} ADD COLUMN creation_origin VARCHAR"))
+
+
+def _ensure_configuring_agent_columns(sync_conn: object) -> None:
+    """Add the audit-only agent that last configured a task's or schedule's origin."""
+    connection = cast(Any, sync_conn)
+    inspector = inspect(connection)
+    for table in ("tasks", "schedules"):
+        if inspector.has_table(table) and "configured_by_agent_id" not in {
+            column["name"] for column in inspector.get_columns(table)
+        }:
+            connection.execute(
+                text(f"ALTER TABLE {table} ADD COLUMN configured_by_agent_id VARCHAR")
+            )
 
 
 def _ensure_task_creator_agent_column(sync_conn: object) -> None:
@@ -3433,19 +3578,17 @@ async def seed_builtin_management_skills(session: AsyncSession) -> None:
 
     import asyncio
 
-    from cognis.core.rich_examples import load_rich_skill_assets
+    from cognis.core.system_skill_assets import load_system_skill_assets
     from cognis.store.models import SkillRow
     from cognis.store.queries import create_skill_asset
-
-    rich_assets = await asyncio.to_thread(load_rich_skill_assets)
+    from cognis.tools.skill_service import derive_program_tools_from_files
 
     for skill in _BUILTIN_MANAGEMENT_SKILLS:
         defaults = get_system_skill_default(str(skill["skill_id"]))
         assert defaults is not None
         skill_id = str(skill["skill_id"])
-        asset_manifest = (
-            [asset for asset, _ in rich_assets] if skill_id == "cognis-rich-deliverable" else []
-        )
+        skill_assets = await asyncio.to_thread(load_system_skill_assets, skill_id)
+        asset_manifest = [asset for asset, _ in skill_assets]
         now = datetime.now(UTC)
         linked_tool_ids = cast(list[object], defaults.get("linked_tool_ids") or [])
         tags = cast(list[object], defaults["tags"])
@@ -3494,9 +3637,15 @@ async def seed_builtin_management_skills(session: AsyncSession) -> None:
         }
         for key, value in updates.items():
             setattr(existing, key, value)
+        version_tools = [
+            *(existing.tools or []),
+            *derive_program_tools_from_files(
+                {asset["filename"]: content for asset, content in skill_assets}, existing.tools
+            ),
+        ]
         content_hash = compute_content_hash(
             existing.instructions,
-            existing.tools,
+            version_tools,
             existing.linked_tool_ids,
             existing.prompt_templates,
             steps=steps,
@@ -3515,7 +3664,7 @@ async def seed_builtin_management_skills(session: AsyncSession) -> None:
             version_number=await get_next_version_number(session, existing.skill_id),
             content_hash=content_hash,
             instructions=existing.instructions,
-            tools=existing.tools,
+            tools=version_tools,
             linked_tool_ids=existing.linked_tool_ids,
             prompt_templates=existing.prompt_templates,
             secret_placeholders=None,

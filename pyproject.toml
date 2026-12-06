@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-controller"
-version = "0.20.1"
+version = "0.21.0"
 description = "Decoupled control plane for AI agents"
 readme = "README.md"
 license = { text = "BUSL-1.1" }
@@ -47,12 +47,18 @@ dependencies = [
     "python-dateutil>=2.9.0",
     "jinja2>=3.1.6",
     "duckdb==1.4.3",
+    # DuckDB's Python UDFs (data_sql error()) require numpy; duckdb does not declare it.
+    "numpy>=2.0",
     "jsonpatch>=1.33",
+    # PEP 508 requirements and requires-python in skill tool files.
+    "packaging>=24.0",
     "Markdown>=3.7",
     "markdown-it-py>=4.0.0",
     "pypdf>=5.4.0",
     "pypdfium2>=4.30",
     "Pillow>=11.0.0",
+    # 1.9 requires Pillow 13.
+    "pillow-heif>=1.8,<1.9",
     "weasyprint>=63.0",
     "pywebpush>=2.0.0",
     "trafilatura>=2.0.0",
@@ -65,8 +71,10 @@ dependencies = [
     "psutil>=6.1.0",
     "youtube-transcript-api>=1.2.0",
     "pyotp>=2.9.0",
-    "cognis-common==0.20.1",
+    "cognis-common==0.21.0",
     "zstandard>=0.23",
+    # Lifecycle rule regex conditions match with a per-call timeout.
+    "regex>=2026.2.28",
 ]
 
 [project.optional-dependencies]
@@ -167,12 +175,19 @@ ignore = [
     "B008",   # do not perform function calls in argument defaults (FastAPI Depends)
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# Skill programs run in the Cognis program runtime: top-level await, and
+# `inputs` and `cognis` are provided by the runtime.
+"cognis/system_skills/**/*.py" = ["F704", "F821"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["cognis"]
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
+# Packaged skill content (program files), not controller modules.
+exclude = ["^cognis/system_skills/"]
 warn_return_any = true
 warn_unused_configs = true
 plugins = ["pydantic.mypy"]
@@ -243,4 +258,4 @@ name = "Upgrade notes"
 showcontent = true
 
 [tool.cognis.changelog]
-next_version = "0.20.2"
+next_version = "0.21.1"

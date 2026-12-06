@@ -263,6 +263,7 @@ class CognisConfig:
     # Test-only control-plane routes
     e2e_mode: bool = False
     inference_credential_dir: Path | None = None
+    map_tile_url: str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 
     # Canonical Chat v2 event cache
     event_cache_ttl_seconds: int = 60 * 60
@@ -327,6 +328,9 @@ def load_config() -> CognisConfig:
     public_intaris_ui_url = os.environ.get("PUBLIC_INTARIS_UI_URL", intaris_url).rstrip("/")
 
     config = CognisConfig(
+        map_tile_url=os.environ.get(
+            "COGNIS_MAP_TILE_URL", "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        ),
         inference_credential_dir=(
             _expand_path(os.environ["COGNIS_INFERENCE_CREDENTIAL_DIR"])
             if os.environ.get("COGNIS_INFERENCE_CREDENTIAL_DIR")
@@ -732,7 +736,8 @@ ENV_TEMPLATE = """\
 # COGNIS_EVENT_CACHE_COMPRESSION_THRESHOLD_BYTES=65536
 # COGNIS_EVENT_CACHE_MAX_VALUE_BYTES=2097152
 
-# Tool output storage
+# Tool outputs are temporary artifacts kept for TTL_HOURS. The backend, S3 and
+# MAX_SIZE_MB settings are deprecated: they configure only the read-only legacy store.
 # COGNIS_TOOL_OUTPUT_BACKEND=filesystem
 # COGNIS_TOOL_OUTPUT_S3_ENDPOINT=http://localhost:9000
 # COGNIS_TOOL_OUTPUT_S3_ACCESS_KEY=

@@ -41,6 +41,22 @@ def _utcnow() -> datetime:
 
 
 DELIVERABLE_LIVE_STATUSES = ("buffered", "approved", "delivered")
+# Deliverable rows readable by exact reference: live revisions plus the replaced
+# drafts and rejected outputs kept as history. Any other status is unreadable.
+# A step draft replaced by a later write of the same step. It keeps its payload
+# while anything uses it; the Trash sweep releases it afterwards.
+SUPERSEDED_DRAFT_STATUS = "superseded"
+DELIVERABLE_READABLE_STATUSES = (*DELIVERABLE_LIVE_STATUSES, SUPERSEDED_DRAFT_STATUS, "rejected")
+# Live artifact rows. ``deleted`` is the reaper's tombstone; any status not
+# listed here is non-live on every read path (see cognis.store.content_liveness).
+ARTIFACT_LIVE_STATUSES = ("temporary", "attached", "saved")
+# Restorable Trash, on both tables. Listed neither as live nor as readable, so a
+# trashed row is unavailable on every path that uses the lists above; only
+# cognis.core.content_lifecycle writes it.
+CONTENT_TRASHED_STATUS = "trashed"
+# Irreversible tombstone, on both tables: the artifact maintenance reaper deletes
+# the object prefix and then the row.
+CONTENT_DELETED_STATUS = "deleted"
 ARTIFACT_LIVE_SUPERSEDES_PREDICATE = "supersedes_artifact_id IS NOT NULL AND status <> 'deleted'"
 DELIVERABLE_LIVE_SUPERSEDES_PREDICATE = (
     "supersedes_deliverable_id IS NOT NULL AND status IN ('buffered', 'approved', 'delivered')"
@@ -85,6 +101,11 @@ class VideoJobRow(Base):
     cost_status: Mapped[str] = mapped_column(String, nullable=False, default="reserved")
     budget_day: Mapped[str] = mapped_column(String, nullable=False)
     outputs: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    # Reference images and source video the request reads, protected from Trash
+    # until the job ends; null for jobs created before 208 until indexed.
+    input_artifact_ids: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     error_code: Mapped[str | None] = mapped_column(String, nullable=True)
     # Only opt-in, bounded redacted data. Excluded from ordinary public projections.
     provider_error_message: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -2088,6 +2109,36 @@ class DocumentFavorite(Base):
     )
 
 
+class ContentAccessRow(Base):
+    """When any revision of a document was last opened; never who opened it."""
+
+    __tablename__ = "content_access"
+
+    kind: Mapped[str] = mapped_column(String, primary_key=True)
+    lineage_id: Mapped[str] = mapped_column(String, primary_key=True)
+    last_accessed_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    # person, agent or public (a share, comment or signed link).
+    last_actor_kind: Mapped[str] = mapped_column(String, nullable=False)
+    __table_args__ = (Index("ix_content_access_last_accessed_at", "last_accessed_at"),)
+
+
+class ContentLabelRow(Base):
+    """One person- or agent-set label of a whole document lineage."""
+
+    __tablename__ = "content_labels"
+
+    kind: Mapped[str] = mapped_column(String, primary_key=True)
+    lineage_id: Mapped[str] = mapped_column(String, primary_key=True)
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    value: Mapped[str] = mapped_column(String, nullable=False)
+    set_by_email: Mapped[str | None] = mapped_column(String, nullable=True)
+    set_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    set_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    __table_args__ = (Index("ix_content_labels_key_value", "key", "value"),)
+
+
 class DocumentUserGrant(Base):
     """Human access to a whole document lineage, independent of agent grants."""
 
@@ -2420,6 +2471,8 @@ class Task(Base):
     agent_profile_id: Mapped[str | None] = mapped_column(String, nullable=True)
     created_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     creation_origin: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Audit only: the agent whose later change re-derived ``creation_origin``.
+    configured_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     source_type: Mapped[str] = mapped_column(String, nullable=False, default="api")
     source_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     source_session_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -2947,6 +3000,7 @@ class DeliverableRow(Base):
             sqlite_where=text(DELIVERABLE_LIVE_SUPERSEDES_PREDICATE),
         ),
         Index("ix_deliverables_project", "project_id"),
+        Index("ix_deliverables_trash_id", "trash_id"),
     )
 
     deliverable_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -3004,12 +3058,25 @@ class DeliverableRow(Base):
     outputs_mime: Mapped[str | None] = mapped_column(String, nullable=True)
     outputs_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     outputs_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Stored bytes of the content, Rich and outputs files together (render caches
+    # excluded); null until measured at write time or by the storage inventory.
+    stored_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     validation_warnings: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     render_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     export_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     html_cache_key: Mapped[str | None] = mapped_column(String, nullable=True)
     pdf_cache_key: Mapped[str | None] = mapped_column(String, nullable=True)
     status: Mapped[str] = mapped_column(String, nullable=False, default="buffered")
+    # Set while the row is in Trash: its entry and the status a restore returns to.
+    trash_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    pre_trash_status: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Extractor version that indexed this revision's payload references
+    # (content_references); null until indexed.
+    references_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Set when a lifecycle rule's Trash is restored: no rule trashes it again before.
+    retention_hold_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     evaluator_feedback: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
@@ -3096,9 +3163,31 @@ class Schedule(Base):
     last_run_status: Mapped[str | None] = mapped_column(String, nullable=True)
     last_terminal_task_id: Mapped[str | None] = mapped_column(String, nullable=True)
     consecutive_errors: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    precheck: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    last_checked_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    last_check_outcome: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_check_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    consecutive_check_errors: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    idle_checks_since_run: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Artifact lineages whose new head revision requests a precheck.
+    trigger_lineages: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # A requested precheck no started precheck has covered yet (one per schedule).
+    recheck_requested_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     disabled_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by: Mapped[str] = mapped_column(String, ForeignKey("users.email"), nullable=False)
     creation_origin: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Audit only: the agent whose create or update set ``creation_origin``.
+    configured_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
@@ -3138,6 +3227,7 @@ class ScheduleFireRow(Base):
     status: Mapped[str] = mapped_column(String, nullable=False, default="claimed")
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    precheck: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
@@ -3156,7 +3246,7 @@ class ScheduleFireRow(Base):
         Index("ix_schedule_fires_reconcile", "status", "updated_at"),
         Index("ix_schedule_fires_task", "task_id"),
         CheckConstraint(
-            "status IN ('claimed', 'dispatched', 'skipped', 'failed')",
+            "status IN ('claimed', 'dispatched', 'skipped', 'failed', 'idle')",
             name="ck_schedule_fires_status",
         ),
         CheckConstraint(
@@ -4563,10 +4653,26 @@ class ArtifactRecordRow(Base):
     kind: Mapped[str] = mapped_column(String, nullable=False, default="file")
     mime_type: Mapped[str] = mapped_column(String, nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    # Bytes the file occupies in object storage (its compressed form when stored
+    # compressed); null until measured at write time or by the storage inventory.
+    stored_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     status: Mapped[str] = mapped_column(String, nullable=False, default="temporary")
+    # Set while the row is in Trash: its entry and the status a restore returns to.
+    trash_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    pre_trash_status: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Set when a lifecycle rule's Trash is restored: no rule trashes it again before.
+    retention_hold_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     content_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     source_tool_call_id: Mapped[str | None] = mapped_column(String, nullable=True)
     source_anchor: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Anchor manifest of a saved full tool output (purpose ``tool_output``); the
+    # text itself is the artifact's object. Lives and dies with this row. Unset
+    # is SQL NULL (not JSON null) so lookups can filter on presence.
+    anchor_manifest: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     # Revision lineage, same model as deliverables: every revision is its own
     # immutable artifact and ``lineage_id`` is the first revision's ID.
     lineage_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -4588,8 +4694,11 @@ class ArtifactRecordRow(Base):
         Index("ix_artifacts_conversation", "conversation_id"),
         Index("ix_artifacts_expiry", "expires_at"),
         Index("ix_artifacts_tool_source", "owner_email", "source_tool_call_id", "source_anchor"),
+        # Saved tool outputs are read by call ID alone.
+        Index("ix_artifacts_source_call", "source_tool_call_id"),
         Index("ix_artifacts_lineage", "lineage_id", "revision"),
         Index("ix_artifacts_project", "project_id"),
+        Index("ix_artifacts_trash_id", "trash_id"),
         # At most one live revision may supersede an artifact (linear history).
         Index(
             "uq_artifacts_live_supersedes",
@@ -4599,6 +4708,272 @@ class ArtifactRecordRow(Base):
             sqlite_where=text(ARTIFACT_LIVE_SUPERSEDES_PREDICATE),
         ),
     )
+
+
+class StorageUsageDailyRow(Base):
+    """One day's storage snapshot of a scope, written by the storage inventory.
+
+    ``scope_kind`` is ``instance`` (``scope_id`` empty), ``owner`` (the owner's
+    email) or ``project`` (the project ID). Categories ``head``, ``older`` and
+    ``temporary`` hold Library content by ``content_kind``; instance rows also
+    hold ``other`` (sidecars, render caches, rows awaiting deletion) and
+    ``orphan`` objects (``content_kind`` ``object``) and ``missing`` rows whose
+    object is gone. ``measured_*`` count the rows whose stored bytes are known.
+    """
+
+    __tablename__ = "storage_usage_daily"
+
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    scope_kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    scope_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    content_kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    category: Mapped[str] = mapped_column(String(16), primary_key=True)
+    objects: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    original_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stored_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    measured_objects: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    measured_original_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    computed_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_storage_usage_daily_scope", "scope_kind", "scope_id", "day"),)
+
+
+class ContentTrashRow(Base):
+    """One Trash entry: a document, or revisions of one document, removed together.
+
+    ``state`` is ``trashed`` (restorable until ``purge_after``), ``restored`` or
+    ``purged``. The rows of an entry carry its ``trash_id``; a deliverable's mirror
+    artifact row belongs to the same entry. Closed entries are kept 90 days.
+    """
+
+    __tablename__ = "content_trash"
+
+    trash_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # artifact or deliverable; exclusive files trashed with a document share its entry.
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    lineage_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    # document (every revision) or revision (non-head revisions only).
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    owner_email: Mapped[str] = mapped_column(String, nullable=False)
+    project_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    title: Mapped[str | None] = mapped_column(String, nullable=True)
+    item_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    original_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stored_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # person, agent or rule.
+    actor_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_email: Mapped[str | None] = mapped_column(String, nullable=True)
+    actor_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    rule_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    run_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # A rule's explicit delete of chat attachments (decision Q14): purge then
+    # ignores the chats that show the files. False for every other entry.
+    chat_attachments_allowed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="trashed")
+    trashed_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    # Fixed when the entry is created (decision Q6).
+    purge_after: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    restored_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    restored_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    purged_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    # Object prefixes ("namespace/object_id") of the entry's rows, for audit.
+    object_keys: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+
+    __table_args__ = (
+        Index("ix_content_trash_state_purge", "state", "purge_after"),
+        Index("ix_content_trash_owner", "owner_email", "state", "trashed_at"),
+        Index("ix_content_trash_project", "project_id", "state"),
+        Index("ix_content_trash_lineage", "kind", "lineage_id"),
+    )
+
+
+class ContentReferenceRow(Base):
+    """A reference that exists only inside a deliverable revision's stored payload.
+
+    Written with the revision and by the reference indexer; relational references
+    (knowledgebases, step runs, schedules, jobs, chat attachments, feedback,
+    action inputs, workflows) are queried where they live instead. A target is an
+    exact artifact or deliverable (``target_id``), a document lineage
+    (``target_lineage_id``) or every artifact of one owner with one purpose.
+    """
+
+    __tablename__ = "content_references"
+
+    reference_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("deliverables.deliverable_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    source_lineage_id: Mapped[str] = mapped_column(String, nullable=False)
+    ref_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    # artifact, deliverable or purpose.
+    target_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    target_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    target_lineage_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    target_owner: Mapped[str | None] = mapped_column(String, nullable=True)
+    target_purpose: Mapped[str | None] = mapped_column(String, nullable=True)
+    extractor_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+
+    __table_args__ = (
+        Index("ix_content_references_target", "target_id"),
+        Index("ix_content_references_target_lineage", "target_lineage_id"),
+        Index("ix_content_references_purpose", "target_owner", "target_purpose"),
+        Index("ix_content_references_source", "source_id"),
+    )
+
+
+class ChatAttachmentRow(Base):
+    """A file a person attached to a message of a chat.
+
+    The file's own row names only the chat it was first uploaded to; this names
+    every chat it was attached to, so a file reused in another chat is in use
+    there too while that chat exists (decision Q14).
+    """
+
+    __tablename__ = "chat_attachments"
+
+    conversation_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("conversations.conversation_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    artifact_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("artifacts.artifact_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+
+    __table_args__ = (Index("ix_chat_attachments_artifact", "artifact_id"),)
+
+
+class ContentLifecycleRuleRow(Base):
+    """A lifecycle (ILM) rule: a person's (``user``) or the instance's.
+
+    ``conditions`` and ``action`` hold the validated JSON of
+    :class:`cognis.core.content_lifecycle_rules.LifecycleRuleInput`. ``revision`` is
+    the compare-and-set version of every change; ``monitor_since`` is when the rule
+    last entered monitor with its current conditions, action and mode.
+    """
+
+    __tablename__ = "content_lifecycle_rules"
+
+    rule_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # user or instance.
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+    # The person whose content a user rule matches; null for instance rules.
+    owner_email: Mapped[str | None] = mapped_column(String, nullable=True)
+    # enforced or default (instance rules only).
+    mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # disabled, monitor or active.
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    conditions: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    action: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    monitor_since: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_content_lifecycle_rules_scope", "level", "owner_email", "position"),
+    )
+
+
+class ContentLifecycleRunRow(Base):
+    """What one rule did (``active``) or would have done (``monitor``) in one sweep.
+
+    Kept 90 days. ``planned`` counts the removals the planner selected; each ended
+    trashed (monitor: would trash), blocked in use, held, not ready, changed under
+    its lock, failed, or not attempted because the sweep reached its cap.
+    """
+
+    __tablename__ = "content_lifecycle_runs"
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    sweep_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    rule_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("content_lifecycle_rules.rule_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    rule_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+    owner_email: Mapped[str | None] = mapped_column(String, nullable=True)
+    # monitor or active: the rule's state during this run.
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    # running (written before the sweep acts), then completed, capped or not_ready;
+    # interrupted when its sweep never finished.
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    matched: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    planned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    trashed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    would_trash: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Original and stored bytes trashed (monitor: that would be trashed).
+    bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    stored_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    skipped_in_use: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_held: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_not_ready: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_changed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    capped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    regex_timeouts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Outcome items not stored because the run reached its item limit.
+    items_truncated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    __table_args__ = (
+        Index("ix_content_lifecycle_runs_rule", "rule_id", "started_at"),
+        Index("ix_content_lifecycle_runs_started", "started_at"),
+    )
+
+
+class ContentLifecycleRunItemRow(Base):
+    """One removal a run planned and how it ended; IDs and counts, never titles."""
+
+    __tablename__ = "content_lifecycle_run_items"
+
+    item_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("content_lifecycle_runs.run_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    content_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    lineage_id: Mapped[str] = mapped_column(String, nullable=False)
+    # The document head, the revision or the upload acted on.
+    target_id: Mapped[str] = mapped_column(String, nullable=False)
+    owner_email: Mapped[str | None] = mapped_column(String, nullable=True)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    # trashed, would_trash, blocked_in_use, held, not_ready, changed or failed.
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    # The lifecycle service's refusal code, when it refused.
+    reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Blocking uses counted by user kind and reference kind.
+    uses: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    trash_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    original_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_content_lifecycle_run_items_run", "run_id", "outcome"),)
 
 
 class ArtifactGrantRow(Base):

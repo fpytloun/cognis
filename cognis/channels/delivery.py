@@ -58,7 +58,8 @@ from cognis.core.events import Event, EventBus, EventType
 from cognis.logging import get_logger
 from cognis.models.channel import ChannelDeliveryDescriptor, MediaAttachment, OutboundMessage
 from cognis.rendering.deliverables import DeliverableRenderError
-from cognis.store.models import ChannelDeliveryOutboxRow
+from cognis.store.content_liveness import artifact_row_is_live, deliverable_row_is_readable
+from cognis.store.models import DELIVERABLE_LIVE_STATUSES, ChannelDeliveryOutboxRow
 from cognis.store.queries import (
     get_agent_direct_conversation,
     get_conversation,
@@ -100,6 +101,7 @@ class ChannelDeliveryStatus(StrEnum):
 
 
 _TASK_FINAL_SOURCE_TYPE = "task_final_result"
+_UNAVAILABLE_DELIVERABLE_TEXT = "This document is no longer available."
 # New outcomes retain their committed context; legacy multipart projections stay unchanged.
 _TASK_OUTCOME_SOURCE_TYPE = "task_outcome"
 _PROJECT_TASK_RESULT_SOURCE_TYPE = "project_task_result"
@@ -204,7 +206,7 @@ async def _materialize_media_attachment(
         }
         if (
             row is None
-            or row.status == "deleted"
+            or not artifact_row_is_live(row)
             or not authorized
             or (expires_at is not None and expires_at <= datetime.now(UTC))
             or (safe_image_only and not safe_raster_mime)
@@ -2337,10 +2339,12 @@ class ChannelDeliveryService:
                     await session.rollback()
                     return
                 if deliverable_id is not None:
+                    # Only a live revision becomes delivered; a non-live one keeps its status.
                     await update_deliverable_status(
                         session,
                         deliverable_id,
                         status="delivered",
+                        from_statuses=DELIVERABLE_LIVE_STATUSES,
                     )
             elif delivery_status == ChannelDeliveryStatus.UNCERTAIN:
                 await mark_channel_delivery_uncertain(
@@ -2450,26 +2454,24 @@ class ChannelDeliveryService:
         from cognis.store.deliverable_storage import hydrate_deliverable_payload
         from cognis.store.queries import get_deliverable
 
-        row: Any | None = None
-        try:
-            async with self._session_factory() as session:
-                row = await get_deliverable(session, deliverable_id)
-            if row is not None and artifact_store is not None:
-                try:
-                    await hydrate_deliverable_payload(row, artifact_store)
-                except Exception:
-                    logger.warning(
-                        "channel delivery: failed to hydrate deliverable for channel projection",
-                        extra={"extra_data": {"deliverable_id": deliverable_id}},
-                        exc_info=True,
-                    )
-        except Exception:
-            logger.warning(
-                "channel delivery: failed to load deliverable for channel projection",
-                extra={"extra_data": {"deliverable_id": deliverable_id}},
-                exc_info=True,
-            )
+        # A failed lookup propagates and the delivery is retried: the queued text
+        # summarizes the document, so it is sent only for a readable revision.
+        async with self._session_factory() as session:
+            row: Any | None = await get_deliverable(session, deliverable_id)
+        if row is None or not deliverable_row_is_readable(row):
+            # The outcome context quotes the result too, so it goes with the text.
             row = None
+            fallback_text = _UNAVAILABLE_DELIVERABLE_TEXT
+            outcome_context = None
+        if row is not None and artifact_store is not None:
+            try:
+                await hydrate_deliverable_payload(row, artifact_store)
+            except Exception:
+                logger.warning(
+                    "channel delivery: failed to hydrate deliverable for channel projection",
+                    extra={"extra_data": {"deliverable_id": deliverable_id}},
+                    exc_info=True,
+                )
 
         link = self._deliverable_view_link(artifact_store, deliverable_id)
         title = str(getattr(row, "title", "") or "Deliverable ready").strip()

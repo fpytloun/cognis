@@ -69,7 +69,8 @@ def resolve_output_ownership(
         ):
             return OutputOwnership(None, None, "unproven_nonproducer")
         # Complete.outputs stays in StepOutput.outputs. Task result/delivery
-        # selects the last required run's artifact before any fallback content.
+        # selects the last run artifact written in the attempt before any
+        # fallback content.
     producers = required_output_producers(steps)
     if not producers or step not in producers:
         return OutputOwnership(None, None, "not_required_producer")

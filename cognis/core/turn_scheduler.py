@@ -115,6 +115,7 @@ from cognis.core.long_lived_chat import is_long_lived_chat_context
 from cognis.core.managed_conversations import (
     ManagedConversationAdmissionConflict,
     ManagedConversationTurnObserver,
+    managed_turn_result_text,
 )
 from cognis.core.message_envelope import message_metadata
 from cognis.core.observability import (
@@ -198,6 +199,7 @@ from cognis.runtime_context import (
     scoped_runtime_context,
 )
 from cognis.store import queries
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.coordination import DatabaseLeaseStore, Lease, database_now
 from cognis.store.direct_turns import (
     ACTIVE_STATUSES,
@@ -530,6 +532,10 @@ class TurnResult:
     delivery_fallback_text: str | None = None
     attachments: list[dict[str, Any]] | None = None
     final_deliverable_id: str | None = None
+    final_deliverable_title: str | None = None
+    # The turn's own final message (bounded step summary) when final_content
+    # mirrors a deliverable body.
+    final_message: str | None = None
     completed_at: datetime | None = None
     chat_mode: ChatMode = "default"
     chat_mode_source: str = "system_default"
@@ -544,6 +550,16 @@ class TurnResult:
     runtime: dict[str, Any] | None = None
     # The follow-up this turn ran for; None for user turns.
     follow_up: FollowUpMetadata | None = None
+
+    def managed_result_text(self) -> str | None:
+        """Return the result a managed-conversation controller receives."""
+
+        return managed_turn_result_text(
+            self.final_content,
+            deliverable_id=self.final_deliverable_id,
+            deliverable_title=self.final_deliverable_title,
+            final_message=self.final_message,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -10039,7 +10055,7 @@ class TurnScheduler:
                         recoverable=True,
                     )
                 row = await get_artifact_record(session, artifact_id)
-                if row is None or row.status == "deleted":
+                if row is None or not artifact_row_is_live(row):
                     return [], TurnError(
                         code="not_found",
                         message="Attachment not found",
@@ -11277,6 +11293,16 @@ class TurnScheduler:
                 final_deliverable_id=(
                     getattr(step_output, "deliverable_id", None)
                     if step_output is not None
+                    else None
+                ),
+                final_deliverable_title=(
+                    getattr(step_output, "deliverable_title", None)
+                    if step_output is not None
+                    else None
+                ),
+                final_message=(
+                    step_output.summary
+                    if step_output is not None and getattr(step_output, "deliverable_id", None)
                     else None
                 ),
                 completed_at=completed_at,
@@ -12658,7 +12684,7 @@ class TurnScheduler:
                 turn_state="completed",
                 conversation_state="open",
                 status=FollowUpStatus.COMPLETED,
-                summary=result.final_content,
+                summary=result.managed_result_text(),
                 turn_id=result.turn_id,
                 completed=False,
             )
@@ -12698,7 +12724,7 @@ class TurnScheduler:
                 link.turn_state = next_turn_state
                 link.active_turn_id = None
                 link.notify_on_completion = False
-                link.last_result_summary = result.final_content
+                link.last_result_summary = result.managed_result_text()
                 link.last_result_turn_id = result.turn_id
                 link.updated_at = datetime.now(UTC)
                 if binding is not None and next_turn_state == "idle":
@@ -12751,7 +12777,7 @@ class TurnScheduler:
                 turn_state="interrupted",
                 conversation_state="open",
                 status=FollowUpStatus.CANCELLED,
-                summary=result.final_content,
+                summary=result.managed_result_text(),
                 turn_id=result.turn_id,
                 error_message="The current turn was cancelled.",
                 recoverable=True,
@@ -12765,7 +12791,7 @@ class TurnScheduler:
             turn_state="running" if result.managed_continuation_pending else "completed",
             conversation_state="open" if result.managed_continuation_pending else "completed",
             status=FollowUpStatus.COMPLETED,
-            summary=result.final_content,
+            summary=result.managed_result_text(),
             turn_id=result.turn_id,
             clear_active_turn=not result.managed_continuation_pending,
             notify_on_completion=not result.managed_continuation_pending,

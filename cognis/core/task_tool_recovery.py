@@ -12,7 +12,10 @@ from cognis.core.runtime import TransientExecutorUnavailable
 from cognis.core.task_execution import delegation_arguments_binding
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.tool_result_settlement import (
+    CanonicalToolHistoryError,
     append_tool_result_once,
+    canonical_tool_result,
+    raw_output_digest,
     read_canonical_tool_pairs,
     uncertain_executor_tool_result,
 )
@@ -65,6 +68,55 @@ async def acknowledge_task_receipts(loop: AgentLoop, descriptors: list[dict[str,
         except Exception:
             # Lost hints never authorize receipt deletion or replay.
             continue
+
+
+async def _recorded_tool_result(
+    loop: AgentLoop, event: dict[str, Any], *, conversation_id: str
+) -> ToolResult:
+    """Return a canonical result as its caller got it live, raw output included.
+
+    A live dispatch hands its caller the raw output in ``_raw_output``; the
+    canonical event keeps only the model-visible text, a framed and possibly
+    truncated preview. The raw output is read back from the tool output store
+    and used only when the event's digest proves it is the same text. Without
+    it the caller would parse the preview, so recovery stops instead of
+    settling a different result.
+    """
+    try:
+        result = canonical_tool_result(event)
+    except CanonicalToolHistoryError as exc:
+        raise TaskRecoveryBlocked(
+            "The canonical result of an interrupted task tool is unreadable; it was not "
+            "replayed. Reconcile its effects, then start a new run of the task."
+        ) from exc
+    data = event["data"]
+    unverifiable = TaskRecoveryBlocked(
+        f"The full recorded output of interrupted tool '{data.get('name')}' is unavailable "
+        "or cannot be verified; it was not replayed. Reconcile its effects, then start a "
+        "new run of the task."
+    )
+    # Results recorded before the digest existed say nothing about the text the step
+    # parsed, so they are never settled from a guess.
+    if "raw_output_sha256" not in data:
+        raise unverifiable
+    digest = data["raw_output_sha256"]
+    if digest is None:
+        # The step parsed the recorded text itself.
+        return result
+    store = loop.tool_output_store
+    if store is None:
+        raise unverifiable
+    try:
+        raw_output = await store.fetch(data["call_id"], conversation_id=conversation_id)
+    except Exception as exc:
+        raise TransientExecutorUnavailable(
+            "Task is waiting for its recorded tool output.",
+            retry_after_seconds=30,
+        ) from exc
+    if raw_output is None or raw_output_digest(raw_output) != digest:
+        raise unverifiable
+    metadata = {**(result.metadata or {}), "_raw_output": raw_output}
+    return result.model_copy(update={"metadata": metadata})
 
 
 async def _recover_reserved_child(
@@ -150,10 +202,7 @@ async def recover_task_tools(
     from sqlalchemy import or_, select
 
     from cognis.core.task_execution import TaskExecutionFence
-    from cognis.core.tool_result_settlement import (
-        CanonicalToolHistoryError,
-        read_canonical_tool_pair,
-    )
+    from cognis.core.tool_result_settlement import read_canonical_tool_pair
     from cognis.store.models import Session
 
     if isinstance(fence, TaskExecutionFence):
@@ -286,8 +335,8 @@ async def recover_task_tools(
                 settled.append(call_id)
                 continue
             if result is not None:
-                recovered_results[call_id] = ToolResult.model_validate(
-                    {k: v for k, v in result["data"].items() if k in ToolResult.model_fields}
+                recovered_results[call_id] = await _recorded_tool_result(
+                    loop, result, conversation_id=ctx.conversation.conversation_id
                 )
                 settled.append(call_id)
                 continue

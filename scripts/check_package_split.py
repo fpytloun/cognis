@@ -63,6 +63,7 @@ COMMON_ALLOWED_PREFIXES = (
     "cognis/providers/video_errors.py",
     "cognis/providers/video_media.py",
     "cognis/rendering/chart_colors.py",
+    "cognis/rendering/chart_time.py",
     "cognis/rendering/rich_pages.py",
     "cognis/rendering/rich_visuals.py",
     "cognis/rendering/value_format.py",

@@ -1,7 +1,7 @@
 [
   {"name":"compose","config":"playwright.config.ts","projects":["chromium"]},
   {"name":"library-reader","config":"playwright.library-reader.config.ts","specs":["library.spec.ts","document-favorites.spec.ts","library-authoring.spec.ts"],"projects":["chromium","webkit","chromium-phone","webkit-phone"]},
-  {"name":"library-listing","config":"playwright.library-listing.config.ts","specs":["library-listing.spec.ts","library-task-runs.spec.ts"],"projects":["chromium","webkit","chromium-phone","webkit-phone"]},
+  {"name":"library-listing","config":"playwright.library-listing.config.ts","specs":["library-listing.spec.ts","library-task-runs.spec.ts","library-storage.spec.ts"],"projects":["chromium","webkit","chromium-phone","webkit-phone"]},
   {"name":"step-profiles","config":"playwright.step-profiles.config.ts","specs":["step-profiles-settings.spec.ts"],"projects":["chromium","chromium-phone"]},
   {"name":"library-comments","config":"playwright.library-comments.config.ts","specs":["library-whole-comment.spec.ts","library-lineage-comments.spec.ts","public-guest-comment.spec.ts","document-conversation.spec.ts"],"projects":["chromium","webkit"]},
   {"name":"activity-drawer","config":"playwright.activity-drawer.config.ts","specs":["activity-drawer.spec.ts"],"projects":[""]},
@@ -25,5 +25,7 @@
   {"name":"revision-menu","config":"playwright.revision-menu.config.ts","specs":["deliverable-revision-menu.spec.ts"],"projects":["chromium","webkit-iphone","webkit-desktop"]},
   {"name":"standalone-live-media","config":"playwright.standalone-live-media.config.ts","specs":["standalone-live-media.spec.ts"],"projects":["chromium","webkit-iphone"]},
   {"name":"standalone-lazy-blocks","config":"playwright.standalone-lazy-blocks.config.ts","specs":["standalone-lazy-blocks.spec.ts"],"projects":["chromium","webkit-iphone"]},
+  {"name":"rich-map","config":"playwright.rich-map.config.ts","specs":["rich-map.spec.ts"],"projects":["chromium-1440","webkit-iphone-390"]},
+  {"name":"rich-calendar","config":"playwright.rich-calendar.config.ts","specs":["rich-calendar.spec.ts"],"projects":["chromium-1440","webkit-iphone-390"]},
   {"name":"document-chat","config":"playwright.document-chat.config.ts","specs":["document-chat.spec.ts"],"projects":["chromium-390","webkit-iphone-390","chromium-1440"]}
 ]

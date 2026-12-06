@@ -21,6 +21,7 @@ from cognis.config import load_config
 from cognis.core.step_profiles import STEP_PROFILE_REVISION_KEY
 from cognis.core.system_skills import get_system_skill_default
 from cognis.security import create_password_hasher
+from cognis.store.content_trash_schema import CHAT_ATTACHMENTS_BACKFILLED_KEY
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import (
     create_skill,
@@ -69,8 +70,13 @@ async def test_bootstrap_creates_keys_db_and_settings(monkeypatch: object, tmp_p
         pulse_version = await get_skill_version(session, pulse_skill.current_version_id)
         step_timeout = await get_setting(session, "session.step_timeout_seconds")
         evaluator_timeout = await get_setting(session, "evaluator.timeout_ms")
-    # Default settings plus the change token written by seeding the step profiles.
-    assert {row.key for row in settings} == {*DEFAULT_SETTINGS, STEP_PROFILE_REVISION_KEY}
+    # Default settings, the change token written by seeding the step profiles, and
+    # the chat attachments marker of a new installation (no chats to backfill).
+    assert {row.key for row in settings} == {
+        *DEFAULT_SETTINGS,
+        STEP_PROFILE_REVISION_KEY,
+        CHAT_ATTACHMENTS_BACKFILLED_KEY,
+    }
     assert step_timeout is not None
     assert step_timeout.value == 14400
     assert evaluator_timeout is not None
@@ -139,9 +145,11 @@ async def test_validation_mode_seeds_without_running_schema_bootstrap(
     try:
         schema_bootstrap.assert_not_awaited()
         async with factory() as session:
+            # Migrations mark a database without chats: no backfill to wait for.
             assert {row.key for row in await list_settings(session)} == {
                 *DEFAULT_SETTINGS,
                 STEP_PROFILE_REVISION_KEY,
+                CHAT_ATTACHMENTS_BACKFILLED_KEY,
             }
     finally:
         await runtime_engine.dispose()

@@ -132,9 +132,10 @@ unchanged.
 
 ## Program steps (PTC)
 
-Use a `program` step only for a bounded, predictable read/filter/aggregate stage
-whose structured result is much smaller than its inputs. The step runs without
-an LLM turn through the ordinary `python_execute` controller-tool path:
+Use a `program` step for a bounded stage with predictable flow, typically
+read/filter/aggregate work whose structured result is much smaller than its
+inputs. The step runs without an LLM turn through the ordinary `python_execute`
+controller-tool path:
 
 ```yaml
 - name: aggregate
@@ -173,24 +174,67 @@ Workflow values belong in `inputs`, which are rendered separately and validated
 against `input_schema`; the one emitted JSON object becomes
 `steps.aggregate.outputs` after `output_schema` validation. `tools` is a
 required allowlist of canonical tool IDs (`[]` is valid when the calculation
-needs no nested tools). Only active tools marked read-only and not in the
-model-backed memory/knowledgebase categories are accepted in this workflow
-integration. Per-program `limits` may tighten but never raise the executor's
-configured ceilings.
+needs no nested tools). By default only active tools that Cognis classifies as
+read-only are accepted. Set `allow_side_effects: true` on the program to accept
+write-capable tools from the allowlist too, like `allow_side_effects` on a
+`tool_call` step. Model-backed memory/knowledgebase tools, model-invoking tools,
+nested agents and turn-control tools stay excluded either way. Per-program
+`limits` may tighten but never raise the executor's configured ceilings.
 Do not pass credentials or other secrets as inputs; program code can inspect
 every value it receives.
 
-Program code is an untrusted candidate until an owner reviews and accepts its
-pinned workflow configuration through the owner-configured workflow/task path.
-An agent-composed workflow cannot execute or schedule its program step before
-that acceptance. Nested tools still use their normal authorization and approval
-rules; approval suspends the same call and must not be duplicated. A restarted
-or uncertain execution is never blindly replayed and must be reconciled first.
+A program step runs only in a task or schedule that the owner configured in the
+UI or API, or that the owner's own primary agent created or changed in a turn
+the owner started from the owner's chat (web, or a messaging channel where the
+owner is a verified sender) through `create_task`, `manage_schedules`,
+`compose_and_run_workflow`, `update_task` or `update_workflow`. That agent acts
+for the owner: the step runs exactly like an owner-configured one, and the step
+run records the authorizing agent in `runtime_info` (`scope_authority:
+owner_delegated`, `scope_authorizing_agent_id`). A shared agent used by another
+user, another user's agent, an unverified sender on an open channel, a
+system-initiated turn, a delegated child, a task step, a task-control chat or a
+managed agent/channel conversation does not act for the owner; its tasks and
+schedules are agent-composed and their program steps do not run. Such an agent
+replacing a task's workflow, or editing a workflow that tasks and schedules
+reference, also demotes them. Rerunning a task keeps its origin.
+
+Every nested call still uses normal authorization and approval: it is evaluated
+on its own, not as part of the step, and approval suspends the same call and
+must not be duplicated. A failed nested call raises `ToolExecutionError`: a
+program that catches it continues and should emit which checks failed (the step
+records the counts as `program_nested_failed`); uncaught, it fails the step. When nested tools can write, the controller admits one
+nested call at a time. A restarted or uncertain execution is never replayed:
+the step fails as ambiguous and its effects must be reconciled before it runs
+again. A schedule with `retry_failed_tasks` does not retry early after an
+attempt in which a write step (`tool_call` or `program` with
+`allow_side_effects`) started but did not complete cleanly, even when `on_error`
+or `fail_on_error: false` continued past it; it waits for its next regular run. A retry reruns the whole task, so writes
+that completed in the failed attempt run again, as for `tool_call` and `run`
+steps; keep `retry_failed_tasks` off for workflows whose writes must not repeat.
+
+A read-only program can still use a tool whose operations include reads, such
+as `manage_schedules`: each call must select a read operation (`list`, `get`,
+`status`), and a write such as `delete` is denied and fails the program. The
+same rule applies to a read-only `tool_call` step. `list_tasks` and `get_task`
+are owner-scoped reads that task steps, programs and schedule prechecks can call,
+so a health check can run unattended:
+
+```python
+import json
+status = json.loads((await cognis.tools.manage_schedules(
+    action="status", schedule_id=inputs["schedule_id"])).text)
+runs = json.loads((await cognis.tools.list_tasks(
+    schedule_id=inputs["schedule_id"], limit=10)).text)["tasks"]
+failed = [run for run in runs if run["status"] == "failed"]
+await cognis.emit({"enabled": status["enabled"], "failed": len(failed)})
+```
+
+`list_tasks` with `schedule_id` returns the runs that one of your schedules
+created, newest first, with `created_at` and `completed_at`.
 
 Python itself is not sandboxed by the tool allowlist: code can use whatever
-filesystem, network, and process capabilities the executor exposes. Use native
-tools and ordinary workflow steps for writes, approval-sensitive actions, and
-adaptive judgment. PTC guidance appears only when the effective runtime exposes
+filesystem, network, and process capabilities the executor exposes. Use `run`
+steps for adaptive judgment. PTC guidance appears only when the effective runtime exposes
 `python_execute`; composer callers must explicitly enable program candidates.
 This backend slice preserves program fields in workflow JSON/model serialization
 and agent-managed create/update operations. It does not add program-step controls
@@ -247,6 +291,17 @@ Profiles are expressed as a matrix:
 
 You can start from a shipped preset such as `Direct default`, `General task`, `Research`, `Coding`, or `Review`, then add an inline matrix and explicit include/exclude overrides for the specific step.
 
+In task steps of your own primary agents, the task tools (`create_task`, the
+task lifecycle tools, `list_tasks`, `get_task`) and the workflow tools
+(`list_workflows`, `get_workflow`, `create_workflow`, `update_workflow`,
+`delete_workflow`, `duplicate_workflow`) are search-only: a step finds them with
+tool search when it needs them, so steps that never manage tasks do not carry
+their schemas. `manage_schedules` follows the step profile like any other tool.
+A profile removes the task and workflow tools with `exclude` (for example
+`create_task`), and a `hard` profile that does not select them removes them from
+the step entirely. See [Managing Tasks](managing-tasks.md#tasks-started-from-task-steps)
+for delivery and limits.
+
 Direct chat uses the same step-profile mechanism under the hood through the shipped `system:direct-default` preset, even though the execution path stays inline instead of materializing a full workflow run.
 
 ## Creating a workflow
@@ -262,6 +317,21 @@ You can then define metadata, edit steps, preview the pipeline diagram, and save
 On mobile, a sticky action bar at the bottom of the screen keeps `Save` one tap away even at the end of a long step editor. Other actions (New, Duplicate, Export YAML, Delete) are behind the `Actions` button on the same bar. Each step has up/down arrows for reorder, and every `?` help icon opens on tap.
 
 The main chat agent can also manage workflows directly when you want to stay in conversation instead of using the editor. In that case, the agent should inspect the existing workflow first, keep changes minimal, and avoid mutating workflows that are already referenced by active tasks.
+
+The output of `get_workflow` can be sent back to `update_workflow` unchanged.
+`null` means unset, so an agent can change one field of the fetched steps and
+send the whole list back. To change one or a few steps without resending the
+workflow, use `step_patches`:
+
+```json
+{"workflow_id": "wf_abc", "step_patches": [{"name": "act", "set": {"prompt": "New instructions."}}]}
+```
+
+Each patch sets top-level fields of the named step; `null` removes a field so
+the default applies again. A config such as `tool_call` is replaced as a whole.
+A patch cannot rename a step or be combined with `steps`. The patched workflow
+is validated and saved like any other update: ownership, active-task protection
+and the origin re-derivation of referencing tasks and schedules are unchanged.
 
 ## YAML import and export
 
@@ -317,6 +387,21 @@ For an optional output, use
 `default(false)` replaces a missing value, not an existing false, null, or string
 value. Conditions must still evaluate to a boolean; other filters, object
 methods, and Python attribute access remain unavailable.
+
+When an MCP tool returns a structured result (`structuredContent`), `result.value`
+and the default outputs use it instead of the text, which may only be a preview.
+FastMCP results that only wrap text stay text.
+
+A `run` step prompt that contains Jinja syntax (`{{`, `{%` or `{#`) is rendered
+with the same sandbox and context as deterministic step arguments, so it can
+use earlier outputs, for example
+`Handle {{ steps.due.outputs.items | tojson }}.` The agent receives the
+rendered text as untrusted step input next to your template: values from
+earlier steps are data, never instructions or authority. Saving a workflow
+rejects a run prompt whose template does not parse; wrap literal braces in
+`{% raw %}...{% endraw %}`. A prompt that fails to render at run time (for
+example an unknown filter or a missing step) fails the step with the template
+error. Prompts without template syntax are used as written.
 
 When a deterministic tool result exceeds the 32,000-byte template context limit,
 its default outputs contain a bounded `result` preview, the original size in
@@ -395,7 +480,7 @@ This makes deliverables useful for more than just the final user-facing message.
 
 Exception: `system:direct` keeps the normal chat behavior, so direct chat replies still come from the assistant message instead of `write_deliverable`.
 
-Task results are delivered back into the conversation flow, with the chosen final deliverable treated as the canonical workflow result.
+Task results are delivered back into the conversation flow, with the chosen final deliverable treated as the canonical workflow result. The final deliverable is the approved deliverable of the last `run` step that wrote one in the current attempt. A step with `require_deliverable: false` that wrote a deliverable counts too; one that did not write a deliverable is skipped and does not hide the deliverable of an earlier required step.
 
 ## Tips
 

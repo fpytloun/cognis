@@ -28,6 +28,7 @@ The public guides explain how to run and use Cognis. The [specifications](specs/
 | [Projects](guide/projects.md) | Project sources, workflow bindings, grants, project-aware tasks, and revision flows |
 | [Managing Tasks](guide/managing-tasks.md) | Task board, workflow runs, approvals, deliverables, revisions, and results delivery |
 | [Schedules](guide/schedules.md) | Recurring task creation and scheduled workflow execution |
+| [Journal](guide/journal.md) | Shared agent state, open loops, checks, and setup |
 | [Workflows](guide/workflows.md) | Build reusable workflows and understand step behavior |
 | [Tools and Skills](guide/tools-and-skills.md) | Inspect tools, MCP-backed capabilities, reusable skills, and skill-loaded tools |
 | [Content and Temporary Sharing](guide/content-and-sharing.md) | Artifacts, documents, temporary signed links, HTML viewing, and recovery |
@@ -73,6 +74,7 @@ When Cognis serves the bundled UI, these guides are also available directly insi
 - `/docs/projects`
 - `/docs/managing-tasks`
 - `/docs/schedules`
+- `/docs/journal`
 - `/docs/workflows`
 - `/docs/tools-and-skills`
 - `/docs/content-and-sharing`

@@ -247,6 +247,18 @@ INVARIANTS: tuple[tuple[str, str], ...] = (
         "managed_conversation_terminal_state",
         "Managed links with impossible terminal or restart-stale runtime state.",
     ),
+    (
+        "content_trash_mirror_pairs",
+        "Deliverables and their mirror artifact rows that are not in Trash together.",
+    ),
+    (
+        "content_trash_rows_without_entry",
+        "Trashed artifact or deliverable rows without a restorable Trash entry.",
+    ),
+    (
+        "content_trash_entries_without_rows",
+        "Restorable Trash entries that hold no trashed row.",
+    ),
 )
 
 
@@ -331,6 +343,19 @@ async def _count_violations(
             session,
             include_restart_stale=include_restart_stale_managed_turns,
         )
+    if category.startswith("content_trash_"):
+        from cognis.core.invariants import content_lifecycle
+
+        checks = {
+            "content_trash_mirror_pairs": content_lifecycle.count_mirror_pair_mismatches,
+            "content_trash_rows_without_entry": (
+                content_lifecycle.count_trashed_rows_without_open_entry
+            ),
+            "content_trash_entries_without_rows": (
+                content_lifecycle.count_open_entries_without_rows
+            ),
+        }
+        return await checks[category](session)
     return 0
 
 

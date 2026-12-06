@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote
@@ -45,12 +45,25 @@ if TYPE_CHECKING:
 
 REFRESH_TIMEOUT_SECONDS = 25
 REAUTHORIZATION_REQUIRED_ERROR = "Reauthorization required"
+# Account-level usage endpoints. Header snapshots only repeat the last response,
+# which after a 429 is the rejection itself.
+_ACCOUNT_USAGE_SOURCES = frozenset({"anthropic_subscription_usage", "chatgpt_codex_usage"})
 logger = logging.getLogger(__name__)
 
 
 class MonitorSource(Protocol):
     async def get_provider_usage(self, provider_id: str) -> dict[str, Any]: ...
     async def check_provider_connectivity(self, provider: LLMProvider) -> dict[str, Any]: ...
+
+
+def reports_account_capacity(usage: ProviderUsageResponse) -> bool:
+    """Whether a fresh account usage report says requests are allowed again."""
+    return (
+        usage.ok
+        and usage.source in _ACCOUNT_USAGE_SOURCES
+        and usage.allowed is True
+        and usage.limit_reached is False
+    )
 
 
 def refresh_deadline(provider: LLMProvider, snapshot: ProviderMonitorSnapshot) -> datetime:
@@ -106,10 +119,12 @@ class ProviderMonitor:
         usage_observer: Callable[[str, str, str, str, datetime, ProviderUsageResponse], None]
         | None = None,
         inbox: InboxService | None = None,
+        capacity_observer: Callable[[LLMProvider], Awaitable[object]] | None = None,
     ) -> None:
         self.sessions = session_factory
         self.source = source
         self.usage_observer = usage_observer
+        self.capacity_observer = capacity_observer
         self.inbox = inbox
         self.leases = DatabaseLeaseStore(session_factory)
         self._stop = asyncio.Event()
@@ -299,6 +314,7 @@ class ProviderMonitor:
             elif status == 429:
                 health = {"status": "warning", "detail": "Provider usage endpoint rate limited"}
         published = None
+        usable: LLMProvider | None = None
         notifications: list[InboxNotificationRow] = []
         async with self.sessions() as session:
             if not await self.leases.is_current_in_session(session, lease):
@@ -343,7 +359,19 @@ class ProviderMonitor:
                     now,
                     fresh_usage,
                 )
+            if fresh_usage is not None and reports_account_capacity(fresh_usage):
+                usable = current
             await session.commit()
+        if usable is not None and self.capacity_observer is not None:
+            # Inference keeps a provider's known reset even after an upgrade or an
+            # early reset; the account's own report is the evidence to lift it.
+            try:
+                await self.capacity_observer(usable)
+            except Exception as exc:
+                logger.warning(
+                    "Provider capacity observer failed",
+                    extra={"provider_id": usable.provider_id, "error": type(exc).__name__},
+                )
         if self.inbox is not None:
             for notification in notifications:
                 await self.inbox.publish(notification)

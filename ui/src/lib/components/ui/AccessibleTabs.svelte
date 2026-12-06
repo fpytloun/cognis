@@ -33,6 +33,19 @@
     tabLabel?: Snippet<[AccessibleTab]>;
   }>();
 
+  let scroller = $state<HTMLDivElement | null>(null);
+
+  // On a narrow screen the row scrolls sideways: keep the selected tab in view
+  // (this row only; the page itself does not move).
+  $effect(() => {
+    const active = scroller?.querySelector<HTMLElement>(`[aria-selected="true"]`);
+    if (!scroller || !active || activeId === undefined) return;
+    const left = active.offsetLeft;
+    const right = left + active.offsetWidth;
+    if (left < scroller.scrollLeft) scroller.scrollLeft = left;
+    else if (right > scroller.scrollLeft + scroller.clientWidth) scroller.scrollLeft = right - scroller.clientWidth;
+  });
+
   function selectAt(index: number): void {
     const tab = tabs[index];
     if (!tab) return;
@@ -53,7 +66,7 @@
 </script>
 
 <div class={`${sticky ? 'sticky top-0 z-20 bg-chrome/95 material-chrome' : ''} relative ${divider ? 'border-b border-separator' : ''}`}>
-  <div class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}>
+  <div bind:this={scroller} class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}>
     <div class={`tabs-track flex min-w-max gap-1 ${edgeFade ? 'pr-8' : ''}`}>
       {#each tabs as tab, index (tab.id)}
         <button

@@ -71,7 +71,7 @@ for (const variant of variants) {
           ? '.rich-full:visible' : '.rich-deliverable:visible');
         await expect(reader.getByRole('heading', { name: 'Good coffee. A living ledger.', exact: true })).toBeVisible();
         await expect.poll(() => requested.length).toBeGreaterThan(0);
-        await expect(reader.locator('.rich-dashboard-card').first()).toBeVisible();
+        await expect(reader.locator('[data-rich-block-type="dashboard"] .rich-metric').first()).toBeVisible();
         await page.screenshot({ path: info.outputPath('loading.png') });
         expect.soft(await reader.innerText()).not.toMatch(/"bind"|"query"|\{\{|\[object Object\]/);
         release();
@@ -98,7 +98,7 @@ for (const variant of variants) {
         });
         expect.soft(geometry.documentWidth, JSON.stringify(geometry)).toBe(geometry.width);
         expect.soft(geometry.offenders).toEqual([]);
-        const cards = await reader.locator('.rich-dashboard-card').evaluateAll(elements =>
+        const cards = await reader.locator('[data-rich-block-type="dashboard"] .rich-metric').evaluateAll(elements =>
           elements.slice(0, 4).map(element => {
             const box = element.getBoundingClientRect(); return { top: box.top, bottom: box.bottom, height: box.height };
           }));

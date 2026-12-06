@@ -7,6 +7,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.store.content_liveness import artifact_mirror_is_readable
 from cognis.store.document_visibility import unmanaged_deliverable_clause
 from cognis.store.models import ArtifactRecordRow, DeliverableRow, DocumentUserGrant, User
 
@@ -53,6 +54,8 @@ async def person_may_read_document(db: AsyncSession, row: Any, email: str) -> bo
 
     # Derived recording content is resolved only through its recording (D21).
     if isinstance(row, ArtifactRecordRow) and row.purpose in RECORDING_CHILD_PURPOSES:
+        return False
+    if isinstance(row, ArtifactRecordRow) and not await artifact_mirror_is_readable(db, row):
         return False
     if row.owner_email == email:
         return True

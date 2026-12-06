@@ -13,7 +13,13 @@ from typing import Any
 
 from cognis import json_codec as json
 from cognis.logging import get_logger
-from cognis.models.skill import SkillAssetRef, SkillExportData, SkillToolSpec
+from cognis.models.skill import (
+    PROGRAM_RECIPE_MODE,
+    SKILL_TOOL_FILE_SUFFIX,
+    SkillAssetRef,
+    SkillExportData,
+    SkillToolSpec,
+)
 from cognis.models.workflow import StepDefinition
 from cognis.store.queries import (
     create_skill_asset,
@@ -23,8 +29,12 @@ from cognis.store.queries import (
     list_skill_assets,
 )
 from cognis.tools.skill_parser import compute_content_hash, export_cognis_yaml
+from cognis.tools.skill_tool_file import MAX_MODULE_BYTES, derive_program_tool_specs, is_tool_file
 
 logger = get_logger(__name__)
+
+# Tool files, helper modules and listed assets are each at most this large.
+MAX_TOOL_FILE_INPUT_BYTES = MAX_MODULE_BYTES
 
 _TEXT_ASSET_EXTENSIONS = {
     ".c",
@@ -115,6 +125,92 @@ def normalize_skill_tools(value: Any) -> list[dict[str, Any]] | None:
             raise ValueError("Skill tools must be a list of objects")
         normalized.append(SkillToolSpec.model_validate(raw).model_dump(mode="json"))
     return normalized
+
+
+def validate_authored_skill_tools(value: Any) -> list[dict[str, Any]] | None:
+    """Validate tool specs a user or agent authored for a new skill version.
+
+    Program tools are derived from ``<name>.cognis.py`` assets on every version
+    write; an authored program recipe is rejected.
+    """
+
+    normalized = normalize_skill_tools(value)
+    for item in normalized or []:
+        if is_derived_program_tool(item):
+            raise ValueError(
+                f"Tool '{item.get('name')}': program tools are declared by a "
+                f"<name>{SKILL_TOOL_FILE_SUFFIX} skill asset, not in tools"
+            )
+    return normalized
+
+
+def is_derived_program_tool(raw: Any) -> bool:
+    """Return whether a stored tool spec was derived from a ``.cognis.py`` asset."""
+
+    recipe = raw.get("recipe") if isinstance(raw, dict) else None
+    return isinstance(recipe, dict) and recipe.get("mode") == PROGRAM_RECIPE_MODE
+
+
+def authored_skill_tools(value: Any) -> list[dict[str, Any]] | None:
+    """Return a stored tool list without the specs derived from tool files.
+
+    Derived specs are rebuilt from the version's assets on every write, so a
+    new version never takes them over from the previous one.
+    """
+
+    if not isinstance(value, list):
+        return value  # type: ignore[no-any-return]
+    return [item for item in value if not is_derived_program_tool(item)]
+
+
+async def _version_files(
+    artifact_store: Any, prepared_assets: list[PreparedSkillAsset]
+) -> dict[str, bytes | None]:
+    """Load the text a tool file may reference; larger or binary assets map to None."""
+
+    files: dict[str, bytes | None] = {}
+    for asset in prepared_assets:
+        if asset.size_bytes > MAX_TOOL_FILE_INPUT_BYTES or not is_text_like_skill_asset(
+            asset.filename, asset.content_type
+        ):
+            files[asset.filename] = None
+            continue
+        content = asset.content
+        if content is None:
+            content, _ = await artifact_store.async_load(
+                asset.artifact_namespace, asset.artifact_object_id, asset.filename
+            )
+            if hashlib.sha256(content).hexdigest() != asset.content_hash:
+                raise ValueError(
+                    f"Skill asset content does not match its manifest: {asset.filename}"
+                )
+        files[asset.filename] = content
+    return files
+
+
+async def derive_version_program_tools(
+    artifact_store: Any,
+    prepared_assets: list[PreparedSkillAsset],
+    authored_tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Derive the program tools of a version from its ``.cognis.py`` assets."""
+
+    if not any(is_tool_file(asset.filename) for asset in prepared_assets):
+        return []
+    files = await _version_files(artifact_store, prepared_assets)
+    return derive_program_tools_from_files(files, authored_tools)
+
+
+def derive_program_tools_from_files(
+    files: dict[str, bytes | None], authored_tools: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Derive program tool specs from loaded skill files; raises ``ValueError``."""
+
+    reserved = {str(item.get("name")) for item in authored_tools or [] if isinstance(item, dict)}
+    return [
+        spec.model_dump(mode="json")
+        for spec in derive_program_tool_specs(files, reserved_names=reserved)
+    ]
 
 
 def normalize_prompt_templates(value: Any) -> dict[str, str] | None:
@@ -218,11 +314,14 @@ def compute_decomposition_source_hash(
     secret_placeholders: list[str] | None = None,
     asset_manifest: list[dict[str, Any]] | list[SkillAssetRef] | None = None,
 ) -> str:
-    """Compute a stable hash for all skill content that drives decomposition."""
+    """Compute a stable hash for all skill content that drives decomposition.
+
+    Program tools derived from tool files are covered by the asset manifest.
+    """
 
     payload = {
         "instructions": instructions.strip(),
-        "tools": normalize_skill_tools(tools),
+        "tools": normalize_skill_tools(authored_skill_tools(tools)),
         "linked_tool_ids": normalize_linked_tool_ids(linked_tool_ids),
         "prompt_templates": normalize_prompt_templates(prompt_templates),
         "secret_placeholders": normalize_secret_placeholders(secret_placeholders),
@@ -456,7 +555,8 @@ async def create_skill_version_with_assets(
     schema_version: int = 1,
     decomposition_source_hash: str | None = None,
 ) -> Any:
-    normalized_tools = normalize_skill_tools(tools)
+    # Specs derived from tool files of an earlier version are rebuilt below.
+    normalized_tools = normalize_skill_tools(authored_skill_tools(tools))
     normalized_templates = normalize_prompt_templates(prompt_templates)
     normalized_placeholders = normalize_secret_placeholders(secret_placeholders)
     normalized_steps = normalize_skill_steps(steps)
@@ -468,6 +568,11 @@ async def create_skill_version_with_assets(
         assets=assets,
         allow_binary=allow_binary_assets,
     )
+    program_tools = await derive_version_program_tools(
+        artifact_store, prepared_assets, normalized_tools
+    )
+    if program_tools:
+        normalized_tools = [*(normalized_tools or []), *program_tools]
 
     created_object_keys: set[tuple[str, str]] = set()
     for asset in prepared_assets:

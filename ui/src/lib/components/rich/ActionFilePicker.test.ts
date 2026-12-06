@@ -25,3 +25,20 @@ it('reports an image preview read failure', async () => {
   expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the image preview.');
   expect(screen.getByText('label.png')).toBeInTheDocument();
 });
+
+it('offers iPhone HEIC photos to a JPEG input', () => {
+  const { container } = render(ActionFilePicker, {
+    props: {
+      label: 'Photo',
+      input: { type: 'file', accept: ['image/jpeg', 'image/png'], max_bytes: 1024, max_files: 1 },
+      onchange: () => {},
+    },
+  });
+  const pickers = container.querySelectorAll('input[type="file"]');
+  expect(pickers).toHaveLength(2);
+  for (const picker of pickers) {
+    expect(picker.getAttribute('accept')?.split(',')).toEqual(
+      ['image/jpeg', 'image/png', 'image/heic', 'image/heif', '.heic', '.heif'],
+    );
+  }
+});

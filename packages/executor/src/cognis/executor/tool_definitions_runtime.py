@@ -840,14 +840,20 @@ async def handle_python_execute(arguments: dict[str, Any], context: Any) -> Any:
     """Run one controller-owned program invocation in the executor kernel."""
     from cognis import json_codec as json
     from cognis.models.program import (
+        ProgramEnvironment,
         ProgramExecutionRequest,
         ProgramLimits,
+        ProgramModule,
         ProgramToolValue,
     )
     from cognis.models.tool import ToolResult
 
     try:
         runtime, rpc_call, program_context = _program_runtime_context(context)
+        metadata = context.runtime_metadata
+        # Skill program tools only; the controller sends them after approval.
+        environment = metadata.get("program_environment")
+        access = metadata.get("runtime_access")
         request = ProgramExecutionRequest(
             program_id=program_context.program_id,
             execution_id=program_context.execution_id,
@@ -864,6 +870,14 @@ async def handle_python_execute(arguments: dict[str, Any], context: Any) -> Any:
             tool_manifest_digest=program_context.tool_manifest_digest,
             limits=ProgramLimits.model_validate(arguments.get("limits") or {}),
             mode=program_context.mode,
+            environment=(
+                ProgramEnvironment.model_validate(environment) if environment is not None else None
+            ),
+            requires_python=metadata.get("program_requires_python"),
+            modules=[
+                ProgramModule.model_validate(item) for item in metadata.get("program_modules") or []
+            ],
+            secret_env=metadata.get("program_secret_env") or {},
         )
 
         async def invoke(call: Any) -> ProgramToolValue:
@@ -889,6 +903,7 @@ async def handle_python_execute(arguments: dict[str, Any], context: Any) -> Any:
             output_callback=emit_output
             if getattr(context, "output_chunk_callback", None)
             else None,
+            owner=access.get("user_email") if isinstance(access, dict) else None,
         )
         outcome_certainty = (
             result.error.outcome_certainty

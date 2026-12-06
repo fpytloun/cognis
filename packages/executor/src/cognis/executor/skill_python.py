@@ -6,9 +6,11 @@ import ast
 import asyncio
 import contextlib
 import fcntl
+import hashlib
 import importlib.metadata
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -184,6 +186,145 @@ async def _check(directory_fd: int) -> None:
         await _run([uv, "--no-config", "pip", "check", "--python", python], directory_fd)
     else:
         await _run([python, "-I", "-m", "pip", "check"], directory_fd)
+
+
+PROGRAM_KERNEL_NAME = "cognis-program"
+_PROGRAM_READY_MARKER = ".ready.json"
+
+
+class ProgramEnvironmentError(RuntimeError):
+    """A program dependency environment that could not be prepared; no code ran."""
+
+
+def _owner_digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+async def prepare_program_environment(
+    *,
+    owner: str,
+    key: str,
+    requirements: list[str],
+    requires_python: str | None,
+    timeout_seconds: float,
+) -> Path:
+    """Return the kernel-spec directory of a ready program dependency environment.
+
+    One environment per owner and dependency key, extended with this
+    executor's Python version and platform, so every tool and skill version
+    with the same dependencies shares it. Preparation is mandatory: it raises
+    ``ProgramEnvironmentError`` rather than fall back to another interpreter.
+    """
+    version = ".".join(map(str, sys.version_info[:3]))
+    if requires_python and version not in SpecifierSet(requires_python):
+        raise ProgramEnvironmentError(
+            f"Executor Python {version} does not satisfy requires-python {requires_python}"
+        )
+    # The kernel runs in the environment, so it needs the executor's ipykernel.
+    full = sorted(
+        {
+            *(str(Requirement(item)) for item in requirements),
+            f"ipykernel=={importlib.metadata.version('ipykernel')}",
+        }
+    )
+    identity = json.dumps(
+        {
+            "key": key,
+            "requirements": full,
+            "python": version,
+            "platform": f"{sys.platform}-{platform.machine()}",
+        },
+        sort_keys=True,
+    )
+    data_dir = Path(os.environ.get("COGNIS_DATA_DIR") or "~/.cognis").expanduser().resolve()
+    root = (
+        data_dir
+        / "program_environments"
+        / _owner_digest(owner)
+        / hashlib.sha256(identity.encode()).hexdigest()
+    )
+    data_dir.mkdir(parents=True, exist_ok=True)
+    from cognis.executor.skill_assets import _open_cache_directory
+
+    directory_fd = _open_cache_directory(data_dir, root)
+    lock = os.open(
+        ".python-env.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, mode=0o600, dir_fd=directory_fd
+    )
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            # flock also serializes other executor processes sharing the cache.
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(0.1)
+            try:
+                with os.fdopen(
+                    os.open(_PROGRAM_READY_MARKER, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+                ) as stream:
+                    if json.load(stream) == identity:
+                        return root / "kernels"
+            except (FileNotFoundError, ValueError):
+                pass
+            try:
+                await _create_environment(directory_fd)
+                await _install(full, directory_fd)
+                try:
+                    await _check(directory_fd)
+                except RuntimeError:
+                    # Stale or corrupted package metadata gets one clean repair attempt.
+                    await _create_environment(directory_fd)
+                    await _install(full, directory_fd)
+                    await _check(directory_fd)
+            except RuntimeError as exc:
+                from cognis.guardrails_redaction import redact_runtime_evidence
+
+                detail = str(redact_runtime_evidence(str(exc)))[-1500:]
+                raise ProgramEnvironmentError(
+                    f"Installing {', '.join(requirements)} failed: {detail}"
+                ) from exc
+            kernel = root / "kernels" / PROGRAM_KERNEL_NAME
+            kernel.mkdir(parents=True, exist_ok=True)
+            (kernel / "kernel.json").write_text(
+                json.dumps(
+                    {
+                        "argv": [
+                            str(root / "python-env" / "bin" / "python"),
+                            "-m",
+                            "ipykernel_launcher",
+                            "-f",
+                            "{connection_file}",
+                        ],
+                        "display_name": "Cognis program environment",
+                        "language": "python",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            marker = f".ready-{uuid.uuid4().hex}"
+            descriptor = os.open(
+                marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode=0o600, dir_fd=directory_fd
+            )
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump(identity, stream)
+            os.replace(
+                marker, _PROGRAM_READY_MARKER, src_dir_fd=directory_fd, dst_dir_fd=directory_fd
+            )
+            return root / "kernels"
+    except TimeoutError as exc:
+        raise ProgramEnvironmentError(
+            f"Preparing the program environment exceeded {int(timeout_seconds)} seconds"
+        ) from exc
+    finally:
+        os.close(lock)
+        os.close(directory_fd)
+
+
+def invalidate_program_environment(kernel_dir: Path) -> None:
+    """Make the next call re-prepare an environment whose kernel failed to start."""
+    with contextlib.suppress(FileNotFoundError):
+        (kernel_dir.parent / _PROGRAM_READY_MARKER).unlink()
 
 
 async def prepare_python_environment(

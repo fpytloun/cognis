@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import base64
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from cognis.models.search import SearchBackends, SearchSessionsResponse
 from cognis.models.tool import ExecutorHandle
+from cognis.store.models import Base
+from cognis.store.queries import create_agent, create_conversation, create_session, create_user
 from cognis.tools.builtin import conversations as ct
 from cognis.tools.registry import ToolExecutionContext
 
@@ -375,6 +380,158 @@ async def test_read_conversation_messages_rejects_unsupported_kinds(
 
     with pytest.raises(ValueError, match="Unsupported message kind"):
         await handlers["read_conversation_messages"]({"kinds": ["system_message"]}, _context())
+
+
+async def _lineage_with_delegate_child(tmp_path: Any) -> tuple[Any, Any, str]:
+    """A rotated root lineage (old -> active) plus a later delegated child."""
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'read-lineage.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as db:
+        await create_user(db, "alice@example.com", "Alice", "hash")
+        await create_agent(
+            db, agent_id="agent-1", owner_email="alice@example.com", name="A", status="active"
+        )
+        conversation = await create_conversation(
+            db, user_email="alice@example.com", agent_id="agent-1", context_type="web"
+        )
+        conversation_id = conversation.conversation_id
+        rows = [
+            await create_session(
+                db,
+                conversation_id,
+                "alice@example.com",
+                "agent-1",
+                session_id="sess-old",
+                intaris_session_id="int-old",
+            ),
+            await create_session(
+                db,
+                conversation_id,
+                "alice@example.com",
+                "agent-1",
+                session_id="sess-main",
+                intaris_session_id="int-main",
+                previous_session_id="sess-old",
+            ),
+            await create_session(
+                db,
+                conversation_id,
+                "alice@example.com",
+                "agent-1",
+                session_id="sess-child",
+                intaris_session_id="int-child",
+                parent_session_id="sess-main",
+                delegation_mode="delegate",
+            ),
+        ]
+        for minute, row in enumerate(rows):
+            row.started_at = datetime(2026, 12, 4, 20, minute * 10, tzinfo=UTC)
+        conversation.active_session_id = "sess-main"
+        await db.commit()
+    intaris = _FakeIntaris(
+        {
+            "int-old": [_event(1, "old question"), _event(2, "old answer", "assistant_message")],
+            "int-main": [
+                _event(1, "design it"),
+                _event(2, "main progress", "assistant_message"),
+                _event(3, "main final: published dlv_x", "assistant_message"),
+            ],
+            # Delegated child: higher per-session seq values and a later start.
+            "int-child": [
+                _event(seq, f"child {seq}", "assistant_message") for seq in range(1, 200)
+            ],
+        }
+    )
+    return engine, ct.build_conversation_tool_handlers(session_factory, intaris), conversation_id
+
+
+@pytest.mark.asyncio
+async def test_read_conversation_messages_follows_own_lineage_not_delegate_children(
+    tmp_path: Any,
+) -> None:
+    engine, handlers, conversation_id = await _lineage_with_delegate_child(tmp_path)
+    read = handlers["read_conversation_messages"]
+    assistant_only = {"conversation_id": conversation_id, "kinds": ["assistant_message"]}
+
+    latest = await read({**assistant_only, "limit": 1}, _context())
+    assert [(e["session_id"], e["content"]) for e in latest["events"]] == [
+        ("sess-main", "main final: published dlv_x")
+    ]
+
+    scoped = await read(
+        {
+            **assistant_only,
+            "limit": 1,
+            "anchor": {"kind": "latest", "before": 0, "session_id": "sess-main"},
+        },
+        _context(),
+    )
+    assert [(e["session_id"], e["seq"]) for e in scoped["events"]] == [("sess-main", 3)]
+
+    first = await read(
+        {"conversation_id": conversation_id, "anchor": {"kind": "from_start"}}, _context()
+    )
+    assert [(e["session_id"], e["seq"]) for e in first["events"]] == [
+        ("sess-old", 1),
+        ("sess-old", 2),
+        ("sess-main", 1),
+        ("sess-main", 2),
+        ("sess-main", 3),
+    ]
+
+    old_only = await read(
+        {
+            "conversation_id": conversation_id,
+            "anchor": {"kind": "latest", "session_id": "sess-old"},
+        },
+        _context(),
+    )
+    assert [(e["session_id"], e["seq"]) for e in old_only["events"]] == [
+        ("sess-old", 1),
+        ("sess-old", 2),
+    ]
+
+    child_page = await read(
+        {
+            **assistant_only,
+            "limit": 2,
+            "anchor": {"kind": "after", "session_id": "sess-child", "seq": 196},
+        },
+        _context(),
+    )
+    assert [(e["session_id"], e["seq"]) for e in child_page["events"]] == [
+        ("sess-child", 197),
+        ("sess-child", 198),
+    ]
+    child_next = await read(
+        {**assistant_only, "limit": 2, "cursor": child_page["page"]["next_cursor"]}, _context()
+    )
+    assert [(e["session_id"], e["seq"]) for e in child_next["events"]] == [("sess-child", 199)]
+    assert child_next["page"]["next_cursor"] is None
+
+    # A cursor issued before reads followed the lineage carries no scope.
+    legacy_payload = {
+        "version": 2,
+        "tool": "read_conversation_messages",
+        "conversation_id": conversation_id,
+        "kinds": ["assistant_message"],
+        "sid": "sess-child",
+        "seq": 197,
+        "dir": "b",
+    }
+    legacy_cursor = (
+        base64.urlsafe_b64encode(
+            json.dumps(legacy_payload, separators=(",", ":"), sort_keys=True).encode()
+        )
+        .decode()
+        .rstrip("=")
+    )
+    legacy_page = await read({**assistant_only, "limit": 1, "cursor": legacy_cursor}, _context())
+    assert [(e["session_id"], e["seq"]) for e in legacy_page["events"]] == [("sess-child", 196)]
+    await engine.dispose()
 
 
 @pytest.mark.asyncio

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sys
 from builtins import BaseExceptionGroup, ExceptionGroup
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -54,6 +56,14 @@ def write_message(payload: dict) -> None:
     sys.stdout.flush()
 
 
+ACTIVITY_SCHEMA = {
+    "type": "object",
+    "properties": {"events": {"type": "array"}, "hasMore": {"type": "boolean"}},
+    "required": ["events", "hasMore"],
+}
+ACTIVITY = {"events": [{"objectId": "t1", "eventType": "completed"}], "hasMore": False}
+
+
 while True:
     try:
         request = read_message()
@@ -80,9 +90,43 @@ while True:
                             "name": "inspect",
                             "description": "Inspect something",
                             "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}},
-                        }
+                        },
+                        {
+                            "name": "activity",
+                            "inputSchema": {"type": "object"},
+                            "outputSchema": ACTIVITY_SCHEMA,
+                        },
+                        {
+                            "name": "count",
+                            "inputSchema": {"type": "object"},
+                            "outputSchema": {
+                                "type": "object",
+                                "properties": {"count": {"type": "integer"}},
+                                "required": ["count"],
+                            },
+                        },
                     ]
                 },
+            }
+        )
+    elif method == "tools/call" and request["params"]["name"] == "activity":
+        # A human preview in the text and the data in structuredContent.
+        write_message(
+            {
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "content": [{"type": "text", "text": "Activity: 1 event\\nPreview: t1 completed"}],
+                    "structuredContent": ACTIVITY,
+                },
+            }
+        )
+    elif method == "tools/call" and request["params"]["name"] == "count":
+        write_message(
+            {
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"content": [], "structuredContent": {"count": 2}},
             }
         )
     elif method == "tools/call":
@@ -91,6 +135,7 @@ while True:
                 "jsonrpc": "2.0",
                 "id": request["id"],
                 "result": {
+                    "isError": request["params"]["arguments"].get("path") == "fail",
                     "content": [
                         {"type": "text", "text": "hello"},
                         {"type": "image", "mimeType": "image/png", "data": "..."},
@@ -150,16 +195,88 @@ async def test_mcp_client_lists_and_calls_tools(tmp_path: Path) -> None:
     await client.start()
     tools = await client.list_tools()
     output = await client.call_tool("inspect", {"path": "/tmp/example"})
+    failure = await client.call_tool("inspect", {"path": "fail"})
     await client.close()
 
     assert tools[0]["name"] == "inspect"
     assert output.output == "hello\n[Image attachment available: image_attachment.png]"
     assert output.attachments is not None
     assert output.attachments[0]["mime_type"] == "image/png"
+    assert failure.is_error is True
 
     definitions = mcp_tools_to_definitions("filesystem", tools, timeout_seconds=2)
     assert definitions[0].name == sanitize_mcp_tool_name("filesystem", "inspect")
     assert definitions[0].source.raw_tool_name == "inspect"
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_keeps_structured_content(tmp_path: Path) -> None:
+    server = tmp_path / "fake_mcp_server.py"
+    server.write_text(_server_script())
+    client = StdioMCPClient(
+        MCPServerConfig(name="todo", command=sys.executable, args=[str(server)], timeout_seconds=10)
+    )
+
+    await client.start()
+    await client.list_tools()
+    plain = await client.call_tool("inspect", {"path": "/tmp/example"})
+    activity = await client.call_tool("activity", {})
+    count = await client.call_tool("count", {})
+    await client.close()
+
+    assert plain.structured_content is None
+    # The model keeps the tool's own text; the typed result travels beside it.
+    assert activity.output == "Activity: 1 event\nPreview: t1 completed"
+    assert activity.structured_content == {
+        "events": [{"objectId": "t1", "eventType": "completed"}],
+        "hasMore": False,
+    }
+    # Without content blocks the structured result is the text, as MCP requires.
+    assert json.loads(count.output) == {"count": 2}
+    assert count.structured_content == {"count": 2}
+
+
+@pytest.mark.asyncio
+async def test_structured_content_beyond_the_program_budget_leaves_the_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Sent results encode to 119 bytes for {"n": 1}; 376 for 256 characters of
+    # structured data; 274 for 70 backslashes that JSON escaping doubles (250
+    # as text alone); and 180 before but 320 after the 3-character bearer is
+    # redacted 20 times (116 as text alone).
+    monkeypatch.setattr(mcp_module, "PROGRAM_INPUT_BUDGET_BYTES", 256)
+    client = StreamableHTTPMCPClient(
+        MCPServerConfig(name="reports", transport="streamable_http", url="https://r.test/mcp"),
+        headers={"Authorization": "Bearer abc"},
+    )
+
+    def reply(text: str, structured: dict[str, Any]) -> SimpleNamespace:
+        return SimpleNamespace(
+            isError=False,
+            content=[SimpleNamespace(type="text", text=text)],
+            structuredContent=structured,
+        )
+
+    monkeypatch.setattr(client, "_task", SimpleNamespace())
+    monkeypatch.setattr(
+        client,
+        "_submit",
+        AsyncMock(
+            side_effect=[
+                reply("Report", {"n": 1}),
+                reply("Report", {"e": "x" * 256}),
+                reply("\\" * 70, {"n": "y" * 20}),
+                reply("Report", {"t": "abc" * 20}),
+            ]
+        ),
+    )
+
+    small, large, escaped, redacted = [await client.call_tool("report", {}) for _ in range(4)]
+
+    assert small.structured_content == {"n": 1}
+    assert (large.output, large.structured_content) == ("Report", None)
+    assert (escaped.output, escaped.structured_content) == ("\\" * 70, None)
+    assert (redacted.output, redacted.structured_content) == ("Report", None)
 
 
 def test_normalize_call_result_emits_binary_attachment() -> None:

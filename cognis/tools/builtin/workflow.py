@@ -49,6 +49,7 @@ from cognis.models.feedback_tools import (
     FeedbackRecordArguments,
 )
 from cognis.models.rich_actions import ACTION_ADAPTER, ROW_ACTIONS_ADAPTER, RowAction
+from cognis.models.rich_calendar import CalendarBlock
 from cognis.models.rich_custom import CustomBlock
 from cognis.models.rich_data import (
     PARAMETER_ADAPTER,
@@ -57,6 +58,13 @@ from cognis.models.rich_data import (
     Query,
     inline_schema,
 )
+from cognis.models.rich_genealogy import (
+    FamilyTreeBlock,
+    PersonGridBlock,
+    PersonProfileBlock,
+    PhotoGridBlock,
+)
+from cognis.models.rich_map import MapBlock
 from cognis.models.tool import (
     NativeToolDefinition,
     NativeToolOperation,
@@ -214,9 +222,17 @@ DATA_SQL_TOOL = ToolDefinition(
         "Query tabular sources using DuckDB. Map aliases to any artifact revision or lineage "
         "ID (resolved to its current head), or to local paths. Bind $name "
         "parameters as values. INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE ADD COLUMN "
-        "and DROP of working tables run as one transaction. Supply commit to publish changed "
+        "and DROP of working tables run as one transaction. On a written DuckDB or SQLite "
+        "source, CREATE [OR REPLACE] TABLE|VIEW, DROP TABLE|VIEW and ALTER TABLE "
+        "ADD|DROP|RENAME COLUMN or RENAME TO change its schema when named through the alias "
+        "(j.items). On a written DuckDB source, a view named cognis_guard that returns rows "
+        "with a problem column refuses the batch. Supply commit to publish changed "
         "artifact revisions; expected pins the base for read-modify-write. Rebase tries once. "
-        "save_as publishes a SELECT result or a session table. open starts an executor "
+        "save_as publishes a new artifact: the result of sql that is one SELECT, a session "
+        "table (save_as.table), or else every table the call or session created, as DuckDB. "
+        "To create a DuckDB artifact, run CREATE TABLE and INSERT statements with save_as "
+        "{format: duckdb}; no sources are needed. In a session, run them first, then call "
+        "save_as without sql. open starts an executor "
         "session; session selects it; close discards it. Call with only session and checkpoint=true "
         "to get a read-only DuckDB db_path for python_execute. CSV loads as text and quoting/dialect "
         "may normalize. JSON must be an array of objects; key order and formatting may "
@@ -472,6 +488,20 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
             "if": {"properties": {"type": {"const": "custom"}}, "required": ["type"]},
             "then": inline_schema(CustomBlock.model_json_schema()),
         },
+        *(
+            {
+                "if": {"properties": {"type": {"const": name}}, "required": ["type"]},
+                "then": inline_schema(model.model_json_schema()),
+            }
+            for name, model in (
+                ("map", MapBlock),
+                ("calendar", CalendarBlock),
+                ("family_tree", FamilyTreeBlock),
+                ("person_profile", PersonProfileBlock),
+                ("person_grid", PersonGridBlock),
+                ("photo_grid", PhotoGridBlock),
+            )
+        ),
         {
             "if": {"properties": {"type": {"const": "metric"}}, "required": ["type"]},
             "then": {"properties": METRIC_STAT_PROPERTIES_SCHEMA},
@@ -754,6 +784,11 @@ _GENERIC_RICH_PAYLOAD_SCHEMA = {
             "additionalProperties": inline_schema(PARAMETER_ADAPTER.json_schema()),
         },
         "timezone": {"type": "string", "maxLength": 64},
+        "language": {
+            "type": "string",
+            "enum": ["cs", "en"],
+            "description": "Language of labels the viewer writes into genealogy blocks; default browser.",
+        },
         "chart_colors": {
             **CHART_COLORS_SCHEMA,
             "description": "Document-wide chart colours by series or donut category name; "

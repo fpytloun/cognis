@@ -103,8 +103,18 @@ COGNIS_TOOL_OUTPUT_S3_BUCKET=cognis-tool-outputs
 COGNIS_TOOL_OUTPUT_S3_REGION=
 ```
 
-When `s3`, tool outputs are stored in MinIO/S3 instead of the local
-filesystem. TTL cleanup uses object `LastModified` timestamps.
+Deprecated. Full tool outputs are saved as temporary artifacts in the artifact
+store, with their anchors in the database, and expire after
+`COGNIS_TOOL_OUTPUT_TTL_HOURS` (default 168). The settings above configure only
+the read-only legacy store with outputs saved by earlier releases;
+`COGNIS_TOOL_OUTPUT_MAX_SIZE_MB` caps only that legacy store. Its maintenance
+expires the old objects by `LastModified`, so it empties itself within the TTL.
+Once no `*.txt` or `*.anchors.json` objects remain directly under its
+`tool-outputs/` prefix, a dedicated legacy bucket or
+`{COGNIS_DATA_DIR}/tool-outputs` directory can be removed. Never delete a bucket
+the artifact store also uses. Upgrade all controller replicas together: an old
+replica cannot read outputs saved by a new one. The settings will be removed in
+a later release.
 
 #### Database (optional override)
 
@@ -433,22 +443,26 @@ token. See the current StatefulSet identity example in
 |------|---------|--------|
 | Metadata (users, agents, settings) | PostgreSQL | `DATABASE_URL` |
 | Artifacts (images, uploads) | MinIO/S3 | `COGNIS_ARTIFACT_BACKEND=s3` |
-| Tool outputs (ephemeral) | MinIO/S3 | `COGNIS_TOOL_OUTPUT_BACKEND=s3` |
+| Tool outputs (ephemeral) | Artifact store + PostgreSQL | `COGNIS_ARTIFACT_BACKEND=s3`; legacy read-only store: `COGNIS_TOOL_OUTPUT_BACKEND=s3` (deprecated) |
 | Session cache (L2 shared) | Redis | `COGNIS_REDIS_URL` |
 | Session cache (L1 hot) | In-process memory | Always active |
 
-Tool outputs use S3 with metadata stored alongside the object. TTL
-cleanup uses S3 object `LastModified` timestamps. The `read_tool_output`
-and `search_tool_output` built-in tools load the full object into memory
-for line-based read/search — acceptable for ephemeral tool outputs.
+Tool outputs are temporary artifacts: the text is an artifact object and the
+anchors are on its database row; they expire through artifact maintenance. The
+`read_tool_output` and `search_tool_output` built-in tools load the full object
+into memory for line-based read/search — acceptable for ephemeral tool outputs.
 
 `COGNIS_ARTIFACT_COMPRESSION` (`none` by default, or `zstd`) sets the storage
-encoding of new artifact writes. Text-like objects of at least 4 KiB that zstd
-shrinks by at least 20% are stored as `{namespace}/{object_id}/{filename}~zst`;
-everything else stays raw. Readers always resolve both forms and return the
-original bytes; recorded sizes, digests and HTTP ranges refer to the original
-bytes. See the [deployment guide](../guide/deployment.md#artifact-compression)
-for the rollout order. The tool-output store is not compressed.
+encoding of new artifact writes. Objects of at least 4 KiB that are not in an
+already-compressed format (by MIME type, or by the leading bytes of the content)
+and that zstd shrinks by at least 20% are stored as
+`{namespace}/{object_id}/{filename}~zst`; everything else stays raw. Readers
+always resolve both forms and return the original bytes; recorded sizes,
+digests and HTTP ranges refer to the original bytes. The operator command
+`cognis-controller artifacts compress-backfill` converts existing raw objects
+in place and can be interrupted and rerun. See the
+[deployment guide](../guide/deployment.md#artifact-compression) for the rollout
+order and the backfill. The tool-output store is not compressed.
 
 #### Rollout Order
 

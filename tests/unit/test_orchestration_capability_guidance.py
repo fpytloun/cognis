@@ -141,29 +141,57 @@ def test_managed_and_workflow_contexts_reject_surface_forbidden_claims() -> None
     assert "asynchronously" not in task
 
 
-def test_task_primary_mode_exposes_only_restricted_orchestration() -> None:
+def test_task_primary_mode_exposes_task_and_workflow_management() -> None:
     names = {tool.name for tool in orchestration_tools(OrchestrationMode.TASK_PRIMARY)}
 
-    assert names == {
+    assert names >= {
         "delegate",
         "agent_conversation_create",
-        "agent_conversation_send",
-        "agent_conversation_wait",
-        "agent_conversation_interrupt",
-        "agent_conversation_retry",
-        "agent_conversation_fork",
-        "agent_conversation_close",
-        "agent_conversation_list",
         "agent_conversation_get",
+        "create_task",
+        "update_task",
+        "cancel_task",
+        "list_tasks",
+        "get_task",
+        "create_workflow",
+        "update_workflow",
+        "delete_workflow",
+        "list_workflows",
+        "get_workflow",
     }
-    guidance = _guidance(
-        ConversationContext(type="task"),
-        OrchestrationMode.TASK_PRIMARY,
-        names,
+    assert not names & {"agent_conversation_set_profile", "compose_and_run_workflow"}
+    direct = {"delegate", "agent_conversation_create", "agent_conversation_send"}
+    guidance = build_orchestration_capability_guidance(
+        policy=orchestration_surface_policy(ConversationContext(type="task")),
+        orchestration_mode=OrchestrationMode.TASK_PRIMARY,
+        visible_tool_names=direct,
+        searchable_tool_names=names - direct,
     )
     assert guidance is not None
     assert "Task-owned managed conversations" in guidance
-    assert "Task and workflow creation" in guidance
+    assert "create_task" in guidance
+    assert "preferred channel" in guidance
+    assert "other tasks can be inspected and managed" in guidance
+    assert "workflows can be read and changed" in guidance
+
+    # A profile that keeps only lifecycle tools describes only those.
+    lifecycle_only = build_orchestration_capability_guidance(
+        policy=orchestration_surface_policy(ConversationContext(type="task")),
+        orchestration_mode=OrchestrationMode.TASK_PRIMARY,
+        visible_tool_names=direct,
+        searchable_tool_names={"cancel_task", "get_task"},
+    )
+    assert lifecycle_only is not None
+    assert "other tasks can be inspected and managed" in lifecycle_only
+    assert "create_task" not in lifecycle_only
+    assert "workflows" not in lifecycle_only
+
+    without_management = _guidance(
+        ConversationContext(type="task"), OrchestrationMode.TASK_PRIMARY, direct
+    )
+    assert without_management is not None
+    assert "create_task" not in without_management
+    assert "workflows" not in without_management
 
 
 def test_policy_allows_but_hidden_tools_are_not_claimed() -> None:

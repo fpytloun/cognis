@@ -30,9 +30,12 @@ export function listenNativeSelection(document: Document, root: EventTarget, obs
   // Touch selection handles do not hold a pointer, so their selectionchange events still apply.
   let dragging = false;
   const down = (event: PointerEvent) => { if (event.pointerType === 'mouse' && event.button === 0) dragging = true; };
+  // Lazily mounted listeners can start in the middle of a drag whose pointerdown they missed.
+  const move = (event: PointerEvent) => { if (event.pointerType === 'mouse' && event.buttons & 1) dragging = true; };
   const up = () => { if (!dragging) return; dragging = false; observe(); };
   const change = () => { if (!dragging) observe(); };
   document.addEventListener('pointerdown', down, true);
+  document.addEventListener('pointermove', move, true);
   document.addEventListener('pointerup', up, true);
   document.addEventListener('pointercancel', up, true);
   document.addEventListener('selectionchange', change);
@@ -40,6 +43,7 @@ export function listenNativeSelection(document: Document, root: EventTarget, obs
   root.addEventListener('keyup', observe);
   return () => {
     document.removeEventListener('pointerdown', down, true);
+    document.removeEventListener('pointermove', move, true);
     document.removeEventListener('pointerup', up, true);
     document.removeEventListener('pointercancel', up, true);
     document.removeEventListener('selectionchange', change);

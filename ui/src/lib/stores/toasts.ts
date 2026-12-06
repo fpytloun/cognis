@@ -10,14 +10,11 @@ export interface ToastItem {
   message: string;
   variant: ToastVariant;
   duration: number;
-  /** Optional follow-up link, for example the task a toast reports on. */
+  /** Optional follow-up: a link (the task a toast reports on) or an action such as Undo. */
   action: ToastAction | null;
 }
 
-export interface ToastAction {
-  label: string;
-  href: string;
-}
+export type ToastAction = { label: string; href: string } | { label: string; run: () => void };
 
 const toasts = writable<ToastItem[]>([]);
 const timers = new Map<string, number>();

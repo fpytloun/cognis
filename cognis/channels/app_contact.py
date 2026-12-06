@@ -36,6 +36,7 @@ from cognis.models.channel import InboundMessage
 from cognis.models.session import SessionEvent, with_session_events_turn_id
 from cognis.runtime_context import RuntimeAccessContext, scoped_runtime_context
 from cognis.store import queries
+from cognis.store.content_liveness import deliverable_row_is_readable
 from cognis.store.models import (
     AppChannelDeliveryRow,
     AppContactBlockRow,
@@ -281,7 +282,7 @@ class AppContactService:
             for attachment in attachments:
                 if is_deliverable_attachment(attachment):
                     document = await queries.get_deliverable(db, attachment["artifact_id"])
-                    if document is None:
+                    if document is None or not deliverable_row_is_readable(document):
                         raise ValueError("App attachment is no longer available")
                     # The recipient's chat shows the sent revision in the normal
                     # deliverable viewer; its revision bar reaches newer ones.

@@ -5,6 +5,7 @@
   import { DEFAULT_NUMBER_FORMAT, formatColumnValue, type ResolvedNumberFormat } from '$lib/rich-value-format';
   import Button from '../../ui/Button.svelte';
   import Badge from '../../ui/Badge.svelte';
+  import { getLiveContext } from '../live-data';
 
   export let column: ColumnDef;
   export let value: unknown;
@@ -12,6 +13,11 @@
   export let formats: Record<string, Intl.NumberFormatOptions> | undefined = undefined;
   export let numberFormat: ResolvedNumberFormat = DEFAULT_NUMBER_FORMAT;
   export let openImage: (image: { url: string; alt: string }, event: MouseEvent) => void;
+  /** The row's value of `column.link.value`; a click sets the linked param to it. */
+  export let linkValue: unknown = undefined;
+  const live = getLiveContext();
+  $: linkTarget = column.link && (typeof linkValue === 'string' || typeof linkValue === 'number') && String(linkValue)
+    ? String(linkValue) : '';
   $: image = column.format === 'image' && typeof value === 'string' && value
     ? column.images?.find(image => image.ref === value && typeof image.url === 'string' && image.url) : null;
   // Column unit/decimals win over the legacy `formats` Intl options.
@@ -34,6 +40,9 @@
   {:else}
     <span role="img" aria-label={`${column.label}: ${value ? 'yes' : 'no'}`}>{value ? '✓' : '—'}</span>
   {/if}
+{:else if linkTarget && column.link && live}
+  <Button class={`cell-link${truncate ? ' truncate' : ''}`} variant="link" size="inline" title={text}
+    onclick={() => live?.change(column.link!.param, linkTarget)}>{text}</Button>
 {:else}
   <span class="cell-text" class:truncate title={text}>{text}</span>
 {/if}
@@ -41,5 +50,6 @@
 <style>
   .table-thumbnail { display: block; width: 1.5rem; height: 1.5rem; object-fit: contain; }
   .cell-text { display: block; }
+  :global(.cell-link.truncate) { display: block; width: 0; min-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cell-text.truncate { width: 0; min-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

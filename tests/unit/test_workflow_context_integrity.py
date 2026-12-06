@@ -15,6 +15,7 @@ async def test_full_input_history_failure_stops_and_marks_target_failed(
     engine = object.__new__(WorkflowEngine)
     engine._providers = SimpleNamespace()
     engine._session_cache = SimpleNamespace()
+    engine._session_factory = SimpleNamespace()
     engine._session_manager = create_autospec(SessionManager, instance=True)
     monkeypatch.setattr(
         "cognis.core.workflow_engine.fork_session_events",

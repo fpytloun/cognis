@@ -17,8 +17,13 @@ def test_inventory_pairs_and_stable_order():
         inventory.add("orphan", text=False, size=13, modified=0)
         assert inventory.finish() == 34
         assert [p.key for p in inventory.candidates()] == ["orphan", "first", "second"]
-        assert list(inventory.candidates(expired_before=10)) == []
-        assert [p.key for p in inventory.candidates(expired_before=11)] == ["first", "second"]
+        # Pairs expire by their text's time; a sidecar without text by its own.
+        assert [p.key for p in inventory.candidates(expired_before=10)] == ["orphan"]
+        assert [p.key for p in inventory.candidates(expired_before=11)] == [
+            "orphan",
+            "first",
+            "second",
+        ]
         inventory.skip("first")
         assert [p.key for p in inventory.candidates()] == ["orphan", "second"]
 
@@ -90,7 +95,8 @@ async def test_cross_page_pair_orphan_and_text_timestamp(tmp_path, monkeypatch):
         ]
     )
     result = await store.maintain(1, 20)
-    assert result.expired_deleted == 0 and result.size_cap_deleted == 1
+    # The pair is kept by its fresh text; the stray sidecar expires by its own age.
+    assert result.expired_deleted == 1 and result.size_cap_deleted == 0
     assert [c.kwargs["Key"] for c in store._client.delete_object.call_args_list] == [
         "tool-outputs/orphan.txt",
         "tool-outputs/orphan.anchors.json",

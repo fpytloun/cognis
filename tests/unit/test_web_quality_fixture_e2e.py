@@ -8,13 +8,18 @@ import pytest
 
 from cognis.core.anchored_output import markdown_heading_anchors
 from cognis.core.output_anchor_registry import build_anchor_manifest
-from cognis.core.tool_output_store import FilesystemToolOutputBackend, ToolOutputStore
+from cognis.core.tool_output_store import ToolOutputStore
 from cognis.tools.builtin.tool_output import handle_tool_output_tool
 from cognis.tools.executor.web.backends.formatting import (
     build_fetch_tool_result,
     build_search_tool_result,
 )
 from cognis.tools.executor.web.headers import format_response_result
+from tests.unit.conftest import TOOL_OUTPUT_CONVERSATION as CONV
+from tests.unit.conftest import TOOL_OUTPUT_OWNER as OWNER
+from tests.unit.conftest import make_tool_output_store
+
+SAVED_IN = {"owner_email": OWNER, "conversation_id": CONV}
 
 _CORPUS_PATH = Path(__file__).parents[1] / "fixtures" / "web_quality" / "corpus.json"
 
@@ -48,6 +53,7 @@ async def _persist_result(
         stored_output,
         anchors=private,
         anchor_manifest=payload,
+        **SAVED_IN,
     )
     assert output
 
@@ -55,7 +61,7 @@ async def _persist_result(
 @pytest.mark.asyncio
 async def test_sanitized_fixture_corpus_runs_through_recovery_pipeline(tmp_path: Path) -> None:
     corpus = json.loads(_CORPUS_PATH.read_text(encoding="utf-8"))
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path))
+    store = await make_tool_output_store(tmp_path)
 
     for case in corpus:
         response = _response(case["url"], case["html"].encode(), "text/html; charset=utf-8")
@@ -91,7 +97,10 @@ async def test_sanitized_fixture_corpus_runs_through_recovery_pipeline(tmp_path:
         )
 
         anchors = await handle_tool_output_tool(
-            "list_tool_output_anchors", {"call_id": call_id}, store
+            "list_tool_output_anchors",
+            {"call_id": call_id},
+            store,
+            conversation_id=CONV,
         )
         assert not anchors.is_error
         assert "page:1" in anchors.output
@@ -100,6 +109,7 @@ async def test_sanitized_fixture_corpus_runs_through_recovery_pipeline(tmp_path:
             "search_tool_output",
             {"call_id": call_id, "pattern": case["late_marker"], "context_lines": 1},
             store,
+            conversation_id=CONV,
         )
         assert not search.is_error
         assert case["late_marker"] in search.output
@@ -108,6 +118,7 @@ async def test_sanitized_fixture_corpus_runs_through_recovery_pipeline(tmp_path:
             "read_tool_output",
             {"call_id": call_id, "offset": 1, "limit": 5},
             store,
+            conversation_id=CONV,
         )
         assert not page.is_error
         assert "Showing lines" in page.output or "Total:" in page.output
@@ -145,7 +156,7 @@ async def test_arxiv_pdf_compact_preview_recovers_late_page(
     assert "PDF_LATE_PAGE_20" not in result.output
     assert "PDF_LATE_PAGE_20" in str(result.metadata["stored_output"])
 
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path))
+    store = await make_tool_output_store(tmp_path)
     await _persist_result(
         store,
         call_id="call_arxiv_pdf",
@@ -153,7 +164,7 @@ async def test_arxiv_pdf_compact_preview_recovers_late_page(
         output=result.output,
         metadata=result.metadata,
     )
-    anchors = await store.list_anchors("call_arxiv_pdf")
+    anchors = await store.list_anchors("call_arxiv_pdf", conversation_id=CONV)
     assert anchors is not None
     page_names = [anchor.anchor for anchor in anchors if anchor.anchor.startswith("page:")]
     assert page_names == [f"page:{index}" for index in range(1, 21)]
@@ -166,6 +177,7 @@ async def test_arxiv_pdf_compact_preview_recovers_late_page(
         "read_tool_output_anchor",
         {"call_id": "call_arxiv_pdf", "anchor": "page:20"},
         store,
+        conversation_id=CONV,
     )
     assert not recovered.is_error
     assert "PDF_LATE_PAGE_20" in recovered.output
@@ -219,7 +231,7 @@ async def test_youtube_transcript_compact_preview_recovers_late_timestamp(
     assert "YOUTUBE_LATE_TRANSCRIPT_MARKER" not in result.output
     assert "YOUTUBE_LATE_TRANSCRIPT_MARKER" in str(result.metadata["stored_output"])
 
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path))
+    store = await make_tool_output_store(tmp_path)
     await _persist_result(
         store,
         call_id="call_youtube_transcript",
@@ -227,7 +239,7 @@ async def test_youtube_transcript_compact_preview_recovers_late_timestamp(
         output=result.output,
         metadata=result.metadata,
     )
-    anchors = await store.list_anchors("call_youtube_transcript")
+    anchors = await store.list_anchors("call_youtube_transcript", conversation_id=CONV)
     transcript_names = [
         anchor.anchor for anchor in anchors if anchor.anchor.startswith("transcript:")
     ]
@@ -237,6 +249,7 @@ async def test_youtube_transcript_compact_preview_recovers_late_timestamp(
         "read_tool_output_anchor",
         {"call_id": "call_youtube_transcript", "anchor": "transcript:05:45:00"},
         store,
+        conversation_id=CONV,
     )
     assert not recovered.is_error
     assert "YOUTUBE_LATE_TRANSCRIPT_MARKER" in recovered.output
@@ -266,7 +279,7 @@ async def test_product_items_get_stable_recoverable_item_anchors(tmp_path: Path)
         content=extracted.output,
         metadata=extracted.metadata,
     )
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path))
+    store = await make_tool_output_store(tmp_path)
     await _persist_result(
         store,
         call_id="call_products",
@@ -274,7 +287,7 @@ async def test_product_items_get_stable_recoverable_item_anchors(tmp_path: Path)
         output=result.output,
         metadata=result.metadata or {},
     )
-    anchors = await store.list_anchors("call_products")
+    anchors = await store.list_anchors("call_products", conversation_id=CONV)
     assert [anchor.anchor for anchor in anchors if anchor.anchor.startswith("item:")] == [
         "item:1",
         "item:2",
@@ -283,6 +296,7 @@ async def test_product_items_get_stable_recoverable_item_anchors(tmp_path: Path)
         "read_tool_output_anchor",
         {"call_id": "call_products", "anchor": "item:2"},
         store,
+        conversation_id=CONV,
     )
     assert not item.is_error
     assert "Product Two" in item.output
@@ -305,7 +319,7 @@ async def test_search_result_anchors_keep_natural_source_order(tmp_path: Path) -
         ],
     )
     assert result.metadata is not None
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path))
+    store = await make_tool_output_store(tmp_path)
     await _persist_result(
         store,
         call_id="call_search_order",
@@ -313,13 +327,14 @@ async def test_search_result_anchors_keep_natural_source_order(tmp_path: Path) -
         output=result.output,
         metadata=result.metadata,
     )
-    anchors = await store.list_anchors("call_search_order")
+    anchors = await store.list_anchors("call_search_order", conversation_id=CONV)
     assert anchors is not None
     assert [anchor.anchor for anchor in anchors] == [f"result:{index}" for index in range(1, 13)]
     result_12 = await handle_tool_output_tool(
         "read_tool_output_anchor",
         {"call_id": "call_search_order", "anchor": "result:12"},
         store,
+        conversation_id=CONV,
     )
     assert not result_12.is_error
     assert "[12] Result 12" in result_12.output
@@ -359,7 +374,7 @@ async def test_large_article_beyond_legacy_cap_keeps_late_section_recoverable(
     assert result.metadata is not None
     assert late_marker in str(result.metadata["stored_output"])
 
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path))
+    store = await make_tool_output_store(tmp_path)
     await _persist_result(
         store,
         call_id="call_large_reference",
@@ -375,6 +390,7 @@ async def test_large_article_beyond_legacy_cap_keeps_late_section_recoverable(
             "context_lines": 1,
         },
         store,
+        conversation_id=CONV,
     )
     assert not recovered.is_error
     assert late_marker in recovered.output

@@ -30,6 +30,14 @@ export interface DocMeta {
 
 export const embeddedDocsMeta: DocMeta[] = [
   {
+    slug: 'journal',
+    title: 'Journal',
+    description: 'Set up shared agent state, open loops, and deterministic checks.',
+    category: 'workspace',
+    sourcePath: 'docs/guide/journal.md',
+    relatedSlugs: ['schedules', 'tools-and-skills', 'rich-deliverables']
+  },
+  {
     slug: 'speech',
     title: 'Speech and audio',
     description: 'Configure speech providers, listening preferences, agent tools, and deliverable podcasts.',
@@ -347,6 +355,7 @@ export const ONBOARDING_DOC_SLUGS = [
   'ha-e2e',
   'tools-and-skills',
   'content-and-sharing',
+  'journal',
   'work-feedback',
   'rich-deliverables',
   'rich-deliverable-composition',

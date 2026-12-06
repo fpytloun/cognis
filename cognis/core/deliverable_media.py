@@ -19,8 +19,16 @@ from cognis import json_codec as json
 from cognis.core.artifact_access import artifact_authorized_for_conversation
 from cognis.core.svg_sanitizer import sanitize_svg
 from cognis.models.deliverable import RICH_DELIVERABLE_MAX_BYTES, RichPayloadValidationError
+from cognis.models.rich_actions import ACTION_FILE_MAX_BYTES
 from cognis.models.rich_data import BlockData, DeliverableDataResponse
+from cognis.models.rich_genealogy import document_refs, with_granted_documents
+from cognis.models.rich_live import (
+    LIVE_BLOCKS,
+    photo_refs,
+    without_ungranted_photos,
+)
 from cognis.rendering.chart_colors import dominant_hue_token
+from cognis.store.content_liveness import artifact_live_clause, artifact_row_is_live
 from cognis.store.models import ArtifactRecordRow, DeliverableActionRun
 from cognis.store.queries import get_artifact_record, mark_artifacts_attached
 
@@ -28,6 +36,9 @@ RICH_MEDIA_MAX_BYTES = 10 * 1024 * 1024
 RICH_MEDIA_MAX_DIMENSION = 16_384
 RICH_MEDIA_MAX_PIXELS = 64_000_000
 SAFE_RICH_MEDIA_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+# A person profile's documents: scans as raster images or PDFs, up to the action upload size.
+SAFE_RICH_DOCUMENT_MIME_TYPES = SAFE_RICH_MEDIA_MIME_TYPES | {"application/pdf"}
+RICH_DOCUMENT_MAX_BYTES = ACTION_FILE_MAX_BYTES
 SVG_MIME_TYPE = "image/svg+xml"
 # Only the viewer identity icon may be SVG: it is sanitized on every read and
 # served as an image under a sandboxing CSP, never inlined as markup.
@@ -101,7 +112,7 @@ async def _stored_icon_hue(
     """Hue token of an already-authorized raster icon, read back from its artifact."""
     ref = entry.get("artifact_ref")
     row = await get_artifact_record(session, ref) if isinstance(ref, str) else None
-    if row is None or row.status == "deleted" or _expired(row):
+    if row is None or not artifact_row_is_live(row) or _expired(row):
         return None
     if int(row.size_bytes or 0) <= 0 or int(row.size_bytes) > RICH_ICON_MAX_BYTES:
         return None
@@ -311,7 +322,7 @@ async def authorize_rich_media(
                 "rich_media_not_accessible",
             )
         assert row is not None
-        if row.status == "deleted" or _expired(row):
+        if not artifact_row_is_live(row) or _expired(row):
             raise _media_error(
                 f"{media_path}.ref",
                 "active artifact",
@@ -463,21 +474,35 @@ async def resolve_deliverable_media(
 ) -> tuple[bytes, dict[str, Any], Any] | None:
     """Resolve one manifest member after deliverable authorization."""
 
+    authorized = await authorized_media_item(session, deliverable, media_key)
+    if authorized is None:
+        return None
+    item, row = authorized
+    content = await load_media_item(artifact_store, media_key, item, row)
+    return None if content is None else (content, item, row)
+
+
+async def authorized_media_item(
+    session: AsyncSession, deliverable: Any, media_key: str
+) -> tuple[dict[str, Any], Any] | None:
+    """The manifest entry and artifact row a viewer may load, without reading the bytes."""
     payload = getattr(deliverable, "rich_payload", None)
     manifest = payload.get("media_manifest") if isinstance(payload, dict) else None
     item = manifest.get(media_key) if isinstance(manifest, dict) else None
     if re.fullmatch(r"media_[0-9a-f]{32}", media_key):
         ref = "art_" + media_key.removeprefix("media_")
-        item = (await action_input_images(session, deliverable, {ref})).get(media_key) or (
-            await purpose_images(session, deliverable, {ref})
-        ).get(media_key)
+        item = (
+            (await action_input_images(session, deliverable, {ref})).get(media_key)
+            or (await purpose_images(session, deliverable, {ref})).get(media_key)
+            or (await purpose_documents(session, deliverable, {ref})).get(media_key)
+        )
     if not isinstance(item, dict):
         return None
     artifact_ref = item.get("artifact_ref")
     if not isinstance(artifact_ref, str):
         return None
     row = await get_artifact_record(session, artifact_ref)
-    if row is None or row.status == "deleted" or _expired(row):
+    if row is None or not artifact_row_is_live(row) or _expired(row):
         return None
     if (
         row.mime_type.split(";", 1)[0].strip().lower() != item.get("mime_type")
@@ -486,6 +511,13 @@ async def resolve_deliverable_media(
         or row.content_hash not in {None, item.get("sha256")}
     ):
         return None
+    return item, row
+
+
+async def load_media_item(
+    artifact_store: Any, media_key: str, item: dict[str, Any], row: Any
+) -> bytes | None:
+    """Bytes of an authorized manifest entry, or None when they no longer match it."""
     try:
         content, stored_mime = await artifact_store.async_load(
             row.namespace, row.object_id, row.filename
@@ -498,7 +530,14 @@ async def resolve_deliverable_media(
         or stored_mime.split(";", 1)[0].strip().lower() != item.get("mime_type")
     ):
         return None
-    if len(media_key) == 38:
+    if item["mime_type"] == "application/pdf":
+        # A PDF is served outside the CSP sandbox for the browser's viewer, so its bytes
+        # must be a PDF, whatever MIME type the upload claimed. It is only ever rasterized
+        # in the render worker.
+        if not content.startswith(b"%PDF-"):
+            return None
+    elif len(media_key) == 38:
+        # Granted images must decode.
         dimensions = await asyncio.to_thread(_image_dimensions, content, item["mime_type"])
         if dimensions is None:
             return None
@@ -508,7 +547,7 @@ async def resolve_deliverable_media(
         if sanitized is None:
             return None
         content = sanitized
-    return content, item, row
+    return cast(bytes, content)
 
 
 async def action_input_images(
@@ -571,6 +610,21 @@ def image_purposes(payload: Any) -> set[str]:
         if isinstance(column, dict)
         and column.get("format") == "image"
         and isinstance(column.get("image_purpose"), str)
+    } | {
+        block["image_purpose"]
+        for block, _path in _document_blocks(payload)
+        if block.get("type") in LIVE_BLOCKS and isinstance(block.get("image_purpose"), str)
+    }
+
+
+def document_purposes(payload: Any) -> set[str]:
+    """Document purposes person profiles grant to every viewer."""
+    if not isinstance(payload, dict):
+        return set()
+    return {
+        block["document_purpose"]
+        for block, _path in _document_blocks(payload)
+        if block.get("type") == "person_profile" and isinstance(block.get("document_purpose"), str)
     }
 
 
@@ -584,7 +638,41 @@ async def purpose_images(
     including ones no row names (membership would need re-evaluating sources
     under every param). Rows only decide which of them a table shows.
     """
-    purposes = image_purposes(getattr(deliverable, "rich_payload", None))
+    return await _purpose_media(
+        session,
+        deliverable,
+        refs,
+        image_purposes(getattr(deliverable, "rich_payload", None)),
+        SAFE_RICH_MEDIA_MIME_TYPES,
+        RICH_MEDIA_MAX_BYTES,
+    )
+
+
+async def purpose_documents(
+    session: AsyncSession, deliverable: Any, refs: set[str]
+) -> dict[str, dict[str, Any]]:
+    """Authorize owner documents (PDFs, raster scans) of a profile's `document_purpose`.
+
+    The same grant as `purpose_images`, for a person profile's documents.
+    """
+    return await _purpose_media(
+        session,
+        deliverable,
+        refs,
+        document_purposes(getattr(deliverable, "rich_payload", None)),
+        SAFE_RICH_DOCUMENT_MIME_TYPES,
+        RICH_DOCUMENT_MAX_BYTES,
+    )
+
+
+async def _purpose_media(
+    session: AsyncSession,
+    deliverable: Any,
+    refs: set[str],
+    purposes: set[str],
+    mime_types: frozenset[str],
+    max_bytes: int,
+) -> dict[str, dict[str, Any]]:
     if not refs or not purposes:
         return {}
     rows = await session.execute(
@@ -592,18 +680,17 @@ async def purpose_images(
             ArtifactRecordRow.artifact_id.in_(refs),
             ArtifactRecordRow.purpose.in_(purposes),
             ArtifactRecordRow.owner_email == deliverable.owner_email,
-            ArtifactRecordRow.status != "deleted",
-            ArtifactRecordRow.deleted_at.is_(None),
+            artifact_live_clause(),
         )
     )
     result = {}
     for (artifact,) in rows:
         mime = artifact.mime_type.split(";", 1)[0].strip().lower()
         if (
-            mime not in SAFE_RICH_MEDIA_MIME_TYPES
+            mime not in mime_types
             or _expired(artifact)
             or not artifact.content_hash
-            or not 0 < int(artifact.size_bytes or 0) <= RICH_MEDIA_MAX_BYTES
+            or not 0 < int(artifact.size_bytes or 0) <= max_bytes
         ):
             continue
         result["media_" + artifact.artifact_id.removeprefix("art_")] = {
@@ -624,10 +711,22 @@ async def resolve_table_images(
         return
     tables = []
     refs: set[str] = set()
+    # Genealogy photos and documents are granted only by a declared purpose, never as
+    # action uploads.
+    photos: set[str] = set()
+    documents: set[str] = set()
+    genealogy = []
     for block, media_path in _document_blocks(deliverable.rich_payload):
+        path = media_path.removesuffix(".media")
+        if block.get("type") in LIVE_BLOCKS:
+            evaluated = response.blocks.get(path)
+            if evaluated is not None:
+                photos.update(photo_refs(block["type"], evaluated.fields))
+                documents.update(document_refs(evaluated.fields))
+                genealogy.append((block["type"], evaluated))
+            continue
         if block.get("type") != "data_table":
             continue
-        path = media_path.removesuffix(".media")
         data = response.blocks.get(path)
         rows = data.fields.get("rows", []) if data else block.get("rows", [])
         if not isinstance(rows, list):
@@ -644,11 +743,21 @@ async def resolve_table_images(
                 )
         if any(isinstance(column, dict) and column.get("format") == "image" for column in columns):
             tables.append((path, columns, rows))
+    purpose = await purpose_images(session, deliverable, refs | photos)
+    files = await purpose_documents(session, deliverable, documents)
     manifest = {
-        **await purpose_images(session, deliverable, refs),
+        **files,
+        **purpose,
         **await action_input_images(session, deliverable, refs),
     }
     response.media_manifest = manifest
+    # A genealogy row keeps only photos its purpose grants: a table's grant of the same
+    # image (an action upload) does not make it a family photo. Documents likewise.
+    granted = {item["artifact_ref"] for item in purpose.values()}
+    granted_documents = {item["artifact_ref"]: item["mime_type"] for item in files.values()}
+    for block_type, evaluated in genealogy:
+        without_ungranted_photos(block_type, evaluated.fields, granted)
+        with_granted_documents(evaluated.fields, granted_documents)
     for path, columns, rows in tables:
         columns = deepcopy(columns)
         for column in columns:

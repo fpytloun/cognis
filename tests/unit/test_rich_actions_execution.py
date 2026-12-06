@@ -8,8 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import duckdb
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select
 
 from cognis.api import runtime_support
 from cognis.core.document_people import PersonGrantRequest, set_person
@@ -20,7 +21,7 @@ from cognis.core.tool_router import ToolRouter
 from cognis.models.session import ConversationContext, ConversationModel, SessionModel
 from cognis.models.task import TaskStatus
 from cognis.models.tool import EvaluationResult
-from cognis.store.models import Agent, ArtifactRecordRow, StepRun, Task
+from cognis.store.models import Agent, ArtifactRecordRow, DeliverableActionRun, StepRun, Task
 from cognis.store.queries import create_conversation, create_session, update_task_status
 from cognis.tools.builtin.artifact_tools import ARTIFACT_WRITE_TOOL
 from cognis.tools.registry import RegisteredTool, ToolRegistry
@@ -353,7 +354,15 @@ def _patch_step(name: str, supersedes: str) -> dict:
     }
 
 
-async def _builtin_action(h, service, client, tmp_path, intaris, steps):
+async def _builtin_action(
+    h,
+    service,
+    client,
+    tmp_path,
+    intaris,
+    steps,
+    source_file=(b"[]", "application/json", "ratings.json"),
+):
     """Publish a one-action document; return a real engine and an admission helper."""
     # The disposable test database does not wait for commits to reach disk; the
     # controller path under test does not own that latency.
@@ -370,7 +379,7 @@ async def _builtin_action(h, service, client, tmp_path, intaris, steps):
 
     event.listen(h.engine.sync_engine, "connect", no_fsync)
     await h.engine.dispose()
-    source = await h.source(b"[]", "application/json", "ratings.json")
+    source = await h.source(*source_file)
     body = {
         "type": "report",
         "title": "Ratings",
@@ -557,6 +566,155 @@ async def test_two_step_builtin_action_runs_without_an_executor_within_budget(
             f"(wall {[round(value, 3) for value in walls]} s); "
             f"Intaris requests per run {dict(intaris.requests)}"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("check", "error", "error_source"),
+    [
+        (
+            "SELECT * FROM db.v_check",
+            "Osoba Jan už má vlastního otce. Nic nebylo uloženo.",
+            "document",
+        ),
+        (
+            "SELECT json_extract(note, '$.pin') FROM db.parent",
+            "Action execution failed. The owner can inspect the run for details.",
+            None,
+        ),
+    ],
+)
+async def test_a_refused_sql_action_shows_only_the_documents_own_error_text(
+    actions,  # noqa: F811
+    tmp_path,
+    check,
+    error,
+    error_source,
+):
+    h, service, client = actions
+    ledger = tmp_path / "ledger.duckdb"
+    with duckdb.connect(str(ledger)) as connection:
+        connection.execute("CREATE TABLE parent (child VARCHAR, father VARCHAR, note VARCHAR)")
+        connection.execute("INSERT INTO parent VALUES ('Jan', 'Karel', '{\"pin\": \"4711')")
+        connection.execute(
+            "CREATE VIEW v_check AS SELECT CASE WHEN count(*) > 1 THEN error('Osoba ' || child "
+            "|| ' už má vlastního otce.' || chr(10) || chr(8238) || 'Nic nebylo uloženo.') END "
+            "AS ok FROM parent GROUP BY child"
+        )
+    steps = [
+        {
+            "name": "add",
+            "type": "tool_call",
+            "tool_call": {
+                "tool": "data_sql",
+                "allow_side_effects": True,
+                "args": {
+                    "sources": {"db": "{{ sources.ratings }}"},
+                    "sql": ["INSERT INTO db.parent VALUES ('Jan', 'Josef', NULL)", check],
+                    "commit": "Add father",
+                    "expected": {"db": "{{ sources.ratings }}"},
+                },
+            },
+        }
+    ]
+    engine, admit, source = await _builtin_action(
+        h,
+        service,
+        client,
+        tmp_path,
+        _NetworkIntaris(delay=0),
+        steps,
+        source_file=(ledger.read_bytes(), "application/vnd.duckdb", "ledger.duckdb"),
+    )
+    task, workflow = await admit(OTHER)
+    result = await engine.execute_workflow(task, workflow)
+
+    assert result.status == TaskStatus.FAILED
+    outputs = result.workflow_state.step_outputs["add"]["outputs"]
+    if error_source:
+        assert (outputs["code"], outputs["message"]) == ("sql_user_error", error)
+    else:
+        assert outputs["code"] == "sql_invalid_statement"
+    async with h.factory() as db:
+        deliverable_id = await db.scalar(
+            select(DeliverableActionRun.deliverable_id).where(
+                DeliverableActionRun.task_id == task.task_id
+            )
+        )
+    runs = await client.get(
+        f"/api/v1/deliverables/{deliverable_id}/action-runs",
+        headers={"x-test-user": OTHER},
+    )
+    assert runs.status_code == 200, runs.text
+    run = next(item for item in runs.json()["items"] if item["task_id"] == task.task_id)
+    assert (run["status"], run["error"], run["error_source"]) == ("failed", error, error_source)
+    assert "4711" not in runs.text and "4711" not in str(result.workflow_state.step_outputs)
+    async with h.factory() as db:
+        revisions = await db.scalar(
+            select(func.count())
+            .select_from(ArtifactRecordRow)
+            .where(ArtifactRecordRow.lineage_id == source.source.content_ref)
+        )
+    assert revisions == 1
+
+
+@pytest.mark.asyncio
+async def test_a_guard_row_rejects_an_action_as_the_person_who_ran_it(
+    actions,  # noqa: F811
+    tmp_path,
+):
+    h, service, client = actions
+    ledger = tmp_path / "ledger.duckdb"
+    with duckdb.connect(str(ledger)) as connection:
+        connection.execute("CREATE TABLE parent (child VARCHAR, father VARCHAR)")
+        connection.execute("INSERT INTO parent VALUES ('Jan', 'Karel')")
+        # Views bind their functions when created: a string placeholder until run time.
+        connection.execute("CREATE TEMP MACRO current_actor() AS ''")
+        connection.execute(
+            "CREATE VIEW cognis_guard AS SELECT 'Osoba ' || child || ' už má otce; ' "
+            "|| current_actor() || ' nic nezměnil.' AS problem "
+            "FROM parent GROUP BY child HAVING count(*) > 1"
+        )
+    steps = [
+        {
+            "name": "add",
+            "type": "tool_call",
+            "tool_call": {
+                "tool": "data_sql",
+                "allow_side_effects": True,
+                "args": {
+                    "sources": {"db": "{{ sources.ratings }}"},
+                    "sql": "INSERT INTO db.parent VALUES ('Jan', 'Josef')",
+                    "commit": "Add father",
+                },
+            },
+        }
+    ]
+    engine, admit, source = await _builtin_action(
+        h,
+        service,
+        client,
+        tmp_path,
+        _NetworkIntaris(delay=0),
+        steps,
+        source_file=(ledger.read_bytes(), "application/vnd.duckdb", "ledger.duckdb"),
+    )
+    task, workflow = await admit(OTHER)
+    result = await engine.execute_workflow(task, workflow)
+
+    assert result.status == TaskStatus.FAILED
+    outputs = result.workflow_state.step_outputs["add"]["outputs"]
+    assert (outputs["code"], outputs["message"]) == (
+        "sql_user_error",
+        f"Osoba Jan už má otce; user:{OTHER} nic nezměnil.",
+    )
+    async with h.factory() as db:
+        revisions = await db.scalar(
+            select(func.count())
+            .select_from(ArtifactRecordRow)
+            .where(ArtifactRecordRow.lineage_id == source.source.content_ref)
+        )
+    assert revisions == 1
 
 
 @pytest.mark.asyncio

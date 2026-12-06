@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.artifacts.store import ArtifactStore
+from cognis.core.content_access import note_content_access, note_contents_access
 from cognis.core.document_chat_policy import (
     DOCUMENT_ACTION_RUN,
     DOCUMENT_CHAT_KIND,
@@ -60,6 +61,7 @@ from cognis.models.document_chat import (
 )
 from cognis.models.rich_actions import ActionRunRequest
 from cognis.models.tool import ToolCall, ToolResult
+from cognis.store.content_liveness import deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.direct_turns import NONTERMINAL_STATUSES
 from cognis.store.feedback_models import FeedbackShareRow
@@ -111,15 +113,19 @@ def _content_refs(payload: Any) -> set[str]:
     return set(_CONTENT_REF.findall(json.dumps(payload, ensure_ascii=False)))
 
 
-def _media_grants(payload: Any) -> set[str]:
-    """Image purposes the media resolver grants viewers for this payload.
+def _media_grants(payload: Any) -> set[tuple[str, str]]:
+    """Image and document purposes the media resolver grants viewers for this payload.
 
+    Each grant is tagged with its kind: a document grant reaches PDFs and larger
+    files, so an image purpose never stands in for the same document purpose.
     Static media need no check here: a new ref is a new content reference, and a
     manifest key must already exist in the base revision (the media resolver).
     """
-    from cognis.core.deliverable_media import image_purposes
+    from cognis.core.deliverable_media import document_purposes, image_purposes
 
-    return image_purposes(payload)
+    return {("image", purpose) for purpose in image_purposes(payload)} | {
+        ("document", purpose) for purpose in document_purposes(payload)
+    }
 
 
 def _page(value: Any, offset: int, size: int) -> tuple[str, int | None]:
@@ -275,7 +281,11 @@ class DocumentChat:
             raise FeedbackError(401, "guest_required", "Join as a named guest to chat")
         async with self.factory() as db:
             viewed = await db.get(DeliverableRow, viewed_id)
-        if viewed is None or viewed.lineage_id != head.lineage_id:
+        if (
+            viewed is None
+            or not deliverable_row_is_readable(viewed)
+            or viewed.lineage_id != head.lineage_id
+        ):
             raise FeedbackError(404, "not_found", "Deliverable not found")
         await hydrate_deliverable_payload(head, self.store)
         declaration = chat_declaration(head)
@@ -382,6 +392,13 @@ class DocumentChat:
             if error.code == "rate_limited" or (error.detail or {}).get("code") == "rate_limited":
                 raise FeedbackError(429, "rate_limited", "Too many messages; wait a moment")
             raise FeedbackError(409, "chat_unavailable", error.message)
+        # The admitted turn carries the evaluated document into the agent's context.
+        note_content_access("deliverable", head.deliverable_id, "agent")
+        note_contents_access(
+            "artifact",
+            (source.artifact_id for source in evaluated.source_vector.values()),
+            "agent",
+        )
         logger.info(
             "Document chat message admitted",
             extra={
@@ -464,6 +481,7 @@ class DocumentChat:
                 return await self._read_source(head, read.source, read.offset)
             _, head, _, _ = await self.actions.read(reader, subject_id)
             await hydrate_deliverable_payload(head, self.store)
+            note_content_access("deliverable", head.deliverable_id, "agent")
             value: Any = head.rich_payload
             if read.part == "data":
                 value = (
@@ -572,6 +590,7 @@ class DocumentChat:
     async def _read_source(self, head: DeliverableRow, name: str, offset: int) -> dict[str, Any]:
         source = await self._declared_source(head, name)
         content, format = await self._source_content(source)
+        note_content_access("artifact", source.artifact_id, "agent")
         value: Any
         if format in BINARY_SOURCE_FORMATS:
             try:
@@ -603,6 +622,7 @@ class DocumentChat:
     ) -> ToolResult:
         from cognis.core.artifact_revisions import ContentActor
         from cognis.core.data_sql import controller_sql
+        from cognis.core.rich_actions import action_identity
         from cognis.core.tool_arguments import validate_tool_arguments
         from cognis.core.workflow_step_scope import canonical_digest
         from cognis.models.tool import tool_input_schema
@@ -654,6 +674,8 @@ class DocumentChat:
                 pinned=frozenset(pinned),
                 fence=reader_still_acts,
                 request_digest=canonical_digest(args),
+                # The reader's authority admits the edit, so current_actor() is the reader.
+                initiated_by=action_identity(reader),
             )
         if "supersedes" not in args or not args.keys() <= {
             "supersedes",

@@ -162,9 +162,14 @@ each new run starts fresh.
 `kernel_generation`, and available `state_lost_reason`, not namespace values.
 `python_kernel_reset` requires the current
 `expected_generation`, only resets an idle kernel, and advances its generation.
-Subsequent `python_execute` calls to a live kernel must supply its current
-`expected_generation`; without a live kernel, a call that omits it starts a
-fresh kernel and reports `state_lost_reason`. On state loss or an uncertain outcome, inspect
+A `python_execute` call whose `expected_generation` differs from a live
+kernel's generation is rejected with `stale_generation`; one that omits it uses
+the live kernel. Without a live kernel, the call starts a fresh kernel (at a
+generation above any it names) and reports `state_lost_reason`. An exception in
+program code ends the cell with `execution_error` and keeps the kernel. A failed
+child call raises `ToolExecutionError` in the program; caught, the program
+continues. A child's outcome is unknown only for a write whose delivery could
+not be confirmed. On state loss or an uncertain outcome, inspect
 `state_lost_reason` and `child_call_references`, then reconcile effects before
 retry; execution is not blindly replayed.
 
@@ -175,9 +180,10 @@ Nested calls are restricted to the current effective plan.
 of that plan. They do not expose a broader catalog. Each child call is
 independently evaluated through `ToolRouter` and normal Intaris policy and
 approval; parent approval is not inherited. Writable tools are eligible unless
-an explicit session policy requires read-only access. Workflow programs remain
-read-only, apply their explicit canonical-ID allowlist, and exclude
-model-invoking, recursive, management, and unsupported-source tools. When a
+an explicit session policy requires read-only access. Workflow programs apply
+their explicit canonical-ID allowlist, are read-only unless the step sets
+`program.allow_side_effects`, and exclude model-invoking, recursive,
+management, and unsupported-source tools. When a
 plan includes writable tools, the controller admits one child call at a time.
 The plan is a compact controller-side allowlist (tool ID, alias, schema hash);
 the executor receives only its digest. `cognis.tools.search`, `describe`, and
@@ -1928,6 +1934,71 @@ The controller remains the source of truth for skill metadata, versions, and
 assets. General authoring guidance requires portable versioned resources and
 publication → load → clean execution evidence.
 
+### Skill program tools (`<name>.cognis.py`)
+
+A `*.cognis.py` skill asset declares one tool. Its PEP 723 `script` block
+carries dependencies and `requires-python`; its `cognis-tool` TOML block
+carries the contract (`description`, `side_effects`, `parameters`,
+`output_schema`, `tools`, `assets`, `limits`, `credentials`, `network`). The
+format is described in the [tools and skills guide](../guide/tools-and-skills.md#cognis-native-tool-files).
+
+**Publication.** `cognis/tools/skill_tool_file.py` is the one pure parser and
+validator. `create_skill_version_with_assets` (every API, tool, import and reset
+path) and bundled-skill bootstrap call it for each version write: authored
+tools drop any carried-over derived spec, the parser derives a `SkillToolSpec`
+per file (`name` = stem, `read_only = not side_effects`,
+`recipe = SkillToolRecipe(mode="program", entry=<file>, program=SkillProgramSpec)`),
+and any error rejects the version write with `file:line: reason` before a blob
+is stored. `SkillProgramSpec` records the file hash, the allowlist, listed
+assets, helper modules (resolved statically and transitively, with content
+hashes), the merged dependency set, `requires-python` and an environment key
+(SHA-256 of the sorted requirements and `requires-python`). Authored
+`mode: program` recipes are rejected; the decomposition source hash covers
+authored tools only (derived tools are covered by the asset manifest).
+
+**Registration.** Derived specs live in `SkillVersionRow.tools` next to
+authored ones and register through `skill_tools_to_definitions` unchanged
+(stable ID `skill:<skill_id>:<name>`, search-only, eligible while the skill is
+attached or loaded). `executor_recipe_tools` keeps them out of executor
+configure manifests.
+
+**Dispatch.** `AgentLoop.execute_controller_tool` recognizes a program tool
+(`core/skill_program_tools.py`), requires the program runtime and governed
+program RPC on the selected executor, and, when the tool needs dependencies,
+helper modules or credentials, the `program-environments-v1` capability
+(otherwise `program_runtime_outdated`). It reads the tool file, modules and
+listed assets from the definition's pinned skill version (hash-verified, cached
+by content hash), resolves MCP selectors against the turn's inventory, builds a
+read-only plan unless `side_effects` (intersected with the hard step scope,
+model-invoking tools excluded), and binds a workflow-mode
+`ProgramRuntimeBinding` with scope `skill-tool:<call_id>`, the program digest
+(tool file and modules in order) and the plan hash. `ToolRouter.execute`
+validates the arguments against `parameters` and evaluates the call with
+Intaris as the skill tool (the evaluation context lists the declared nested
+tools, network hosts, credential IDs and dependencies). After approval it
+resolves declared credentials through the canonical credential resolver against
+the calling agent's durable grants (`core/skill_tool_credentials.py`; failure:
+`credential_unavailable`, nothing dispatched) and sends `python_execute` with
+the code, `inputs` = arguments plus `_assets`, and runtime metadata
+`program_modules`, `program_environment`, `program_requires_python` and
+`program_secret_env`. The result becomes the emitted value; failures carry the
+runtime's code and certainty. Program tools are never replayed or retried after
+an uncertain delivery (`_tool_safe_for_same_executor_retry`), even when
+read-only.
+
+**Executor.** `ProgramRuntime.execute` refuses environments, modules and
+secrets outside workflow mode, checks `requires-python`, prepares the
+environment (`skill_python.prepare_program_environment`: one per owner and key
+plus Python version and platform, implicit `ipykernel==<executor version>`,
+`uv` install and `pip check` under `flock`, a ready marker, no fallback:
+`program_environment_unavailable`), and starts the kernel through a
+per-environment kernel spec with the secrets in that kernel's environment only.
+Helper modules are served by an in-memory meta-path importer installed with the
+bindings. Secret values (literal, URL-encoded, JSON-escaped, base64) are
+replaced in streamed output, the result and error text, and a nested call or
+lookup containing one is refused (`secret_in_arguments`). The controller
+applies the same replacement again.
+
 ## Complete Tool Call Flow
 
 ```
@@ -2061,16 +2132,60 @@ budgeted view sized for the current model and phase.
   metadata include recovery details only when full output is available. Anchor
   recovery instructions are emitted only when anchor metadata exists.
 - Full output (after executor truncation, before context truncation) is
-  saved to the **ToolOutputStore** on the controller's local filesystem
-  (`{COGNIS_DATA_DIR}/tool-outputs/{call_id}.txt`). A background maintenance
-  service periodically enforces both the configured TTL and storage size cap;
-  storage scans never block application startup or the controller event loop.
+  saved once, as a temporary `toolout_*` artifact (namespace `tool-outputs`,
+  purpose `tool_output`) by the **ToolOutputStore**
+  (`cognis/core/tool_output_store.py`). The artifact store holds the text
+  (encoded per `COGNIS_ARTIFACT_COMPRESSION`, like any artifact) and the
+  artifact row holds the anchor manifest (`anchor_manifest`) and the call ID
+  (`source_tool_call_id`, indexed) with its owner and conversation. The text is
+  written and verified by read-back before the row is committed. A save that
+  fails before its commit is sent deletes the object; when the commit outcome
+  is unknown the object is kept and a warning names it (an uncommitted one stays
+  unreferenced). The result is then presented without full-output recovery.
+- Providers can reuse call IDs, so every reader passes the conversation it reads for and the store finds an
+  output by call ID only among rows of that conversation's owner saved in the
+  conversation or in the same-owner conversations it was forked from (directly,
+  or from one of their sessions, as task-step chats are). Delegated children
+  and rotated sessions share their conversation. The caller authorizes the
+  conversation first: the router uses the calling session's conversation,
+  historical reads the referenced conversation after authorizing the event, the
+  chat UI route its path conversation, lazy `tool_artifact:` refs the turn's
+  conversation, and task recovery the task step's conversation.
+  `get_task_step_logs` offers a step's full outputs as historical references
+  to the step's session, and the lazy refs it recovers resolve in the step's
+  conversation (logs recorded before the step's conversation was kept offer no
+  lazy refs on replay; fetch the logs again). A ref names only a call ID and
+  anchor, so one advertised by two outputs in the turn's context (two steps,
+  or a step and the chat), or a step's ref whose call ID the chat also used,
+  is refused as ambiguous; use the `read_tool_output` reference instead. Materialized artifacts are cached
+  under `<anchor>@<source conversation>`, so a step's artifact never answers
+  for the chat's own ref and rows cached before this scoping are not reused.
+  Another user's or an unrelated conversation's output under the
+  same call ID reads as absent; rows saved without a conversation, and forks
+  deeper than 16 levels, are not found. An artifact materialized from a lazy
+  ref is reused only in the conversation that materialized it. Tool calls that
+  arrive without an ID get a random `call_<hex>` ID once, which is then their
+  canonical ID. Within that scope readers use the newest save: if it expired or was
+  deleted, the output is gone rather than served from an older save. The artifact expires
+  after `COGNIS_TOOL_OUTPUT_TTL_HOURS` (168) through normal artifact
+  maintenance; attaching it makes it permanent, and expiry, sweeping or user
+  deletion removes the output from `read_tool_output` too. The same artifact ID
+  is the UI full-output link, a workflow step's `tool_output_artifact_id`, and
+  what `artifact_read`, downloads and `$artifact:` references use.
+- Outputs saved before this layout have the same artifact row without a
+  manifest; their anchors are parsed from the text. Earlier releases also
+  kept a copy in the legacy tool-output store (`{call_id}.txt` plus
+  `{call_id}.anchors.json`, filesystem or `COGNIS_TOOL_OUTPUT_S3_*` bucket),
+  which records no owner and is never read. The legacy maintenance
+  service still expires it by TTL and
+  `COGNIS_TOOL_OUTPUT_MAX_SIZE_MB`. Both, and the legacy settings, are removed
+  once every deployment has run the new layout for longer than the TTL.
 - While a streaming tool is still running, raw chunks are also written to a
   bounded **live tool-output spool** keyed by conversation/session/call. The
   spool stores chunk index, offset, stream, and text with byte/chunk limits and
   an expiry refreshed while the call is active. It exists only for live UI
   paging and short completion continuity; completed output recovery continues
-  to use the ToolOutputStore as the canonical source.
+  to use the saved tool output as the canonical source.
 
 **2b. Budgeted projection** before model calls:
 - Projection is invisible to users and logged for operators. It must not emit
@@ -2117,7 +2232,7 @@ budgeted view sized for the current model and phase.
 |-------|---------|-----|---------|
 | LLM context | Budgeted projection: rich active evidence + placeholders | Current call | What the LLM reasons over |
 | Intaris event | Middle-truncated preview (~50K) + presentation metadata | Session lifetime | Compaction, audit, replay, recovery metadata rehydration |
-| ToolOutputStore | Full executor output | 24h (configurable) | LLM exploration via tools (filesystem or S3 backend) |
+| Saved tool output (`toolout_*` artifact) | Full executor output; anchors on the artifact row | 7 days (`COGNIS_TOOL_OUTPUT_TTL_HOURS`), permanent once attached | LLM exploration via tools, full-output link, artifact tools |
 | Live tool-output spool | Bounded raw streamed chunks | Short TTL refreshed while running | UI live/full-output drawer paging for running calls |
 | WebSocket/SSE | Middle-truncated transport preview + metadata | Ephemeral | UI display |
 | Active tool output snapshot | Bounded presentation output | Hours | Refresh/reconnect hydration while a tool is running; backed by Redis when available with in-memory fallback |

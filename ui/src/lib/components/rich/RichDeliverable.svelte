@@ -83,6 +83,8 @@
   export let markdownUrl = '';
   export let shareLinkCallback: ((options: ShareLinkOptions) => Promise<string>) | null = null;
   export let instanceId = '';
+  /** The owner's conversation the document is read in; a managed child's output needs it. */
+  export let accessorConversationId = '';
   export let embeddedDocumentUrl = '';
   export let audioControls: Snippet | undefined = undefined;
   export let audioClient: DocumentAudioClient | undefined = undefined;
@@ -136,7 +138,9 @@
   const instanceNamespace = allocateRichInstanceNamespace(instanceId);
   const viewerContext = createRichViewerContext(exportMode, () => selectedPage, () => liveRevisionId || instanceId,
     () => normalizedPayload?.timezone ?? 'UTC', () => normalizedPayload?.actions ?? {}, () => normalizedPayload?.number_format,
-    () => ({ evaluated: $liveState.result?.series_colors, definition: livePayload ?? payload }));
+    () => ({ evaluated: $liveState.result?.series_colors, definition: livePayload ?? payload }),
+    () => normalizedPayload?.language, (mediaKey, revisionId) => mediaUrlFor(mediaKey, revisionId),
+    mediaKey => authorizedMediaUrlFor(mediaKey));
   let pageHash = typeof window === 'undefined' ? '' : window.location.hash.slice(1);
   let selectedPage = '';
   $: pages = normalized.pages ?? [];
@@ -228,6 +232,7 @@
     pageHash = id;
     void showPage();
   }
+  viewerContext.openPage = (id) => { if (pages.some(page => page.id === id)) choosePage(id); };
   const live = createLiveContext(normalizeRichDeliverable(payload).params);
   const liveState = live.state;
   let actionOverlayHost: HTMLDivElement | null = null;
@@ -308,6 +313,7 @@
           page: () => selectedPage,
           client: dataClient,
           actionsChanged: () => { void actions.runtime?.reload(); },
+          accessorConversationId,
         });
       }).catch(() => {
         if (!liveMounted || generation !== liveGeneration) return;
@@ -829,7 +835,7 @@
   {#if hasDetails}
   {#await import('./RichDetailsPanel.svelte') then module}
     <svelte:component this={module.default} {sheet} openLive={detailsOpen === 'live'} onClose={() => { detailsOpen = false; }} id={$liveState.result?.deliverable_id ?? instanceId}
-      viewUrl={surface === 'standalone' ? standaloneUrl || pdfUrl : ''} payload={livePayload ?? payload}
+      viewUrl={surface === 'standalone' ? standaloneUrl || pdfUrl : ''} payload={livePayload ?? payload} {accessorConversationId}
       onOpenRun={() => { detailsOpen = false; onOpenRun(); }} />
   {/await}
   {/if}

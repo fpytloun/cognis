@@ -27,6 +27,7 @@ from cognis.providers.llm.execution import (
     PreparedCall,
     PreparedInference,
     build_inference_plan,
+    provider_account_fingerprint,
     validate_request_compatibility,
 )
 from cognis.providers.llm.hosted import is_systemone_model
@@ -79,6 +80,12 @@ class LLMService(LiteLLMProvider):
         self.inference_activity = InferenceActivity(redis_service)
         self.inference_recovery = InferenceRecovery(
             InferenceAvailability(redis_service), InferenceBindings(self.session_factory)
+        )
+
+    async def clear_inference_limits(self, provider: LLMProvider) -> int:
+        """Lift recorded rate/quota resets once the account reports capacity again."""
+        return await self.inference_recovery.availability.clear_account_limits(
+            provider_account_fingerprint(provider)
         )
 
     async def inference_plan(

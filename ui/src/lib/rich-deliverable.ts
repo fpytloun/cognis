@@ -68,6 +68,8 @@ export interface RichDeliverablePayload {
   data_sources?: Record<string, { artifact: string; pinned?: string }>;
   params?: Record<string, RichParameter>;
   timezone?: string;
+  /** Language of labels the viewer writes into blocks (genealogy); the browser's when omitted. */
+  language?: 'cs' | 'en';
   /** Document default for unit-formatted numbers; blocks may override it. */
   number_format?: { locale?: string; grouping?: string };
   /** Document chart colours by series name: a hue token or #rrggbb. */
@@ -244,6 +246,7 @@ export function normalizeRichDeliverable(value: unknown): RichDeliverablePayload
     data_sources: raw.data_sources as RichDeliverablePayload['data_sources'],
     params: raw.params as RichDeliverablePayload['params'],
     timezone: typeof raw.timezone === 'string' ? raw.timezone : 'UTC',
+    language: raw.language === 'cs' || raw.language === 'en' ? raw.language : undefined,
     number_format: raw.number_format && typeof raw.number_format === 'object' && !Array.isArray(raw.number_format)
       ? raw.number_format as RichDeliverablePayload['number_format'] : undefined,
     chart_colors: raw.chart_colors && typeof raw.chart_colors === 'object' && !Array.isArray(raw.chart_colors)
@@ -273,7 +276,29 @@ export type RichParameter =
   | { type: 'date_range'; default: string | [string, string]; max_span_days: number; presets?: string[] | null }
   | { type: 'number'; min: number; max: number; default: number }
   | { type: 'boolean'; default?: boolean }
-  | { type: 'text'; max_length: number; default?: string };
+  | { type: 'text'; max_length: number; default?: string; transient?: boolean };
+
+/**
+ * The data response as sent: each distinct enum choice list once in `action_choice_sets`,
+ * and `action_choices` names it by index per action input. A controller from before
+ * this format (during a rolling deploy) sends the lists in `action_options` instead.
+ */
+export type RichDataWire = RichDataResponse & {
+  action_choices?: Record<string, Record<string, number>>;
+  action_choice_sets?: unknown[][];
+};
+
+/** Resolve the shared enum choice lists into per-action-input lists. */
+export function resolveDataResponse(wire: RichDataWire): RichDataResponse {
+  const { action_choice_sets: sets = [], action_choices: indexes, ...result } = wire;
+  if (!indexes) return result;
+  return {
+    ...result,
+    action_options: Object.fromEntries(Object.entries(indexes).map(([action, inputs]) => [
+      action, Object.fromEntries(Object.entries(inputs).map(([input, index]) => [input, sets[index] ?? []])),
+    ])),
+  };
+}
 
 export interface RichDataResponse {
   media_manifest?: Record<string, Record<string, unknown>>;

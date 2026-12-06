@@ -1,5 +1,5 @@
 import { get } from 'svelte/store';
-import type { RichDataResponse, RichParameter } from '$lib/rich-deliverable';
+import { resolveDataResponse, type RichDataResponse, type RichParameter } from '$lib/rich-deliverable';
 import type { RichDetails } from './details';
 import type { DocumentChange, DocumentDataClient, LiveContext } from './live-data';
 
@@ -18,6 +18,11 @@ export function startLiveData(options: {
   actionsChanged?: () => void;
   /** The `pages` page the view shows; ignored for a document without pages. */
   page?: () => string;
+  /**
+   * The owner's conversation the document is read in. A managed child's output is readable
+   * only in its conversation until a regular chat publishes it.
+   */
+  accessorConversationId?: string;
 }): () => void {
   const { context, payload } = options;
   let generation = 0, abort: AbortController | undefined, disposed = false;
@@ -26,6 +31,16 @@ export function startLiveData(options: {
   // request takes it over, so a page switch never drops a head change.
   let pendingHead: string | undefined;
   let definitionPages = pageIds(payload);
+  /**
+   * A document URL scoped to the reader's conversation, when there is one. Endpoints are
+   * query-free bases (a share link carries its token in the path).
+   */
+  function scoped(path: string, search: Record<string, string> = {}): string {
+    const url = new URL(path, location.origin);
+    for (const [name, value] of Object.entries(search)) url.searchParams.set(name, value);
+    if (options.accessorConversationId) url.searchParams.set('accessor_conversation_id', options.accessorConversationId);
+    return url.origin === location.origin ? `${url.pathname}${url.search}` : url.href;
+  }
   // Evaluated pages of the shown revision for the current params. Returning to a current
   // page reuses its data; a source change marks every page for revalidation by ETag.
   const pages = new Map<string, { result: RichDataResponse; etag: string; current: boolean }>();
@@ -61,9 +76,15 @@ export function startLiveData(options: {
   }
   const storageKey = `cognis-rich-params:${options.id}`;
   let params: Record<string, unknown> = {};
+  /** Transient params (a selected person) live in the URL only, never in remembered filters. */
+  const remembered = (values: Record<string, unknown>) => Object.fromEntries(Object.entries(values)
+    .filter(([name]) => !transientParam(get(context.state).definitions, name)));
   try {
-    const encoded = new URL(location.href).searchParams.get('params') ?? localStorage.getItem(storageKey);
+    const linked = new URL(location.href).searchParams.get('params');
+    const encoded = linked ?? localStorage.getItem(storageKey);
     if (encoded) params = JSON.parse(encoded);
+    if (!linked) params = Object.fromEntries(Object.entries(params)
+      .filter(([name]) => !transientParam((payload.params ?? {}) as Record<string, RichParameter>, name)));
   } catch { /* Corrupt or unavailable optional view preferences do not grant access. */ }
   // Load sequence numbers outlive a restart of this view so pending actions keep comparing against them.
   let loadSeq = get(context.state).requested ?? 0;
@@ -76,7 +97,7 @@ export function startLiveData(options: {
     const url = new URL(location.href);
     url.searchParams.set('params', JSON.stringify(params));
     history.replaceState(history.state, '', url);
-    try { localStorage.setItem(storageKey, JSON.stringify(params)); } catch { /* Optional persistence. */ }
+    try { localStorage.setItem(storageKey, JSON.stringify(remembered(params))); } catch { /* Optional persistence. */ }
   }
   async function load(followed?: string) {
     const headId = followed ?? pendingHead;
@@ -91,9 +112,9 @@ export function startLiveData(options: {
     try {
       if (headId && headId !== shownId && options.mode === 'follow') {
         context.state.update(state => ({ ...state, result: null }));
-        const definitionUrl = options.embedded
+        const definitionUrl = scoped(options.embedded
           ? `/api/v1/deliverables/${encodeURIComponent(headId)}/definition`
-          : `${endpoint}/definition`;
+          : `${endpoint}/definition`);
         let definition;
         if (options.client) definition = await options.client.definition();
         else {
@@ -129,12 +150,10 @@ export function startLiveData(options: {
       page = activePage();
       const key = page ?? '';
       const cached = pages.get(key);
-      const url = new URL(`${endpoint}/data`, location.origin);
-      url.searchParams.set('params', JSON.stringify(params));
-      if (page) url.searchParams.set('page', page);
+      const url = scoped(`${endpoint}/data`, { params: JSON.stringify(params), ...(page ? { page } : {}), choices: 'shared' });
       let response: Response | undefined;
       let result: RichDataResponse;
-      if (options.client) result = await options.client.evaluate(params, page ?? undefined);
+      if (options.client) result = resolveDataResponse(await options.client.evaluate(params, page ?? undefined));
       else {
         response = await fetch(url, {
           credentials: 'same-origin', signal, headers: cached?.etag ? { 'If-None-Match': cached.etag } : {},
@@ -152,7 +171,7 @@ export function startLiveData(options: {
             { status: response.status },
           );
         }
-        result = await response.json();
+        result = resolveDataResponse(await response.json());
       }
       if (ownGeneration !== generation || disposed) return;
       if (options.client && options.mode === 'follow' && result.deliverable_id !== shownId) {
@@ -209,7 +228,9 @@ export function startLiveData(options: {
   context.change = (name, value) => {
     params = { ...params, [name]: value };
     pages.clear();
-    context.state.update(state => ({ ...state, params, result: null, error: '' }));
+    // Navigation keeps the current data on screen until the new selection's data arrives.
+    const keep = transientParam(get(context.state).definitions, name);
+    context.state.update(state => ({ ...state, params, result: keep ? state.result : null, error: '' }));
     persist();
     void load();
   };
@@ -237,7 +258,7 @@ export function startLiveData(options: {
       if (!options.client.customSource) throw new Error('Custom block sources are unavailable.');
       return (await options.client.customSource(artifactId)).source;
     }
-    const response = await fetch(`${endpoint}/custom-sources/${encodeURIComponent(artifactId)}`, { credentials: 'same-origin' });
+    const response = await fetch(scoped(`${endpoint}/custom-sources/${encodeURIComponent(artifactId)}`), { credentials: 'same-origin' });
     if (!response.ok) throw new Error('The custom view source is unavailable.');
     return (await response.json()).source;
   };
@@ -248,7 +269,7 @@ export function startLiveData(options: {
       const details: Promise<RichDetails | null> = options.client
         ? options.client.details?.() ?? Promise.resolve(null)
         // Scoped to the shown page so provenance never evaluates the whole document.
-        : fetch(`${endpoint}/details${activePage() ? `?${new URLSearchParams({ page: activePage()! })}` : ''}`, { credentials: 'same-origin' })
+        : fetch(scoped(`${endpoint}/details`, activePage() ? { page: activePage()! } : {}), { credentials: 'same-origin' })
           .then(response => response.ok ? response.json() : null);
       artifacts = {
         id: shownId,
@@ -264,7 +285,7 @@ export function startLiveData(options: {
     const saved = Object.fromEntries(names.map(name => [name, get(context.state).result?.params[name]]));
     context.state.update(state => ({ ...state, savingDefaults: true }));
     try {
-      const response = await fetch(`${endpoint}/defaults`, {
+      const response = await fetch(scoped(`${endpoint}/defaults`), {
         method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ params: saved }),
       });
@@ -292,10 +313,10 @@ export function startLiveData(options: {
     stop = options.client.watch(changed);
   } else if (options.embedded) {
     const viewId = crypto.randomUUID();
-    if (context.watchDocument) stop = context.watchDocument(viewId, options.id, options.mode, changed);
+    if (context.watchDocument) stop = context.watchDocument(viewId, options.id, options.mode, changed, options.accessorConversationId);
     else context.state.update(state => ({ ...state, error: 'Live app connection unavailable.' }));
   } else {
-    const events = new EventSource(`${endpoint}/events`);
+    const events = new EventSource(scoped(`${endpoint}/events`));
     events.addEventListener('document_changed', event => changed(JSON.parse((event as MessageEvent).data)));
     events.addEventListener('expired', () => {
       changed({ head_id: null, heads: {}, unavailable: true });
@@ -311,6 +332,11 @@ export function startLiveData(options: {
     context.customSource = undefined;
     context.sourceArtifacts = undefined;
   };
+}
+
+function transientParam(definitions: Record<string, RichParameter>, name: string): boolean {
+  const definition = definitions[name];
+  return definition?.type === 'text' && definition.transient === true;
 }
 
 function pageIds(definition: unknown): string[] {

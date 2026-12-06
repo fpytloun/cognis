@@ -8,13 +8,17 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 
 from cognis.core.long_lived_chat import (
     AGENT_DIRECT_CONTEXT_REF_PREFIX,
     NON_CHANNEL_CONTEXT_TYPES,
     WEB_MAIN_CONTEXT_REF_PREFIX,
     WEB_MAIN_CONTEXT_REF_SUFFIX,
+)
+from cognis.store.content_liveness import (
+    artifact_has_newer_live_revision,
+    artifact_live_clause,
+    deliverable_has_newer_live_revision,
 )
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
@@ -62,23 +66,13 @@ async def latest_visible_projects_activity(
         )
         .subquery()
     )
-    artifact_successor = aliased(ArtifactRecordRow)
-    artifact_is_latest = ~sa.exists().where(
-        artifact_successor.supersedes_artifact_id == ArtifactRecordRow.artifact_id,
-        artifact_successor.status != "deleted",
-        artifact_successor.deleted_at.is_(None),
-    )
+    artifact_is_latest = ~artifact_has_newer_live_revision()
     artifact_is_live = sa.and_(
-        ArtifactRecordRow.status != "deleted",
-        ArtifactRecordRow.deleted_at.is_(None),
+        artifact_live_clause(),
         sa.or_(ArtifactRecordRow.expires_at.is_(None), ArtifactRecordRow.expires_at > now),
         artifact_is_latest,
     )
-    deliverable_successor = aliased(DeliverableRow)
-    deliverable_is_latest = ~sa.exists().where(
-        deliverable_successor.supersedes_deliverable_id == DeliverableRow.deliverable_id,
-        deliverable_successor.status.in_(DELIVERABLE_LIVE_STATUSES),
-    )
+    deliverable_is_latest = ~deliverable_has_newer_live_revision()
     branches: list[Any] = [
         select(
             Conversation.project_id,
@@ -588,7 +582,6 @@ async def list_project_deliverables(
     Returns ``(deliverable, task_id)`` pairs.
     """
 
-    successor = aliased(DeliverableRow)
     visible_tasks = select(Task.task_id).where(
         Task.project_id == project_id,
         _visible_to(Task, Task.created_by, viewer_email),
@@ -612,10 +605,7 @@ async def list_project_deliverables(
                     DeliverableRow.status.in_(DELIVERABLE_LIVE_STATUSES),
                 ),
             ),
-            ~sa.exists().where(
-                successor.supersedes_deliverable_id == DeliverableRow.deliverable_id,
-                successor.status.in_(DELIVERABLE_LIVE_STATUSES),
-            ),
+            ~deliverable_has_newer_live_revision(),
         )
         .order_by(DeliverableRow.created_at.desc(), DeliverableRow.deliverable_id.desc())
         .limit(limit)
@@ -634,7 +624,6 @@ async def list_project_artifacts(
     stored in the project. Only the latest revision of each lineage."""
 
     now = _utcnow()
-    successor = aliased(ArtifactRecordRow)
     result = await session.execute(
         select(ArtifactRecordRow)
         .where(
@@ -650,13 +639,8 @@ async def list_project_artifacts(
                     ArtifactRecordRow.purpose != "conversation_deliverable",
                 ),
             ),
-            ArtifactRecordRow.status != "deleted",
-            ArtifactRecordRow.deleted_at.is_(None),
-            ~sa.exists().where(
-                successor.supersedes_artifact_id == ArtifactRecordRow.artifact_id,
-                successor.status != "deleted",
-                successor.deleted_at.is_(None),
-            ),
+            artifact_live_clause(),
+            ~artifact_has_newer_live_revision(),
             sa.or_(ArtifactRecordRow.expires_at.is_(None), ArtifactRecordRow.expires_at > now),
         )
         .order_by(ArtifactRecordRow.created_at.desc(), ArtifactRecordRow.artifact_id.desc())

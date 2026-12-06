@@ -401,8 +401,10 @@ _AUTH_CACHES: weakref.WeakSet[_AuthLookupCache] = weakref.WeakSet()
 _AUTH_CACHE_INVALIDATOR_REGISTERED = False
 _PUBLIC_DELIVERABLE_SHARE_PATH = re.compile(
     r"/api/v1/deliverables/(?:s/[A-Za-z0-9_-]+|share/[A-Za-z0-9_-]+/"
-    r"(?:view|download\.(?:pdf|html|md)|media/media_(?:[0-9a-f]{24}|[0-9a-f]{32})))"
+    r"(?:view|data|download\.(?:pdf|html|md)|media/media_(?:[0-9a-f]{24}|[0-9a-f]{32})"
+    r"|map-tiles/[0-9]+/[0-9]+/[0-9]+\.png))"
 )
+_MAP_TILE_PATH = re.compile(r"/api/v1/deliverables/[^/]+/map-tiles/[0-9]+/[0-9]+/[0-9]+\.png")
 _PUBLIC_STANDALONE_ASSET_PATH = re.compile(
     r"/api/v1/deliverables/standalone-assets/assets/[A-Za-z0-9_./-]+"
 )
@@ -547,8 +549,13 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         )
         if public_share_token is not None:
             client_ip = _public_share_client_ip(request)
+            tile = "/map-tiles/" in request.url.path
             public_share_client_rate_limiter = getattr(
-                request.app.state, "public_share_client_rate_limiter", None
+                request.app.state,
+                "public_share_tile_client_rate_limiter"
+                if tile
+                else "public_share_client_rate_limiter",
+                None,
             )
             if (
                 public_share_client_rate_limiter is not None
@@ -560,7 +567,9 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             ):
                 return _public_share_rate_limited_response()
             public_share_rate_limiter = getattr(
-                request.app.state, "public_share_rate_limiter", None
+                request.app.state,
+                "public_share_tile_rate_limiter" if tile else "public_share_rate_limiter",
+                None,
             )
             if public_share_rate_limiter is not None and not await public_share_rate_limiter.allow(
                 user_key=_public_share_rate_key(client_ip, public_share_token),
@@ -602,7 +611,15 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         auth_provider = app_state.auth_provider
         password_hasher = app_state.password_hasher
         session_factory = app_state.session_factory
-        api_rate_limiter = getattr(app_state, "api_rate_limiter", None)
+        # Panning a map fetches many tiles; they get their own per-user budget so they cannot
+        # starve the reader's document and API reads.
+        api_rate_limiter = getattr(
+            app_state,
+            "map_tile_rate_limiter"
+            if _MAP_TILE_PATH.fullmatch(request.url.path)
+            else "api_rate_limiter",
+            None,
+        )
 
         authorization = request.headers.get("Authorization")
         api_key_header = request.headers.get("X-API-Key")

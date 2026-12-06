@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.artifact_inputs import is_deliverable_attachment
 from cognis.core.document_people import revoked_person_refs
+from cognis.store.content_liveness import artifact_mirror_is_readable, artifact_row_is_live
 from cognis.store.models import (
     Agent,
     AppChannelDeliveryRow,
@@ -45,7 +46,11 @@ async def get_app_contact_attachment(
     if attachment is None:
         return None
     artifact = await session.get(ArtifactRecordRow, artifact_id)
-    if artifact is None or artifact.status == "deleted" or artifact.deleted_at is not None:
+    if (
+        artifact is None
+        or not artifact_row_is_live(artifact)
+        or not await artifact_mirror_is_readable(session, artifact)
+    ):
         return None
     # Revoking the person in Library also closes the copies already delivered to them.
     if await revoked_person_refs(session, outbox.user_email, user_email, [attachment]):

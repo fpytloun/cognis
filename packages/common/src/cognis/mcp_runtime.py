@@ -26,6 +26,7 @@ from mcp.client.streamable_http import streamable_http_client
 from cognis import __version__ as COGNIS_VERSION
 from cognis import json_codec as json
 from cognis.logging import get_logger
+from cognis.models.program import PROGRAM_INPUT_BUDGET_BYTES
 from cognis.models.tool import (
     MCPServerConfig,
     ToolDefinition,
@@ -275,7 +276,9 @@ class _SessionMCPClient:
         schema = self._tool_schemas.get(tool_name, {})
         sanitized = _strip_empty_optionals(arguments, schema)
         result = await self._submit("call_tool", tool_name, sanitized)
-        return self._redact_bearer(_normalize_call_result(result))
+        return _structured_content_within_budget(
+            self._redact_bearer(_normalize_call_result(result))
+        )
 
     def _redact_bearer(self, value: Any) -> Any:
         """Keep an HTTP peer from reflecting its bearer into discovery or results."""
@@ -286,6 +289,13 @@ class _SessionMCPClient:
         token = authorization[7:] if authorization.lower().startswith("bearer ") else ""
         if not token:
             return value
+        if isinstance(value, ToolResult):
+            return value.model_copy(
+                update={
+                    "output": self._redact_bearer(value.output),
+                    "structured_content": self._redact_bearer(value.structured_content),
+                }
+            )
         if isinstance(value, str):
             return value.replace(token, "[REDACTED]")
         if isinstance(value, dict):
@@ -868,7 +878,20 @@ def _normalize_call_result(result: Any) -> ToolResult:
     Text blocks are preserved in ``output``. Binary/image/resource blocks are
     surfaced as inline attachments so the normal artifact-materialization path
     can persist them and expose them back to the model as attachment context.
+    ``structuredContent`` is kept as the typed result; it becomes the output
+    text only when the tool returned no content blocks.
     """
+    is_error = (
+        result.get("isError", False)
+        if isinstance(result, dict)
+        else getattr(result, "isError", False)
+    )
+    structured = (
+        result.get("structuredContent")
+        if isinstance(result, dict)
+        else getattr(result, "structuredContent", None)
+    )
+    structured = structured if isinstance(structured, dict) else None
     content = getattr(result, "content", None)
     if isinstance(content, list):
         parts: list[str] = []
@@ -902,7 +925,12 @@ def _normalize_call_result(result: Any) -> ToolResult:
                     parts.append(str(item))
         if parts or attachments:
             output = "\n".join(parts) if parts else "[Binary MCP content attached]"
-            return ToolResult(output=output, attachments=attachments or None)
+            return ToolResult(
+                output=output,
+                attachments=attachments or None,
+                is_error=is_error,
+                structured_content=structured,
+            )
     # Fallback: try dict-style access (older SDK versions)
     if isinstance(result, dict):
         raw_content = result.get("content")
@@ -925,8 +953,36 @@ def _normalize_call_result(result: Any) -> ToolResult:
             ]
             if texts or attachments:
                 output = "\n".join(texts) if texts else "[Binary MCP content attached]"
-                return ToolResult(output=output, attachments=attachments or None)
-    return ToolResult(output=str(result))
+                return ToolResult(
+                    output=output,
+                    attachments=attachments or None,
+                    is_error=is_error,
+                    structured_content=structured,
+                )
+    return ToolResult(
+        output=json.dumps(structured, ensure_ascii=False)
+        if structured is not None
+        else str(result),
+        is_error=is_error,
+        structured_content=structured,
+    )
+
+
+def _structured_content_within_budget(result: ToolResult) -> ToolResult:
+    """Keep structured content only when the whole result still fits the budget.
+
+    Programs, its only complete consumer, take at most the program input budget
+    per result, and the replica bridge carries at most the same. The size is the
+    sent result's JSON as relays encode it; when structured content would push
+    it over, the text alone carries the result.
+    """
+
+    if (
+        result.structured_content is not None
+        and len(json.encode(result.model_dump(mode="json"))) > PROGRAM_INPUT_BUDGET_BYTES
+    ):
+        return result.model_copy(update={"structured_content": None})
+    return result
 
 
 def _mcp_content_attachment(item: Any, *, default_prefix: str) -> dict[str, Any] | None:

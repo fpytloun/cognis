@@ -187,6 +187,8 @@ _SEED_DEFERRED_BUILTINS = (
     "read_task_deliverable",
     "web_crawl",
     "web_map",
+    # Rarely used and large (recursive rule conditions); found through search_tools.
+    "artifact_lifecycle_rule",
 )
 SEED_DEFAULT_DEFERRED: tuple[str, ...] = (
     "source:local_mcp",

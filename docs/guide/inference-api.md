@@ -61,10 +61,19 @@ Search the target picker by model or provider. Selecting the first target fills
 an empty route name with its model ID (without the provider prefix); an entered
 name is never overwritten. Unsupported name characters become hyphens.
 
-Routes created with only shared providers are global. If any target uses your
-personal provider, the route is private to you. Private credentials are never
-published through a global route. Existing routes retain their ownership when
-edited; system roles and companion clients require global routes.
+Choose the route visibility in the editor (`owner_scope` in the API and the
+`manage_routes` tool). A **Private** route is visible only to you. A **Global**
+route is visible to every user and may mix shared and personal providers; it
+needs at least one shared target. Each request uses only the targets the acting
+user may use: shared targets serve everyone, a personal target serves only its
+owner, and everyone else skips it. Private credentials are therefore never used
+for another user. The editor marks each target as Shared, Private, or another
+user's. Administrators may keep another user's existing personal target when
+editing a global route but can add only shared or their own providers. When
+`owner_scope` is omitted, a new route with a personal target is private and an
+edited route keeps its visibility. Making a global route private is rejected
+while other users' agents, roles, or sessions still reference it. System roles
+and companion clients run as the system and use only shared targets.
 
 Chat clients can send `X-Cognis-Session-ID` to retain affinity across requests.
 The identity is scoped to the authenticated client. Without this header,

@@ -77,6 +77,22 @@ def validate_request_compatibility(
             raise IncompatibleCandidate(f"Candidate does not support required {feature}")
 
 
+def _provider_identity(row: LLMProvider) -> dict[str, Any]:
+    return {
+        "id": row.provider_id,
+        "owner": row.owner_email,
+        "config": row.config,
+        "location": row.location,
+    }
+
+
+def provider_account_fingerprint(row: LLMProvider) -> str:
+    """Identify one provider account; configuration changes yield a new identity."""
+    return hashlib.sha256(
+        json.dumps(_provider_identity(row), sort_keys=True, default=str).encode()
+    ).hexdigest()
+
+
 async def build_inference_plan(
     provider: Any,
     *,
@@ -95,17 +111,19 @@ async def build_inference_plan(
     reference = model or f"routes/{task_type}"
     if model and model.startswith("routes/"):
         task_type, model, provider_id = model.removeprefix("routes/"), None, None
+    route_scope = owner
     if model is None and provider_id is None:
         role = await store.role(task_type, owner)
         if role is not None:
             model, provider_id, owner = role.model, role.provider_id, role.owner
+            route_scope = role.binding_owner
     policy = RecoveryPolicy()
     scope = "direct"
     binding_reference = reference
     if model and model.startswith("cognis/"):
         if provider_id not in (None, "cognis"):
             raise ValueError("A named route cannot override a concrete provider")
-        route = await store.get(model, owner)
+        route = await store.get(model, route_scope)
         targets = route.config.targets
         policy = route.config.recovery
         scope = f"{route.route_id}:{route.revision}"
@@ -127,7 +145,13 @@ async def build_inference_plan(
         if scope != "direct":
             async with provider.session_factory() as session:
                 configured = await session.get(LLMProvider, target.provider_id)
-                if configured is None or configured.status != "active":
+                # A global route may mix shared and private providers; each
+                # user is served only by the targets they may use.
+                if (
+                    configured is None
+                    or configured.status != "active"
+                    or configured.owner_email not in {SYSTEM_USER_EMAIL, owner}
+                ):
                     continue
         resolved, row = await LiteLLMProvider._resolve_model_target(
             provider,
@@ -138,17 +162,11 @@ async def build_inference_plan(
         )
         if row is None:
             raise ValueError("Inference target is unavailable")
-        identity = {
-            "id": row.provider_id,
-            "owner": row.owner_email,
-            "config": row.config,
-            "location": row.location,
-        }
-        account_fingerprint = hashlib.sha256(
-            json.dumps(identity, sort_keys=True, default=str).encode()
-        ).hexdigest()
+        account_fingerprint = provider_account_fingerprint(row)
         fingerprint = hashlib.sha256(
-            json.dumps({**identity, "model": resolved}, sort_keys=True, default=str).encode()
+            json.dumps(
+                {**_provider_identity(row), "model": resolved}, sort_keys=True, default=str
+            ).encode()
         ).hexdigest()
         candidates.append(
             InferenceCandidate(

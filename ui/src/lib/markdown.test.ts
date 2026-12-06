@@ -245,6 +245,15 @@ describe('renderMarkdown', () => {
     expect(html).not.toContain('<img');
   });
 
+  it('renders bare image attachment references as labels, not broken image URLs', () => {
+    const ref = `art_${'1'.repeat(32)}`;
+    const html = renderMarkdown(`![Overview](${ref}) ![Logo](./logo.png)`);
+
+    expect(html).toContain('Overview');
+    expect(html).not.toContain(ref);
+    expect(html).toContain('src="./logo.png"');
+  });
+
   it('rejects backslash forms that browsers can normalize to network URLs', () => {
     const html = renderMarkdown('[link](/\\evil.test/path) ![image](/\\evil.test/image.png)');
 

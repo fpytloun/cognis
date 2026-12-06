@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.long_lived_chat import is_long_lived_chat_context
 from cognis.models.session import ConversationContext
+from cognis.store.content_liveness import artifact_row_is_live, deliverable_row_is_readable
 
 ProjectRole = Literal["owner", "manager", "member", "viewer"]
 ProjectRequirement = Literal["view", "use", "manage", "share"]
@@ -177,7 +178,7 @@ async def can_project_read_deliverable(session: AsyncSession, row: Any, user_ema
     task when it was produced by a workflow step.
     """
 
-    if row is None:
+    if row is None or not deliverable_row_is_readable(row):
         return False
     if await _project_document_readable(session, row, user_email):
         return True
@@ -207,7 +208,7 @@ async def can_project_read_artifact(session: AsyncSession, row: Any, user_email:
     Readable as a project document, or attached to a readable conversation.
     """
 
-    if row is None:
+    if row is None or not artifact_row_is_live(row):
         return False
     if await _project_document_readable(session, row, user_email):
         return True

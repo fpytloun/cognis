@@ -56,7 +56,8 @@ class RetentionInventory:
         query = "SELECT key, text_size, anchor_size FROM pairs WHERE skipped = 0"
         args: tuple[float, ...] = ()
         if expired_before is not None:
-            query += " AND text_time < ?"
+            # A sidecar left without its text expires by its own timestamp.
+            query += " AND COALESCE(text_time, modified) < ?"
             args = (expired_before,)
         query += " ORDER BY modified, rowid"
         cursor = self.connection.execute(query, args)

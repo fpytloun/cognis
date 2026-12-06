@@ -15,6 +15,27 @@ from cognis.core.long_lived_chat import is_channel_context_type, is_web_main_cha
 from cognis.models.session import ConversationContext
 from cognis.tools.builtin.orchestration import OrchestrationMode
 
+_TASK_STEP_LIFECYCLE_TOOLS = frozenset(
+    {
+        "update_task",
+        "cancel_task",
+        "retry_task",
+        "pause_task",
+        "resume_task",
+        "resolve_task_pause",
+        "add_task_note",
+        "add_task_context",
+        "request_task_revision",
+        "respond_task_input",
+    }
+)
+_TASK_STEP_WORKFLOW_TOOLS = frozenset(
+    {"create_workflow", "update_workflow", "delete_workflow", "duplicate_workflow"}
+)
+_TASK_STEP_MANAGEMENT_TOOLS = (
+    _TASK_STEP_LIFECYCLE_TOOLS | _TASK_STEP_WORKFLOW_TOOLS | {"create_task"}
+)
+
 _AGENT_BRIEFING_GUIDANCE = """\
 ## Agent briefs
 
@@ -185,8 +206,13 @@ def build_orchestration_capability_guidance(
     visible_tool_names: set[str] | frozenset[str],
     async_delegate_visible: bool = False,
     async_managed_visible: bool = False,
+    searchable_tool_names: set[str] | frozenset[str] = frozenset(),
 ) -> str | None:
-    """Describe only orchestration actions exposed for the current model call."""
+    """Describe only orchestration actions exposed for the current model call.
+
+    ``searchable_tool_names`` are authorized controller tools reachable through
+    tool search; only primary task steps describe them.
+    """
 
     if orchestration_mode is OrchestrationMode.NONE:
         return None
@@ -197,7 +223,13 @@ def build_orchestration_capability_guidance(
     )
     has_create_task = "create_task" in visible_tool_names
     has_workflows = bool({"create_workflow", "compose_and_run_workflow"} & visible_tool_names)
-    if not any((has_delegate, has_managed, has_create_task, has_workflows)):
+    step_tools = (
+        frozenset(visible_tool_names) | frozenset(searchable_tool_names)
+        if orchestration_mode is OrchestrationMode.TASK_PRIMARY
+        else frozenset()
+    )
+    task_step_management = bool(step_tools & _TASK_STEP_MANAGEMENT_TOOLS)
+    if not any((has_delegate, has_managed, has_create_task, has_workflows, task_step_management)):
         return None
 
     lines = [
@@ -211,6 +243,7 @@ def build_orchestration_capability_guidance(
             has_managed=has_managed,
             has_create_task=has_create_task,
             has_workflows=has_workflows,
+            step_tools=step_tools,
             async_delegate_visible=async_delegate_visible,
             async_managed_visible=async_managed_visible,
         )
@@ -228,6 +261,7 @@ def _capability_lines(
     has_managed: bool,
     has_create_task: bool,
     has_workflows: bool,
+    step_tools: frozenset[str],
     async_delegate_visible: bool,
     async_managed_visible: bool,
 ) -> list[str]:
@@ -247,10 +281,26 @@ def _capability_lines(
                 "- Task-owned managed conversations are available for primary-agent "
                 "workstreams. Keep children linked to this step and join required results."
             )
-        lines.append(
-            "- Task and workflow creation, delivery changes, profile changes, and "
-            "unrelated conversation control are unavailable."
-        )
+        # These tools are search-only in task steps; find them with search_tools.
+        if "create_task" in step_tools:
+            lines.append(
+                "- create_task (via search_tools) starts separate durable work for the owner, "
+                "such as follow-up work this step found can start now; do this step's own "
+                "work here. The task reports to the owner's preferred channel unless you name "
+                "a specific conversation the owner owns."
+            )
+        if step_tools & _TASK_STEP_LIFECYCLE_TOOLS:
+            lines.append(
+                "- The owner's other tasks can be inspected and managed with the task tools "
+                "(via search_tools); this step's own task finishes only through the step "
+                "contract."
+            )
+        if step_tools & _TASK_STEP_WORKFLOW_TOOLS:
+            lines.append(
+                "- The owner's workflows can be read and changed with the workflow tools "
+                "(via search_tools)."
+            )
+        lines.append("- Profile changes and unrelated conversation control are unavailable.")
         return lines
 
     if policy.surface is OrchestrationSurface.MANAGED_AGENT_CONVERSATION:

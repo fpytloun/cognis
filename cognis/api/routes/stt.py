@@ -28,6 +28,7 @@ from cognis.core.artifact_revisions import ContentActor
 from cognis.core.speech import SPEECH_MEMORY_MAX_BYTES, SpeechService
 from cognis.logging import get_logger
 from cognis.providers.llm.stt_segments import AudioTooLarge
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.models import RECORDING_FAMILY_PURPOSES
 from cognis.store.queries import get_artifact_record
 
@@ -97,7 +98,7 @@ async def transcribe_stt(
         async with request.app.state.session_factory() as session:
             row = await get_artifact_record(session, artifact_id)
         # A recording is transcribed by its own worker; its audio is not an STT input (D21).
-        if row is None or row.status == "deleted" or row.purpose in RECORDING_FAMILY_PURPOSES:
+        if row is None or not artifact_row_is_live(row) or row.purpose in RECORDING_FAMILY_PURPOSES:
             raise api_exception(404, "not_found", "Artifact not found")
         if row.owner_email != user.email:
             raise api_exception(404, "not_found", "Artifact not found")

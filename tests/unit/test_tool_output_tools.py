@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import pytest
 
-from cognis.core.tool_output_store import FilesystemToolOutputBackend, ToolOutputStore
+from cognis.core.tool_output_store import ToolOutputStore
 from cognis.tools.builtin.tool_output import handle_tool_output_tool
+from tests.unit.conftest import TOOL_OUTPUT_CONVERSATION as CONV
+from tests.unit.conftest import TOOL_OUTPUT_OWNER as OWNER
+
+SAVED_IN = {"owner_email": OWNER, "conversation_id": CONV}
 
 
 @pytest.fixture
-def store(tmp_path) -> ToolOutputStore:
-    return ToolOutputStore(FilesystemToolOutputBackend(tmp_path), ttl_hours=1, max_size_mb=1)
+def store(tool_output_store: ToolOutputStore) -> ToolOutputStore:
+    return tool_output_store
 
 
 @pytest.mark.asyncio
@@ -32,9 +36,12 @@ async def test_list_tool_output_anchors_returns_saved_anchors(store: ToolOutputS
                 "end_line": 5,
             },
         ],
+        **SAVED_IN,
     )
 
-    result = await handle_tool_output_tool("list_tool_output_anchors", {"call_id": "call_1"}, store)
+    result = await handle_tool_output_tool(
+        "list_tool_output_anchors", {"call_id": "call_1"}, store, conversation_id=CONV
+    )
     assert not result.is_error
     assert "result:1" in result.output
     assert "search_result" in result.output
@@ -46,12 +53,13 @@ async def test_read_tool_output_returns_a_large_default_slice(
     store: ToolOutputStore,
 ) -> None:
     content = "\n".join(f"line {index} {'x' * 120}" for index in range(1, 260))
-    await store.save("call_normal", content)
+    await store.save("call_normal", content, **SAVED_IN)
 
     result = await handle_tool_output_tool(
         "read_tool_output",
         {"call_id": "call_normal"},
         store,
+        conversation_id=CONV,
     )
 
     assert not result.is_error
@@ -83,12 +91,14 @@ async def test_list_tool_output_anchors_does_not_duplicate_saved_markdown_anchor
                 "end_line": 5,
             },
         ],
+        **SAVED_IN,
     )
 
     result = await handle_tool_output_tool(
         "list_tool_output_anchors",
         {"call_id": "call_markdown"},
         store,
+        conversation_id=CONV,
     )
 
     assert not result.is_error
@@ -120,12 +130,14 @@ async def test_read_tool_output_anchor_returns_only_requested_section(
                 "end_line": 5,
             },
         ],
+        **SAVED_IN,
     )
 
     result = await handle_tool_output_tool(
         "read_tool_output_anchor",
         {"call_id": "call_2", "anchor": "result:2"},
         store,
+        conversation_id=CONV,
     )
     assert not result.is_error
     assert "Anchor 'result:2'" in result.output
@@ -155,10 +167,13 @@ async def test_delegate_assistant_message_anchors_can_be_listed_and_read(
             "end_line": 7,
         },
     ]
-    await store.save("delegate_call", content, anchors=anchors)
+    await store.save("delegate_call", content, anchors=anchors, **SAVED_IN)
 
     listed = await handle_tool_output_tool(
-        "list_tool_output_anchors", {"call_id": "delegate_call"}, store
+        "list_tool_output_anchors",
+        {"call_id": "delegate_call"},
+        store,
+        conversation_id=CONV,
     )
     assert not listed.is_error
     assert "assistant_message:1" in listed.output
@@ -168,6 +183,7 @@ async def test_delegate_assistant_message_anchors_can_be_listed_and_read(
         "read_tool_output_anchor",
         {"call_id": "delegate_call", "anchor": "assistant_message:1"},
         store,
+        conversation_id=CONV,
     )
     assert not section.is_error
     assert "Full report" in section.output
@@ -188,12 +204,14 @@ async def test_read_tool_output_anchor_reports_available_anchors(store: ToolOutp
                 "end_line": 2,
             }
         ],
+        **SAVED_IN,
     )
 
     result = await handle_tool_output_tool(
         "read_tool_output_anchor",
         {"call_id": "call_3", "anchor": "result:2"},
         store,
+        conversation_id=CONV,
     )
     assert result.is_error
     assert "Available anchors: result:1" in result.output

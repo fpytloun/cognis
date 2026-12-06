@@ -15,6 +15,7 @@ from cognis.api.authentication import AuthenticatedUser
 from cognis.api.routes.deliverables import router as deliverables_router
 from cognis.api.routes.library import router
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
+from cognis.store.content_trash_schema import mark_chat_attachments_backfilled_if_new
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
     Agent,
@@ -59,6 +60,8 @@ async def library_app(tmp_path: Path):
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/library.db")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # As on a new installation: no earlier chat attachments to backfill.
+        await conn.run_sync(mark_chat_attachments_backfilled_if_new)
     factory = create_session_factory(engine)
     store = ArtifactStore(
         ArtifactStoreConfig(

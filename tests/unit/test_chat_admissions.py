@@ -378,7 +378,8 @@ async def persisted_input_app(factory):
     app = FastAPI()
     app.include_router(routes.router)
     app.state.session_factory = factory
-    app.state.registry = SimpleNamespace(
+    # Same attribute the composition root (cognis.api.app) sets.
+    app.state.agent_registry = SimpleNamespace(
         get=AsyncMock(return_value=SimpleNamespace(owner_email="owner@test.local"))
     )
     app.state.providers = SimpleNamespace(
@@ -459,7 +460,7 @@ async def test_receipt_preserves_execution_metadata_without_canonical_confirmati
 ):
     app = persisted_input_app
     if case == "revoked-source":
-        app.state.registry.get.return_value = None
+        app.state.agent_registry.get.return_value = None
     data = {"client_message_id": "message-persisted", "turn_id": "turn_persisted"}
     event = {"seq": 282, "type": "user_message", "data": data}
     if case == "wrong-client":

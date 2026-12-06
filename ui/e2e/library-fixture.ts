@@ -42,7 +42,7 @@ function document(id: string, title: string, project: string | null, conversatio
     conversation_id: conversation, conversation_title: conversation,
     task_id: null, task_title: null, lineage_id: id, revision,
     created_at: '2026-10-13T14:30:00Z', updated_at: '2026-10-17T06:20:00Z',
-    size_bytes: 4200, status: 'delivered', origin: 'agent', is_readonly: false,
+    size_bytes: 4200, status: 'delivered', origin: 'agent', is_readonly: false, can_trash: true,
   };
 }
 export const libraryCatalog: LibraryItem[] = [
@@ -53,7 +53,7 @@ export const libraryCatalog: LibraryItem[] = [
   { ...document('dlv_renovation', 'Kitchen renovation — materials and budget', 'home', 'Kitchen renovation'), agent_name: 'Riker' },
   // A real-shaped ID: the Rich viewer mounts the audio control only for `dlv_` + 32 hex characters.
   document('dlv_5e5ea4c4c0a14b1d9a6d4a2b5c3e7f10', 'Research notes: local inference options', null, null),
-  { ...document('dlv_shared_report', 'Exhibit maintenance — September summary', 'museum', 'Demonstration review'), owner_email: 'colleague@cognis.test', is_readonly: true },
+  { ...document('dlv_shared_report', 'Exhibit maintenance — September summary', 'museum', 'Demonstration review'), owner_email: 'colleague@cognis.test', is_readonly: true, can_trash: false },
   { ...document('att_floor_plan', 'Ground floor — architectural plan.pdf', 'home', 'Kitchen renovation'), kind: 'artifact', format: 'application/pdf', origin: 'user', agent_name: null, size_bytes: 284000 },
   { ...document('att_requirements', 'Library requirements and acceptance notes.txt', 'cognis', 'Product design'), kind: 'artifact', format: 'text/plain', origin: 'user', agent_name: null, size_bytes: 1800 },
   { ...document('art_budget', 'Kitchen materials — cost breakdown.csv', 'home', 'Kitchen renovation'), kind: 'artifact', format: 'text/csv', size_bytes: 8200 },
@@ -72,6 +72,51 @@ function folderOf(item: LibraryItem & { schedule_id?: string }): { id: string; k
   return { id, kind: id ? 'conversation' : null };
 }
 
+/** Storage analysis over the catalog: every item is the head of its own document. */
+function storageFixture(section: string, params: URLSearchParams, catalog: LibraryItem[]) {
+  const scope = params.get('scope') ?? 'mine';
+  const computed_at = '2026-10-17T06:20:00Z';
+  const owned = catalog.filter((item) => scope === 'instance' || item.owner_email === OWNER);
+  const bytes = owned.reduce((sum, item) => sum + item.size_bytes, 0);
+  if (section === 'summary') {
+    return { scope, computed_at, objects: owned.length + 3, original_bytes: bytes + 912_000, categories: [
+      { category: 'head', objects: owned.length, original_bytes: bytes },
+      { category: 'older', objects: 2, original_bytes: 900_000 },
+      { category: 'temporary', objects: 1, original_bytes: 12_000 },
+    ] };
+  }
+  if (section === 'breakdown') {
+    const dimension = params.get('dimension') ?? 'kind';
+    const mime = (item: LibraryItem) => item.kind === 'artifact' ? item.format : 'text/markdown';
+    const key = (item: LibraryItem) => ({ kind: item.kind, mime: mime(item), project: item.project_id, owner: item.owner_email, purpose: item.kind === 'deliverable' ? null : 'artifact_write' } as Record<string, string | null>)[dimension];
+    const rows = new Map<string | null, { key: string | null; label: string | null; objects: number; original_bytes: number }>();
+    for (const item of owned) {
+      const row = rows.get(key(item)) ?? { key: key(item), label: dimension === 'project' ? item.project_name : null, objects: 0, original_bytes: 0 };
+      row.objects += 1;
+      row.original_bytes += item.size_bytes;
+      rows.set(row.key, row);
+    }
+    return { scope, computed_at, dimension, rows: [...rows.values()].sort((a, b) => b.original_bytes - a.original_bytes), other: null };
+  }
+  if (section === 'lineages') {
+    const order = params.get('order') ?? 'total_bytes';
+    const items = owned
+      .filter((item) => order === 'total_bytes' || item.revision > 1)
+      .map((item) => ({ kind: item.kind, id: item.id, lineage_id: item.lineage_id ?? item.id,
+        title: scope === 'instance' && item.owner_email !== OWNER ? null : item.title, format: item.format,
+        owner_email: item.owner_email, project_id: item.project_id, revision_count: item.revision,
+        head_bytes: item.size_bytes, original_bytes: item.size_bytes * item.revision,
+        first_created_at: item.created_at, last_created_at: item.updated_at }))
+      .sort((a, b) => order === 'total_bytes' ? b.original_bytes - a.original_bytes : b.revision_count - a.revision_count);
+    return { scope, computed_at, order, items: items.slice(0, Number(params.get('limit') ?? 10)) };
+  }
+  const days = Number(params.get('days') ?? 30);
+  return { scope, computed_at, days: Array.from({ length: days }, (_, index) => {
+    const day = new Date(Date.UTC(2026, 9, 17 - (days - 1 - index)));
+    return { day: day.toISOString().slice(0, 10), objects: index % 3, original_bytes: (index % 3) * 150_000 };
+  }) };
+}
+
 export async function installLibraryRoutes(page: Page, catalog = libraryCatalog) {
   const favorites = new Set<string>();
   const key = (item: LibraryItem) => `${item.kind}:${item.lineage_id || item.id}`;
@@ -79,6 +124,8 @@ export async function installLibraryRoutes(page: Page, catalog = libraryCatalog)
   await page.route('**/api/v1/library/**', async (route) => {
     const url = new URL(route.request().url());
     const params = url.searchParams;
+    const storage = url.pathname.match(/\/library\/storage\/(summary|breakdown|lineages|growth)$/);
+    if (storage) return route.fulfill({ json: storageFixture(storage[1], params, catalog) });
     const content = url.pathname.match(/\/deliverables\/([^/]+)\/content$/);
     const exact = url.pathname.match(/\/items\/(deliverable|artifact)\/([^/]+)$/);
     const favorite = url.pathname.match(/\/items\/(deliverable|artifact)\/([^/]+)\/favorite$/);

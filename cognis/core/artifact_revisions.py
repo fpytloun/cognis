@@ -272,11 +272,12 @@ async def _stage_artifact_bytes(
     filename: str,
     mime_type: str,
     content: bytes,
-) -> tuple[int, str]:
-    await store.async_save(
+) -> tuple[int, str, int]:
+    """Store the bytes; return their size, SHA-256 and stored size."""
+    stored = await store.async_save(
         namespace, artifact_id, filename, content, mime_type, owner_email=actor.user_email
     )
-    return len(content), hashlib.sha256(content).hexdigest()
+    return len(content), hashlib.sha256(content).hexdigest(), stored
 
 
 async def _discard_unpublished_bytes(
@@ -314,6 +315,7 @@ async def _insert_artifact_revision(
     kind: str,
     purpose: str,
     size_bytes: int,
+    stored_bytes: int | None,
     content_hash: str | None,
     project_id: str | None = None,
     source_tool_call_id: str | None = None,
@@ -335,6 +337,7 @@ async def _insert_artifact_revision(
         kind=kind,
         mime_type=mime_type,
         size_bytes=size_bytes,
+        stored_bytes=stored_bytes,
         status="attached",
         content_hash=content_hash,
         conversation_id=target.conversation_id if actor.human and target else actor.conversation_id,
@@ -452,9 +455,11 @@ async def write_artifact_document(
         staged.artifact_id if staged is not None else artifact_store.generate_id("art")
     )
     content_hash: str | None
+    # Streamed uploads are measured by the storage inventory.
+    stored_bytes: int | None = None
     if staged is None:
         assert content is not None
-        size_bytes, content_hash = await _stage_artifact_bytes(
+        size_bytes, content_hash, stored_bytes = await _stage_artifact_bytes(
             artifact_store,
             actor,
             namespace,
@@ -514,6 +519,7 @@ async def write_artifact_document(
                     kind=kind,
                     mime_type=mime_type,
                     size_bytes=size_bytes,
+                    stored_bytes=stored_bytes,
                     content_hash=content_hash,
                     project_id=project_id,
                     source_tool_call_id=source_tool_call_id,
@@ -632,15 +638,15 @@ async def write_artifact_batch(
 
     from cognis.core.binary_transfers import lock_transfer_publication
 
-    inline: dict[str, tuple[str, int, str]] = {}
+    inline: dict[str, tuple[str, int, str, int | None]] = {}
     commit_started = False
     try:
         for alias, (content, filename, mime) in outputs.items():
             if isinstance(content, bytes):
                 validate_document_content(content, mime)
                 artifact_id = artifact_store.generate_id("art")
-                inline[alias] = (artifact_id, 0, "")
-                size, inline_hash = await _stage_artifact_bytes(
+                inline[alias] = (artifact_id, 0, "", None)
+                size, inline_hash, stored = await _stage_artifact_bytes(
                     artifact_store,
                     actor,
                     ARTIFACT_DOCUMENT_NAMESPACE,
@@ -649,7 +655,7 @@ async def write_artifact_batch(
                     mime,
                     content,
                 )
-                inline[alias] = (artifact_id, size, inline_hash)
+                inline[alias] = (artifact_id, size, inline_hash, stored)
         async with session_factory() as session:
             # sql_* states are terminal receipts, not grants: transfer cleanup only
             # handles active/finished/cancelled/expired. Insert first to serialize retries.
@@ -715,8 +721,9 @@ async def write_artifact_batch(
                     artifact_id, namespace = content.artifact_id, content.namespace
                     filename, mime = content.filename, content.mime_type
                     size, content_hash = content.size_bytes, content.sha256
+                    stored_bytes = None
                 else:
-                    artifact_id, size, content_hash = inline[alias]
+                    artifact_id, size, content_hash, stored_bytes = inline[alias]
                     namespace = ARTIFACT_DOCUMENT_NAMESPACE
                 revisions[alias] = await _insert_artifact_revision(
                     session,
@@ -728,6 +735,7 @@ async def write_artifact_batch(
                     purpose=target.purpose if target else "artifact_write",
                     kind=target.kind if target else "file",
                     size_bytes=size,
+                    stored_bytes=stored_bytes,
                     mime_type=mime,
                     content_hash=content_hash,
                     source_tool_call_id=call_id,
@@ -750,7 +758,7 @@ async def write_artifact_batch(
             inline.clear()
             return revisions, {}
     finally:
-        for artifact_id, _, _ in inline.values():
+        for artifact_id, _, _, _ in inline.values():
             await _discard_unpublished_bytes(
                 session_factory,
                 artifact_store,

@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from cognis.core.recordings.service import RecordingService
 from cognis.core.recordings.transcripts import read_transcript
 from cognis.logging import get_logger
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.models import ArtifactRecordRow, RecordingRow
 
 logger = get_logger(__name__)
@@ -56,7 +57,7 @@ class RecordingTitleService:
             owner = recording.owner_email
             parent = await db.get(ArtifactRecordRow, recording_id)
             project_id = parent.project_id if parent else None
-        if head is None or head.status == "deleted":
+        if head is None or not artifact_row_is_live(head):
             return False
         transcript = await read_transcript(self.recordings.artifacts, head)
         evidence: list[str] = []

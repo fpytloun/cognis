@@ -130,6 +130,11 @@ class InProcessExecutorConnection:
         """Nested program results stay complete; this runtime ships with the controller."""
         return self.program_runtime is not None
 
+    @property
+    def program_environments(self) -> bool:
+        """Environments, helper modules and secrets ship with the bundled runtime."""
+        return self.program_runtime is not None
+
     def register_program_tool_call_handler(
         self,
         binding: ProgramRuntimeBinding,

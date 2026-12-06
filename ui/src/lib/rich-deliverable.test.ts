@@ -7,6 +7,7 @@ import { neutralChartConfig } from './rich-data';
 import {
   normalizeRichDeliverable,
   privateDeliverableMediaUrl,
+  resolveDataResponse,
   resolveRichMedia,
   richBlockRenderPlan,
   richMediaDisplayUrl,
@@ -27,6 +28,25 @@ function fixtureChartBlocks(value: unknown): Record<string, unknown>[] {
     ...Object.values(record).flatMap(fixtureChartBlocks),
   ];
 }
+
+describe('rich data response', () => {
+  const base = { deliverable_id: 'dlv_a', source_vector: {}, params: {}, options: {}, invalid_params: [], blocks: {},
+    evaluated_at: '2026-12-03T00:00:00Z', evaluator_version: 'rich-data-2' };
+
+  it('gives every action input its shared choice list', () => {
+    const people = ['Anna', 'Jan'];
+    const result = resolveDataResponse({ ...base,
+      action_choices: { edit: { person: 0, parent: 0 }, rate: { stars: 1 }, note: {} },
+      action_choice_sets: [people, [1, 2, 3]] });
+    expect(result.action_options).toEqual({ edit: { person: people, parent: people }, rate: { stars: [1, 2, 3] }, note: {} });
+    expect(result).not.toHaveProperty('action_choices');
+  });
+
+  it('keeps the choice lists of a controller from before shared lists', () => {
+    const result = resolveDataResponse({ ...base, action_options: { edit: { person: ['Anna'] } } });
+    expect(result.action_options).toEqual({ edit: { person: ['Anna'] } });
+  });
+});
 
 describe('rich media display URL', () => {
   const path = '/api/v1/deliverables/dlv_1/media/media_0123456789abcdef01234567';

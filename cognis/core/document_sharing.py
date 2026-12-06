@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.image_variants import avatar_image_url
+from cognis.store.content_liveness import artifact_live_clause, deliverable_readable_clause
 from cognis.store.models import (
     RECORDING_CHILD_PURPOSES,
     Agent,
@@ -139,9 +140,12 @@ async def owned_document(
 
     model = DeliverableRow if kind == "deliverable" else ArtifactRecordRow
     key = DeliverableRow.deliverable_id if kind == "deliverable" else ArtifactRecordRow.artifact_id
-    query = sa.select(model).where(
-        key == ref, model.owner_email == owner, model.status != "deleted"
+    live = (
+        deliverable_readable_clause(model)
+        if model is DeliverableRow
+        else artifact_live_clause(model)
     )
+    query = sa.select(model).where(key == ref, model.owner_email == owner, live)
     row = cast(ArtifactRecordRow | DeliverableRow | None, await session.scalar(query))
     if row is None:
         raise LookupError("Document not found.")
@@ -156,8 +160,7 @@ async def owned_document(
         if row is None:
             raise LookupError("Document not found.")
     if isinstance(row, ArtifactRecordRow) and (
-        row.deleted_at
-        or row.purpose == "conversation_deliverable"
+        row.purpose == "conversation_deliverable"
         # Derived recording content is resolved only through its recording (D21).
         or row.purpose in RECORDING_CHILD_PURPOSES
         or (row.expires_at and row.expires_at.replace(tzinfo=UTC) <= datetime.now(UTC))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,15 +13,21 @@ from typing import Any
 from uuid import uuid4
 
 import duckdb
+import httpx
 import psutil
 
 from cognis.data_sql import (
+    NATIVE_FORMATS,
     SQL_ERRORS,
+    SQLError,
+    SQLUserError,
+    UserErrors,
     export_source,
     export_table,
     literal,
     quote,
     run_statements,
+    saves_result,
     stage_sources,
 )
 from cognis.models.tool import ToolResult
@@ -28,8 +35,28 @@ from cognis.tools.executor.paths import resolve_path
 from cognis.tools.registry import ToolExecutionContext
 from cognis.transfers.models import DownloadDescriptor
 
+logger = logging.getLogger(__name__)
+
 _IDLE_SECONDS = 30 * 60
 _SESSIONS: dict[tuple[str, str], _WorkingCopy] = {}
+_FORMATS = NATIVE_FORMATS | {"csv", "json", "parquet"}
+_RESOURCE_ERRNOS = {errno.ENOSPC, errno.EDQUOT}
+
+
+def _source_error(reason: str, alias: str | None = None) -> SQLError:
+    """A staging failure with a fixed reason; never file contents or engine text."""
+    fields = {"argument": "sources"} | ({"source": alias} if alias is not None else {})
+    return SQLError("sql_invalid_source", reason, **fields)
+
+
+def _unreadable(exc: OSError) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return "File not found."
+    if isinstance(exc, PermissionError):
+        return "Permission denied reading the file."
+    if isinstance(exc, IsADirectoryError):
+        return "The path is a directory, not a file."
+    return f"The file could not be opened ({errno.errorcode.get(exc.errno or 0, 'OSError')})."
 
 
 class _WorkingCopy:
@@ -39,11 +66,13 @@ class _WorkingCopy:
         self.directory = TemporaryDirectory(prefix="cognis-data-sql-")
         self.path = Path(self.directory.name)
         self.connection: Any = None
+        self.user_errors: UserErrors | None = None
         self.sources: dict[str, dict[str, Any]] = {}
         self.staged: dict[str, dict[str, Any]] = {}
         self.artifacts: dict[str, str] = {}
         self.artifact_metadata: dict[str, tuple[str, str]] = {}
-        self.log: list[tuple[Any, dict[str, Any]]] = []
+        # Each write batch with the caller it ran as, replayed as that caller on rebase.
+        self.log: list[tuple[Any, dict[str, Any], str | None]] = []
         self.dirty: set[str] = set()
         self.busy = False
         self.expiry: asyncio.TimerHandle | None = None
@@ -74,11 +103,24 @@ def _activate(copy: _WorkingCopy, *, external: bool) -> None:
             "max_temp_directory_size": "10GB",
         },
     )
+    copy.user_errors = UserErrors(copy.connection)
     if any(source["format"] == "sqlite" for source in copy.staged.values()):
         if external:
             copy.connection.execute("INSTALL sqlite")
         copy.connection.execute("LOAD sqlite")
-    copy.sources = stage_sources(copy.connection, copy.staged, copy.path, mutable=True)
+    try:
+        copy.sources = stage_sources(copy.connection, copy.staged, copy.path, mutable=True)
+    except duckdb.OutOfMemoryException:
+        raise
+    except duckdb.Error as exc:
+        # DuckDB's load errors quote rows (CSV sniffing), so only the class is reported.
+        raise _source_error(
+            f"DuckDB could not read a source as its file type ({type(exc).__name__})."
+        ) from exc
+    except OSError as exc:
+        if exc.errno in _RESOURCE_ERRNOS:
+            raise
+        raise _source_error(_unreadable(exc)) from exc
     if not external:
         copy.connection.execute("SET allowed_directories = ?", [[str(copy.path)]])
         copy.connection.execute("SET enable_external_access=false")
@@ -107,7 +149,17 @@ async def _stage(
         if alias in downloads:
             descriptor = DownloadDescriptor.model_validate(downloads[alias])
             path = copy.path / (uuid4().hex + Path(descriptor.filename).suffix)
-            await context.binary_transfers.download_file(descriptor, path)
+            try:
+                await context.binary_transfers.download_file(descriptor, path)
+            except httpx.HTTPStatusError as exc:
+                # The exception text holds the signed download URL.
+                raise _source_error(
+                    f"The artifact download failed (HTTP {exc.response.status_code}).", alias
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise _source_error(
+                    f"The artifact download failed ({type(exc).__name__}).", alias
+                ) from exc
             copy.artifacts[alias] = ref
             copy.artifact_metadata[alias] = (descriptor.filename, descriptor.mime_type)
             kind = await asyncio.to_thread(_format, path, descriptor.mime_type)
@@ -115,36 +167,58 @@ async def _stage(
             if ref.startswith("art_"):
                 raise ValueError("sql_invalid_source")
             path = resolve_path(ref, context=context)
-            kind = await asyncio.to_thread(_format, path)
+            try:
+                kind = await asyncio.to_thread(_format, path)
+            except OSError as exc:
+                if exc.errno in _RESOURCE_ERRNOS:
+                    raise
+                raise _source_error(_unreadable(exc), alias) from exc
+            if kind not in _FORMATS:
+                raise _source_error(
+                    "Unsupported file type; use CSV, JSON, Parquet, SQLite or DuckDB.", alias
+                )
         copy.staged[alias] = {"path": str(path), "format": kind, "writable": alias in downloads}
 
 
-def _run(copy: _WorkingCopy, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Path]]:
+def _run(
+    copy: _WorkingCopy, args: dict[str, Any], actor: str | None
+) -> tuple[dict[str, Any], dict[str, Path]]:
     save = args.get("save_as")
-    if save and (("table" in save) == ("sql" in args)):
-        raise ValueError("sql_invalid_arguments")
     value: dict[str, Any] = {"rows": [], "truncated": False}
-    result_table = "__cognis_result_" + uuid4().hex if save and "table" not in save else None
+    session = copy.connection.execute("SELECT current_database()").fetchone()[0] == "working"
+    result_table = None
+    if save and saves_result(copy.connection, save, args.get("sql")):
+        result_table = "__cognis_result_" + uuid4().hex
+    elif save and session and "table" not in save and "sql" in args:
+        # Session writes stay apart from a publication that can fail or be retried.
+        raise SQLError(
+            "sql_invalid_arguments",
+            "In a session, run the statements first, then call save_as without sql to "
+            "publish every table the session created.",
+            argument="save_as",
+        )
     if "sql" in args:
+        assert copy.user_errors is not None
         sql, params = args["sql"], args.get("params", {})
         value, dirty, writes = run_statements(
             copy.connection,
             sql,
             params,
             copy.sources,
+            user_errors=copy.user_errors,
+            actor=actor,
             result_table=result_table,
-            persistent_working=copy.connection.execute("SELECT current_database()").fetchone()[0]
-            == "working",
+            persistent_working=session,
             commit_pending=bool(copy.pending_commit),
         )
         copy.dirty.update(dirty)
         if writes:
-            copy.log.append((sql, params))
+            copy.log.append((sql, params, actor))
     exported = {}
     if save:
-        table = result_table or save["table"]
         path = copy.path / f"dataset-{uuid4().hex}.{save['format']}"
-        export_table(copy.connection, table, save["format"], path)
+        # Neither a SELECT result nor a named table: every table the call or session created.
+        export_table(copy.connection, result_table or save.get("table"), save["format"], path)
         if result_table:
             copy.connection.execute(f"DROP TABLE temp.main.{quote(result_table)}")
         exported["$save_as"] = path
@@ -209,6 +283,8 @@ async def handle_data_sql(arguments: dict[str, Any], context: ToolExecutionConte
     request = context.runtime_metadata.get("data_sql")
     if not scope or not isinstance(request, dict):
         return ToolResult(output="Missing controller SQL scope.", is_error=True)
+    # The caller the controller authenticated; the call's arguments cannot set it.
+    actor = request.get("actor") if isinstance(request.get("actor"), str) else None
     session = arguments.get("session")
     key = (scope, session) if session else None
     copy = _SESSIONS.get(key) if key else None
@@ -281,11 +357,11 @@ async def handle_data_sql(arguments: dict[str, Any], context: ToolExecutionConte
                 staging = False
                 if copy.committed_tables - await _run_thread(_working_tables, active):
                     raise ValueError("sql_rebase_working_schema")
-                for sql, params in copy.log:
-                    await _run_thread(_run, active, {"sql": sql, "params": params})
+                for sql, params, batch_actor in copy.log:
+                    await _run_thread(_run, active, {"sql": sql, "params": params}, batch_actor)
                 if "save_as" not in arguments or "table" in arguments["save_as"]:
                     arguments = {k: v for k, v in arguments.items() if k not in {"sql", "params"}}
-            value, paths = await _run_thread(_run, active, arguments)
+            value, paths = await _run_thread(_run, active, arguments, actor)
             if "open" in arguments:
                 key = (scope, request["session_ref"])
                 _SESSIONS[key] = copy
@@ -315,7 +391,8 @@ async def handle_data_sql(arguments: dict[str, Any], context: ToolExecutionConte
             return ToolResult(
                 output=json.dumps(value),
                 attachments=attachments,
-                metadata={"sql_bases": active.artifacts},
+                # sql_guards: this executor binds current_actor() and checks cognis_guard.
+                metadata={"sql_bases": active.artifacts, "sql_guards": 1},
             )
         finally:
             if transient:
@@ -323,10 +400,17 @@ async def handle_data_sql(arguments: dict[str, Any], context: ToolExecutionConte
             elif key:
                 copy.busy = False
                 copy.expiry = asyncio.get_running_loop().call_later(_IDLE_SECONDS, _expire, key)
+    except SQLUserError as exc:
+        details = {"code": str(exc), "message": exc.message}
+        return ToolResult(output=json.dumps(details), is_error=True, metadata=details)
+    except SQLError as exc:
+        return ToolResult(
+            output=json.dumps(exc.details), is_error=True, metadata={"code": str(exc)}
+        )
     except (duckdb.Error, OSError, ValueError) as exc:
         message = str(exc)
         if (
-            (isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT})
+            (isinstance(exc, OSError) and exc.errno in _RESOURCE_ERRNOS)
             or isinstance(exc, duckdb.OutOfMemoryException)
             or (isinstance(exc, duckdb.Error) and "max_temp_directory_size" in message)
         ):
@@ -338,7 +422,17 @@ async def handle_data_sql(arguments: dict[str, Any], context: ToolExecutionConte
         }:
             code = message
         elif staging:
-            code = "sql_invalid_source"
+            # Source failures are reported above; this is an executor fault. Its text can
+            # hold private paths or rows, so only the class leaves the executor.
+            logger.error("data_sql staging failed: error_class=%s", type(exc).__name__)
+            details = {
+                "code": "sql_staging_failed",
+                "message": f"The executor could not prepare the sources ({type(exc).__name__}).",
+                "error_class": type(exc).__name__,
+            }
+            return ToolResult(
+                output=json.dumps(details), is_error=True, metadata={"code": details["code"]}
+            )
         elif isinstance(exc, duckdb.Error):
             code = "sql_invalid_statement"
         else:

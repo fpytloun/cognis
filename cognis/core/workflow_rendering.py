@@ -205,6 +205,11 @@ _HELPERS = {
 }
 
 
+def has_template_syntax(source: str) -> bool:
+    """Return whether text contains Jinja expression, statement or comment syntax."""
+    return any(marker in source for marker in ("{{", "{%", "{#"))
+
+
 class _WorkflowSandbox(SandboxedEnvironment):
     @staticmethod
     def _check_truncated_field(obj: Any, field: object, *, diagnostic_field: str | None) -> None:

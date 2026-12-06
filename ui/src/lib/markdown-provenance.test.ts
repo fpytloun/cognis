@@ -6,7 +6,12 @@ describe('canonical Markdown provenance', () => {
     ['nested', '- parent item\n  - child **item**\n  - child two\n- parent two'],
     ['continuation', '- item that wraps\n  onto `next` line\n- item two'],
     ['numbered nested', '1. **Lead**: rest\n   1. inner one\n   2. inner two'],
-  ])('maps every word of a %s list to the same text in the source', async (_name, source) => {
+    ['task', '- [ ] open task\n- [x] done task\n  continues'],
+    ['deeper-indented nested', '- parent\n    - child four spaces'],
+    ['quoted', '> quoted **text**\n> more\n>\n> > nested quote\n> - quoted item'],
+    ['rule and inline tag', 'Before a<br>b\n\n---\n\n- after<br/>break'],
+    ['fenced code', 'Run:\n\n```ts\nconst a = b < 2 && c; // &amp;\n```\n\n- item `&amp;`\n\n  ```\n  nested\n  ```'],
+  ])('maps every word of a %s block to the same text in the source', async (_name, source) => {
     const map = await mapRenderedMarkdown(source);
     for (const [index, char] of [...map.text].entries()) {
       if (!/\S/.test(char)) continue;
@@ -24,6 +29,7 @@ describe('canonical Markdown provenance', () => {
     '# Heading\r\n\r\nSame phrase. **Same phrase.**',
     '| A | B |\n| -- |\n| first | second |',
     '````markdown\n# Heading\n```js\ncode\n```\n````',
+    '> quote with `a &amp; b`\n\n- [x] task\n\n```\n<b>&amp;</b>\n```',
   ])('preserves the default rendered text and raw UTF-16 units: %s', async source => {
     const map = await mapRenderedMarkdown(source);
     const root = document.createElement('div'); root.innerHTML = renderMarkdown(source);

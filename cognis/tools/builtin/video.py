@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import Field
 
+from cognis.core.content_access import note_content_access
 from cognis.models.tool import NativeToolDefinition, ToolResult, ToolSource
 from cognis.models.video import (
     VideoAnalysis,
@@ -147,6 +148,7 @@ async def handle_video_tool(
         elif name == "video_analyze":
             assert isinstance(value, VideoAnalysis)
             output = await service.analyze(owner, conversation_id, value)
+            note_content_access("artifact", value.source_artifact_id, "agent")
         elif name in {"video_generate", "video_edit", "video_extend"}:
             assert isinstance(value, VideoCreateArguments)
             operation = name.removeprefix("video_")

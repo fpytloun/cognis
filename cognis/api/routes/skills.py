@@ -48,6 +48,7 @@ from cognis.tools.skill_service import (
     apply_mapping_patch,
     apply_named_list_patch,
     asset_refs_to_inputs,
+    authored_skill_tools,
     cleanup_unpublished_skill_assets,
     compute_decomposition_source_hash,
     create_skill_version_with_assets,
@@ -61,6 +62,7 @@ from cognis.tools.skill_service import (
     normalize_skill_tools,
     parse_cognis_package,
     resolve_current_skill_version,
+    validate_authored_skill_tools,
 )
 from cognis.tools.skills import raw_skill_tools_to_definitions
 
@@ -166,7 +168,7 @@ def _decomposition_inputs_changed(
     return any(
         [
             instructions != current_instructions,
-            (tools or []) != (current_tools or []),
+            (authored_skill_tools(tools) or []) != (authored_skill_tools(current_tools) or []),
             (linked_tool_ids or []) != (current_linked_tool_ids or []),
             (prompt_templates or {}) != (current_templates or {}),
             (secret_placeholders or []) != (current_placeholders or []),
@@ -340,7 +342,7 @@ async def create_skill_route(request: Request, body: SkillCreateRequest) -> Skil
     forbid_mutation_for_viewer(request)
     user = require_current_user(request)
     try:
-        tools = normalize_skill_tools(body.tools)
+        tools = validate_authored_skill_tools(body.tools)
         linked_tool_ids = normalize_linked_tool_ids(body.linked_tool_ids) or []
         prompt_templates = normalize_prompt_templates(body.prompt_templates)
         secret_placeholders = normalize_secret_placeholders(body.secret_placeholders)
@@ -418,9 +420,11 @@ async def update_skill_route(
                     else row.instructions
                 )
             tools = (
-                normalize_skill_tools(body.tools)
+                validate_authored_skill_tools(body.tools)
                 if body.tools is not None
-                else (current_version.tools if current_version is not None else row.tools)
+                else authored_skill_tools(
+                    current_version.tools if current_version is not None else row.tools
+                )
             )
             linked_tool_ids = (
                 normalize_linked_tool_ids(body.linked_tool_ids)
@@ -475,7 +479,9 @@ async def update_skill_route(
         current_instructions = (
             current_version.instructions if current_version is not None else row.instructions
         )
-        current_tools = current_version.tools if current_version is not None else row.tools
+        current_tools = authored_skill_tools(
+            current_version.tools if current_version is not None else row.tools
+        )
         current_templates = (
             current_version.prompt_templates
             if current_version is not None
@@ -713,9 +719,9 @@ async def patch_skill_route(
                 if "instructions" in mutations and body.instructions is not None
                 else current.instructions
             )
-            tools = _coerce_tools_list(current.tools)
+            tools = authored_skill_tools(_coerce_tools_list(current.tools))
             if body.tools is not None:
-                tools = normalize_skill_tools(
+                tools = validate_authored_skill_tools(
                     apply_named_list_patch(tools, body.tools.model_dump(), key="name")
                 )
             templates = current.prompt_templates or {}
@@ -768,7 +774,7 @@ async def patch_skill_route(
         content_changed = any(
             [
                 instructions != current.instructions,
-                (tools or []) != (_coerce_tools_list(current.tools) or []),
+                (tools or []) != (authored_skill_tools(_coerce_tools_list(current.tools)) or []),
                 (templates or {}) != (current.prompt_templates or {}),
                 (steps or []) != (getattr(current, "steps", None) or []),
                 (linked_tool_ids or []) != (getattr(current, "linked_tool_ids", None) or []),
@@ -883,13 +889,9 @@ async def reset_skill_route(request: Request, skill_id: str) -> SkillResponse:
     user = require_current_user(request)
     if user.role != "admin":
         raise api_exception(403, "forbidden", "Only admins can reset system skills")
-    from cognis.core.rich_examples import load_rich_skill_assets
+    from cognis.core.system_skill_assets import load_system_skill_assets
 
-    default_assets = (
-        await asyncio.to_thread(load_rich_skill_assets)
-        if skill_id == "cognis-rich-deliverable"
-        else []
-    )
+    default_assets = await asyncio.to_thread(load_system_skill_assets, skill_id)
     async with request.app.state.session_factory() as session:
         row = await get_skill_scoped(session, skill_id, owner_email=user.email)
         if row is None:
@@ -900,7 +902,9 @@ async def reset_skill_route(request: Request, skill_id: str) -> SkillResponse:
         if defaults is None:
             raise api_exception(404, "not_found", "System skill defaults not found")
         current_version = await resolve_current_skill_version(session, row)
-        current_tools = current_version.tools if current_version is not None else row.tools
+        current_tools = authored_skill_tools(
+            current_version.tools if current_version is not None else row.tools
+        )
         current_templates = (
             current_version.prompt_templates
             if current_version is not None
@@ -1192,7 +1196,7 @@ async def import_skill_route(request: Request, body: SkillImportRequest) -> Skil
             )
         name = body.name or str(skill_data.get("name") or "Imported Skill")
         instructions = str(skill_data.get("instructions") or "")
-        tools = normalize_skill_tools(skill_data.get("tools"))
+        tools = validate_authored_skill_tools(skill_data.get("tools"))
         linked_tool_ids = (
             normalize_linked_tool_ids(
                 body.linked_tool_ids
@@ -1302,7 +1306,10 @@ async def export_skill_route(
         linked_tool_ids=row.linked_tool_ids or [],
         auto_load=row.auto_load,
         instructions=version_row.instructions if version_row is not None else row.instructions,
-        tools=version_row.tools or [] if version_row is not None else row.tools or [],
+        # Program tools are rebuilt from their .cognis.py assets on import.
+        tools=authored_skill_tools(
+            version_row.tools or [] if version_row is not None else row.tools or []
+        ),
         prompt_templates=version_row.prompt_templates or {}
         if version_row is not None
         else row.prompt_templates or {},

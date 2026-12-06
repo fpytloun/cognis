@@ -134,6 +134,49 @@ async def _allowed(db, ref, *, agent="agent-reader", conversation="conv-reader",
     )
 
 
+async def test_deleted_attachment_stays_in_history_as_a_placeholder(task_continuation_db):
+    import sqlalchemy as sa
+
+    from cognis.core.attachment_utils import hydrate_attachment_refs
+    from cognis.store.models import ArtifactRecordRow
+
+    factory = task_continuation_db
+    ref = await _seed(factory)
+
+    class Store:
+        async def async_get_public_url(self, *args, **kwargs):
+            return "https://files.example.org/photo.jpeg"
+
+    attachment = {"artifact_id": ref, "filename": "photo.jpeg"}
+    placeholder = {
+        "artifact_id": ref,
+        "kind": "image",
+        "mime_type": "image/jpeg",
+        "filename": "photo.jpeg",
+        "size_bytes": 12,
+    }
+
+    async def hydrate(conversation: str) -> list[dict]:
+        return await hydrate_attachment_refs(
+            factory, Store(), [attachment], owner_email=OWNER, conversation_id=conversation
+        )
+
+    assert await hydrate("conv-author") == [
+        {**placeholder, "url": "https://files.example.org/photo.jpeg"}
+    ]
+    async with factory() as db:
+        await db.execute(
+            sa.update(ArtifactRecordRow)
+            .where(ArtifactRecordRow.artifact_id == ref)
+            .values(status="deleted")
+        )
+        await db.commit()
+
+    # The message keeps a card without bytes; a reader without access sees nothing.
+    assert await hydrate("conv-author") == [placeholder]
+    assert await hydrate("conv-reader") == []
+
+
 async def test_agent_scope_and_explicit_grant_are_consistent(task_continuation_db):
     factory = task_continuation_db
     ref = await _seed(factory)
@@ -692,7 +735,7 @@ async def test_lazy_ref_cannot_bypass_specialist_isolation(task_continuation_db,
         await db.commit()
 
     class OutputStore:
-        async def list_anchors(self, call_id):
+        async def list_anchors(self, call_id, *, conversation_id):
             assert call_id == call
             return [
                 SimpleNamespace(

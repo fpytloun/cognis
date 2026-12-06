@@ -23,6 +23,27 @@ RUNTIME_VERSION_ASSERTION = (
     "from importlib.metadata import version; "
     f"assert cognis.__version__ == version('cognis-common') == {EXPECTED_VERSION!r}; "
 )
+# A local CSV source through the executor's data_sql handler, as a tool_call step runs it.
+EXECUTOR_LOCAL_CSV_SQL = """
+import asyncio, json, pathlib
+from cognis.models.tool import ExecutorHandle
+from cognis.tools.executor.data_sql import handle_data_sql
+from cognis.tools.registry import ToolExecutionContext
+
+source = pathlib.Path('index.csv')
+source.write_text('person,file\\n1,a.jpg\\n2,b.jpg\\n')
+context = ToolExecutionContext(
+    executor_handle=ExecutorHandle(executor_id='package', executor_type='in_process'),
+    execution_scope_id='package-sql',
+    runtime_metadata={'data_sql': {'publication': 'package'}},
+)
+result = asyncio.run(handle_data_sql(
+    {'sources': {'idx': str(source.resolve())}, 'sql': 'SELECT count(*) AS n FROM idx'},
+    context,
+))
+assert not result.is_error, result.output
+assert json.loads(result.output)['rows'] == [{'n': 2}], result.output
+"""
 
 
 @pytest.fixture(scope="module")
@@ -379,6 +400,7 @@ def test_isolated_minimal_full_and_uninstall_acceptance(
         check=True,
     )
     run([str(venv / "bin" / "cognis-executor"), "--help"], check=True)
+    run([str(python), "-c", EXECUTOR_LOCAL_CSV_SQL], cwd=tmp_path, check=True)
 
     full_venv = tmp_path / "full-venv"
     run([sys.executable, "-m", "venv", str(full_venv)], check=True)

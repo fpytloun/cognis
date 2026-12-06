@@ -70,6 +70,7 @@ from cognis.models.knowledgebase import (
 )
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.llm.errors import classify_llm_exception
+from cognis.store.content_liveness import artifact_mirror_is_readable, artifact_row_is_live
 from cognis.store.models import (
     KnowledgebaseArtifactRow,
     KnowledgebaseChunkRow,
@@ -1315,7 +1316,8 @@ class KnowledgebaseService:
             if (
                 artifact is None
                 or artifact.owner_email != kb.owner_email
-                or artifact.status == "deleted"
+                or not artifact_row_is_live(artifact)
+                or not await artifact_mirror_is_readable(session, artifact)
             ):
                 return None
             if artifact.size_bytes > _MAX_DOCUMENT_READ_BYTES:
@@ -1431,7 +1433,8 @@ class KnowledgebaseService:
             if (
                 artifact is None
                 or artifact.owner_email != kb.owner_email
-                or artifact.status == "deleted"
+                or not artifact_row_is_live(artifact)
+                or not await artifact_mirror_is_readable(session, artifact)
             ):
                 return None
         content, stored_mime = await self._artifact_store.async_load(
@@ -1635,7 +1638,7 @@ class KnowledgebaseService:
                         )
                     )
                     try:
-                        await asyncio.shield(save_task)
+                        stored_bytes = await asyncio.shield(save_task)
                     except asyncio.CancelledError:
                         with contextlib.suppress(Exception):
                             await save_task
@@ -1662,6 +1665,7 @@ class KnowledgebaseService:
                             kind=_kind_for_mime_type(mime_type),
                             mime_type=mime_type,
                             size_bytes=len(content),
+                            stored_bytes=stored_bytes,
                             status="attached",
                             expires_at=None,
                             content_hash=content_hash,
@@ -2327,17 +2331,15 @@ class KnowledgebaseService:
             if chunk is None:
                 return None
             artifact = await get_artifact_record(session, chunk.artifact_id)
+            # Indexed text is served only while its source artifact is live.
+            if (
+                artifact is None
+                or not artifact_row_is_live(artifact)
+                or not await artifact_mirror_is_readable(session, artifact)
+            ):
+                return None
             warnings = []
-            if artifact is None or artifact.status == "deleted":
-                warnings.append("canonical_artifact_missing")
-                return KnowledgebaseSourceContextResponse(
-                    chunk_id=chunk.chunk_id,
-                    artifact_id=chunk.artifact_id,
-                    text=chunk.text,
-                    locator=chunk.locator,
-                    warnings=warnings,
-                )
-            elif (
+            if (
                 chunk.artifact_hash
                 and artifact.content_hash
                 and chunk.artifact_hash != artifact.content_hash

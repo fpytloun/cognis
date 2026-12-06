@@ -37,6 +37,18 @@ from cognis.models.deliverable import (
 )
 from cognis.models.session import INTERNAL_CHILD_DELEGATION_MODES, ConversationLineage
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.store.content_liveness import (
+    artifact_has_newer_live_revision,
+    artifact_in_lineage,
+    artifact_live_clause,
+    artifact_mirror_is_readable,
+    artifact_mirror_readable_clause,
+    artifact_row_is_live,
+    deliverable_has_newer_live_revision,
+    deliverable_in_lineage,
+    deliverable_live_clause,
+    deliverable_readable_clause,
+)
 from cognis.store.deliverable_storage import (
     attach_deliverable_payload,
     store_deliverable_payload,
@@ -45,6 +57,7 @@ from cognis.store.direct_turns import NONTERMINAL_STATUSES, DirectTurnAdmissionR
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
     RECORDING_CHILD_PURPOSES,
+    SUPERSEDED_DRAFT_STATUS,
     Agent,
     AgentGrantRow,
     AgentSecondaryBinding,
@@ -58,6 +71,7 @@ from cognis.store.models import (
     ChannelObservedTargetRow,
     ChannelPairingRequest,
     ChannelRecipientIntentRow,
+    ChatAttachmentRow,
     ChatClientTransactionRow,
     Conversation,
     ConversationTodo,
@@ -6940,6 +6954,7 @@ async def create_task(
     priority: int = 0,
     created_by_agent_id: str | None = None,
     creation_origin: str | None = None,
+    configured_by_agent_id: str | None = None,
     source_type: str = "api",
     source_ref: str | None = None,
     source_session_id: str | None = None,
@@ -6990,6 +7005,7 @@ async def create_task(
         agent_profile_id=agent_profile_id,
         created_by_agent_id=created_by_agent_id,
         creation_origin=creation_origin,
+        configured_by_agent_id=configured_by_agent_id,
         source_type=source_type,
         source_ref=source_ref,
         source_session_id=source_session_id,
@@ -7033,6 +7049,22 @@ async def get_task(session: AsyncSession, task_id: str) -> Task | None:
     """Get a task by ID."""
     result = await session.execute(select(Task).where(Task.task_id == task_id))
     return result.scalar_one_or_none()
+
+
+async def count_tasks_by_source(
+    session: AsyncSession, *, created_by: str, source_type: str, source_ref: str
+) -> int:
+    """Count an owner's tasks created from one source, in any status."""
+    result = await session.execute(
+        select(func.count())
+        .select_from(Task)
+        .where(
+            Task.created_by == created_by,
+            Task.source_type == source_type,
+            Task.source_ref == source_ref,
+        )
+    )
+    return int(result.scalar_one())
 
 
 async def get_task_by_control_conversation_id(
@@ -7618,11 +7650,18 @@ async def update_task_fields(
     allow_silent_completion: bool | None = None,
     on_finish_instructions: str | None = None,
     clear_on_finish_instructions: bool = False,
+    creation_origin: str | None = None,
+    configured_by_agent_id: str | None = None,
+    expected_workflow_id: str | None = None,
+    check_workflow_id: bool = False,
 ) -> bool:
     """Update mutable task fields.  Only allowed for draft/queued tasks.
 
     Pass ``clear_workflow_id=True`` / ``clear_project_id=True`` to explicitly
-    set the corresponding column to ``NULL``.
+    set the corresponding column to ``NULL``. With ``check_workflow_id`` the
+    update applies only while the task still runs ``expected_workflow_id``, so a
+    decision made from an earlier read never lands on a concurrently replaced
+    workflow.
     """
     values: dict[str, object] = {}
     outcome_values: dict[str, Any] = {
@@ -7677,6 +7716,9 @@ async def update_task_fields(
         values["workflow_id"] = workflow_id
     elif clear_workflow_id:
         values["workflow_id"] = None
+    if creation_origin is not None:
+        values["creation_origin"] = creation_origin
+        values["configured_by_agent_id"] = configured_by_agent_id
     if project_id is not None:
         values["project_id"] = project_id
     elif clear_project_id:
@@ -7689,12 +7731,14 @@ async def update_task_fields(
         values["escalation_timeout_seconds"] = None
     if not values:
         return False
-    stmt = (
-        update(Task)
-        .where(Task.task_id == task_id, Task.status.in_(["draft", "queued"]))
-        .values(**values)
-    )
-    result = await session.execute(stmt)
+    stmt = update(Task).where(Task.task_id == task_id, Task.status.in_(["draft", "queued"]))
+    if check_workflow_id:
+        stmt = stmt.where(
+            Task.workflow_id.is_(None)
+            if expected_workflow_id is None
+            else Task.workflow_id == expected_workflow_id
+        )
+    result = await session.execute(stmt.values(**values))
     return int(getattr(result, "rowcount", 0) or 0) > 0
 
 
@@ -7732,17 +7776,34 @@ async def list_tasks_for_agent(
     limit: int = 50,
     deliverable_id: str | None = None,
     action: str | None = None,
+    created_by: str | None = None,
+    schedule_id: str | None = None,
+    project_id: str | None = None,
 ) -> list[Task]:
     """List tasks owned by or created from a specific agent.
 
-    Optionally filters by task status.
+    Optionally filters by task status and owner. With ``schedule_id`` it lists
+    the tasks that schedule created instead, newest first, whichever agent ran
+    them.
     """
-    query = (
-        select(Task)
-        .where(sa.or_(Task.agent_id == agent_id, Task.created_by_agent_id == agent_id))
-        .order_by(Task.priority.desc(), Task.created_at.desc())
-        .limit(limit)
-    )
+    if schedule_id:
+        query = (
+            select(Task)
+            .where(Task.source_type == "scheduler", Task.source_ref == schedule_id)
+            .order_by(Task.created_at.desc())
+            .limit(limit)
+        )
+    else:
+        query = (
+            select(Task)
+            .where(sa.or_(Task.agent_id == agent_id, Task.created_by_agent_id == agent_id))
+            .order_by(Task.priority.desc(), Task.created_at.desc())
+            .limit(limit)
+        )
+    if created_by is not None:
+        query = query.where(Task.created_by == created_by)
+    if project_id:
+        query = query.where(Task.project_id == project_id)
     if deliverable_id or action:
         from cognis.store.models import DeliverableActionRun
 
@@ -8158,10 +8219,7 @@ async def get_deliverable_lineage_head(
         DeliverableRow | None,
         await session.scalar(
             select(DeliverableRow)
-            .where(
-                DeliverableRow.lineage_id == lineage_id,
-                DeliverableRow.status.in_(DELIVERABLE_LIVE_STATUSES),
-            )
+            .where(deliverable_in_lineage(lineage_id), deliverable_live_clause())
             .order_by(DeliverableRow.revision.desc(), DeliverableRow.created_at.desc())
             .limit(1)
         ),
@@ -8176,10 +8234,7 @@ async def list_deliverable_lineage(
 
     result = await session.scalars(
         select(DeliverableRow)
-        .where(
-            DeliverableRow.lineage_id == lineage_id,
-            DeliverableRow.status.in_(DELIVERABLE_LIVE_STATUSES),
-        )
+        .where(deliverable_in_lineage(lineage_id), deliverable_live_clause())
         .order_by(DeliverableRow.revision.desc(), DeliverableRow.created_at.desc())
     )
     return list(result.all())
@@ -8271,6 +8326,7 @@ async def create_deliverable(
         raise ValueError("deliverable must have exactly one owner scope")
     if artifact_store is None:
         raise ValueError("deliverable storage requires an artifact store")
+    retained_media: list[str] = []
     if format == "rich":
         rich_payload, validation_warnings = normalize_required_rich_payload(rich)
         from cognis.core.deliverable_media import authorize_rich_media, rich_payload_has_media
@@ -8295,13 +8351,16 @@ async def create_deliverable(
                     path="$.blocks[*].media.ref",
                     expected="authenticated owner and authoring conversation/agent context",
                 )
-            rich_payload, _retained_refs = await authorize_rich_media(
+            # Retained below, once the reference index holds its lineage locks:
+            # updating media rows first would take row locks before lineage locks.
+            rich_payload, retained_media = await authorize_rich_media(
                 session,
                 artifact_store,
                 rich_payload,
                 owner_email=media_owner_email,
                 accessor_conversation_id=media_accessor_conversation_id,
                 accessor_agent_id=media_accessor_agent_id,
+                retain=False,
                 base_revision_id=supersedes_deliverable_id,
             )
     else:
@@ -8422,6 +8481,9 @@ async def create_deliverable(
     )
 
     if superseded_rows:
+        # A replaced draft keeps its payload (and any artifact mirror sharing its
+        # object prefix): another document, comment or job may use it. The Trash
+        # sweep releases it once nothing does.
         await session.execute(
             update(DeliverableRow)
             .where(
@@ -8430,18 +8492,7 @@ async def create_deliverable(
                 ),
                 DeliverableRow.status.in_(["buffered", "approved"]),
             )
-            .values(status="superseded", updated_at=_utcnow())
-        )
-    if published_owner_email is not None and superseded_rows:
-        await session.execute(
-            update(ArtifactRecordRow)
-            .where(
-                ArtifactRecordRow.artifact_id.in_(
-                    [old_row.deliverable_id for old_row in superseded_rows]
-                ),
-                ArtifactRecordRow.owner_email == published_owner_email,
-            )
-            .values(status="deleted", deleted_at=_utcnow())
+            .values(status=SUPERSEDED_DRAFT_STATUS, updated_at=_utcnow())
         )
 
     content_owner_email = published_owner_email
@@ -8507,6 +8558,7 @@ async def create_deliverable(
         outputs_mime=stored.outputs.mime,
         outputs_size=stored.outputs.size,
         outputs_hash=stored.outputs.hash,
+        stored_bytes=stored.stored_bytes,
         validation_warnings=validation_warnings,
         render_metadata=render_metadata,
         export_metadata=export_metadata,
@@ -8537,7 +8589,19 @@ async def create_deliverable(
         initialize_content_owner,
         register_content_entitlements,
     )
+    from cognis.core.content_references import record_deliverable_references
 
+    # Media authorized above must not have expired or been deleted meanwhile.
+    await record_deliverable_references(session, row, required=retained_media)
+    if retained_media and media_accessor_conversation_id:
+        # Re-home retained media to the deliverable's conversation (see
+        # authorize_rich_media).
+        await mark_artifacts_attached(
+            session,
+            retained_media,
+            conversation_id=media_accessor_conversation_id,
+            message_role="assistant",
+        )
     if not lineage.inherit_project:
         await session.run_sync(initialize_content_owner, row)
     await session.run_sync(register_content_entitlements, row)
@@ -8574,14 +8638,6 @@ async def create_deliverable(
             session_id=session_id,
             message_role="assistant",
             project_id=row.project_id,
-        )
-    for old_row in superseded_rows:
-        _queue_deliverable_payload_delete(
-            session,
-            artifact_store,
-            namespace=getattr(old_row, "storage_namespace", None) or "deliverables",
-            object_id=getattr(old_row, "storage_object_id", None) or old_row.deliverable_id,
-            when="commit",
         )
     return row
 
@@ -8645,7 +8701,7 @@ async def list_deliverables_for_step_run(
 
     result = await session.execute(
         select(DeliverableRow)
-        .where(DeliverableRow.step_run_id == step_run_id)
+        .where(DeliverableRow.step_run_id == step_run_id, deliverable_readable_clause())
         .order_by(DeliverableRow.version.desc(), DeliverableRow.created_at.desc())
     )
     return list(result.scalars().all())
@@ -8661,7 +8717,7 @@ async def get_latest_active_deliverable_for_step_run(
         select(DeliverableRow)
         .where(
             DeliverableRow.step_run_id == step_run_id,
-            DeliverableRow.status.in_(["buffered", "approved", "delivered"]),
+            deliverable_live_clause(),
         )
         .order_by(DeliverableRow.version.desc(), DeliverableRow.created_at.desc())
         .limit(1)
@@ -8675,17 +8731,21 @@ async def update_deliverable_status(
     *,
     status: str,
     evaluator_feedback: str | None | object = _UNSET,
+    from_statuses: Sequence[str] | None = None,
 ) -> bool:
-    """Update a deliverable lifecycle state."""
+    """Update a deliverable lifecycle state.
+
+    ``from_statuses`` restricts the transition to rows currently in one of
+    those statuses; the return value is False when the row is in another one.
+    """
 
     values: dict[str, object] = {"status": status, "updated_at": _utcnow()}
     if evaluator_feedback is not _UNSET:
         values["evaluator_feedback"] = evaluator_feedback
-    result = await session.execute(
-        update(DeliverableRow)
-        .where(DeliverableRow.deliverable_id == deliverable_id)
-        .values(**values)
-    )
+    stmt = update(DeliverableRow).where(DeliverableRow.deliverable_id == deliverable_id)
+    if from_statuses is not None:
+        stmt = stmt.where(DeliverableRow.status.in_(list(from_statuses)))
+    result = await session.execute(stmt.values(**values))
     return int(getattr(result, "rowcount", 0) or 0) > 0
 
 
@@ -9175,6 +9235,7 @@ async def create_workflow(
     archived_at: datetime | None = None,
 ) -> WorkflowRow:
     """Create a workflow record."""
+    await _hold_workflow_references(session, definition)
     row = WorkflowRow(
         workflow_id=workflow_id,
         name=name,
@@ -9191,11 +9252,14 @@ async def create_workflow(
     return row
 
 
-async def get_workflow(session: AsyncSession, workflow_id: str) -> WorkflowRow | None:
-    """Get a workflow by ID."""
-    result = await session.execute(
-        select(WorkflowRow).where(WorkflowRow.workflow_id == workflow_id)
-    )
+async def get_workflow(
+    session: AsyncSession, workflow_id: str, *, for_update: bool = False
+) -> WorkflowRow | None:
+    """Get a workflow by ID, optionally locking the row for a read-modify-write."""
+    query = select(WorkflowRow).where(WorkflowRow.workflow_id == workflow_id)
+    if for_update:
+        query = query.with_for_update()
+    result = await session.execute(query)
     return result.scalar_one_or_none()
 
 
@@ -9230,15 +9294,58 @@ async def update_workflow(
     updates: dict[str, Any],
 ) -> bool:
     """Update a workflow row."""
-    row = await get_workflow(session, workflow_id)
+    new_definition = updates.get("definition")
+    statement = select(WorkflowRow).where(WorkflowRow.workflow_id == workflow_id)
+    if new_definition is not None:
+        # Compared with the stored definition under the row lock, so an ID another
+        # save just removed is held again rather than taken as already named.
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    row = await session.scalar(statement)
     if row is None:
         return False
+    if new_definition is not None:
+        await _hold_workflow_references(session, new_definition, row.definition)
     for field_name, value in updates.items():
         if hasattr(row, field_name) and value is not None:
             setattr(row, field_name, value)
     row.updated_at = datetime.now(UTC)
     await session.flush()
     return True
+
+
+async def _hold_workflow_references(
+    session: AsyncSession, definition: Any, previous: Any = None
+) -> None:
+    """Content a workflow names by literal ID is in use: hold what this save adds.
+
+    A literal ID is content only when a revision or a document carries it; IDs
+    the definition already named are held by it already.
+    """
+    from cognis.core.content_references import literal_content_ids
+    from cognis.store.document_locks import ContentUnavailableError, hold_content
+
+    named = literal_content_ids(definition) - literal_content_ids(previous)
+    if not named:
+        return
+    revisions = set(
+        await session.scalars(
+            select(ArtifactRecordRow.artifact_id).where(ArtifactRecordRow.artifact_id.in_(named))
+        )
+    ) | set(
+        await session.scalars(
+            select(DeliverableRow.deliverable_id).where(DeliverableRow.deliverable_id.in_(named))
+        )
+    )
+    documents: set[str] = set()
+    for lineage_column in (ArtifactRecordRow.lineage_id, DeliverableRow.lineage_id):
+        documents |= {
+            str(ref)
+            for ref in await session.scalars(
+                select(lineage_column).where(lineage_column.in_(named - revisions)).distinct()
+            )
+        }
+    if gone := await hold_content(session, exact=revisions, lineages=documents):
+        raise ContentUnavailableError(gone)
 
 
 async def delete_workflow(session: AsyncSession, workflow_id: str) -> bool:
@@ -9482,6 +9589,9 @@ async def create_schedule(
     next_fire_at: datetime | None = None,
     created_by: str,
     creation_origin: str | None = None,
+    configured_by_agent_id: str | None = None,
+    precheck: bool = False,
+    trigger_lineages: list[str] | None = None,
 ) -> Schedule:
     """Create a schedule record."""
     from cognis.models.task import TaskDelivery, validate_task_delivery
@@ -9523,10 +9633,22 @@ async def create_schedule(
         next_fire_at=next_fire_at,
         created_by=created_by,
         creation_origin=creation_origin,
+        configured_by_agent_id=configured_by_agent_id,
+        precheck=precheck,
+        trigger_lineages=trigger_lineages,
     )
+    await _hold_trigger_lineages(session, trigger_lineages)
     session.add(row)
     await session.flush()
     return row
+
+
+async def _hold_trigger_lineages(session: AsyncSession, lineages: list[str] | None) -> None:
+    """A trigger uses its document: hold it against Trash until this write commits."""
+    from cognis.store.document_locks import ContentUnavailableError, hold_content
+
+    if lineages and (gone := await hold_content(session, lineages=lineages)):
+        raise ContentUnavailableError(gone)
 
 
 async def get_schedule(session: AsyncSession, schedule_id: str) -> Schedule | None:
@@ -9611,10 +9733,21 @@ async def update_schedule(
         "disabled_reason",
         "consecutive_errors",
         "creation_origin",
+        "configured_by_agent_id",
+        "precheck",
+        "trigger_lineages",
+        "recheck_requested_at",
+        "consecutive_check_errors",
     }
+    if "trigger_lineages" in fields:
+        await _hold_trigger_lineages(session, fields["trigger_lineages"])
     for key, value in fields.items():
         if key in allowed:
             setattr(row, key, value)
+    if "next_fire_at" in fields:
+        # Written even when it equals the loaded value: the scheduler may have
+        # moved it since, and the edit's timing must carry its own next fire.
+        flag_modified(row, "next_fire_at")
     row.updated_at = datetime.now(UTC)
     await session.flush()
     return row
@@ -9627,14 +9760,30 @@ async def delete_schedule(session: AsyncSession, schedule_id: str) -> bool:
     return int(getattr(result, "rowcount", 0) or 0) > 0
 
 
+def schedule_recheck_ready() -> sa.ColumnElement[bool]:
+    """A requested precheck may run now (apart from a running task of the schedule).
+
+    A one-shot fires only at its time, and a failed check keeps its retry
+    backoff; their requests wait for that fire, which clears them.
+    """
+    return and_(
+        Schedule.precheck.is_(True),
+        Schedule.recheck_requested_at.isnot(None),
+        Schedule.schedule_type != "one_shot",
+        Schedule.consecutive_check_errors == 0,
+    )
+
+
 async def list_due_schedules(session: AsyncSession, now: datetime) -> list[Schedule]:
-    """Return enabled schedules whose next_fire_at is at or before *now*."""
+    """Return enabled schedules due at *now*: their next fire, or a requested precheck."""
     stmt = (
         select(Schedule)
         .where(
             Schedule.enabled.is_(True),
-            Schedule.next_fire_at.isnot(None),
-            Schedule.next_fire_at <= now,
+            or_(
+                and_(Schedule.next_fire_at.isnot(None), Schedule.next_fire_at <= now),
+                schedule_recheck_ready(),
+            ),
         )
         .order_by(Schedule.next_fire_at)
     )
@@ -11860,6 +12009,7 @@ async def create_artifact_record(
     kind: str,
     mime_type: str,
     size_bytes: int,
+    stored_bytes: int | None = None,
     status: str = "temporary",
     expires_at: datetime | None = None,
     conversation_id: str | None = None,
@@ -11868,6 +12018,7 @@ async def create_artifact_record(
     content_hash: str | None = None,
     source_tool_call_id: str | None = None,
     source_anchor: str | None = None,
+    anchor_manifest: dict[str, Any] | None = None,
     owner_agent_id: str | None | _UnsetValue = _UNSET,
     author_email: str | None = None,
     author_agent_id: str | None = None,
@@ -11905,11 +12056,13 @@ async def create_artifact_record(
         kind=kind,
         mime_type=mime_type,
         size_bytes=size_bytes,
+        stored_bytes=stored_bytes,
         status=status,
         expires_at=expires_at,
         content_hash=content_hash,
         source_tool_call_id=source_tool_call_id,
         source_anchor=source_anchor,
+        anchor_manifest=anchor_manifest,
         lineage_id=lineage_id or artifact_id,
         revision=revision,
         supersedes_artifact_id=supersedes_artifact_id,
@@ -11944,12 +12097,6 @@ async def create_artifact_record(
     return row
 
 
-def artifact_live_clause(model: Any = ArtifactRecordRow) -> Any:
-    """Artifacts that still count as a revision of their lineage."""
-
-    return sa.and_(model.status != "deleted", model.deleted_at.is_(None))
-
-
 async def get_artifact_lineage_head(
     session: AsyncSession, lineage_id: str
 ) -> ArtifactRecordRow | None:
@@ -11959,7 +12106,7 @@ async def get_artifact_lineage_head(
         ArtifactRecordRow | None,
         await session.scalar(
             select(ArtifactRecordRow)
-            .where(ArtifactRecordRow.lineage_id == lineage_id, artifact_live_clause())
+            .where(artifact_in_lineage(lineage_id), artifact_live_clause())
             .order_by(ArtifactRecordRow.revision.desc(), ArtifactRecordRow.created_at.desc())
             .limit(1)
         ),
@@ -11971,9 +12118,7 @@ async def list_artifact_lineage(
 ) -> list[ArtifactRecordRow]:
     """List live revisions of an artifact lineage, newest first."""
 
-    stmt = select(ArtifactRecordRow).where(
-        ArtifactRecordRow.lineage_id == lineage_id, artifact_live_clause()
-    )
+    stmt = select(ArtifactRecordRow).where(artifact_in_lineage(lineage_id), artifact_live_clause())
     if access_predicate is not None:
         stmt = stmt.where(access_predicate)
     result = await session.scalars(
@@ -12052,7 +12197,7 @@ async def lock_artifact_revision_target(
         )
     lineage_id = target.lineage_id or target.artifact_id
     head = await get_artifact_lineage_head(session, lineage_id)
-    if target.status == "deleted" or target.deleted_at is not None:
+    if not artifact_row_is_live(target):
         raise ArtifactRevisionError(
             "supersedes_not_active",
             "The artifact to supersede was deleted. Supersede the latest revision instead.",
@@ -12130,7 +12275,6 @@ def _artifact_discovery_stmt(
     project_ids: Sequence[str] = (),
     project_id: str | None = None,
 ) -> sa.Select[tuple[ArtifactRecordRow]]:
-    successor = aliased(ArtifactRecordRow)
     # Own records, plus documents of projects the caller may access. The
     # caller's access predicate still decides each row.
     scope = ArtifactRecordRow.owner_email == owner_email
@@ -12138,18 +12282,16 @@ def _artifact_discovery_stmt(
         scope = sa.or_(scope, ArtifactRecordRow.project_id.in_(list(project_ids)))
     stmt = select(ArtifactRecordRow).where(
         scope,
-        ArtifactRecordRow.status != "deleted",
+        artifact_live_clause(),
         sa.or_(ArtifactRecordRow.expires_at.is_(None), ArtifactRecordRow.expires_at > _utcnow()),
         # Discovery shows only the latest revision of a lineage; older
-        # revisions stay readable by exact art_/dlv_ reference.
+        # revisions stay readable by exact art_/dlv_ reference. A deliverable's
+        # mirror artifact is listed only while that deliverable is the live head.
         ~sa.exists().where(
-            DeliverableRow.supersedes_deliverable_id == ArtifactRecordRow.artifact_id,
-            DeliverableRow.status.in_(DELIVERABLE_LIVE_STATUSES),
+            DeliverableRow.deliverable_id == ArtifactRecordRow.artifact_id,
+            sa.or_(~deliverable_live_clause(), deliverable_has_newer_live_revision()),
         ),
-        ~sa.exists().where(
-            successor.supersedes_artifact_id == ArtifactRecordRow.artifact_id,
-            artifact_live_clause(successor),
-        ),
+        ~artifact_has_newer_live_revision(),
     )
     if project_id is not None:
         stmt = stmt.where(ArtifactRecordRow.project_id == project_id)
@@ -12263,7 +12405,6 @@ async def discover_task_deliverables(
     Conversation deliverables are discovered through their artifact records.
     """
 
-    successor = aliased(DeliverableRow)
     scope = DeliverableRow.owner_email == owner_email
     if project_ids:
         scope = sa.or_(scope, DeliverableRow.project_id.in_(list(project_ids)))
@@ -12271,11 +12412,8 @@ async def discover_task_deliverables(
         scope,
         access_predicate,
         DeliverableRow.step_run_id.is_not(None),
-        DeliverableRow.status.in_(DELIVERABLE_LIVE_STATUSES),
-        ~sa.exists().where(
-            successor.supersedes_deliverable_id == DeliverableRow.deliverable_id,
-            successor.status.in_(DELIVERABLE_LIVE_STATUSES),
-        ),
+        deliverable_live_clause(),
+        ~deliverable_has_newer_live_revision(),
     )
     if project_id is not None:
         stmt = stmt.where(DeliverableRow.project_id == project_id)
@@ -12303,6 +12441,7 @@ async def find_tool_artifact_record(
     session: AsyncSession,
     *,
     owner_email: str,
+    conversation_id: str,
     source_tool_call_id: str,
     source_anchor: str,
 ) -> ArtifactRecordRow | None:
@@ -12310,12 +12449,15 @@ async def find_tool_artifact_record(
     # one DB row per discovered candidate; only first access creates a regular
     # artifact. Existing artifact columns carry the stable source identity:
     # purpose=tool_artifact with explicit source identity. content_hash is
-    # reserved for byte integrity.
+    # reserved for byte integrity. Call IDs are not unique across
+    # conversations, so an artifact is reused only in the conversation that
+    # materialized it.
     stmt = (
         select(ArtifactRecordRow)
         .where(
             ArtifactRecordRow.owner_email == owner_email,
-            ArtifactRecordRow.status != "deleted",
+            ArtifactRecordRow.conversation_id == conversation_id,
+            artifact_live_clause(),
             ArtifactRecordRow.purpose == "tool_artifact",
             ArtifactRecordRow.source_tool_call_id == source_tool_call_id,
             ArtifactRecordRow.source_anchor == source_anchor,
@@ -12330,24 +12472,65 @@ async def find_tool_artifact_record(
     return result.scalar_one_or_none()
 
 
-async def find_tool_output_artifact_record(
-    session: AsyncSession,
-    *,
-    owner_email: str,
-    source_tool_call_id: str,
-) -> ArtifactRecordRow | None:
-    """Find the persisted full-output artifact that authorizes a recovery call."""
+_TOOL_OUTPUT_LINEAGE_DEPTH = 16
 
+
+async def _tool_output_lineage(
+    session: AsyncSession, conversation_id: str
+) -> tuple[str, list[str]] | None:
+    """Owner and conversations whose tool outputs a conversation may read.
+
+    A conversation reads its own outputs and those of the conversations it was
+    forked from (directly or from one of their sessions), as long as they have
+    the same owner. Delegated children and rotated sessions share their
+    parent's conversation, so they need no walk.
+    """
+
+    current = await session.get(Conversation, conversation_id)
+    if current is None:
+        return None
+    owner = current.user_email
+    lineage = [current.conversation_id]
+    for _ in range(_TOOL_OUTPUT_LINEAGE_DEPTH):
+        source_id = current.fork_source_conversation_id
+        if source_id is None and current.fork_source_session_id is not None:
+            source_session = await session.get(Session, current.fork_source_session_id)
+            source_id = source_session.conversation_id if source_session is not None else None
+        if source_id is None or source_id in lineage:
+            break
+        source = await session.get(Conversation, source_id)
+        if source is None or source.user_email != owner:
+            break
+        lineage.append(source.conversation_id)
+        current = source
+    return owner, lineage
+
+
+async def find_saved_tool_output(
+    session: AsyncSession, *, source_tool_call_id: str, conversation_id: str
+) -> ArtifactRecordRow | None:
+    """Find the newest full output a conversation may read for a tool call.
+
+    Providers can reuse call IDs, so the lookup is limited to outputs its owner
+    saved in the conversation's lineage (see ``_tool_output_lineage``); the
+    caller passes a conversation it has already authorized.
+
+    The row is returned even when it expired or was tombstoned, so the caller
+    can tell a removed output from one never saved; an older save of the same
+    call must not stand in for it.
+    """
+
+    scope = await _tool_output_lineage(session, conversation_id)
+    if scope is None:
+        return None
+    owner_email, conversation_ids = scope
     stmt = (
         select(ArtifactRecordRow)
         .where(
-            ArtifactRecordRow.owner_email == owner_email,
-            ArtifactRecordRow.status != "deleted",
-            ArtifactRecordRow.purpose == "tool_output",
             ArtifactRecordRow.source_tool_call_id == source_tool_call_id,
-            sa.or_(
-                ArtifactRecordRow.expires_at.is_(None), ArtifactRecordRow.expires_at > _utcnow()
-            ),
+            ArtifactRecordRow.purpose == "tool_output",
+            ArtifactRecordRow.owner_email == owner_email,
+            ArtifactRecordRow.conversation_id.in_(conversation_ids),
         )
         .order_by(ArtifactRecordRow.created_at.desc(), ArtifactRecordRow.artifact_id.desc())
         .limit(1)
@@ -12380,7 +12563,7 @@ async def mark_artifacts_attached(
     rows = [r for r in rows if r.artifact_id in artifact_ids]
     # Reusing content must not move its ownership or erase its original provenance.
     for row in rows:
-        if row.owner_email != creator.user_email or row.status == "deleted":
+        if row.owner_email != creator.user_email or not artifact_row_is_live(row):
             continue
         if row.owner_agent_id is None and row.status == "temporary":
             row.owner_agent_id = creator.agent_id
@@ -12397,18 +12580,73 @@ async def mark_artifacts_attached(
                 session.add(ArtifactGrantRow(**key))
     stmt = update(ArtifactRecordRow).where(
         ArtifactRecordRow.artifact_id.in_(artifact_ids),
-        ArtifactRecordRow.status != "deleted",
+        artifact_live_clause(),
     )
     if owner_email is not None:
         stmt = stmt.where(ArtifactRecordRow.owner_email == owner_email)
-    result = await session.execute(
-        stmt.values(
-            status="attached",
-            message_role=message_role,
-            expires_at=None,
+    attached = list(
+        (
+            await session.execute(
+                stmt.values(
+                    status="attached",
+                    message_role=message_role,
+                    expires_at=None,
+                ).returning(ArtifactRecordRow.artifact_id)
+            )
+        ).scalars()
+    )
+    if message_role == "user":
+        # Recorded under the row lock just taken: a Trash of the file waits for this
+        # message and then finds the chat using it, whichever chat the file came from.
+        await record_chat_attachments(session, conversation_id, attached)
+    return len(attached)
+
+
+async def record_chat_attachments(
+    session: AsyncSession, conversation_id: str, artifact_ids: Iterable[str]
+) -> int:
+    """Record that a chat shows these files in its history; returns the new rows.
+
+    The one writer of ``chat_attachments``. The file rows are share-locked until
+    the caller commits (the writer transaction on SQLite), so a Trash of a file
+    (which locks it FOR UPDATE) either commits first or waits and then finds this
+    use. A file already in Trash is recorded too: restoring it keeps it in use, and
+    purging waits while a chat shows it. Files that no longer exist and chats that
+    were deleted are skipped; recorded pairs stay as they are.
+    """
+    from cognis.store.document_locks import lock_content_rows
+
+    ids = sorted(set(artifact_ids))
+    if not ids:
+        return 0
+    live = await session.scalar(
+        select(Conversation.conversation_id)
+        .where(Conversation.conversation_id == conversation_id, Conversation.status != "deleted")
+        .with_for_update(read=True, key_share=True)
+    )
+    if live is None:
+        return 0
+    await lock_content_rows(session, ArtifactRecordRow, ids, shared=True)
+    existing = list(
+        await session.scalars(
+            select(ArtifactRecordRow.artifact_id)
+            .where(ArtifactRecordRow.artifact_id.in_(ids))
+            .order_by(ArtifactRecordRow.artifact_id)
         )
     )
-    return _rowcount(result)
+    recorded = 0
+    for artifact_id in existing:
+        recorded += await insert_row_if_absent(
+            session,
+            cast(sa.Table, ChatAttachmentRow.__table__),
+            {
+                "conversation_id": conversation_id,
+                "artifact_id": artifact_id,
+                "created_at": _utcnow(),
+            },
+            index_elements=["conversation_id", "artifact_id"],
+        )
+    return recorded
 
 
 async def list_expired_temporary_artifacts(
@@ -13111,7 +13349,8 @@ async def attach_artifact_to_knowledgebase(
         or kb.status != "active"
         or artifact is None
         or artifact.owner_email != owner_email
-        or artifact.status == "deleted"
+        or not artifact_row_is_live(artifact)
+        or not await artifact_mirror_is_readable(session, artifact)
         # Derived recording content is resolved only through its recording (D21).
         or artifact.purpose in RECORDING_CHILD_PURPOSES
     ):
@@ -13122,7 +13361,7 @@ async def attach_artifact_to_knowledgebase(
         update(ArtifactRecordRow)
         .where(
             ArtifactRecordRow.artifact_id == artifact_id,
-            ArtifactRecordRow.status != "deleted",
+            artifact_live_clause(),
         )
         .values(status="attached", expires_at=None, updated_at=_utcnow())
     )
@@ -13752,6 +13991,12 @@ async def enqueue_retry_knowledgebase_job(
             )
             attachment.last_job_id = new_job.job_id
         elif attachment is not None and attachment.status not in {"detached", "removed"}:
+            from cognis.store.document_locks import hold_content
+
+            # The job's file may be one the source no longer uses: re-adding it as
+            # the source must not race a Trash of it.
+            if job.artifact_id is not None and await hold_content(session, exact=[job.artifact_id]):
+                return None
             await _advance_attachment_generation(session, attachment)
             await _cancel_knowledgebase_jobs(
                 session,
@@ -13825,6 +14070,15 @@ async def insert_knowledgebase_chunks(
     await session.flush()
 
 
+def _knowledgebase_chunk_source_live() -> Any:
+    """Indexed text is readable only while its source artifact is live."""
+    return sa.exists().where(
+        ArtifactRecordRow.artifact_id == KnowledgebaseChunkRow.artifact_id,
+        artifact_live_clause(),
+        artifact_mirror_readable_clause(),
+    )
+
+
 async def list_knowledgebase_chunks(
     session: AsyncSession,
     *,
@@ -13842,6 +14096,7 @@ async def list_knowledgebase_chunks(
             KnowledgebaseChunkRow.knowledgebase_id == knowledgebase_id,
             KnowledgebaseChunkRow.generation == KnowledgebaseArtifactRow.active_generation,
             KnowledgebaseArtifactRow.status.not_in(["detached", "removed"]),
+            _knowledgebase_chunk_source_live(),
         )
     )
     if kb_artifact_id is not None:
@@ -13866,6 +14121,7 @@ async def get_knowledgebase_chunk(
             KnowledgebaseChunkRow.chunk_id == chunk_id,
             KnowledgebaseChunkRow.generation == KnowledgebaseArtifactRow.active_generation,
             KnowledgebaseArtifactRow.status.not_in(["detached", "removed"]),
+            _knowledgebase_chunk_source_live(),
         )
     )
     return result.scalar_one_or_none()

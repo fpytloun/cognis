@@ -27,31 +27,96 @@ from cognis.core.artifact_revisions import (
     write_artifact_batch,
 )
 from cognis.core.binary_transfers import BinaryTransferService, TransferRejected
+from cognis.core.content_access import note_contents_access
 from cognis.core.content_projects import ContentAccess
 from cognis.core.evaluation_runtime import EvaluationError
 from cognis.core.rich_data import data_service
 from cognis.core.workflow_step_scope import canonical_digest
-from cognis.data_sql import SQL_ERRORS
+from cognis.data_sql import SQL_ERRORS, SQL_USER_ERROR
 from cognis.models.deliverable import ArtifactRevisionError
 from cognis.models.session import SessionModel
 from cognis.models.tool import ToolCall, ToolResult
+from cognis.store.content_liveness import artifact_live_clause
 from cognis.store.models import ArtifactRecordRow, BinaryTransferRow, BinaryTransferScopeRow
-from cognis.store.queries import artifact_live_clause, get_artifact_lineage_head
+from cognis.store.queries import get_artifact_lineage_head
 from cognis.transfers.models import DownloadDescriptor, TransferReceipt
 
 
 def sql_error(
-    code: str, *, heads: dict[str, str] | None = None, message: str | None = None
+    code: str,
+    *,
+    heads: dict[str, str] | None = None,
+    message: str | None = None,
+    fields: Mapping[str, Any] | None = None,
 ) -> ToolResult:
-    """Return a safe, structured SQL tool error."""
+    """Return a safe, structured SQL tool error; ``fields`` are shown to the caller only."""
     details: dict[str, Any] = {"code": code}
     if heads is not None:
         details["heads"] = heads
-    return ToolResult(
-        output=json.dumps({**details, "message": message or SQL_ERRORS.get(code, code)}),
-        is_error=True,
-        metadata=details,
-    )
+    if code == SQL_USER_ERROR and message is not None:
+        # A statement's own bounded error() text, which workflows show to action readers.
+        details["message"] = message
+    output = {**details, **(fields or {})}
+    output["message"] = message or output.get("message") or SQL_ERRORS.get(code, code)
+    return ToolResult(output=json.dumps(output), is_error=True, metadata=details)
+
+
+def sql_actor(actor: ContentActor, initiated_by: str | None = None) -> str:
+    """What current_actor() returns: the authenticated caller, never a call argument.
+
+    ``initiated_by`` is the identity a document action ran for (``user:<email>``);
+    a person's own edit is ``user:<email>`` and an agent's call is its agent ID.
+    """
+    if initiated_by:
+        return initiated_by
+    if actor.human or not actor.agent_id:
+        return f"user:{actor.user_email}"
+    return actor.agent_id
+
+
+def invalid_arguments(argument: str, reason: str) -> ToolResult:
+    """Name the argument that makes a data_sql call invalid and say why."""
+    return sql_error("sql_invalid_arguments", message=reason, fields={"argument": argument})
+
+
+def _argument_problem(arguments: dict[str, Any]) -> tuple[str, str] | None:
+    """Return (argument, reason) for an executor SQL call no executor could run."""
+    session = arguments.get("session")
+    save = arguments.get("save_as")
+    commit = arguments.get("commit")
+    if "open" in arguments and arguments.keys() != {"open"}:
+        return "open", (
+            "open takes no other argument. Run SQL in later calls with the returned session."
+        )
+    if arguments.get("close") and (not session or arguments.keys() != {"session", "close"}):
+        return "close", "close takes only session."
+    if session and "sources" in arguments:
+        return "sources", "A session keeps the sources it was opened with; omit sources."
+    if "checkpoint" in arguments and (not session or arguments.keys() != {"session", "checkpoint"}):
+        return "checkpoint", "checkpoint takes only session."
+    if save and "table" in save and "sql" in arguments:
+        return "save_as", "save_as.table saves a session table; it cannot be combined with sql."
+    if save and not session and ("table" in save or "sql" not in arguments):
+        return "save_as", (
+            "Outside a session, save_as saves what sql creates or selects; supply sql."
+            if "table" not in save
+            else "save_as.table names a table of a session; supply session."
+        )
+    if not (
+        arguments.get("close")
+        or "open" in arguments
+        or commit
+        or save
+        or arguments.get("checkpoint")
+        or "sql" in arguments
+    ):
+        return "sql", "Supply sql, or one of open, commit, save_as, checkpoint or close."
+    for name in ("expected", "rebase"):
+        if arguments.get(name) and not commit:
+            return name, f"{name} applies to a commit; supply commit."
+    if arguments.get("rebase") and not session:
+        return "rebase", "rebase replays a session; supply session."
+    return None
 
 
 def artifact_result(value: dict[str, Any], outputs: dict[str, ArtifactRecordRow]) -> ToolResult:
@@ -131,6 +196,7 @@ async def source_vector(
             raise ArtifactRevisionError("sql_duplicate_source", "Use one alias per artifact.")
         lineages.add(lineage)
         sources[alias] = row
+    note_contents_access("artifact", (row.artifact_id for row in sources.values()), "agent")
     return sources
 
 
@@ -216,13 +282,18 @@ async def controller_sql(
     pinned: frozenset[str] = frozenset(),
     fence: DocumentWriteFence | None = None,
     request_digest: str | None = None,
+    initiated_by: str | None = None,
 ) -> ToolResult:
     """Run an executor-independent SQL call, or the artifact_read query alias."""
     refs = arguments.get("sources", {})
     expected = arguments.get("expected", {})
     save = arguments.get("save_as")
-    if "sql" not in arguments or (save and "table" in save):
-        return sql_error("sql_invalid_arguments")
+    if "sql" not in arguments:
+        return invalid_arguments("sql", "Supply sql; only a session from open runs without it.")
+    if save and "table" in save:
+        return invalid_arguments(
+            "save_as", "save_as.table names a table of a session; supply session."
+        )
     if ((expected or arguments.get("rebase")) and not arguments.get("commit")) or (
         not expected.keys() <= refs.keys() or expected.keys() & pinned
     ):
@@ -251,7 +322,11 @@ async def controller_sql(
                 return sql_error("conflict", heads=heads)
             result, written, dataset = await service.sql_job(
                 bases,
-                {**arguments, "read_only": read_only},
+                {
+                    **arguments,
+                    "read_only": read_only,
+                    "actor": sql_actor(actor, initiated_by),
+                },
                 pinned=pinned,
             )
             result["source_vector"] = {
@@ -282,7 +357,7 @@ async def controller_sql(
                 return artifact_result(result if revisions else {"revisions": {}}, revisions)
         return sql_error("conflict", heads=heads)
     except EvaluationError as exc:
-        return sql_error(str(exc))
+        return sql_error(str(exc), message=exc.message, fields=exc.details)
     except ArtifactRevisionError as exc:
         return sql_error(exc.code, message=str(exc) if exc.code == "access_denied" else None)
 
@@ -339,37 +414,21 @@ async def executor_sql(
     fence: DocumentWriteFence | None,
     execute: Callable[[dict[str, Any], dict[str, Any], str], Awaitable[ToolResult]],
     executor_id: str,
+    initiated_by: str | None = None,
 ) -> ToolResult:
     """Stage authorized downloads, then reconcile and publish executor output receipts."""
     session = arguments.get("session")
     close = arguments.get("close")
     commit = arguments.get("commit")
     save = arguments.get("save_as")
-    checkpoint = arguments.get("checkpoint")
     expected = arguments.get("expected", {})
-    if (
-        ("open" in arguments and arguments.keys() != {"open"})
-        or (close and (not session or arguments.keys() != {"session", "close"}))
-        or (session and "sources" in arguments)
-        or (save and "table" in save and not session)
-        or (
-            "checkpoint" in arguments
-            and (not session or set(arguments) != {"session", "checkpoint"})
-        )
-        or (
-            not close
-            and "open" not in arguments
-            and not (commit or save or checkpoint or "sql" in arguments)
-        )
-        or ((expected or arguments.get("rebase")) and not commit)
-        or (arguments.get("rebase") and not session)
-    ):
-        return sql_error("sql_invalid_arguments")
+    if problem := _argument_problem(arguments):
+        return invalid_arguments(*problem)
     if actor.session_id is None:
         return sql_error("executor_sql_unavailable")
     digest = canonical_digest(arguments)
     transfer_service = BinaryTransferService(factory, store)
-    req: dict[str, Any] = {"publication": call_id}
+    req: dict[str, Any] = {"publication": call_id, "actor": sql_actor(actor, initiated_by)}
     binding = canonical_digest(
         [actor.user_email, actor.agent_id, actor.conversation_id, actor.session_id, executor_id]
     )
@@ -521,6 +580,13 @@ async def executor_sql(
                 and assigned != {alias: row.artifact_id for alias, row in bases.items()}
             ):
                 return sql_error("sql_invalid_executor_result")
+            if not result.is_error and (commit or save) and metadata.get("sql_guards") != 1:
+                # An executor older than current_actor() and cognis_guard would
+                # publish writes, or datasets derived from them, that a guard rejects.
+                return sql_error(
+                    "executor_sql_unavailable",
+                    message="Nothing was published: update the executor to write data sources.",
+                )
             if result.is_error or not (commit or save):
                 if result.is_error and (commit or save) and delivery:
                     message = "Nothing was published. Retry the publication."

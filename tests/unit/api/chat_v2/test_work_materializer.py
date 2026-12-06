@@ -6164,7 +6164,7 @@ async def test_set_based_category_summary_matches_exact_filtered_semantics(
                     filename="active.txt",
                     owner_email="alice@example.com",
                     mime_type="text/plain",
-                    status="ready",
+                    status="attached",
                 ),
                 ArtifactRecordRow(
                     artifact_id="artifact-foreign",
@@ -6173,7 +6173,7 @@ async def test_set_based_category_summary_matches_exact_filtered_semantics(
                     filename="foreign.txt",
                     owner_email="bob@example.com",
                     mime_type="text/plain",
-                    status="ready",
+                    status="attached",
                 ),
                 ArtifactRecordRow(
                     artifact_id="artifact-deleted",
@@ -6182,7 +6182,7 @@ async def test_set_based_category_summary_matches_exact_filtered_semantics(
                     filename="deleted.txt",
                     owner_email="alice@example.com",
                     mime_type="text/plain",
-                    status="ready",
+                    status="attached",
                     deleted_at=from_time,
                 ),
             ]

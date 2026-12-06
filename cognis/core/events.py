@@ -189,9 +189,16 @@ class EventBus:
         self._handler_error_counts: dict[int, int] = {}
         self._resilient_handlers: set[EventHandler] = set()
 
-    def subscribe(self, event_type: EventType, handler: EventHandler) -> None:
-        """Register a handler for a specific event type."""
+    def subscribe(
+        self, event_type: EventType, handler: EventHandler, *, resilient: bool = False
+    ) -> None:
+        """Register a handler for a specific event type.
+
+        A resilient handler stays subscribed after repeated failures.
+        """
         self._handlers[event_type].append(handler)
+        if resilient:
+            self._resilient_handlers.add(handler)
 
     def subscribe_all(self, handler: EventHandler, *, resilient: bool = False) -> None:
         """Register a handler for all event types."""

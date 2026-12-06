@@ -249,7 +249,9 @@
       const status = item?.status === 'completed' ? 'completed' : item && FAILED_RUN.has(item.status) ? 'failed' : null;
       if (!status) return;
       if (run?.runId === runId) run = { label, status, runId, error: status === 'failed' ? item?.error || 'The run did not complete.' : '' };
-      progress({ status, run_id: runId, error: status === 'failed' ? 'The run did not complete.' : null });
+      // The view gets the document's own error() text, never a server diagnostic.
+      const own = item?.error_source === 'document' ? item.error : null;
+      progress({ status, run_id: runId, error: status === 'failed' ? own || 'The run did not complete.' : null });
       end();
     });
   }

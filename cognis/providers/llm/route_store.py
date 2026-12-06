@@ -23,6 +23,7 @@ from cognis.store.models import (
     InferenceBinding,
     InferenceRoute,
     ModelRouting,
+    Session,
     SystemAgentOverride,
 )
 
@@ -41,6 +42,9 @@ class RoleSelection:
     provider_id: str | None
     owner: str
     reasoning_effort: str | None
+    # Scope that configured the binding; its named route resolves there, so a
+    # user's same-named private route cannot replace an admin's global binding.
+    binding_owner: str
 
 
 class InferenceRouteStore:
@@ -85,10 +89,15 @@ class InferenceRouteStore:
         config: NamedRouteConfig,
         *,
         owner: str,
+        current_owner: str | None = None,
         route_id: str | None = None,
         expected_revision: int | None = None,
     ) -> NamedRoute:
-        """Create or compare-and-swap an owner-scoped validated route."""
+        """Create or compare-and-swap an owner-scoped validated route.
+
+        ``current_owner`` names the stored owner when an update moves the route
+        to ``owner``; it defaults to ``owner``.
+        """
         async with self.sessions() as session:
             if route_id is None:
                 row = InferenceRoute(
@@ -104,19 +113,24 @@ class InferenceRouteStore:
             else:
                 if expected_revision is None:
                     raise ValueError("An expected revision is required")
+                current_owner = current_owner or owner
                 current = await session.get(InferenceRoute, route_id)
-                if current is None or current.owner_email != owner:
+                if current is None or current.owner_email != current_owner:
                     raise ValueError("Inference route not found or not owned")
-                if current.name != config.name:
+                # Narrowing a global route to one user removes it for everyone else.
+                if current.name != config.name or (
+                    current_owner == SYSTEM_USER_EMAIL and owner != SYSTEM_USER_EMAIL
+                ):
                     await self.assert_unreferenced(session, current)
                 result_row = await session.execute(
                     update(InferenceRoute)
                     .where(
                         InferenceRoute.route_id == route_id,
-                        InferenceRoute.owner_email == owner,
+                        InferenceRoute.owner_email == current_owner,
                         InferenceRoute.revision == expected_revision,
                     )
                     .values(
+                        owner_email=owner,
                         name=config.name,
                         config=config.model_dump(mode="json"),
                         revision=expected_revision + 1,
@@ -157,6 +171,14 @@ class InferenceRouteStore:
             .limit(1)
         ):
             raise ValueError("Route has session bindings; retain its name")
+        override_owners = await session.scalars(
+            select(Session.user_email).where(
+                Session.model_override == reference,
+                Session.status.in_(("active", "idle")),
+            )
+        )
+        if any(resolves_to_route(owner) for owner in override_owners):
+            raise ValueError("Route is selected by a live session; switch its model first")
 
         def contains(value: Any) -> bool:
             if isinstance(value, dict):
@@ -207,7 +229,9 @@ class InferenceRouteStore:
             if global_only:
                 raise ValueError("Configure global companion models in Settings → Routing")
             return None
-        return RoleSelection(selected.model, selected.provider_id, owner, reasoning)
+        return RoleSelection(
+            selected.model, selected.provider_id, owner, reasoning, selected.owner_email
+        )
 
     @staticmethod
     def _route(row: InferenceRoute) -> NamedRoute:

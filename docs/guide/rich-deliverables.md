@@ -16,6 +16,53 @@ visual structure improves understanding.
 
 The figures are fictional planning assumptions, not observed performance.
 
+## Interactive maps
+
+The `map` block shows places from a data source: family events, trips,
+properties, or outings. Its required `points` binding or query returns rows
+with a unique `id`, `lat`, and `lon`; both coordinates may be null for an
+unlocated place. Optional `label`, `kind`, `detail`, and photo artifact ID
+columns enrich the popup. At most 10,000 rows are accepted. `kinds` supplies
+category labels, chart-hue colours and icons; `link` opens a declared text
+parameter from a row column. An `image_purpose` grants the owner's matching
+photos to every document reader.
+
+Optional `add_action`, `move_action`, and `point_actions` use ordinary document
+actions. Add and move must map both `lat` and `lon` to number inputs; every
+input mapped to either coordinate must accept decimals and cover its full
+geographic range. Add maps only these two
+columns; move must also map the point's `id` to a text input and can map other row columns. The reader explicitly enters add
+or move mode and confirms a form;
+mapped values are untrusted and workflows must validate them. The viewer fits
+the initial view to data and offers clustering, category filters and search.
+Maps use Cognis-proxied, cached OpenStreetMap tiles, never direct third-party
+browser requests; attribution is shown. Operators can set `COGNIS_MAP_TILE_URL`
+or disable tiles with an empty value. Exports contain the authored Markdown
+`fallback` or a static note, not map rows or a map image.
+
+## Interactive calendars
+
+The `calendar` block shows dated events from a data source in a month view and
+an agenda of upcoming events: anniversaries, trips, deadlines or bookings. Its
+required `events` binding or query returns at most 10,000 rows with a unique
+`id`, a `YYYY-MM-DD` `date` and a `title`; optional columns are an inclusive
+`end` (at most 366 days after `date`), `category`, `detail` and `repeat`.
+`categories` supplies labels and chart-hue colours; `link` opens a declared
+text parameter from a row column.
+
+A row whose `repeat` is `yearly` (or that inherits the block's `repeat:
+"yearly"`) appears every year on its day from the original date on, with its
+number: the category's `anniversary` label such as `{n}. narozeniny`, or a
+generic anniversary label. February 29 falls on February 28 in other years.
+
+Optional `add_action` and `event_actions` use ordinary document actions.
+`add_action` maps only `date` to text inputs with `max_length` of at least 10;
+the reader enters add mode and clicks a day, and the form receives that day as
+`YYYY-MM-DD`. Mapped values are untrusted and workflows must validate them.
+Readers switch months, jump to today, filter categories and search titles; on
+phones the month shows dots and a tapped day lists its events. Exports contain
+the authored Markdown `fallback` or a static note, never event rows.
+
 ## Pages and tabs
 
 Use `pages` for dashboards and microapps with separate working areas, such as
@@ -112,6 +159,8 @@ page indices, for example `$.pages[1].blocks[0]`.
 | Pages | 2–8 |
 | Payload size | 1,000,000 bytes |
 | Data sources / params | 16 / 24 |
+| Actions / inputs per action | 128 / 24 |
+| Buttons per `actions` panel | 12 |
 
 The payload size counts compact UTF-8 JSON of an inline payload, and the file as
 given for `payload_artifact` and drafts, so write large payloads as compact JSON.
@@ -122,7 +171,9 @@ Composition hints flag a page with more than 64 blocks and a dashboard with
 more than 40 blocks and no pages.
 
 A viewer page evaluates within the 5-second worker deadline and returns at most
-2 MB of evaluated data. Whole-document evaluation for exports, previews,
+2 MB of evaluated data, including the enum choices and bound defaults of every
+declared action. Each distinct choice list counts once, however many actions
+bind it; a run evaluates only its own action. Whole-document evaluation for exports, previews,
 document chat, saved defaults and authoring checks gets 20 seconds and 2 MB per
 page of the document. PDF rendering runs in a separate process with a 1.5 GiB
 address-space ceiling, at most two at a time per controller and a 90-second
@@ -349,7 +400,89 @@ as text and quoting/dialect may normalize. JSON must be an array of objects and
 formatting and key order may normalize. Use `artifact_write` with a patch for a
 JSON object. Prefer DuckDB or Parquet for frequently written data.
 
-Artifact-only calls run in the controller pool without external access. For
+A statement can refuse a change with DuckDB's `error()`, for example
+`SELECT CASE WHEN … THEN error('Osoba už má vlastního otce.') END`. The batch
+then publishes nothing and returns code `sql_user_error` with that text as
+`message`, reduced to one line without control or format characters and to at
+most 500 characters. A failed action run shows the text as written to everyone
+who can see the run, including link visitors, so include only what they may
+read. Only a call to `error` by its plain name counts, also inside stored views
+and macros.
+
+`current_actor()` returns who runs the batch: the agent ID for an agent's call,
+or `user:<email>` for a document action and for an edit a reader asks for in
+document chat. Cognis sets
+it for every batch; neither call arguments nor a macro of the same name in a
+source can change it, and a batch cannot create or replace macros. Store it in
+an `updated_by` column, or compare against it in checks.
+
+A DuckDB source can enforce its own rules with a view named `cognis_guard` that
+returns a `problem` column. After the batch's statements run and before anything
+is published, Cognis reads the guard of every DuckDB source the batch wrote. When
+the view returns a row, the batch publishes nothing and returns
+`sql_user_error` with that row's `problem` as `message`, bounded like `error()`.
+Without the view nothing changes. For example:
+
+```sql
+CREATE VIEW cognis_guard AS
+SELECT 'Item ' || id || ' can only be closed by its owner.' AS problem
+FROM items
+WHERE state = 'done' AND updated_by = current_actor() AND owner <> current_actor();
+```
+
+Create the guard with a `data_sql` batch that writes the source, for example
+`CREATE OR REPLACE VIEW j.cognis_guard AS …`, or ship it in the file you
+publish (a file built outside Cognis needs a placeholder
+`CREATE TEMP MACRO current_actor() AS ''` before the view, because DuckDB binds
+a view's functions when the view is created). Cognis reads the guard as it
+stands after the batch, so a batch that creates, replaces or drops
+`cognis_guard` is checked against its new definition, and anyone who can write
+the source can change its guard. A guard that cannot be read, for example
+without a `problem` column or after a batch renamed a column it uses, fails the
+batch with `sql_invalid_guard`; replace the guard in the same batch as such a
+migration.
+
+A batch that writes an attached DuckDB or SQLite source can also change its
+schema, naming every object through the source alias: `CREATE [OR REPLACE]
+TABLE|VIEW j.name` (also `CREATE TABLE … AS SELECT` and `IF NOT EXISTS`),
+`DROP TABLE|VIEW [IF EXISTS] j.name`, and `ALTER TABLE j.name ADD|DROP|RENAME
+COLUMN` or `RENAME TO`. Each such statement publishes a new revision with
+`commit`, together with the batch's other changes, so a migration that creates a
+table, copies the rows, drops the old one and renames a column is one revision.
+Inside a view name tables without the alias (`FROM items`, not `FROM j.items`),
+because the next call can attach the source under another alias. Read-only
+sources, objects outside the written source, names starting with `__cognis_`,
+macros and `CASCADE` stay refused with `sql_disallowed_statement` or
+`sql_read_only_source`.
+
+Every other DuckDB failure returns `sql_invalid_statement` with the DuckDB
+`error_class` and the zero-based `statement_index` of the failing statement in
+the batch. A batch that does not parse also returns DuckDB's parser message,
+which quotes only the submitted SQL. The common binding mistakes (an unknown
+column, table, function or type, a column missing from `GROUP BY`, a wrong
+number of inserted values) return DuckDB's summary line when every name in it
+appears in the failing statement. All other errors withhold DuckDB's text,
+because it can contain source values, file paths, parameter values or names
+that DuckDB took from rows, such as the first line of a CSV without a header.
+Messages are at most 1000 characters. Invalid arguments return
+`sql_invalid_arguments` with the `argument` and the reason in `message`.
+
+To create a new DuckDB artifact, send `CREATE TABLE` and `INSERT` statements with
+`save_as: {"format": "duckdb"}`, with or without sources. When `sql` is not a
+single `SELECT`, `save_as` publishes every table the call created, with its
+constraints; temporary tables and sources are not included. In an executor
+session, run the statements first; `save_as` without `sql` then publishes every
+table the session created. `save_as.table` saves one session table and a single
+`SELECT` saves its result, as a table named `data`.
+
+Artifact-only calls run in the controller pool without external access, on one
+thread with a 512 MB DuckDB buffer budget and 64 MB of spill space; dashboard
+queries get the same budget. A statement over it fails with
+`evaluation_memory_limit`. The budget follows the query plan as well as the
+data. In plans measured with DuckDB 1.4.3, each hash-join build input kept up to
+about 8 MiB until the statement ended, even for a few rows, and each `UNION ALL`
+branch inside an `IN` or `NOT IN` subquery was one such input, so a view of
+about 50 of these checks over a 4 MB file reserved roughly 400 MB. For
 large, local, or external datasets, open an executor session, then use `save_as`
 to publish a Parquet or DuckDB dataset for a dashboard to bind. Sessions support
 signed extensions through the executor, expire after 30 minutes idle, and do
@@ -553,8 +686,9 @@ with inputs prefilled from row columns:
 }]
 ```
 
-`inputs` maps declared number, text, boolean or enum action inputs to row
-columns; file, date range and datetime inputs cannot be prefilled from a row.
+`inputs` maps declared number, text, boolean, enum or `image_crop` action
+inputs to row columns; file, date range and datetime inputs cannot be prefilled
+from a row.
 The person can edit every prefilled value; labels, help, advanced sections,
 `required` and `require_any` work as in any action form. A cell that does not
 fit the input (text in a number input, a value that is not one of the enum
@@ -582,7 +716,14 @@ File inputs are required unless they declare `"required": false`; an optional
 file input without files reaches the workflow as an empty list.
 Each file is capped at 20 MiB, or 5 MiB through a public share link. `max_files`
 defaults to one and cannot exceed ten. Image bytes must match their declared
-type; unsupported image formats report an error.
+type; unsupported image formats report an error. Photos from iPhones are
+accepted as they come: a JPEG with an HDR gain map (MPF) counts as JPEG, and a
+HEIC/HEIF photo is converted to JPEG on upload (rotation applied, EXIF and
+location dropped, colour profile kept) whenever the input accepts `image/jpeg`,
+explicitly or through `image/*`. The workflow then receives a `.jpg` file with
+`mime_type` `image/jpeg`. Image and document inputs that do not accept JPEG
+reject HEIC; an input that accepts `application/octet-stream` stores it as an
+opaque file, unchanged, like any other bytes.
 
 The form supports selection, drop, camera capture, image previews and upload
 progress. Uploads use the same temporary attachment storage as chat. The server
@@ -600,6 +741,33 @@ the normal input grant for files admitted to that run, not for unrelated IDs in
 caller text. The run panel shows image thumbnails or file links.
 Uploads and submissions share the action's rate bucket; retrying a completed
 upload or admitted submission with the same key reuses its artifact/run.
+
+### Image crop inputs
+
+An `image_crop` input lets the reader choose a square part of a row's photo,
+for example the avatar crop of a profile photo:
+
+```json
+"inputs": {
+  "media": {"type": "text", "max_length": 64, "required": true},
+  "crop": {"type": "image_crop", "label": "Výřez"}
+}
+```
+
+A row action maps it to the row's photo column (an `art_…` artifact ID), for
+example `"inputs": {"media": "id", "crop": "photo"}`. The form shows that
+photo in a square frame; the reader drags it, zooms with the wheel, a pinch,
+the slider or `+`/`-`, and moves it with the arrow keys. The frame starts from
+the row's `<column>_crop` (here `photo_crop`), else the largest square a
+little above the centre. The photo must be one the reader may load (the
+block's `image_purpose` grant). The workflow receives `[x1, y1, x2, y2]`:
+the top left and bottom right corners in percent of the photo's width and
+height (0-100, hundredths), the same shape Gramps stores in a media
+reference's region. An `image_crop` input is required unless it declares
+`"required": false` (then it is null without a photo). The server accepts
+only four numbers from 0 to 100 with `x1 < x2` and `y1 < y2`; it does not
+check that the crop is square or which photo it belongs to, so the workflow
+keeps the photo from its own mapped input.
 
 ## Custom blocks
 
@@ -663,8 +831,9 @@ evaluation of the document's params, so it is refused while the data is
 unavailable, and it is refused if the params or the action change while the
 dialog is open. A confirmed run goes through the same admission as an action
 card: permissions, **Allow actions** on public links, idempotency, rate limits
-and the run audit. The view then gets the run's outcome, but no server
-diagnostics; those stay in the status line below the view. File inputs are not
+and the run audit. The view then gets the run's outcome and the text of a
+document `error()` check that refused it, but no server diagnostics; those stay
+in the status line below the view. File inputs are not
 available to custom views.
 
 `libraries` loads Chart.js 4 (`chartjs`) or d3 7 (`d3`) from the Cognis origin
@@ -697,6 +866,42 @@ export never run custom code: they show the block's title, its `media` image and
 its `fallback` Markdown, or "Interactive view. Open the live document to use
 it." The single-file export has no data endpoint and no Cognis origin to frame,
 so a frozen copy would show stale data and could not run actions.
+
+## Family tree
+
+`family_tree`, `person_profile`, `person_grid` and `photo_grid` turn a live
+document into a family-tree app: a pan-and-zoom tree of photo cards around one
+person, a person card with photo, life events, family, photos, notes and sources
+that opens on click (side panel on wide screens, sheet on phones), searchable
+people and a photo wall with a lightbox. Rows come from ordinary bind/query
+definitions over the document's data sources; photos are artifact IDs granted to
+readers by the blocks' `image_purpose`, like image columns. A person card can
+also list documents (PDFs and scans with a first-page preview, open and
+download), granted by the profile's own `document_purpose`. The tree's `home`
+query opens each reader on their own person: in that query only, `$viewer_email`
+is the signed-in reader's email (empty for link readers), so the family keeps the
+account-to-person mapping in its own data and readers receive only their own
+row. The tree draws partners as couples with the children under their own
+couple, siblings apart under their parents, and half siblings under their own
+couple. A `parents` row can carry `relation` (`birth`, `adopted`, `step`,
+`foster`, `unknown`; missing means birth): the birth parents continue the line of
+ancestors, other parents stand beside them with a dashed, labelled line.
+Any row with a `photo` can carry `photo_crop` (`[x1, y1, x2, y2]` in percent
+of the photo): avatars in the tree, the person grid, the profile header and the
+relatives list then show only that part. An `image_crop` action input lets a
+reader choose such a crop (see Image crop inputs).
+Exports never contain the family rows or photos these blocks show. `transient` params (the focused and the opened
+person) stay in the URL but not in remembered filters. A `data_table` column
+with `link: {param, value}` opens a person from any table. `language` (`cs` or
+`en`) sets the labels these blocks write. The full contract, row shapes and
+examples are the Rich skill's `genealogy.md`
+(`cognis/core/rich_assets/genealogy.md` in the source tree).
+
+For reproducible browser acceptance, run
+`uv run python tests/e2e/rich_genealogy_server.py` after
+`make build-standalone`. It binds only localhost:8275 with disposable storage,
+generates a synthetic family of about 1,100 people with portraits, and
+`GET /fixture` returns the private view URL and a `cognis_session` cookie value.
 
 ## Document chat
 

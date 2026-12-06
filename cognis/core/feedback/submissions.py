@@ -36,13 +36,16 @@ from cognis.models.workflow import Workflow, WorkflowState, canonical_workflow_d
 from cognis.store import feedback_models as rows
 from cognis.store.models import (
     Agent,
-    ArtifactRecordRow,
     Conversation,
     DirectTurnRequestRow,
     NotificationRow,
     Task,
 )
-from cognis.store.queries import create_conversation, get_deliverable_lineage_head
+from cognis.store.queries import (
+    create_conversation,
+    get_artifact_lineage_head,
+    get_deliverable_lineage_head,
+)
 
 if TYPE_CHECKING:
     from cognis.core.task_queue import TaskQueue
@@ -657,15 +660,10 @@ class Submissions:
                     )
                     head = latest.deliverable_id if latest is not None else None
                 else:
-                    head = await db.scalar(
-                        select(ArtifactRecordRow.artifact_id)
-                        .where(
-                            ArtifactRecordRow.lineage_id == source.lineage_id,
-                            ArtifactRecordRow.deleted_at.is_(None),
-                        )
-                        .order_by(ArtifactRecordRow.revision.desc())
-                        .limit(1)
+                    artifact_head = await get_artifact_lineage_head(
+                        db, source.lineage_id or source.source.content_ref
                     )
+                    head = artifact_head.artifact_id if artifact_head is not None else None
                 if (head or source.source.content_ref) != expected_head:
                     raise FeedbackError(
                         409, "source_head_changed", "Source head changed; reconfirm"

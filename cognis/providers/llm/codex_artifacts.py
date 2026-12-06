@@ -29,8 +29,9 @@ from cognis.core.attachment_compat import (
     inline_data_url,
     inline_size_error,
 )
-from cognis.models.artifact import ArtifactKind, ArtifactStatus
+from cognis.models.artifact import ArtifactKind
 from cognis.providers.llm.errors import MidStreamErrorCategory
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.queries import get_artifact_records
 
 logger = logging.getLogger(__name__)
@@ -501,11 +502,7 @@ def _artifact_reference_counts(messages: list[dict[str, Any]]) -> dict[_Artifact
 
 
 def _record_is_available(record: Any | None, *, now: datetime) -> bool:
-    if (
-        record is None
-        or record.status == ArtifactStatus.DELETED
-        or getattr(record, "deleted_at", None) is not None
-    ):
+    if record is None or not artifact_row_is_live(record):
         return False
     raw_expires_at = getattr(record, "expires_at", None)
     if raw_expires_at is None:

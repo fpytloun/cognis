@@ -89,9 +89,10 @@ workflow phases, effective-definition snapshots, and UI cutover are specified in
 
 - `tool_call` — render arguments and execute exactly one Cognis tool through the
   existing `execute_controller_tool` path.
-- `program` — execute literal, owner-reviewed Python through the PTC runtime,
-  with separately rendered JSON inputs, typed output, and an explicit
-  read-only tool-ID allowlist.
+- `program` — execute literal Python, configured by the owner or the owner's
+  own primary agent, through the PTC runtime, with separately rendered JSON
+  inputs, typed output, and an explicit tool-ID allowlist that is read-only
+  unless the step opts into side effects.
 - `condition` — evaluate a deterministic expression and route to a named step or
   continue.
 - `complete` — finish the workflow/task without an LLM, including silent no-op
@@ -220,6 +221,7 @@ class ProgramStepConfig:
     output_schema: dict[str, Any] # JSON Schema object
     tools: list[str]              # canonical stable tool IDs; [] is valid
     limits: ProgramLimits | None = None
+    allow_side_effects: bool = False  # omitted from stored JSON when false
 
 
 class ProgramLimits:
@@ -233,9 +235,15 @@ class ProgramLimits:
 top-level `type: object`. `limits` only tightens runtime-configured ceilings;
 omitted values do not create a new quota or expand the runtime policy. The
 `tools` list is explicit, canonical, unique, and checked against the active
-registry. Only tools marked `read_only=true` are accepted in this initial
-workflow integration. Model-backed `memory` and `knowledgebase` categories are
-also rejected so the program path does not recursively invoke model inference.
+registry, using the same Cognis tool classification the runtime plan applies
+(an MCP `readOnlyHint` alone never makes a tool read-only). By default only
+read-only tools are accepted. `allow_side_effects: true` accepts write-capable
+tools from the allowlist too, mirroring `tool_call.allow_side_effects`; the
+flag is omitted from stored JSON when false, so existing workflow and step
+digests keep their bytes. Model-backed `memory` and `knowledgebase` categories,
+model-invoking tools, recursive kernels and turn-control tools are rejected
+either way, so the program path does not recursively invoke model inference.
+When the plan contains a write-capable tool, nested calls run one at a time.
 
 Program source is versioned workflow configuration. It is not Jinja-rendered
 and must not contain interpolated workflow values, tool output, or secrets.
@@ -257,18 +265,48 @@ ambiguous interruption or restart; recovery must reconcile evidence first.
 Existing `on_error` policy applies to execution, input/output validation, and
 runtime failures.
 
-An agent-composed program is a candidate, not permission to run code. It must
-be reviewed and accepted as pinned workflow configuration through the existing
-owner-configured workflow/task path before execution or scheduling. The
-workflow engine rejects an agent-composed execution. This approval of the
-configuration does not bypass normal approval for nested tool calls.
+A program runs only from a pinned workflow whose task (and, for a scheduled
+task, schedule) carries a granting origin: `owner_configured` (the owner in the
+UI or API) or `owner_delegated` (the owner's own primary agent, in a turn the
+owner's authenticated input started in the owner's root chat, through
+`create_task`, `manage_schedules`, `compose_and_run_workflow`, `update_task`
+or `update_workflow`). `agent_creation_origin` in
+`cognis/core/workflow_step_scope.py` owns that decision; shared agents used by
+another user, other users' agents, unverified senders on an open channel,
+system-initiated turns, delegated children, task steps, task-control chats and
+managed agent or channel conversations produce `agent_composed`, and the
+workflow engine rejects their program steps before dispatch. Replacing a
+task's workflow or editing a referenced workflow re-derives the origin of the
+affected tasks and schedules from the editing agent the same way. Both granting
+origins declare `authorized_by: owner_configured` to Intaris (the frozen v1
+wire contract); the step run's `runtime_info` records `scope_authority` and
+`scope_authorizing_agent_id` (`configured_by_agent_id` of the schedule or task,
+else `tasks.created_by_agent_id`) as local audit. `refresh_scope_origin` still
+rechecks the persisted task and schedule rows and the schedule's current
+workflow digest after pinning. Configured authority does not bypass normal
+evaluation and approval of nested tool calls: only the program's own
+`python_execute` call is declared to Intaris as the step, and every nested
+call is evaluated on its own in the step session.
 
-This is arbitrary Python in the executor, not a sandbox. The read-only tool
-allowlist does not prevent code from using Python's ordinary filesystem,
-network, or process capabilities available in that executor, including direct
-network calls outside the Cognis tool API. PTC is intended for bounded,
-predictable read/filter/aggregate work; use native tools and
-normal workflow steps for writes, adaptive decisions, and high-impact actions.
+A schedule's `retry_failed_tasks` does not schedule an early retry of a failed
+attempt in which a write-capable deterministic step (`tool_call` or `program`
+with `allow_side_effects`) may have dispatched and did not complete
+(`approved` without `tool_error`): an error, a timeout, an ambiguous or crashed
+dispatch, or a program that stopped part way, whatever `on_error` or
+`fail_on_error` did, may have applied effects that must be reconciled first. The schedule still fires at its next
+regular time. Completed writes have a known outcome; a retry reruns the whole
+task as it does for `run` steps. The authorizing agent lives only in
+`configured_by_agent_id`, set by the agent's own `create_task`,
+`compose_and_run_workflow`, `manage_schedules`, `update_task` or
+`update_workflow` call; an owner edit of a referenced workflow clears it on
+dependent tasks and schedules, and a rerun keeps the cleared value. `update_task` writes a workflow change only while the task still
+runs the workflow its authority decision read.
+
+This is arbitrary Python in the executor, not a sandbox. The tool allowlist
+does not prevent code from using Python's ordinary filesystem, network, or
+process capabilities available in that executor, including direct network
+calls outside the Cognis tool API. PTC is intended for bounded, predictable
+work; use `run` steps for adaptive decisions.
 
 The runtime tool description, runtime-guide renderer, workflow guidance, and
 upstream-source attribution have one owner in
@@ -406,6 +444,13 @@ steps.<name>.attachments
 result.*        # current tool result, only while rendering tool summaries/outputs
 ```
 
+`task.*` holds `id`, `agent_id`, `title`, `description`, `expected_output`,
+`source_type` and `source_ref`; `task.agent_id` is the agent running the task,
+so one stored workflow can serve several agents. `vars.*` are the `vars` of the
+task's schedule (`manage_schedules` `vars`, or `task_template.vars` in the API),
+a JSON object copied into each task the schedule creates, its precheck included.
+Retries and reruns keep them. Tasks without a schedule have no vars.
+
 The context must not expose:
 
 - credentials or secret payloads;
@@ -471,7 +516,9 @@ On resume:
   read-only;
 - an `executing` side-effecting `tool_call` must pause/fail for operator review
   unless the tool exposes a verified idempotency contract and the same
-  idempotency key can be safely reused.
+  idempotency key can be safely reused;
+- an `executing` program is never replayed; it fails as ambiguous and records
+  `ambiguous_side_effect`.
 
 The deterministic substate (`rendering`, `executing`, `persisted`) is stored in
 the existing `StepRun.runtime_info` envelope. It does not expand the global
@@ -483,6 +530,114 @@ never dispatched.
 Runtime execution and restart recovery use the pinned effective workflow
 definition from Spec 37 when present. This prevents a workflow edit from changing
 the deterministic template or branch graph of an in-flight task.
+
+## Schedule Precheck
+
+A schedule with `precheck` enabled runs its workflow's leading deterministic
+steps when it fires, before any task exists
+(`WorkflowEngine.run_schedule_precheck`, contract in
+`cognis/core/schedule_precheck.py`). The steps run through the same
+`_execute_deterministic_step` path, rendering, Intaris workflow declaration,
+side-effect policy and program authority as in a task, with these differences:
+
+- no step runs, task events or receipts are written; outputs carry
+  `metadata.precheck_fire_id`;
+- the declaration uses the fire's reserved task ID; the per-step identity is
+  derived from the fire, the precheck attempt and the step name;
+- calls use one hidden task-type conversation per schedule (context ref = the
+  schedule ID) with one root session per UTC day, agent and profile;
+- every call is unattended: an Intaris escalation is a denial.
+
+The precheck stops at the first step a task has to run: a `run` or `gate`
+step, a `complete` step that is not a silent completed finish, a backward
+route, or the end of the workflow. The scheduler then creates the task with
+the seeded, pinned `WorkflowState` (the state the task's own run of the same
+steps would have reached), so the task continues at that step. A silent,
+completed `complete` step settles the fire as `idle` without a task. Any step
+failure, whatever its `on_error`, is a precheck failure: no task, backoff,
+`consecutive_check_errors`, and auto-disable after the configured limit.
+Workflows whose steps continue a deterministic step's session are rejected.
+
+Recovery is owned by the scheduler's fire row (`schedule_fires.precheck`). The
+precheck calls `before_write` before it dispatches a call that may write (a
+non-read-only tool, a `data_sql` call with `commit`, `save_as`, `session`,
+`open` or `close`, or a program with `allow_side_effects`). A precheck
+interrupted before that point runs again as a new attempt; one interrupted
+after it fails with `interrupted` and is never replayed. A finished work
+outcome is stored on the fire before the task is created, so a reclaim creates
+the task from it without running the precheck again.
+
+The scheduler checks the schedule's persisted `creation_origin` on every fire
+after the fire's own precheck record, and resolves the workflow through the
+project-aware registry. A schedule outside `GRANTING_ORIGINS`, or without an
+available stored workflow, creates its task as before and records the check as
+`bypassed`. Before each call, `refresh_scope_origin(..., schedule_precheck=True)`
+rechecks the schedule row and the digest of its current workflow against the
+pinned definition (there is no task row yet), so a concurrent edit demotes the
+running precheck like a task.
+
+The hidden session is continued or rotated by `_continue_shared_session`, the
+same helper deliverable action keys use; each caller keeps how it finds the
+session and when it rotates.
+
+### Triggers, coalescing and wake times
+
+A precheck schedule has one condition (its precheck) and several triggers: its
+cron or interval occurrence (none for `schedule_type: trigger`), document
+triggers and the precheck's wake time.
+
+- `schedules.trigger_lineages` lists artifact or deliverable lineages (not on
+  one-shot schedules). The scheduler subscribes to the existing
+  `lineage_changed` cluster signal. Only the controller that committed a head
+  acts on it (`committed_here`, set by `LineageEvents.publish` and never by
+  PostgreSQL notify; the subscription is resilient, so a database outage does
+  not remove it), so one revision requests one check however many
+  controllers hear it; lineage events stay best effort, and a controller
+  stopping between the commit and that delivery loses the request (a cron or
+  interval schedule's cadence covers it; a trigger-only schedule waits for the
+  next revision or its saved wake time). A new head (not `deleted`) sets
+  `schedules.recheck_requested_at` on each listening schedule
+  (`ScheduleFireStore.request_recheck_for_lineage`) unless the schedule wrote
+  it: an agent-authored revision whose conversation is the schedule's hidden
+  precheck conversation (context ref = schedule ID), a step conversation of
+  one of its tasks, or, for a step deliverable, whose step run belongs to one
+  of its tasks. A person's edit is never the schedule's own. Lineages are
+  validated as readable by the schedule's agent for its owner when they are
+  set, and a revision ID is stored as the lineage it belongs to.
+- `recheck_requested_at` is the one pending check per schedule. A request
+  never moves `next_fire_at` (the claimed occurrence stays the settlement CAS
+  key). Starting a new precheck attempt (`begin_precheck`) clears it, so
+  changes committed before the check reads are covered and later ones request
+  exactly one more; a reclaim that reuses a saved outcome keeps newer
+  requests. Due schedules include pending requests that may run
+  (`schedule_recheck_ready`: not a one-shot, not in a failed-check backoff;
+  those requests wait for the scheduled fire, which clears them);
+  `begin_recheck` moves `next_fire_at` to now under the schedule's fire lease
+  only when that holds and no task of the schedule is active, and a terminal
+  event of the schedule's task wakes the scheduler. Every settlement that
+  advances the schedule wakes the timer, so a near wake time is not delayed by
+  its bounded sleep. A regular fire skipped because the schedule's task still runs
+  also sets the request. Two schedules that write each other's watched
+  lineage trigger each other; avoid no-op revisions in such loops.
+- A precheck step output named `next_wake_at` (ISO date and time; naive means
+  UTC; empty means none; anything else fails the check with
+  `invalid_wake_time`) is returned in UTC on `PrecheckIdle`/`PrecheckWork`;
+  the latest one wins. After the fire, `next_fire_at` is the earlier of the
+  next occurrence after now and a wake time in the future. Cron schedules keep
+  their wall-clock occurrences; an interval schedule counts its interval from
+  its latest check, so extra checks never lengthen the time between checks. A
+  work outcome stores the wake time on the fire with its seeded state, and
+  every settlement of the fire (also a reclaim) uses it. Only an edit that
+  changes the value of `schedule_type`, `cron_expr`, `interval_seconds`,
+  `one_shot_at`, `timezone` or `enabled` recomputes `next_fire_at`
+  (`timing_changed`; the edit form resends unchanged timing), in the same
+  transaction as the edit (`next_fire_for_update`, for the API and the tool), so
+  no fire is claimed against the previous time once the new timing is visible;
+  other edits keep the pending fire, so a wake time and the occurrence a
+  running fire settles against survive them.
+- The 204 downgrade drops triggers and pending requests and keeps trigger-only
+  schedules disabled as daily intervals; a cron or interval schedule may keep
+  one already computed wake time.
 
 ## Authoring Guidance
 

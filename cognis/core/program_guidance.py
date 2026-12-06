@@ -47,12 +47,15 @@ PROGRAM_ROUTING_GUIDANCE = """\
   writing the loop; do not guess nested field layouts. A nested call returns a
   `ToolValue` with parsed JSON in `.data` (`None` for non-JSON or truncated
   output; then read `.text`) plus `.is_error` and `.truncated`.
-- Catch errors per nested call and emit completed results together with the
-  errors, so one failure does not lose finished work.
+- A failed nested call (tool error, denial, timeout) raises `ToolExecutionError`.
+  Catch it per call and emit completed results together with the errors, so one
+  failure does not lose finished work. An exception in your own code keeps the
+  kernel and its variables.
 - After the first call, pass `expected_generation` set to the previous result's
-  `kernel_generation` (or the value from `python_kernel_status`). A
-  `stale_generation` rejection or a `state_lost_reason` means earlier variables
-  are gone: rebuild them, omitting `expected_generation` or passing the new value.
+  `kernel_generation` (or the value from `python_kernel_status`). Without a live
+  kernel the call runs in a fresh one and `state_lost_reason` says why earlier
+  variables are gone: rebuild them. `stale_generation` means a live kernel holds
+  other state: check `python_kernel_status` before running against it.
 - Do not start nested agents.
 - Finish with `await cognis.emit(json_value)`; printing is diagnostic, not completion.
 - Keep credentials out of `inputs`; Python code can inspect every value it receives.
@@ -66,12 +69,16 @@ PROGRAM_ROUTING_GUIDANCE = """\
 WORKFLOW_PROGRAM_GUIDANCE = """\
 ## Program workflow steps
 
-- Use a `program` step for a reviewed bounded read/filter stage with predictable
-  flow; use `run` for judgment and prefer existing direct steps for writes or
-  approval-sensitive actions. Provide its required description of what runs and
-  why. Declare canonical tool IDs, typed inputs, a required output schema, a
-  stopping condition, and optional downward-only limits. Pass data through
+- Use a `program` step for a bounded stage with predictable flow; use `run` for
+  judgment. Provide its required description of what runs and why. Declare
+  canonical tool IDs, typed inputs, a required output schema, a stopping
+  condition, and optional downward-only limits. Pass data through
   `program.inputs`; never interpolate data or tool output into source.
+- A failed nested call raises `ToolExecutionError`; a caught one lets the
+  program continue, so emit which checks failed. Uncaught, it fails the step.
+- Allowlisted tools must be read-only unless the step sets
+  `allow_side_effects: true`. Set it only when the step is meant to write;
+  every nested call is still evaluated on its own.
 - Do not include model-invoking memory/knowledge tools or nested agents in a
   workflow program's tool allowlist, or call inference APIs from workflow code.
 - Never pass credentials or other secrets as program inputs.
@@ -79,9 +86,11 @@ WORKFLOW_PROGRAM_GUIDANCE = """\
   `await cognis.emit(json_value)` becomes `steps.<name>.outputs`; missing
   required data follows the existing `on_error` behavior. A nested approval suspends the same live
   execution and is not success or failure. Each new attempt starts fresh.
-- Treat agent-composed code as a candidate. Review and accept the versioned,
-  pinned code/configuration before enabling execution or scheduling it. Never
-  replay an uncertain attempt or use self-editing code."""
+- A program runs only in a task or schedule the owner configured or the
+  owner's own primary agent created from the owner's chat; delegated children,
+  shared agents and managed conversations cannot authorize one. An
+  interrupted program is never replayed: reconcile its effects before running
+  it again. Do not use self-editing code."""
 
 PROGRAM_COMPACTION_GUIDANCE = """\
 For Python execution, record the last observed kernel generation, useful

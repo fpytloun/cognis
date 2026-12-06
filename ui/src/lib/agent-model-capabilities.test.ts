@@ -30,7 +30,14 @@ describe('agent model capabilities', () => {
   });
   it('fails closed for undiscovered routes and missing target metadata', () => {
     expect(agentModelCapabilities(providers, [], 'cognis', 'cognis/chat')).toBeNull();
-    expect(agentModelCapabilities(providers.slice(0, 1), routes, 'cognis', 'cognis/chat')).toBeNull();
+    const withoutModel = [providers[0], { ...providers[1], models: [] }] as LLMProvider[];
+    expect(agentModelCapabilities(withoutModel, routes, 'cognis', 'cognis/chat')).toBeNull();
+    expect(agentModelCapabilities([], routes, 'cognis', 'cognis/chat')).toBeNull();
+  });
+  it("ignores another user's private target, which never serves this user", () => {
+    expect(agentModelCapabilities(providers.slice(0, 1), routes, 'cognis', 'cognis/chat')).toEqual({
+      reasoning_efforts: ['default', 'low', 'high', 'max'], supports_fast_mode: true
+    });
   });
   it('preserves direct-provider and default-model lookup', () => {
     expect(agentModelCapabilities(providers, routes, 'first', '')).toBe(providers[0].models[0]);

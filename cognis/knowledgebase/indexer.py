@@ -17,6 +17,7 @@ from cognis.knowledgebase.extraction import extract_artifact_bytes_bounded, imag
 from cognis.knowledgebase.image_extraction import extract_image
 from cognis.knowledgebase.vector import VectorPoint, sparse_vector_from_text
 from cognis.logging import get_logger
+from cognis.store.content_liveness import artifact_mirror_is_readable, artifact_row_is_live
 from cognis.store.coordination import DatabaseLeaseStore, Lease
 from cognis.store.models import (
     KnowledgebaseArtifactRow,
@@ -539,8 +540,10 @@ class KnowledgebaseIndexer:
             artifact = await get_artifact_record(session, job.artifact_id)
             if artifact is None:
                 raise RuntimeError("Knowledgebase attachment or artifact not found")
-            if artifact.status == "deleted":
-                raise _KnowledgebaseGenerationStale("canonical artifact was deleted")
+            if not artifact_row_is_live(artifact) or not await artifact_mirror_is_readable(
+                session, artifact
+            ):
+                raise _KnowledgebaseGenerationStale("canonical artifact is not live")
             attachment.status = "running"
             attachment.last_job_id = job.job_id
             attachment_metadata = dict(attachment.metadata_json or {})

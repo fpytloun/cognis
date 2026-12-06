@@ -478,7 +478,7 @@ def test_compose_workflow_plan_adds_candidate_guidance_when_ptc_is_enabled() -> 
     )
 
     prompt = str(llm.calls[0]["messages"][-1]["content"])
-    assert "program step may be proposed only as an untrusted candidate" in prompt
+    assert "program.allow_side_effects" in prompt
     assert "Program workflow steps" in prompt
 
 

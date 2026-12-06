@@ -1,0 +1,46 @@
+{
+  "workflow_id": "journal-collect",
+  "name": "Journal collect",
+  "description": "Runs the journal's due checks and commits each check's changes on its own. Deterministic, no LLM, never a task: the handlers react to the new revision through their journal trigger. Stored by the cognis-journal skill; vars: journal (lineage ID). journal_setup fills the program code and the tool allowlist.",
+  "tags": ["journal", "cognis-journal", "deterministic"],
+  "interaction": {"mode": "none"},
+  "steps": [
+    {
+      "name": "collect",
+      "type": "program",
+      "program": {
+        "language": "python",
+        "description": "Run the due journal checks, commit each check's statements on its own, then record the statuses and housekeeping.",
+        "code": "",
+        "inputs": {"journal": "{{ vars.journal }}"},
+        "input_schema": {
+          "type": "object",
+          "properties": {"journal": {"type": "string", "pattern": "^art_[0-9a-f]{32}$"}},
+          "required": ["journal"]
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "checks_run": {"type": "integer"},
+            "check_errors": {"type": "array", "items": {"type": "string"}},
+            "committed": {}
+          },
+          "required": ["checks_run", "check_errors"]
+        },
+        "tools": ["builtin:data_sql"],
+        "allow_side_effects": true,
+        "limits": {"wall_seconds": 240, "max_calls": 120, "concurrency": 1}
+      }
+    },
+    {
+      "name": "done",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "Checks collected into the journal.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "collection only"}
+      }
+    }
+  ]
+}

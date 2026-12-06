@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.artifact_access import readable_deliverable_ids
 from cognis.core.content_refs import authorize_deliverable_access
+from cognis.store.content_liveness import deliverable_readable_clause
 from cognis.store.document_people import person_may_read_document
 from cognis.store.document_visibility import published_lineage_clause, unmanaged_deliverable_clause
 from cognis.store.models import Conversation, DeliverableRow
@@ -46,7 +47,9 @@ async def readable_deliverables(
     rows = {
         row.deliverable_id: row
         for row in await session.scalars(
-            select(DeliverableRow).where(DeliverableRow.deliverable_id.in_(ids))
+            select(DeliverableRow).where(
+                DeliverableRow.deliverable_id.in_(ids), deliverable_readable_clause()
+            )
         )
     }
     if not rows:

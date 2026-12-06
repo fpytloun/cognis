@@ -20,7 +20,9 @@ from cognis.api.dashboard_issues import collect_dashboard_issues
 from cognis.api.models import LLMProviderRequest, LLMProviderUpdateRequest
 from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.provider_monitor import ProviderMonitor
+from cognis.providers.llm.availability import InferenceAvailability
 from cognis.providers.llm.errors import ProviderReauthorizationRequired
+from cognis.providers.llm.execution import provider_account_fingerprint
 from cognis.providers.llm.monitoring import MonitoringOptions, probe_connectivity, usage_severity
 from cognis.store.database import create_session_factory
 from cognis.store.models import (
@@ -92,6 +94,7 @@ class Source:
         self.calls = 0
         self.failure = False
         self.used = 85
+        self.limit_reached = None
         self.started = asyncio.Event()
         self.release = None
 
@@ -106,6 +109,8 @@ class Source:
             "ok": True,
             "source": "anthropic_subscription_usage",
             "fetched_at": datetime.now(UTC).isoformat(),
+            "allowed": None if self.limit_reached is None else not self.limit_reached,
+            "limit_reached": self.limit_reached,
             "primary": {
                 "used_percent": self.used,
                 "resets_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
@@ -258,6 +263,30 @@ async def test_failures_preserve_last_success_backoff_and_recover(factory):
     recovered = await monitor.get("claude", force=True)
     assert recovered.error is None
     assert recovered.alert_severity is None
+
+
+@pytest.mark.asyncio
+async def test_account_usage_with_capacity_lifts_recorded_inference_limits(factory):
+    sessions, _ = factory
+    await seed(sessions)
+    async with sessions() as session:
+        account = provider_account_fingerprint(await session.get(LLMProvider, "claude"))
+    availability = InferenceAvailability()
+    await availability.limit("claude-opus", block_seconds=4000, account=account)
+    await availability.limit(account, block_seconds=4000)
+
+    async def lift(provider):
+        await availability.clear_account_limits(provider_account_fingerprint(provider))
+
+    source = Source()
+    monitor = ProviderMonitor(sessions, source, capacity_observer=lift)
+    source.limit_reached = True
+    await monitor.get("claude", force=True)
+    assert await availability.limit("claude-opus") > 3000
+    source.limit_reached = False
+    await monitor.get("claude", force=True)
+    assert await availability.limit("claude-opus") == 0
+    assert await availability.limit(account) == 0
 
 
 @pytest.mark.asyncio

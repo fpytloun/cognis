@@ -16,6 +16,10 @@
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import AttachmentSaveButton from '$lib/components/AttachmentSaveButton.svelte';
   import CompactHeaderActions from '$lib/components/CompactHeaderActions.svelte';
+  import Trash2 from 'lucide-svelte/icons/trash-2';
+  import DeleteResourceDialog from './DeleteResourceDialog.svelte';
+  import { announceTrashed } from '$lib/library-trash';
+  import type { TrashScope } from '$lib/library';
   import RevisionSwitcher from '$lib/components/RevisionSwitcher.svelte';
   import DocumentLinkActions from '$lib/components/rich/DocumentLinkActions.svelte';
   import DocumentFavoriteButton from '$lib/components/DocumentFavoriteButton.svelte';
@@ -48,12 +52,16 @@
   import { privateDeliverableMediaUrl } from '$lib/rich-deliverable';
   import { hasRevisionHistory } from '$lib/deliverable-revisions';
   import { formatLabel, libraryHref, originLabel, type LibraryItem } from '$lib/library';
+  import { formatBytes } from '$lib/knowledge/format';
+  import DocumentLabels from './DocumentLabels.svelte';
   import type { Deliverable } from '$lib/types/api';
   import type { ShareLinkOptions } from '$lib/components/rich/share-options';
   import '$lib/components/rich/document-actions.css';
 
-  let { item, onRevision, onDirtyChange, onBusyChange, onClose, sidebarOpen, onSidebarChange, fullscreen = false }: {
+  let { item, onRevision, onDirtyChange, onBusyChange, onClose, onTrashed, sidebarOpen, onSidebarChange, fullscreen = false }: {
     item: LibraryItem; onRevision?: (item: LibraryItem) => void;
+    /** The document moved to Trash or came back from it (Undo); lists showing it reload. */
+    onTrashed?: () => void;
     onDirtyChange?: (dirty: boolean) => void; onBusyChange?: (busy: boolean) => void;
     onClose?: () => void;
     /** The host opens this Rich document edge to edge (see `readerPresentation`); a phone always does. */
@@ -83,6 +91,9 @@
   let feedbackBusy = $state(false);
   let detailsOpen = $state(false);
   let detailsReveal = $state(0);
+  let deleting = $state<TrashScope | null>(null);
+  // An older revision can go on its own; the current one only with its document.
+  const olderRevision = $derived(revisions.some((revision) => revision.id === item.id && !revision.is_latest));
   let reader = $state<HTMLElement>();
   const statusShell = $derived(fullscreen && item.kind === 'deliverable' && (loading || (!!error && !deliverable)));
   const leaveFullscreen = () => { if (onClose) onClose(); else void goto('/library'); };
@@ -99,6 +110,10 @@
   const isText = $derived(['text', 'markdown', 'csv', 'mermaid'].includes(kind ?? ''));
   const searchable = $derived(!loading && !editing && (item.kind === 'deliverable' || isText || ['html', 'pdf'].includes(kind ?? '')));
   const canMutate = $derived(!item.is_readonly && $auth.user?.role !== 'viewer');
+  // The owner reads a document in the conversation that wrote it: a managed child's output
+  // stays readable only there until a regular chat publishes it. The server verifies the
+  // conversation is the caller's own; published documents do not need it.
+  const accessorConversationId = $derived(item.kind === 'deliverable' && !item.is_readonly ? item.conversation_id ?? '' : '');
   provideDocumentSharing({
     get contentRef() { return item.kind === 'artifact' || item.kind === 'deliverable' ? item.id : null; },
     get canManage() { return canMutate && !!$auth.user?.email; },
@@ -224,6 +239,15 @@
   {/if}
 {/snippet}
 
+{#snippet deleteActions(size: 'inline' | 'sm')}
+  {#if item.can_trash && $auth.user?.role !== 'viewer' && !editing}
+    {#if olderRevision}
+      <span class="contents" data-menu-close><Button variant="ghost" {size} type="button" class="details-menu-item text-danger" onclick={() => { deleting = 'revision'; }}><Trash2 size={18} />Delete this revision</Button></span>
+    {/if}
+    <span class="contents" data-menu-close><Button variant="ghost" {size} type="button" class="details-menu-item text-danger" data-testid="reader-delete" onclick={() => { deleting = 'document'; }}><Trash2 size={18} />Delete</Button></span>
+  {/if}
+{/snippet}
+
 {#snippet artifactActions()}
   <!-- Each mode is its own keyed block: swapping the edit buttons for the menu in one if/else lost the new branch in production builds. -->
   {#key editing}
@@ -243,12 +267,33 @@
         <AttachmentSaveButton filename={item.title || 'artifact'} resolveUrl={async () => (await api.artifacts.signedUrl(item.id, 3600, 'download')).url} class="" label="Download" />
         <DocumentLinkActions internalUrl={libraryHref(item)} createLink={canMutate ? createPublicLink : undefined} defaultMode={viewEligible(item.format, item.title ?? '') ? 'view' : 'download'} shareLabel="Share link" />
         {#if !inWindow}<span class="contents" data-menu-close><Button variant="ghost" size="inline" aria-pressed={detailsOpen} onclick={toggleDetails}><Info size={18} />{detailsOpen ? 'Hide details' : 'Show details'}</Button></span>{/if}
+        {@render deleteActions('inline')}
       {/snippet}
     </CompactHeaderActions>
   {/if}
   {#if onClose}<Button variant="ghost" size="icon" class="document-icon-action" aria-label="Close resource" title="Close" disabled={busy} onclick={onClose}><X size={18} /></Button>{/if}
   {/key}
 {/snippet}
+
+{#if deleting}
+  {@const scope = deleting}
+  <DeleteResourceDialog kind={item.kind} id={item.id} {scope} name={scope === 'revision' ? `revision ${item.revision ?? ''}`.trim() : item.title || 'this item'}
+    onClose={() => { deleting = null; }}
+    onDeleted={(result) => {
+      // `scope` is derived from `deleting`: read it before clearing.
+      const revisionOnly = scope === 'revision';
+      deleting = null;
+      if (revisionOnly) {
+        const latest = revisions.find((revision) => revision.is_latest);
+        announceTrashed(result);
+        if (latest) void selectRevision(latest.id);
+      } else {
+        announceTrashed(result, () => onTrashed?.());
+        onTrashed?.();
+        leaveFullscreen();
+      }
+    }} />
+{/if}
 
 <svelte:window onbeforeunload={(event) => { if (dirty || busy || feedbackBusy) { event.preventDefault(); event.returnValue = ''; } }} />
 
@@ -289,13 +334,13 @@
       <FeedbackWorkspace>
       {#if loading}<p role="status" class="p-6 text-sm text-muted">Loading document…</p>
       {:else if item.kind === 'deliverable' && deliverable && RichView}
-        <RichView payload={deliverablePresentation(deliverable)} content={deliverable.content ?? ''} title={deliverable.title ?? ''} instanceId={deliverable.deliverable_id} mediaUrlFor={(key, revisionId) => privateDeliverableMediaUrl(revisionId ?? item.id, key)}
+        <RichView payload={deliverablePresentation(deliverable)} content={deliverable.content ?? ''} title={deliverable.title ?? ''} instanceId={deliverable.deliverable_id} {accessorConversationId} mediaUrlFor={(key, revisionId) => privateDeliverableMediaUrl(revisionId ?? item.id, key, accessorConversationId)}
           surface="embedded" hosted showHostedHeader conversational inLibrary
           fullscreenOnly={fullscreen || $isRichPhoneViewport}
           onCloseFullscreen={onClose ?? (() => { void goto('/library'); })}
           onCloseViewer={onClose ?? (() => { void goto('/library'); })}
           internalUrl={libraryHref(item)}
-          standaloneUrl={`${downloadBase}/view`}
+          standaloneUrl={`${downloadBase}/view${accessorConversationId ? `?${new URLSearchParams({ accessor_conversation_id: accessorConversationId })}` : ''}`}
           pdfUrl={`${downloadBase}/download.pdf`} htmlUrl={`${downloadBase}/download.html`}
           markdownUrl={['rich', 'markdown'].includes(item.format) ? `${downloadBase}/download.md` : ''}
           shareLinkCallback={canMutate ? createPublicLink : null}
@@ -310,6 +355,7 @@
             <!-- The toolbar's Details toggle is the control; this row is only for a phone's capsule, which drops it.
                  A window has neither: its title bar carries the one sidebar toggle. -->
             {#if !inWindow}<span class="contents" data-menu-close><Button variant="ghost" size="sm" type="button" class="details-menu-item" aria-pressed={detailsOpen} onclick={toggleDetails}><Info size={18} />{detailsOpen ? 'Hide details' : 'Show details'}</Button></span>{/if}
+            {@render deleteActions('sm')}
           {/snippet}
         </RichView>
       {:else if item.kind === 'artifact'}
@@ -338,6 +384,11 @@
             {:else if item.kind !== 'deliverable' && revisions.length > 1}{@render revisionControls()}
             {:else}Revision {item.revision ?? 1}{/if}
           </dd></div>
+          {#if item.revision_count != null && item.lineage_original_bytes != null}
+            <div data-testid="document-sidebar-storage"><dt class="text-quiet">All revisions</dt><dd class="mt-1 tabular-nums text-secondary">{item.revision_count.toLocaleString()} · {formatBytes(item.lineage_original_bytes)}</dd></div>
+          {/if}
+          <DocumentLabels {item} canEdit={canMutate} onSaved={(saved) => { item = { ...item, labels: saved.labels, labels_version: saved.labels_version }; }} />
+          <div data-testid="document-sidebar-last-opened"><dt class="text-quiet">Last opened</dt><dd class="mt-1 text-secondary">{item.last_accessed_at ? new Date(item.last_accessed_at).toLocaleString() : '—'}</dd></div>
           <div><dt class="text-quiet">Source</dt><dd class="mt-1 text-secondary">{originLabel(item.origin)}</dd></div>
           <div><dt class="text-quiet">Project</dt><dd class="mt-1 text-secondary">{#if item.project_id}<a class="inline-flex min-w-0 items-center gap-2 text-accent hover:underline" href={`/projects/${encodeURIComponent(item.project_id)}`}>
             <ProjectAvatar name={item.project_name || 'Project'} avatarUrl={item.project_avatar_url} icon={item.project_icon} color={item.project_color} class="h-6 w-6" />

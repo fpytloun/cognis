@@ -331,6 +331,7 @@
       payload={richPayload}
       liveMode={revisionView ? 'pinned' : 'follow'}
        instanceId={deliverable.deliverable_id}
+      {accessorConversationId}
       internalUrl={conversational && (!showLibraryLink || displayOnly) ? '' : `/library/deliverable/${encodeURIComponent(deliverable.deliverable_id)}`}
       mediaUrlFor={authenticatedMediaUrlFor}
       standaloneUrl={standaloneUrl}

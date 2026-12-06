@@ -759,6 +759,7 @@ async def test_delivery_sends_each_projected_chunk_exactly_once_without_duplicat
     row = SimpleNamespace(
         deliverable_id="dlv_once",
         title="Exact once report",
+        status="delivered",
         format="rich",
         content="fallback",
         rich_payload=None,

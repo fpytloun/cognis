@@ -24,6 +24,7 @@ from cognis.core.compaction import CompactionResult
 from cognis.core.context_budget import resolve_context_budget
 from cognis.core.context_projection import ContextProjectionPolicy, tool_call_signature
 from cognis.core.tool_exposure import LLMApiMode, ToolDiscoveryMode, ToolExposureContract
+from cognis.core.tool_output_store import SavedToolOutput
 from cognis.models.agent import AgentDefinition, AgentLLMConfig
 from cognis.models.config import ModelInfo
 from cognis.models.deliverable import Deliverable
@@ -164,13 +165,9 @@ class _Assembler(_FakeContextAssembler):
 class _ToolOutputStore:
     ttl_seconds = 3600
 
-    async def save(self, call_id: str, output: str, **_: object) -> dict[str, object]:
-        del call_id, output
-        return {}
-
-    async def exists(self, call_id: str) -> bool:
-        del call_id
-        return True
+    async def save(self, call_id: str, output: str, **_: object) -> SavedToolOutput:
+        del output
+        return SavedToolOutput(artifact_id=f"toolout_{call_id}", anchors=[])
 
 
 async def _run_turn(
@@ -182,6 +179,8 @@ async def _run_turn(
     turn_start_projection: dict[str, Any] | None = None,
     guardrails: Any = None,
     pending_deliverables: list[Deliverable] | None = None,
+    tool_output_store: Any = None,
+    on_tool_result: Any = None,
 ) -> tuple[_ToolLoopLLM, Any]:
     llm = _ToolLoopLLM(tool_cycles=tool_cycles)
     assembler = _Assembler(window, turn_start_projection)
@@ -196,7 +195,7 @@ async def _run_turn(
         event_bus=_NoopEventBus(),
         session_lock=SessionLock(),
         pause_waiter=PauseWaiter(),
-        tool_output_store=_ToolOutputStore(),
+        tool_output_store=tool_output_store or _ToolOutputStore(),
         default_max_tool_calls_per_turn=1_000,
         default_max_llm_cycles_per_turn=1_000,
     )
@@ -223,7 +222,7 @@ async def _run_turn(
     )
     # As if an earlier tool call in this turn wrote a deliverable.
     ctx.pending_assistant_deliverables.extend(pending_deliverables or [])
-    output = await loop.run_step(ctx)
+    output = await loop.run_step(ctx, on_tool_result=on_tool_result)
     llm.persisted = assembler.persisted  # type: ignore[attr-defined]
     return llm, output
 
@@ -1093,3 +1092,49 @@ async def test_a_large_result_is_truncated_at_ingestion_relative_to_the_budget()
     result = next(m for m in llm.requests[-1] if m.get("role") == "tool")
     assert len(result["content"]) <= cap
     assert "read_tool_output(call_id='call_1'" in result["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_saved_output_is_one_artifact_read_tool_output_pages_back(tmp_path: Any) -> None:
+    from cognis.tools.builtin.tool_output import handle_tool_output_tool
+    from tests.unit.conftest import add_tool_output_conversation, make_tool_output_store
+
+    store = await make_tool_output_store(tmp_path)
+    await add_tool_output_conversation(
+        store._session_factory, "conv-projection", "user@example.com"
+    )
+    results: list[dict[str, Any]] = []
+
+    async def on_tool_result(*args: Any, **kwargs: Any) -> None:
+        del kwargs
+        results.append({"call_id": args[0], "presentation": args[8]})
+
+    llm, _ = await _run_turn(
+        window=SMALL_WINDOW,
+        tool_cycles=1,
+        output_size=30_000,
+        tool_output_store=store,
+        on_tool_result=on_tool_result,
+    )
+
+    [presented] = results
+    artifact_id = presented["presentation"]["tool_output_artifact_id"]
+    assert artifact_id.startswith("toolout_")
+    assert presented["presentation"]["has_full_output"] is True
+    visible = next(m for m in llm.requests[-1] if m.get("role") == "tool")
+    assert len(visible["content"]) < 30_000
+    page = await handle_tool_output_tool(
+        "read_tool_output",
+        {"call_id": "call_1", "limit": 5},
+        store,
+        conversation_id="conv-projection",
+    )
+    assert not page.is_error
+    assert "1: " + "o" * 100 in page.output
+    assert await store.fetch("call_1", conversation_id="conv-projection") == "o" * 30_000
+    objects = [
+        path
+        for path in (tmp_path / "artifacts").rglob("*")
+        if path.is_file() and path.name != ".metadata.json"
+    ]
+    assert [path.parent.name for path in objects] == [artifact_id]

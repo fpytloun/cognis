@@ -10,9 +10,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cognis.core.agent_loop import PauseWaiter, StepInterrupted
-from cognis.core.events import EventBus
+from cognis.core.events import Event, EventBus, EventType
 from cognis.core.management import resolve_task_pause_action, task_pending_pause_response
 from cognis.core.notifications import NotificationService
+from cognis.core.scheduler import Scheduler
 from cognis.core.task_execution import StaleTaskExecutionOwner
 from cognis.core.task_queue import TaskQueue, _row_to_task_model
 from cognis.core.workflow_registry import WorkflowRegistry
@@ -27,6 +28,7 @@ from cognis.models.workflow import (
 )
 from cognis.store.models import NotificationRow, StepRun, Task
 from cognis.store.queries import create_conversation, create_step_run, create_task
+from tests.unit.test_scheduler import _NonManualFireStore, _schedule_row
 from tests.unit.test_task_queue import _bootstrap_db
 from tests.unit.test_workflow_engine_runtime import _build_engine
 
@@ -638,3 +640,44 @@ async def test_exhaustion_recovery_preserves_approved_row_until_retry_is_accepte
     assert task.workflow_state.current_step_index == 1
     async with stack.factory() as db:
         assert (await db.get(StepRun, stack.step_id)).output["content"] == "Preserve me"
+
+
+@pytest.mark.asyncio
+async def test_schedule_does_not_retry_task_failed_by_its_outcome_gate_timeout(
+    gate_stack, monkeypatch
+):
+    """A paused task whose gate expired as fail must not be rerun by schedule retry."""
+    stack = gate_stack
+    async with stack.factory() as db:
+        row = await db.get(Task, stack.task_id)
+        row.source_type = "scheduler"
+        row.source_ref = "sched_1"
+        notification = await db.get(NotificationRow, "gate_recovery")
+        notification.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await db.commit()
+    assert await stack.service.mark_orphaned("gate_recovery", reason="expired")
+    stack.engine._execute_run_step = AsyncMock(
+        side_effect=AssertionError("An expired gate must not execute the step")
+    )
+    result = await stack.engine.execute_workflow(await stack.load(), stack.workflow)
+    assert result.status == "failed"
+
+    schedule = _schedule_row(consecutive_errors=0, retry_failed_tasks=True)
+
+    async def _get_schedule(_db, _schedule_id):
+        return schedule
+
+    monkeypatch.setattr("cognis.core.scheduler.get_schedule", _get_schedule)
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler._db_session = stack.factory
+    scheduler._event_bus = EventBus()
+    fire_store = _NonManualFireStore()
+    scheduler._fire_store = fire_store
+    scheduler._max_consecutive_errors = 3
+
+    await scheduler._handle_task_terminal_event(
+        Event(type=EventType.TASK_FAILED, data={"task_id": stack.task_id})
+    )
+
+    assert fire_store.projections[0]["status"] == "failed"
+    assert fire_store.projections[0]["next_fire_at"] == schedule.next_fire_at

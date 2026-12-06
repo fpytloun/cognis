@@ -27,7 +27,13 @@ from cognis.core.workflow_rendering import (
 )
 from cognis.models.agent import AgentDefinition
 from cognis.models.task import TaskDelivery, TaskModel, TaskStatus
-from cognis.models.tool import EvaluationResult, NativeToolDefinition, ToolResult, ToolSource
+from cognis.models.tool import (
+    EvaluationResult,
+    NativeToolDefinition,
+    ToolDefinition,
+    ToolResult,
+    ToolSource,
+)
 from cognis.models.workflow import (
     StepDefinition,
     StepOutput,
@@ -2297,6 +2303,7 @@ def test_large_tool_output_context_is_bounded_and_keeps_recovery_reference() -> 
     context = WorkflowEngine._deterministic_tool_result_context(  # noqa: SLF001
         result,
         raw_output=raw_output,
+        output_schema=None,
     )
     outputs = WorkflowEngine._default_deterministic_tool_outputs(  # noqa: SLF001
         context,
@@ -2306,6 +2313,85 @@ def test_large_tool_output_context_is_bounded_and_keeps_recovery_reference() -> 
     assert len(context["value"].encode()) <= 32_000
     assert "unbounded-tail" not in context["value"]
     assert outputs["tool_output_ref"] == "det_large_output"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_schema", "result", "expected"),
+    [
+        # A human preview in the text and the typed result in structuredContent.
+        (
+            {"type": "object", "properties": {"events": {"type": "array"}}},
+            ToolResult(
+                output='Activity: 1 event\n{"events": [{"id": "e1"',
+                structured_content={"events": [{"id": "e1"}], "hasMore": False},
+            ),
+            {"events": [{"id": "e1"}], "hasMore": False},
+        ),
+        # FastMCP wrapped text stays text.
+        (
+            {
+                "type": "object",
+                "properties": {"result": {"type": "string"}},
+                "x-fastmcp-wrap-result": True,
+            },
+            ToolResult(output="Done", structured_content={"result": "Done"}),
+            {"result": "Done"},
+        ),
+    ],
+)
+async def test_tool_call_step_outputs_mcp_structured_content(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+    output_schema: dict[str, object],
+    result: ToolResult,
+    expected: dict[str, object],
+) -> None:
+    db_engine, _, engine, task, _ = await _engine_runtime(
+        tmp_path, agent_loop=_DeterministicAgentLoop(result)
+    )
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=ToolDefinition(
+                name="mcp_todo__activity",
+                description="Read activity.",
+                parameters={"type": "object"},
+                source=ToolSource(
+                    type="local_mcp",
+                    server_name="todo",
+                    server_id="mcp_todo",
+                    raw_tool_name="activity",
+                ),
+                read_only=True,
+                output_schema=output_schema,
+            )
+        )
+    )
+    _mock_tool_runtime(engine, monkeypatch, registry)
+    workflow = Workflow(
+        workflow_id="wf-structured-tool",
+        name="Structured tool output",
+        steps=[
+            StepDefinition(
+                name="fetch", type="tool_call", tool_call={"tool": "mcp_todo__activity"}
+            ),
+            StepDefinition(
+                name="done",
+                type="complete",
+                complete={"summary": "Done.", "delivery_mode_override": "silent"},
+            ),
+        ],
+    )
+
+    try:
+        outcome = await engine.execute_workflow(task, workflow)
+        assert outcome.status == TaskStatus.COMPLETED
+        assert outcome.workflow_state is not None
+        outputs = outcome.workflow_state.step_outputs["fetch"]["outputs"]
+        assert {key: outputs[key] for key in expected} == expected
+    finally:
+        await db_engine.dispose()
 
 
 @pytest.mark.asyncio

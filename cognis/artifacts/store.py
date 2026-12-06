@@ -10,6 +10,7 @@ Storage layout: {namespace}/{object_id}/{filename}; compressed objects use
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import os
@@ -18,11 +19,11 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol, runtime_checkable
+from typing import IO, Any, BinaryIO, Protocol, runtime_checkable
 from urllib.parse import quote
 
 from cognis import json_codec as json
@@ -195,6 +196,14 @@ class ArtifactBackend(Protocol):
 
     def exists(self, namespace: str, object_id: str, filename: str) -> bool: ...
 
+    def is_stored(self, namespace: str, object_id: str, filename: str) -> bool:
+        """Whether a stored form exists; storage errors other than absence raise."""
+        ...
+
+    def iter_objects(self) -> Iterator[StoredObject]:
+        """Yield every object in the store, in any order."""
+        ...
+
     def object_size(self, namespace: str, object_id: str, filename: str) -> int | None:
         """Return the raw-form stored size, or None when it does not exist.
 
@@ -244,6 +253,91 @@ class ArtifactBackend(Protocol):
         *,
         ttl_seconds: int,
     ) -> str | None: ...
+
+    def recompress(
+        self, namespace: str, object_id: str, filename: str, *, publish: bool
+    ) -> Recompression:
+        """Convert an existing raw object to its encoded form (operator backfill).
+
+        Creates the encoded form beside the raw one only if no encoded form
+        exists (an existing one is adopted when it holds the same bytes),
+        verifies that the stored copy decodes to the raw bytes, and deletes the
+        raw form only if it did not change meanwhile. A raw form rewritten
+        meanwhile makes it withdraw its own copy. Readers find a valid form at
+        every step. Without ``publish`` it only measures.
+        """
+        ...
+
+    def withdraw_encoded(self, namespace: str, object_id: str, filename: str, token: str) -> None:
+        """Delete the encoded form if it is still the copy identified by ``token``."""
+        ...
+
+
+# Largest object a single S3 PutObject accepts.
+S3_SINGLE_PUT_MAX_BYTES = 5 * 1024**3
+
+
+@dataclass(frozen=True)
+class StoredObject:
+    """One object as the backend lists it: stored key, stored size, last write."""
+
+    key: str
+    size: int
+    modified_at: datetime
+
+
+@dataclass(frozen=True)
+class Recompression:
+    """Outcome of converting one stored raw object to its encoded form.
+
+    ``outcome`` is ``compressed``, ``would_compress`` (measured only),
+    ``low_ratio``, ``already_compressed``, ``already_encoded``, ``missing``,
+    ``changed`` (rewritten meanwhile), ``raw_gone`` (the verified encoded copy
+    is in place but the raw form disappeared meanwhile, through another
+    conversion or a deletion), ``conflict`` (a different encoded form exists
+    beside the raw one; both are left alone), ``too_large`` (S3: the encoded
+    form exceeds a single PUT) or ``name_too_long``. ``token``
+    identifies the verified encoded copy for ``withdraw_encoded``.
+    """
+
+    outcome: str
+    original: int = 0
+    stored: int = 0
+    token: str | None = None
+
+
+def _compress_raw(source: Any, spool: IO[bytes], size: int) -> tuple[Recompression, str]:
+    """Compress raw bytes of ``size`` into ``spool``; return the outcome and raw digest.
+
+    The outcome is ``would_compress`` when the encoded form is worth storing.
+    """
+    head = source.read(codec.SIGNATURE_BYTES)
+    if codec.has_compressed_signature(head):
+        return Recompression(codec.ALREADY_COMPRESSED, size), ""
+    digest = hashlib.sha256(head)
+    total = len(head)
+    compressor = codec.stream_compressor(size)
+    spool.write(compressor.compress(head))
+    while block := source.read(1024 * 1024):
+        digest.update(block)
+        total += len(block)
+        if total > size:
+            break
+        spool.write(compressor.compress(block))
+    if total != size:
+        return Recompression("changed", size), ""
+    spool.write(compressor.flush())
+    stored = spool.tell()
+    outcome = "would_compress" if codec.is_worth_storing(size, stored) else "low_ratio"
+    return Recompression(outcome, size, stored), digest.hexdigest()
+
+
+def _decodes_to(source: Any, expected: tuple[int, str], *, key: str) -> bool:
+    """Whether a stored encoded object decodes to bytes of the expected size and digest."""
+    try:
+        return codec.decoded_digest(source, key=key) == expected
+    except codec.ArtifactDecodeError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -463,6 +557,24 @@ class FilesystemArtifactBackend:
             return False
         return raw.exists() or (encoded is not None and encoded.exists())
 
+    def is_stored(self, namespace: str, object_id: str, filename: str) -> bool:
+        raw, encoded = self._forms(namespace, object_id, filename, None)
+        return raw.is_file() or (encoded is not None and encoded.is_file())
+
+    def iter_objects(self) -> Iterator[StoredObject]:
+        for directory, _subdirectories, files in os.walk(self._base):
+            relative = Path(directory).relative_to(self._base)
+            for name in files:
+                try:
+                    found = os.stat(os.path.join(directory, name))
+                except FileNotFoundError:  # removed while listing
+                    continue
+                yield StoredObject(
+                    (relative / name).as_posix(),
+                    found.st_size,
+                    datetime.fromtimestamp(found.st_mtime, UTC),
+                )
+
     def object_size(self, namespace: str, object_id: str, filename: str) -> int | None:
         path = self._resolve_path(namespace, object_id, filename)
         return path.stat().st_size if path.is_file() else None
@@ -547,6 +659,75 @@ class FilesystemArtifactBackend:
         ttl_seconds: int,
     ) -> str | None:
         return None
+
+    @staticmethod
+    def _token(stat: os.stat_result) -> str:
+        return f"{stat.st_ino}:{stat.st_mtime_ns}"
+
+    def recompress(
+        self, namespace: str, object_id: str, filename: str, *, publish: bool
+    ) -> Recompression:
+        raw, encoded = self._forms(namespace, object_id, filename, None)
+        if encoded is None:
+            return Recompression("name_too_long")
+        logical = f"{namespace}/{object_id}/{filename}"
+        try:
+            source = raw.open("rb")
+        except FileNotFoundError:
+            return Recompression("already_encoded" if encoded.exists() else "missing")
+        created: str | None = None
+        with source:
+            before = os.fstat(source.fileno())
+            with tempfile.NamedTemporaryFile(dir=raw.parent, delete=False) as spool:
+                spool_path = Path(spool.name)
+                try:
+                    result, digest = _compress_raw(source, spool, before.st_size)
+                    if result.outcome != "would_compress" or not publish:
+                        return result
+                    spool.flush()
+                    os.fsync(spool.fileno())
+                    spool.close()
+                    # Create, never replace: an existing encoded form can be a
+                    # writer's newer bytes. Both forms now hold the same bytes.
+                    with contextlib.suppress(FileExistsError):
+                        os.link(spool_path, encoded)
+                        created = self._token(os.stat(spool_path))
+                finally:
+                    spool_path.unlink(missing_ok=True)
+        try:
+            stored = encoded.open("rb")
+        except FileNotFoundError:
+            return Recompression("changed", before.st_size)
+        token = self._token(os.fstat(stored.fileno()))
+        if created is not None and token != created:
+            stored.close()
+            return Recompression("changed", before.st_size)
+        if not _decodes_to(stored, (before.st_size, digest), key=logical):
+            if created is None:
+                return Recompression("conflict", before.st_size)
+            self.withdraw_encoded(namespace, object_id, filename, token)
+            raise codec.ArtifactDecodeError(f"Encoded copy does not match the original: {logical}")
+        try:
+            current = raw.stat()
+        except FileNotFoundError:
+            return Recompression("raw_gone", result.original, result.stored, token)
+        if (current.st_ino, current.st_size, current.st_mtime_ns) != (
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        ):
+            self.withdraw_encoded(namespace, object_id, filename, token)
+            return Recompression("changed", before.st_size)
+        raw.unlink(missing_ok=True)
+        return Recompression("compressed", result.original, result.stored, token)
+
+    def withdraw_encoded(self, namespace: str, object_id: str, filename: str, token: str) -> None:
+        _raw, encoded = self._forms(namespace, object_id, filename, None)
+        if encoded is None:
+            return
+        with contextlib.suppress(FileNotFoundError):
+            if self._token(encoded.stat()) == token:
+                encoded.unlink()
 
 
 class S3ArtifactBackend:
@@ -834,6 +1015,16 @@ class S3ArtifactBackend:
                 continue
         return False
 
+    def is_stored(self, namespace: str, object_id: str, filename: str) -> bool:
+        keys = self._forms(namespace, object_id, filename, None)
+        return any(self._head(key) is not None for key in keys if key is not None)
+
+    def iter_objects(self) -> Iterator[StoredObject]:
+        paginator = self._client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self._bucket):
+            for item in page.get("Contents", []):
+                yield StoredObject(str(item["Key"]), int(item["Size"]), item["LastModified"])
+
     def object_size(self, namespace: str, object_id: str, filename: str) -> int | None:
         from botocore.exceptions import ClientError
 
@@ -938,6 +1129,110 @@ class S3ArtifactBackend:
             ExpiresIn=ttl_seconds,
         )
 
+    @staticmethod
+    def _is_replaced(exc: Exception) -> bool:
+        """Whether a conditional request failed because the object changed."""
+        from botocore.exceptions import ClientError
+
+        return isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") in {
+            "412",
+            "PreconditionFailed",
+        }
+
+    def _head(self, key: str) -> dict[str, Any] | None:
+        try:
+            return dict(self._client.head_object(Bucket=self._bucket, Key=key))
+        except Exception as exc:
+            if self._is_missing(exc):
+                return None
+            raise
+
+    @staticmethod
+    def _token(response: Mapping[str, Any]) -> str:
+        modified = response["LastModified"]
+        return f"{response['ETag']}@{modified.isoformat()}"
+
+    def recompress(
+        self, namespace: str, object_id: str, filename: str, *, publish: bool
+    ) -> Recompression:
+        from botocore.exceptions import ClientError
+
+        raw, encoded = self._forms(namespace, object_id, filename, None)
+        if encoded is None:
+            return Recompression("name_too_long")
+        before = self._head(raw)
+        if before is None:
+            return Recompression(
+                "already_encoded" if self._head(encoded) is not None else "missing"
+            )
+        size = int(before["ContentLength"])
+        try:
+            body = self._client.get_object(Bucket=self._bucket, Key=raw, IfMatch=before["ETag"])[
+                "Body"
+            ]
+        except ClientError as exc:
+            if self._is_missing(exc) or self._is_replaced(exc):
+                return Recompression("changed", size)
+            raise
+        created: str | None = None
+        with tempfile.TemporaryFile() as spool:
+            try:
+                result, digest = _compress_raw(body, spool, size)
+            finally:
+                body.close()
+            if result.outcome == "would_compress" and result.stored > S3_SINGLE_PUT_MAX_BYTES:
+                # Create-only publication is a single conditional PUT.
+                return Recompression("too_large", result.original, result.stored)
+            if result.outcome != "would_compress" or not publish:
+                return result
+            spool.seek(0)
+            content_type = str(before.get("ContentType") or "application/octet-stream")
+            # Create, never replace: an existing encoded form can be a writer's
+            # newer bytes. Both forms now hold the same bytes.
+            try:
+                created = self._client.put_object(
+                    Bucket=self._bucket,
+                    Key=encoded,
+                    Body=spool,
+                    IfNoneMatch="*",
+                    **self._object_args(content_type, codec.ZSTD),
+                )["ETag"]
+            except ClientError as exc:
+                if not self._is_replaced(exc):
+                    raise
+        try:
+            stored = (
+                self._client.get_object(Bucket=self._bucket, Key=encoded, IfMatch=created)
+                if created
+                else self._client.get_object(Bucket=self._bucket, Key=encoded)
+            )
+        except ClientError as exc:
+            if self._is_missing(exc) or self._is_replaced(exc):
+                return Recompression("changed", size)
+            raise
+        token = self._token(stored)
+        if not _decodes_to(stored["Body"], (size, digest), key=raw):
+            if created is None:
+                return Recompression("conflict", size)
+            self.withdraw_encoded(namespace, object_id, filename, token)
+            raise codec.ArtifactDecodeError(f"Encoded copy does not match the original: {raw}")
+        current = self._head(raw)
+        if current is None:
+            return Recompression("raw_gone", result.original, result.stored, token)
+        if (current["ETag"], current["LastModified"]) != (before["ETag"], before["LastModified"]):
+            self.withdraw_encoded(namespace, object_id, filename, token)
+            return Recompression("changed", size)
+        self._client.delete_object(Bucket=self._bucket, Key=raw)
+        return Recompression("compressed", result.original, result.stored, token)
+
+    def withdraw_encoded(self, namespace: str, object_id: str, filename: str, token: str) -> None:
+        _raw, encoded = self._forms(namespace, object_id, filename, None)
+        if encoded is None:
+            return
+        current = self._head(encoded)
+        if current is not None and self._token(current) == token:
+            self._client.delete_object(Bucket=self._bucket, Key=encoded)
+
 
 def _b64_sha256(hex_digest: str) -> str:
     import base64
@@ -993,8 +1288,8 @@ class ArtifactStore:
         """Whether a write should try compression; records skipped outcomes."""
         if self._config.compression != codec.ZSTD:
             return False
-        if not codec.is_compressible_type(content_type):
-            codec.record_write(namespace, "not_compressible")
+        if codec.is_compressed_type(content_type):
+            codec.record_write(namespace, codec.ALREADY_COMPRESSED)
             return False
         if size < codec.MIN_COMPRESS_BYTES:
             codec.record_write(namespace, "too_small")
@@ -1012,10 +1307,16 @@ class ArtifactStore:
         content: bytes,
         content_type: str,
         owner_email: str | None = None,
-    ) -> None:
-        """Save an already materialized artifact (sync), without a size ceiling."""
+    ) -> int:
+        """Save an already materialized artifact (sync), without a size ceiling.
+
+        Returns the bytes the file occupies in storage (its compressed size when
+        stored compressed), excluding the object's metadata sidecar.
+        """
         stored, encoding = content, None
-        if self._eligible(namespace, object_id, filename, content_type, len(content)):
+        if self._eligible(
+            namespace, object_id, filename, content_type, len(content)
+        ) and not codec.skip_signature(namespace, content[: codec.SIGNATURE_BYTES]):
             encoded = codec.compress_bytes(content)
             if codec.is_worth_storing(len(content), len(encoded)):
                 stored, encoding = encoded, codec.ZSTD
@@ -1032,6 +1333,7 @@ class ArtifactStore:
             size=len(content),
             encoding=encoding,
         )
+        return len(stored)
 
     def _save_file(
         self,
@@ -1044,7 +1346,12 @@ class ArtifactStore:
         owner_email: str | None,
     ) -> None:
         """Publish a seekable local file, compressing it through a second spool if eligible."""
-        if not self._eligible(namespace, object_id, filename, content_type, size):
+        eligible = self._eligible(namespace, object_id, filename, content_type, size)
+        if eligible:
+            source.seek(0)
+            eligible = not codec.skip_signature(namespace, source.read(codec.SIGNATURE_BYTES))
+            source.seek(0)
+        if not eligible:
             self._backend.save_file(
                 namespace, object_id, filename, source, size, content_type, owner_email
             )
@@ -1088,6 +1395,14 @@ class ArtifactStore:
     def delete_object(self, namespace: str, object_id: str) -> None:
         """Delete all files for an object (sync)."""
         self._backend.delete_object(namespace, object_id)
+
+    def iter_objects(self) -> Iterator[StoredObject]:
+        """Yield every stored object (sync; lists the whole store, run it off the loop)."""
+        return self._backend.iter_objects()
+
+    def is_stored(self, namespace: str, object_id: str, filename: str) -> bool:
+        """Whether a stored form exists; storage errors other than absence raise (sync)."""
+        return self._backend.is_stored(namespace, object_id, filename)
 
     def exists(self, namespace: str, object_id: str, filename: str) -> bool:
         """Check if an artifact exists (sync)."""
@@ -1236,11 +1551,11 @@ class ArtifactStore:
         content: bytes,
         content_type: str,
         owner_email: str | None = None,
-    ) -> None:
-        """Save an artifact (async, thread-safe)."""
+    ) -> int:
+        """Save an artifact (async, thread-safe); returns its stored bytes, see ``save``."""
         import asyncio
 
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             self.save, namespace, object_id, filename, content, content_type, owner_email
         )
 
@@ -1345,6 +1660,26 @@ class ArtifactStore:
             if validate_json and is_json_mime_type(content_type)
             else None,
         )
+
+    async def async_raw_size(self, namespace: str, object_id: str, filename: str) -> int | None:
+        """Stored size of the raw (unencoded) form, or None when it does not exist."""
+        return await storage_io(self._backend.object_size, namespace, object_id, filename)
+
+    async def async_recompress(
+        self, namespace: str, object_id: str, filename: str, *, publish: bool
+    ) -> Recompression:
+        """Convert one existing raw object to its encoded form; see ``ArtifactBackend``."""
+        if self._config.compression != codec.ZSTD:
+            raise ValueError("Recompression requires artifact compression set to zstd")
+        return await storage_io(
+            self._backend.recompress, namespace, object_id, filename, publish=publish
+        )
+
+    async def async_withdraw_encoded(
+        self, namespace: str, object_id: str, filename: str, token: str
+    ) -> None:
+        """Delete a backfilled encoded copy if it is still the one ``token`` names."""
+        await storage_io(self._backend.withdraw_encoded, namespace, object_id, filename, token)
 
     async def async_read_range(
         self,

@@ -1197,6 +1197,7 @@ class SessionManager:
         copied = await fork_session_events(
             providers=self.providers,
             session_cache=self.session_cache,
+            session_factory=self.session_factory,
             source_cognis_session_id=source_session.session_id,
             source_intaris_session_id=source_session.intaris_session_id
             or source_session.session_id,
@@ -1293,6 +1294,7 @@ class SessionManager:
         copied = await fork_session_events(
             providers=self.providers,
             session_cache=self.session_cache,
+            session_factory=self.session_factory,
             source_cognis_session_id=current_session.session_id,
             source_intaris_session_id=current_session.intaris_session_id
             or current_session.session_id,

@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from cognis.models.skill import SkillAssetRef
+from cognis.models.skill import SKILL_TOOL_FILE_SUFFIX, SkillAssetRef
 from cognis.providers.executor.delivery import ExecutorDeliveryError
 
 
@@ -148,7 +148,11 @@ async def _prepare_loaded_skill_assets(
             raise ValueError("Executor returned an invalid Python environment")
         environment = {**environment, "executor_id": executor_id}
     warning = None
-    if environment is None and any(ref.filename.endswith(".py") for ref in asset_refs):
+    # Tool files (<name>.cognis.py) get their own environment from their calls.
+    if environment is None and any(
+        ref.filename.endswith(".py") and not ref.filename.endswith(SKILL_TOOL_FILE_SUFFIX)
+        for ref in asset_refs
+    ):
         warning = (
             "Python environment incomplete: executor did not report environment preparation. "
             "Assets might not be runnable. Update or correct the executor and reload the skill."

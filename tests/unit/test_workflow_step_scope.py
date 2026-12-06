@@ -106,6 +106,8 @@ def test_canonical_vectors():
     [
         ("owner_configured", None, "owner_configured"),
         ("owner_configured", "agent_scope", "agent_composed"),
+        # The owner's own agent acted for the owner; the v1 wire value is unchanged.
+        ("owner_delegated", "agent_scope", "owner_configured"),
         ("agent_composed", None, "agent_composed"),
         (None, None, "agent_composed"),
     ],

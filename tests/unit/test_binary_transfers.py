@@ -1050,6 +1050,479 @@ async def test_data_sql_executor_commit_replays_once(env, monkeypatch, tmp_path,
         await run("close", session=sid, close=True)
 
 
+@pytest.mark.parametrize("where", ["call", "session"])
+async def test_data_sql_creates_a_duckdb_artifact_from_its_tables(
+    env, monkeypatch, tmp_path, where
+):
+    import json
+    from types import SimpleNamespace
+
+    import duckdb
+
+    from cognis.core.evaluation_runtime import EvaluationRuntime
+    from cognis.core.rich_data import RichDataService
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ExecutorHandle, ToolCall
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+    from cognis.tools.executor.data_sql import handle_data_sql
+    from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegistry
+
+    factory, store, _, app, _, _ = env
+    monkeypatch.setattr(
+        BinaryTransferClient,
+        "_http",
+        lambda self: httpx.AsyncClient(transport=httpx.ASGITransport(app=app), timeout=None),
+    )
+    runtime = EvaluationRuntime()
+    service = RichDataService(factory, store, runtime)
+    factory.configure(info={"rich_data_service": service})
+
+    async def transport(call, **_):
+        context = ToolExecutionContext(
+            executor_handle=ExecutorHandle(executor_id="sql-test", executor_type="in_process"),
+            runtime_metadata=call.runtime_metadata,
+            execution_scope_id=call.execution_scope_id,
+        )
+        return await handle_data_sql(call.arguments, context)
+
+    executor = SimpleNamespace(
+        capabilities=SimpleNamespace(binary_transfers=True),
+        executor_id="sql-test",
+        tool_execute=transport,
+    )
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    router = ToolRouter(guardrails=SimpleNamespace(), session_factory=factory, artifact_store=store)
+    agent = AgentDefinition(
+        agent_id=AGENT,
+        owner_email=OWNER,
+        name="SQL agent",
+        permissions=AgentPermissions(tool_permissions={"*": "allow"}),
+    )
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+
+    async def run(call_id, **arguments):
+        result = await router.execute(
+            ToolCall(name="data_sql", call_id=call_id, arguments=arguments),
+            session,
+            agent,
+            registry,
+            executor,
+        )
+        return result.is_error, json.loads(
+            (result.metadata or {}).get("_raw_output", result.output)
+        )
+
+    tables = [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, title VARCHAR NOT NULL)",
+        "CREATE TABLE notes (item_id INTEGER, body VARCHAR)",
+        "INSERT INTO items VALUES (1, 'Zaplatit nájem'), (2, 'Zavolat Janovi')",
+        "INSERT INTO notes VALUES (2, 'po páté')",
+    ]
+    try:
+        if where == "call":
+            error, created = await run(
+                "create",
+                sql=[*tables, "CREATE TEMP TABLE scratch AS SELECT 1 AS n"],
+                save_as={"format": "duckdb"},
+            )
+        else:
+            error, opened = await run("open", open={})
+            assert not error, opened
+            try:
+                # Session writes and the publication are separate calls; nothing ran here.
+                error, refused = await run(
+                    "combined", session=opened["session"], sql=tables, save_as={"format": "duckdb"}
+                )
+                assert error and refused["code"] == "sql_invalid_arguments"
+                assert refused["argument"] == "save_as"
+                error, value = await run("tables", session=opened["session"], sql=tables)
+                assert not error, value
+                error, created = await run(
+                    "create", session=opened["session"], save_as={"format": "duckdb"}
+                )
+            finally:
+                await run("close", session=opened["session"], close=True)
+        assert not error, created
+        artifact_id = created["artifact_id"]
+
+        error, items = await run(
+            "read-items",
+            sources={"journal": artifact_id},
+            sql="SELECT id, title FROM journal.items ORDER BY id",
+        )
+        assert not error, items
+        assert items["rows"] == [
+            {"id": 1, "title": "Zaplatit nájem"},
+            {"id": 2, "title": "Zavolat Janovi"},
+        ]
+        error, notes = await run(
+            "read-notes", sources={"journal": artifact_id}, sql="SELECT * FROM journal.notes"
+        )
+        assert not error and notes["rows"] == [{"item_id": 2, "body": "po páté"}]
+
+        async with factory() as db:
+            row = await db.get(ArtifactRecordRow, artifact_id)
+        assert row is not None and row.mime_type == "application/x-duckdb"
+        content, _ = await store.async_load(row.namespace, row.object_id, row.filename)
+        path = tmp_path / "journal.duckdb"
+        path.write_bytes(content)
+        with duckdb.connect(str(path)) as connection:
+            # Only the created tables, with their constraints; never temporary tables.
+            assert connection.execute(
+                "SELECT table_name FROM duckdb_tables() ORDER BY table_name"
+            ).fetchall() == [("items",), ("notes",)]
+            with pytest.raises(duckdb.ConstraintException):
+                connection.execute("INSERT INTO items VALUES (1, 'Duplicate')")
+    finally:
+        await runtime.close()
+        await service.close()
+
+
+async def test_an_executor_without_guards_cannot_publish_a_write(env, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ExecutorHandle, ToolCall
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+    from cognis.tools.executor.data_sql import handle_data_sql
+    from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegistry
+
+    factory, store, _, app, _, _ = env
+    monkeypatch.setattr(
+        BinaryTransferClient,
+        "_http",
+        lambda self: httpx.AsyncClient(transport=httpx.ASGITransport(app=app), timeout=None),
+    )
+    from cognis.core.evaluation_runtime import EvaluationRuntime
+    from cognis.core.rich_data import RichDataService
+
+    runtime = EvaluationRuntime()
+    service = RichDataService(factory, store, runtime)
+    factory.configure(info={"rich_data_service": service})
+    older = False
+
+    async def transport(call, **_):
+        context = ToolExecutionContext(
+            executor_handle=ExecutorHandle(executor_id="sql-test", executor_type="in_process"),
+            runtime_metadata=call.runtime_metadata,
+            execution_scope_id=call.execution_scope_id,
+        )
+        result = await handle_data_sql(call.arguments, context)
+        if older and result.metadata:
+            # What an executor from before current_actor() and cognis_guard returns.
+            result.metadata.pop("sql_guards", None)
+        return result
+
+    executor = SimpleNamespace(
+        capabilities=SimpleNamespace(binary_transfers=True),
+        executor_id="sql-test",
+        tool_execute=transport,
+    )
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    router = ToolRouter(guardrails=SimpleNamespace(), session_factory=factory, artifact_store=store)
+    agent = AgentDefinition(
+        agent_id=AGENT,
+        owner_email=OWNER,
+        name="SQL agent",
+        permissions=AgentPermissions(tool_permissions={"*": "allow"}),
+    )
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+
+    async def run(call_id, **arguments):
+        result = await router.execute(
+            ToolCall(name="data_sql", call_id=call_id, arguments=arguments),
+            session,
+            agent,
+            registry,
+            executor,
+        )
+        return result.is_error, json.loads(
+            (result.metadata or {}).get("_raw_output", result.output)
+        )
+
+    try:
+        error, created = await run(
+            "create", sql="CREATE TABLE items (id VARCHAR)", save_as={"format": "duckdb"}
+        )
+        assert not error, created
+        journal = created["artifact_id"]
+        error, opened = await run("open", open={"j": journal})
+        assert not error, opened
+        sid = opened["session"]
+        try:
+            error, value = await run("insert", session=sid, sql="INSERT INTO j.items VALUES ('a')")
+            assert not error, value
+            older = True
+            error, refused = await run("older", session=sid, commit="Add a")
+            assert error and refused["code"] == "executor_sql_unavailable"
+            error, value = await run(
+                "snapshot", session=sid, sql="CREATE TABLE snap AS SELECT * FROM j.items"
+            )
+            assert not error, value
+            error, refused = await run(
+                "older-save", session=sid, save_as={"format": "duckdb", "table": "snap"}
+            )
+            assert error and refused["code"] == "executor_sql_unavailable"
+            older = False
+            error, read = await run("read", sources={"j": journal}, sql="SELECT * FROM j.items")
+            assert not error and read["rows"] == []
+        finally:
+            await run("close", session=sid, close=True)
+    finally:
+        await runtime.close()
+        await service.close()
+
+
+@pytest.mark.parametrize("where", ["controller", "session"])
+async def test_data_sql_migrates_a_journal_and_creates_its_guard(env, monkeypatch, where):
+    import json
+    from types import SimpleNamespace
+
+    from cognis.core.evaluation_runtime import EvaluationRuntime
+    from cognis.core.rich_data import RichDataService
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ExecutorHandle, ToolCall
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+    from cognis.tools.executor.data_sql import handle_data_sql
+    from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegistry
+
+    factory, store, _, app, _, _ = env
+    monkeypatch.setattr(
+        BinaryTransferClient,
+        "_http",
+        lambda self: httpx.AsyncClient(transport=httpx.ASGITransport(app=app), timeout=None),
+    )
+    runtime = EvaluationRuntime()
+    service = RichDataService(factory, store, runtime)
+    factory.configure(info={"rich_data_service": service})
+
+    async def transport(call, **_):
+        context = ToolExecutionContext(
+            executor_handle=ExecutorHandle(executor_id="sql-test", executor_type="in_process"),
+            runtime_metadata=call.runtime_metadata,
+            execution_scope_id=call.execution_scope_id,
+        )
+        return await handle_data_sql(call.arguments, context)
+
+    executor = SimpleNamespace(
+        capabilities=SimpleNamespace(binary_transfers=True),
+        executor_id="sql-test",
+        tool_execute=transport,
+    )
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    router = ToolRouter(guardrails=SimpleNamespace(), session_factory=factory, artifact_store=store)
+    agent = AgentDefinition(
+        agent_id=AGENT,
+        owner_email=OWNER,
+        name="SQL agent",
+        permissions=AgentPermissions(tool_permissions={"*": "allow"}),
+    )
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+
+    async def run(call_id, **arguments):
+        result = await router.execute(
+            ToolCall(name="data_sql", call_id=call_id, arguments=arguments),
+            session,
+            agent,
+            registry,
+            executor,
+        )
+        return result.is_error, json.loads(
+            (result.metadata or {}).get("_raw_output", result.output)
+        )
+
+    async def write(call_id, journal, sql, message):
+        if where == "controller":
+            return await run(call_id, sources={"j": journal}, sql=sql, commit=message)
+        error, opened = await run(call_id + "-open", open={"j": journal})
+        assert not error, opened
+        try:
+            error, value = await run(call_id + "-sql", session=opened["session"], sql=sql)
+            if error:
+                return error, value
+            return await run(call_id, session=opened["session"], commit=message)
+        finally:
+            await run(call_id + "-close", session=opened["session"], close=True)
+
+    async def revisions(journal):
+        async with factory() as db:
+            rows = (
+                await db.execute(
+                    select(ArtifactRecordRow).where(ArtifactRecordRow.lineage_id == journal)
+                )
+            ).scalars()
+            return sorted(row.revision for row in rows)
+
+    try:
+        error, created = await run(
+            "create",
+            sql=[
+                "CREATE TABLE entries (id INTEGER, txt VARCHAR, owner VARCHAR)",
+                "INSERT INTO entries VALUES (1, 'Pay rent', 'a'), (2, 'Call Jan', 'b')",
+            ],
+            save_as={"format": "duckdb"},
+        )
+        assert not error, created
+        journal = created["artifact_id"]
+
+        # v1 -> v2 in one batch: new table, copied rows, old table dropped, column renamed.
+        error, migrated = await write(
+            "migrate",
+            journal,
+            [
+                "CREATE TABLE j.items AS SELECT id, txt, owner FROM j.entries",
+                "DROP TABLE j.entries",
+                "ALTER TABLE j.items RENAME COLUMN txt TO title",
+                "ALTER TABLE j.items DROP COLUMN owner",
+                "CREATE VIEW j.open_items AS SELECT title FROM items",
+            ],
+            "Migrate to v2",
+        )
+        assert not error, migrated
+        assert await revisions(journal) == [1, 2]
+        error, read = await run(
+            "read", sources={"j": journal}, sql="SELECT * FROM j.open_items ORDER BY title"
+        )
+        assert not error and read["rows"] == [{"title": "Call Jan"}, {"title": "Pay rent"}]
+
+        error, guarded = await write(
+            "guard",
+            journal,
+            "CREATE VIEW j.cognis_guard AS SELECT 'Item ' || id || ' needs a title.' AS problem "
+            "FROM items WHERE coalesce(title, '') = ''",
+            "Add guard",
+        )
+        assert not error, guarded
+        assert await revisions(journal) == [1, 2, 3]
+        error, refused = await write(
+            "violate", journal, "INSERT INTO j.items VALUES (3, '')", "Add an empty item"
+        )
+        assert error and refused == {
+            "code": "sql_user_error",
+            "message": "Item 3 needs a title.",
+        }
+        assert await revisions(journal) == [1, 2, 3]
+    finally:
+        await runtime.close()
+        await service.close()
+
+
+async def test_data_sql_joins_an_artifact_with_a_local_csv(env, monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from cognis.core.evaluation_runtime import EvaluationRuntime
+    from cognis.core.rich_data import RichDataService
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ExecutorHandle, ToolCall
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+    from cognis.tools.executor.data_sql import handle_data_sql
+    from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegistry
+
+    factory, store, _, app, _, _ = env
+    monkeypatch.setattr(
+        BinaryTransferClient,
+        "_http",
+        lambda self: httpx.AsyncClient(transport=httpx.ASGITransport(app=app), timeout=None),
+    )
+    runtime = EvaluationRuntime()
+    service = RichDataService(factory, store, runtime)
+    factory.configure(info={"rich_data_service": service})
+
+    async def transport(call, **_):
+        context = ToolExecutionContext(
+            executor_handle=ExecutorHandle(executor_id="sql-test", executor_type="in_process"),
+            runtime_metadata=call.runtime_metadata,
+            execution_scope_id=call.execution_scope_id,
+        )
+        return await handle_data_sql(call.arguments, context)
+
+    executor = SimpleNamespace(
+        capabilities=SimpleNamespace(binary_transfers=True),
+        executor_id="sql-test",
+        tool_execute=transport,
+    )
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    router = ToolRouter(guardrails=SimpleNamespace(), session_factory=factory, artifact_store=store)
+    agent = AgentDefinition(
+        agent_id=AGENT,
+        owner_email=OWNER,
+        name="SQL agent",
+        permissions=AgentPermissions(tool_permissions={"*": "allow"}),
+    )
+    session = SessionModel(
+        session_id=SESSION, user_email=OWNER, agent_id=AGENT, conversation_id=CONVERSATION
+    )
+
+    async def run(call_id, **arguments):
+        result = await router.execute(
+            ToolCall(name="data_sql", call_id=call_id, arguments=arguments),
+            session,
+            agent,
+            registry,
+            executor,
+        )
+        return result.is_error, json.loads(
+            (result.metadata or {}).get("_raw_output", result.output)
+        )
+
+    index = tmp_path / "media-index.csv"
+    index.write_text("person,file,size\n1,a.jpg,10\n1,b.jpg,20\n2,c.jpg,30\n")
+    index.chmod(0o600)
+    try:
+        error, created = await run(
+            "create",
+            sql="CREATE TABLE people (id INTEGER, name VARCHAR); "
+            "INSERT INTO people VALUES (1, 'Anna'), (2, 'Bedřich')",
+            save_as={"format": "duckdb"},
+        )
+        assert not error, created
+        join = (
+            "SELECT p.name, count(*) AS files FROM db.people p "
+            "JOIN idx ON idx.person = CAST(p.id AS VARCHAR) GROUP BY p.name ORDER BY p.name"
+        )
+        error, value = await run(
+            "plan", sources={"db": created["artifact_id"], "idx": str(index)}, sql=join
+        )
+        assert not error, value
+        assert value["rows"] == [{"name": "Anna", "files": 2}, {"name": "Bedřich", "files": 1}]
+
+        error, missing = await run(
+            "missing",
+            sources={"db": created["artifact_id"], "idx": str(tmp_path / "gone.csv")},
+            sql=join,
+        )
+        assert error
+        assert missing == {
+            "code": "sql_invalid_source",
+            "message": "File not found.",
+            "argument": "sources",
+            "source": "idx",
+        }
+    finally:
+        await runtime.close()
+        await service.close()
+
+
 @pytest.mark.parametrize("rich", [False, True])
 async def test_call_scoped_router_publish_and_save_are_metadata_only(
     env,

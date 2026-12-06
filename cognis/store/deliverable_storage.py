@@ -42,6 +42,8 @@ class StoredDeliverablePayload:
     content: StoredDeliverableFile
     rich: StoredDeliverableFile
     outputs: StoredDeliverableFile
+    # Bytes of the three files in storage, as the store reported them.
+    stored_bytes: int
 
 
 class DeliverablePayloadIntegrityError(ValueError):
@@ -99,7 +101,7 @@ async def store_deliverable_payload(
     try:
         content_bytes = content.encode("utf-8")
         content_mime = deliverable_content_mime_type(format)
-        await artifact_store.async_save(
+        stored_bytes = await artifact_store.async_save(
             namespace,
             object_id,
             DELIVERABLE_CONTENT_FILENAME,
@@ -112,7 +114,7 @@ async def store_deliverable_payload(
         rich_bytes: bytes | None = None
         if rich_payload is not None:
             rich_bytes = _json_bytes(rich_payload)
-            await artifact_store.async_save(
+            stored_bytes += await artifact_store.async_save(
                 namespace,
                 object_id,
                 DELIVERABLE_RICH_FILENAME,
@@ -124,7 +126,7 @@ async def store_deliverable_payload(
         outputs_bytes: bytes | None = None
         if outputs:
             outputs_bytes = _json_bytes(outputs)
-            await artifact_store.async_save(
+            stored_bytes += await artifact_store.async_save(
                 namespace,
                 object_id,
                 DELIVERABLE_OUTPUTS_FILENAME,
@@ -146,6 +148,7 @@ async def store_deliverable_payload(
                 "application/json" if outputs else None,
                 outputs_bytes,
             ),
+            stored_bytes=stored_bytes,
         )
     except Exception:
         if saved:

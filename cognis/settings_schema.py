@@ -122,6 +122,12 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "tts.enabled": ("tts", True),
     "tts.default_voice": ("tts", "alloy"),
     "tts.cache_ttl_days": ("tts", 30),
+    "content.access_tracking_enabled": ("content", True),
+    "content.access_tracking_granularity_minutes": ("content", 60),
+    "content.trash_retention_days": ("content", 7),
+    "content.lifecycle_enabled": ("content", True),
+    "content.lifecycle_sweep_minutes": ("content", 60),
+    "content.lifecycle_max_trash_per_sweep": ("content", 500),
 }
 
 _HIDDEN_KEYS: Final[set[str]] = {
@@ -187,6 +193,12 @@ _NEXT_OPERATION_KEYS: Final[set[str]] = {
     "tts.enabled",
     "tts.default_voice",
     "tts.cache_ttl_days",
+    "content.access_tracking_enabled",
+    "content.access_tracking_granularity_minutes",
+    "content.trash_retention_days",
+    "content.lifecycle_enabled",
+    "content.lifecycle_sweep_minutes",
+    "content.lifecycle_max_trash_per_sweep",
 }
 
 _NEXT_RUNTIME_KEYS: Final[set[str]] = {
@@ -220,6 +232,10 @@ _RANGES: Final[dict[str, tuple[int | float | None, int | float | None]]] = {
     "goal.default_max_turns": (1, 200),
     "loop.default_expiry_days": (1, 365),
     "loop.max_expiry_days": (1, 365),
+    "content.access_tracking_granularity_minutes": (1, 1440),
+    "content.trash_retention_days": (1, 90),
+    "content.lifecycle_sweep_minutes": (5, 1440),
+    "content.lifecycle_max_trash_per_sweep": (1, 10000),
     "session.optional_recall_timeout_seconds": (0.1, None),
     "search.display_min_score": (0.0, 1.0),
 }
@@ -287,6 +303,26 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
         "Values above loop.max_expiry_days are capped to it."
     ),
     "loop.max_expiry_days": "Longest lifetime a /loop may request with --for.",
+    "content.access_tracking_enabled": (
+        "Record when documents and files were last opened, for the Library and lifecycle rules. "
+        "Turning it off keeps the recorded times."
+    ),
+    "content.access_tracking_granularity_minutes": (
+        "A document's last-opened time is written at most once per this many minutes."
+    ),
+    "content.trash_retention_days": (
+        "Days deleted documents and files stay restorable in Trash before their bytes are "
+        "removed. Applies to items deleted after the change."
+    ),
+    "content.lifecycle_enabled": (
+        "Run lifecycle rules: monitor rules record what they would do and active rules move "
+        "matching content to Trash. Rules and previews stay available while it is off."
+    ),
+    "content.lifecycle_sweep_minutes": "Minutes between two lifecycle rule sweeps.",
+    "content.lifecycle_max_trash_per_sweep": (
+        "Most documents, revisions and uploads one lifecycle sweep removes; the rest wait "
+        "for the next sweep."
+    ),
     "security.non_bypassable_tools": (
         "Tool-name patterns that must always pass through guardrail evaluation."
     ),
@@ -328,6 +364,9 @@ _UNITS.update(
         "loop.default_expiry_days": "days",
         "loop.max_expiry_days": "days",
         "tts.cache_ttl_days": "days",
+        "content.access_tracking_granularity_minutes": "minutes",
+        "content.trash_retention_days": "days",
+        "content.lifecycle_sweep_minutes": "minutes",
         "web.rate_limit.tavily_qps": "requests/second",
         "web.rate_limit.brave_qps": "requests/second",
         "web.rate_limit.searxng_qps": "requests/second",

@@ -332,6 +332,36 @@ def test_middleware_rate_limits_jwt_requests(monkeypatch: object, tmp_path: Path
         assert client.get("/api/auth/me", headers=headers).status_code == 429
 
 
+def test_map_tiles_do_not_spend_the_api_read_budget(monkeypatch: object, tmp_path: Path) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+
+        async def _seed() -> None:
+            async with app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="user@example.com",
+                    name="User",
+                    password_hash=app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
+                await session.commit()
+
+        client.portal.call(_seed)
+        app.state.api_rate_limiter.update_limits(
+            read_requests_per_minute=1, write_requests_per_minute=1
+        )
+        app.state.map_tile_rate_limiter.update_limits(read_requests_per_minute=2)
+
+        headers = _auth_headers(app, email="user@example.com")
+        tile = "/api/v1/deliverables/dlv_missing/map-tiles/0/0/0.png"
+        # Tiles pass the middleware (the route then reports the missing document).
+        assert [client.get(tile, headers=headers).status_code for _ in range(2)] == [404, 404]
+        assert client.get(tile, headers=headers).status_code == 429
+        assert client.get("/api/auth/me", headers=headers).status_code == 200
+        assert client.get("/api/auth/me", headers=headers).status_code == 429
+
+
 def test_middleware_rate_limits_api_key_requests(monkeypatch: object, tmp_path: Path) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
         app = client.app

@@ -167,6 +167,28 @@ async def test_incompatible_python_is_reported_without_running_setup(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_loading_a_skill_never_prepares_program_tool_dependencies(tmp_path, monkeypatch):
+    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path))
+    run = AsyncMock()
+    monkeypatch.setattr(skill_python, "_run", run)
+    # Only a tool file: its dependencies belong to its own approved program call.
+    result = await prepare_skill_assets(
+        bundle(
+            {
+                "tools/fetch.cognis.py": (
+                    '# /// script\n# dependencies = ["httpx>=0.27"]\n# ///\n\n'
+                    '# /// cognis-tool\n# description = "Fetch."\n# ///\n'
+                    "await cognis.emit({})\n"
+                )
+            }
+        )
+    )
+    assert Path(result["asset_manifest"][0]["local_path"]).exists()
+    assert "python_environment" not in result
+    run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_cancellation_releases_lock_and_reaps_setup(tmp_path, monkeypatch):
     root = tmp_path / "skill"
     root.mkdir()

@@ -11,6 +11,7 @@ from cognis.core.management import (
     count_active_task_references_for_workflow,
     validate_workflow_definition,
 )
+from cognis.models.workflow import StepDefinition
 from cognis.store.queries import (
     create_workflow,
     delete_workflow,
@@ -290,9 +291,16 @@ async def update_user_workflow(
     owner_email: str,
     payload: dict[str, Any],
     allow_ephemeral: bool = False,
-    agent_composed: bool = False,
+    editing_agent_id: str | None = None,
+    editor_origin: str | None = None,
 ) -> Any:
-    """Update a user-owned workflow after validation and active-run checks."""
+    """Update a user-owned workflow after validation and active-run checks.
+
+    An agent edit (``editing_agent_id``) re-derives the origin of every task
+    and schedule that references the workflow: ``editor_origin`` of
+    ``owner_delegated`` keeps granting dependents granting and names the agent,
+    anything else demotes them to ``agent_composed``.
+    """
 
     async with session_factory() as session:
         row = await get_workflow(session, workflow_id)
@@ -309,9 +317,17 @@ async def update_user_workflow(
         raise ValueError("Cannot modify a workflow referenced by active tasks")
 
     async with session_factory() as session:
-        row = await get_workflow(session, workflow_id)
+        # Locked so concurrent step patches cannot both read the same definition
+        # and lose one edit.
+        row = await get_workflow(session, workflow_id, for_update=True)
         assert row is not None
         definition = dict(row.definition or {})
+        step_patches = payload.get("step_patches")
+        payload = {key: value for key, value in payload.items() if key != "step_patches"}
+        if step_patches:
+            if payload.get("steps") is not None:
+                raise ValueError("Send either steps or step_patches, not both")
+            payload["steps"] = apply_step_patches(list(definition.get("steps") or []), step_patches)
         definition.update({key: value for key, value in payload.items() if value is not None})
         if "presentation" in payload and payload["presentation"] is None:
             definition.pop("presentation", None)
@@ -342,26 +358,111 @@ async def update_user_workflow(
         )
         if not ok:
             raise ValueError("Workflow update failed")
-        if agent_composed:
-            from sqlalchemy import update
+        from sqlalchemy import update
 
-            from cognis.store.models import Schedule, Task
+        from cognis.core.workflow_step_scope import (
+            AGENT_COMPOSED,
+            GRANTING_ORIGINS,
+            OWNER_DELEGATED,
+        )
+        from cognis.store.models import Schedule, Task
 
-            # Demotion and replacement commit together. A saved owner schedule
-            # does not approve future agent-authored replacement definitions.
-            await session.execute(
-                update(Schedule)
-                .where(Schedule.workflow_id == workflow_id)
-                .values(creation_origin="agent_composed")
-            )
-            await session.execute(
-                update(Task)
-                .where(Task.workflow_id == workflow_id)
-                .values(creation_origin="agent_composed")
-            )
+        # Re-derivation and replacement commit together. A saved owner schedule
+        # does not approve a replacement definition by an agent that does not act
+        # for the owner; one that does is recorded as its author, and an owner
+        # edit clears an earlier agent's authorship of the replaced definition.
+        for model in (Schedule, Task):
+            statement = update(model).where(model.workflow_id == workflow_id)
+            if editing_agent_id is None:
+                statement = statement.where(model.configured_by_agent_id.is_not(None))
+            elif editor_origin == OWNER_DELEGATED:
+                statement = statement.where(
+                    model.creation_origin.in_(sorted(GRANTING_ORIGINS))
+                ).values(creation_origin=OWNER_DELEGATED)
+            else:
+                statement = statement.values(creation_origin=AGENT_COMPOSED)
+            await session.execute(statement.values(configured_by_agent_id=editing_agent_id))
         await session.commit()
         await session.refresh(row)
         return row
+
+
+_STEP_CONFIG_FIELDS = ("tool_call", "program", "condition", "complete", "on_skip")
+_STEP_FIELDS = frozenset(field.alias or name for name, field in StepDefinition.model_fields.items())
+
+
+def _without_none(values: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def _step_without_unset_fields(step: Any) -> Any:
+    if not isinstance(step, dict):
+        return step
+    cleaned = _without_none(step)
+    for field in _STEP_CONFIG_FIELDS:
+        config = cleaned.get(field)
+        if isinstance(config, dict):
+            config = _without_none(config)
+            if field == "program" and isinstance(config.get("limits"), dict):
+                config["limits"] = _without_none(config["limits"])
+            cleaned[field] = config
+    return cleaned
+
+
+def workflow_arguments_without_unset(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Treat null as unset in workflow authoring arguments.
+
+    ``get_workflow`` returns every model field, including ``null`` for unset
+    optionals; dropping them lets that output be sent back unchanged. Only
+    workflow structure is cleaned: free-form values such as tool args, outputs
+    and program schemas keep their nulls.
+    """
+
+    cleaned = _without_none(arguments)
+    if "presentation" in arguments and arguments["presentation"] is None:
+        # An explicit null presentation removes the phase grouping.
+        cleaned["presentation"] = None
+    if isinstance(cleaned.get("steps"), list):
+        cleaned["steps"] = [_step_without_unset_fields(step) for step in cleaned["steps"]]
+    presentation = cleaned.get("presentation")
+    if isinstance(presentation, dict) and isinstance(presentation.get("phases"), list):
+        cleaned["presentation"] = {
+            **presentation,
+            "phases": [
+                _without_none(phase) if isinstance(phase, dict) else phase
+                for phase in presentation["phases"]
+            ],
+        }
+    return cleaned
+
+
+def apply_step_patches(steps: list[Any], patches: list[dict[str, Any]]) -> list[Any]:
+    """Return ``steps`` with each patch's ``set`` fields applied to its named step.
+
+    A ``null`` value removes the field, so the step falls back to its default.
+    """
+
+    patched = [dict(step) if isinstance(step, dict) else step for step in steps]
+    by_name = {
+        step.get("name"): index for index, step in enumerate(patched) if isinstance(step, dict)
+    }
+    for patch in patches:
+        name = patch.get("name")
+        if name not in by_name:
+            raise ValueError(f"step_patches references unknown step: {name!r}")
+        changes = patch.get("set") or {}
+        if "name" in changes and changes["name"] != name:
+            raise ValueError("step_patches cannot rename a step; send steps instead")
+        unknown = sorted(set(changes) - _STEP_FIELDS)
+        if unknown:
+            raise ValueError(f"step_patches sets unknown step fields: {', '.join(unknown)}")
+        step = patched[by_name[name]]
+        for key, value in changes.items():
+            if value is None:
+                step.pop(key, None)
+            else:
+                step[key] = value
+    return patched
 
 
 async def delete_user_workflow(

@@ -9,7 +9,7 @@
   // Loaded on demand so Details stays out of the viewer's startup bundle; it is always
   // rendered inside RichDeliverable, which owns the live, action and data-client contexts.
   // `viewUrl` is the hosted standalone view or PDF URL; it carries the share token for guests.
-  let { sheet = false, onClose, viewUrl = '', ...details }: Pick<ComponentProps<typeof RichDetails>, 'id' | 'payload' | 'onOpenRun' | 'openLive'> & {
+  let { sheet = false, onClose, viewUrl = '', ...details }: Pick<ComponentProps<typeof RichDetails>, 'id' | 'payload' | 'onOpenRun' | 'openLive' | 'accessorConversationId'> & {
     sheet?: boolean; onClose: () => void; viewUrl?: string;
   } = $props();
   const live = getLiveContext()!;

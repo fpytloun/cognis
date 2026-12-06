@@ -190,7 +190,8 @@
               </Button>
               </span>
               {/if}
-              <DataTableCell {column} value={shown[column.key]} {formats} {numberFormat} {openImage} truncate={clips(fit, shown[column.key])} />
+              <DataTableCell {column} value={shown[column.key]} {formats} {numberFormat} {openImage} truncate={clips(fit, shown[column.key])}
+                linkValue={column.link ? shown[column.link.value] : undefined} />
             </div>
             {#if columnIndex === 0 && pending && pending.phase !== 'failed'}
               <span class="row-state" role="status">
@@ -216,7 +217,8 @@
           <tr class="detail-row"><td colspan={shownColumns.length + (actionColumn ? 1 : 0)}>
             <dl aria-label={`Details · ${rowId}`} style:max-width={`${Math.max(0, width - 24)}px`}>
               {#each details as column (column.key)}
-                <div><dt>{column.label}</dt><dd><DataTableCell {column} value={shown[column.key]} {formats} {numberFormat} {openImage} /></dd></div>
+                <div><dt>{column.label}</dt><dd><DataTableCell {column} value={shown[column.key]} {formats} {numberFormat} {openImage}
+                  linkValue={column.link ? shown[column.link.value] : undefined} /></dd></div>
               {/each}
             </dl>
           </td></tr>

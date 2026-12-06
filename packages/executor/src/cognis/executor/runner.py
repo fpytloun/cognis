@@ -65,6 +65,7 @@ from cognis.models.local_models import (
 )
 from cognis.models.program import (
     PROGRAM_APPROVAL_RESULT_GRACE_SECONDS,
+    PROGRAM_ENVIRONMENTS_PROTOCOL,
     PROGRAM_FULL_RESULTS_PROTOCOL,
 )
 from cognis.models.runtime_capabilities import RuntimeCapabilityReport
@@ -3068,7 +3069,11 @@ class ExecutorRunner:
                 result = _normalize_result(raw, int((perf_counter() - start) * 1000))
                 terminal_state = "failed" if result.is_error else "completed"
         except TimeoutError:
-            result = ToolResult(output="Tool execution timed out.", is_error=True)
+            result = ToolResult(
+                output="Tool execution timed out.",
+                is_error=True,
+                metadata={"code": "tool_execution_timeout", "retryable": False},
+            )
         except asyncio.CancelledError as exc:
             result = ToolResult(
                 output="Tool execution cancelled.",
@@ -3115,6 +3120,12 @@ class ExecutorRunner:
                     "authorization_required": authorization_required,
                     "www_authenticate": exc.www_authenticate,
                     "authorization_challenge": exc.authorization_challenge,
+                    # A call that timed out may still have run on the server.
+                    **(
+                        {"outcome_certainty": "unknown"}
+                        if exc.timed_out and exc.phase == "call_tool"
+                        else {}
+                    ),
                 },
             )
         except BrowserLifecycleError as exc:
@@ -3155,6 +3166,7 @@ class ExecutorRunner:
                     "duration_ms": result.duration_ms,
                     "metadata": result.metadata,
                     "attachments": result.attachments,
+                    "structured_content": result.structured_content,
                 }
                 if self._call_journal is not None:
                     receipt = await self._call_journal.fetch(
@@ -4104,6 +4116,7 @@ class ExecutorRunner:
             "binary_transfer_protocol": "http-binary-v1",
             "mcp_credential_binding_protocol": MCP_CREDENTIAL_BINDING_PROTOCOL,
             "program_result_protocol": PROGRAM_FULL_RESULTS_PROTOCOL,
+            "program_environment_protocol": PROGRAM_ENVIRONMENTS_PROTOCOL,
             "background_shell_stop_protocol": BACKGROUND_SHELL_STOP_PROTOCOL,
             "stt_protocol": STT_SEGMENTS_PROTOCOL,
             "token": self.config.controller_token,

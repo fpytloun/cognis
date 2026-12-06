@@ -46,6 +46,16 @@ Executors own runtime work:
 
 For ephemeral jobs, a WebSocket executor can be mostly stateless. For browser profiles, local identity, code workspaces, and LSP caches, mount a persistent executor home directory.
 
+## Rich map tiles
+
+`COGNIS_MAP_TILE_URL` configures the controller's server-side raster tile URL
+template. It defaults to `https://tile.openstreetmap.org/{z}/{x}/{y}.png`;
+set it to an empty string to disable tiles. Restart the controller after changing
+it. Each replica caches tiles in memory (up to 32 MiB) and makes at most two
+upstream requests at once. The configured provider sees requested tile
+coordinates and the controller's identifying User-Agent, not reader headers.
+Operators using OpenStreetMap must comply with its tile usage policy.
+
 ## Database connections
 
 Each PostgreSQL controller process lazily opens and retains up to 15 database
@@ -258,11 +268,19 @@ of upgrading application code.
 ### Artifact compression
 
 `COGNIS_ARTIFACT_COMPRESSION` (Helm: `artifacts.compression`) controls how new
-artifact bytes are stored. It is `none` by default; `zstd` compresses new and
-rewritten text-like objects (text, JSON, Markdown, Rich documents, XML, SVG,
-CSV, YAML and similar) of at least 4 KiB when compression saves at least 20%.
-Images, PDFs, audio, video, archives and recording uploads are always stored as
-they are. Existing objects are not converted.
+artifact bytes are stored. It is `none` by default; `zstd` tries to compress
+every new or rewritten object of at least 4 KiB that is not compressed already
+and keeps the compressed form only when it saves at least 20%. That covers text,
+JSON, Rich documents, databases (DuckDB, SQLite), tar archives, PDFs, WAV, BMP
+and other binary data, including objects stored as `application/octet-stream`.
+Formats that carry their own compression are stored as they are: images other
+than BMP, TIFF, SVG and icons, audio other than WAV and AIFF, video, WOFF fonts,
+zip, gzip, bzip2, xz, zstd, 7z, rar and brotli archives, office documents
+(OOXML, ODF, iWork), Java and Android packages and Apple disk images. Content
+whose first bytes identify such a format (for example a zip or gzip file stored
+as `application/octet-stream`) is stored raw too, without spending CPU on it.
+Recording uploads are always raw. Streamed writes choose the form from their
+first 64 KiB. Existing objects are converted only by the backfill below.
 
 Compression is transparent. Downloads, signed and public URLs, range requests,
 `artifact_read`, deliverable rendering, knowledgebase indexing and executor
@@ -271,8 +289,21 @@ sizes and hashes remain those of the original bytes. A compressed object is
 stored beside its logical name as `{namespace}/{object_id}/{filename}~zst`, so a
 plain copy of the bucket or directory (for example an rclone backup) restores
 it as-is. Turning compression off affects new writes only; compressed objects
-stay readable. The separate tool-output store (`COGNIS_TOOL_OUTPUT_*`) is not
-compressed.
+stay readable. Full tool outputs are artifacts too (namespace `tool-outputs`)
+and follow the same setting.
+
+The `COGNIS_TOOL_OUTPUT_BACKEND`, `COGNIS_TOOL_OUTPUT_S3_*` and
+`COGNIS_TOOL_OUTPUT_MAX_SIZE_MB` settings are deprecated. Tool outputs are saved
+once, as temporary artifacts whose anchors are stored in the database, and
+expire after `COGNIS_TOOL_OUTPUT_TTL_HOURS` (default 168). The old settings now
+point only at the read-only legacy store with outputs saved by earlier releases,
+which their maintenance empties within that TTL. Once no `*.txt` or
+`*.anchors.json` objects remain directly under its `tool-outputs/` prefix, a
+dedicated legacy bucket (default `cognis-tool-outputs`) or
+`{COGNIS_DATA_DIR}/tool-outputs` directory can be deleted. Never delete a bucket
+the artifact store also uses, and keep the settings until a release removes
+them. Upgrade all controller replicas together: an old replica cannot read
+outputs saved by a new one.
 
 Readers look up the original name first and fall back to the `~zst` name, so
 on S3 the controller credentials need `s3:ListBucket` on the artifact bucket:
@@ -297,6 +328,210 @@ release after enabling compression: older releases cannot read `~zst` objects.
 If a downgrade is unavoidable, first decompress each `*~zst` object to its
 name without the suffix (for example with `zstd -d`) and remove the `~zst`
 copy.
+
+#### Compressing existing objects
+
+Objects written before compression was enabled, or before this policy covered
+binary data, stay raw until an operator runs the backfill. It reads candidates
+from the `artifacts` and `deliverables` tables (live artifacts and
+non-superseded deliverables; recordings and staged uploads that are not attached
+yet are skipped), largest first, and needs `COGNIS_ARTIFACT_COMPRESSION=zstd`.
+On S3, an object whose compressed form exceeds 5 GiB is left raw (`too_large`).
+Run it inside a controller pod so it uses the same database and storage
+settings:
+
+```bash
+# Report candidates, how many are still stored raw, and estimated savings.
+kubectl exec -n <namespace> <controller-pod> -- cognis-controller artifacts compress-backfill --dry-run
+# Compress, optionally limited.
+kubectl exec -n <namespace> <controller-pod> -- cognis-controller artifacts compress-backfill \
+  --min-size 1048576 --limit 500
+```
+
+Options: `--min-size` (bytes, default 4096), `--namespace` and `--purpose`
+(repeatable; `--purpose deliverable` selects deliverable payloads), `--limit`
+(largest N candidates), `--min-age-minutes` (default and minimum 60; skips
+records updated more recently, because a record can be committed before its
+bytes finish uploading) and, for the dry run, `--sample` (how many raw objects spread
+over all sizes are compressed in memory for the estimate, default 20). The
+command prints one line per object and totals at the end; it exits with 1 if
+any object failed.
+
+Each object is converted one at a time in a separate process, not on the
+controller event loop, and uses the pod's CPU and temporary disk for the
+compressed copy. The backfill creates the `~zst` form beside the raw one (it
+never replaces an existing `~zst` object), decodes the stored copy and compares
+its SHA-256 with the raw bytes, and only then deletes the raw form, provided it
+has not changed meanwhile. If the raw form was rewritten during the conversion,
+the backfill withdraws its own copy and reports `changed`; a different `~zst`
+form that already exists is left alone (`conflict`); if the record was deleted
+meanwhile, its copy is removed too (`deleted`). Readers find a valid form at
+every step, so the command can be interrupted at any time and rerun: converted
+objects report `already_encoded` and leftovers of an interrupted run are
+completed. The backfill relies on stored files never being rewritten under the
+same name once a record references them, which holds for artifacts and
+deliverables (revisions and migrations use new names). If the process is killed
+in the moment between publishing a copy and noticing that its record was just
+deleted, that copy remains as an orphan object; no live data is lost. Recorded
+sizes and hashes do not change. On S3 the backfill needs
+conditional writes (`If-None-Match`), which AWS S3 and MinIO since late 2024
+support. S3 presigned URLs issued for a raw object before its conversion stop
+working; Cognis-signed URLs are unaffected.
+
+### Storage inventory
+
+Once per UTC day one controller (holding the `maintenance:storage-inventory`
+lease; the others check every 15 minutes whether today's run is done) lists
+the whole artifact bucket or directory and compares it with the database:
+
+- It records each live artifact's and deliverable's stored bytes (all stored
+  forms of its data files; metadata sidecars and render caches excluded) where
+  they are not known yet or have changed, for example after
+  `compress-backfill`. Content written since this release records its stored
+  bytes at write time; streamed uploads are measured by the inventory.
+- It writes the day's `storage_usage_daily` snapshot per instance, owner and
+  project, which the Library's Analysis tab uses for the compression ratio
+  coverage and **Stored over time**. A rerun on the same day replaces it.
+- It reports, without deleting anything, **orphaned objects** (under a prefix
+  that no artifact, deliverable, avatar, feedback payload, skill asset or
+  deliverable preview owns) and **missing objects** (live records whose data
+  file is absent; an earlier measurement of such a record is cleared). Objects
+  and records younger than one hour are never reported, because an upload may
+  write its bytes before or after its record.
+
+The bucket must hold only Cognis artifacts, and the credentials need
+`s3:ListBucket`. Listing runs in a worker thread and no database session stays
+open while it runs. To run the inventory right away, for example after an
+upgrade, run it inside a controller pod:
+
+```bash
+kubectl exec -n <namespace> <controller-pod> -- cognis-controller artifacts inventory
+```
+
+It prints the listed objects and bytes, how many rows it measured, and the
+orphaned and missing objects per namespace. Only one inventory runs at a time
+(lease `maintenance:storage-inventory:run`); while a controller's run is in
+progress the command exits with status 1 and asks you to try again. Prometheus metrics are set by the
+controller replica that ran the inventory:
+`cognis_storage_stored_bytes{namespace,category}` (`head`, `older`,
+`temporary`, `other`, `orphan`; namespaces nothing owns are labelled
+`unknown`), `cognis_storage_orphan_bytes` and
+`cognis_storage_inventory_completed_timestamp_seconds`. A replica keeps its
+values after another replica takes over, so read the values of the replica with
+the newest completion timestamp, and alert when the newest completion is older
+than 48 hours. A run started with the CLI writes snapshots but sets no
+controller metrics; they appear with the next day's run.
+
+### Content Trash and the reference index
+
+One controller (lease `maintenance:content-lifecycle`, every 5 minutes) purges
+Trash entries whose period (`content.trash_retention_days`) has ended: it checks
+again that nothing uses the content, turns the rows into tombstones, deletes
+their outgoing references and dependent metadata, and leaves the bytes to the
+artifact maintenance pass (lease `maintenance:artifacts`), which deletes each
+tombstone's object prefix and then its row. Restored and purged entries are
+listed for 90 days. Trashed content keeps its bytes, so the storage inventory
+counts its objects as `other`, never as orphaned. The same pass tombstones step
+drafts that a later write replaced (status `superseded`) once nothing uses them;
+they keep their payload until then. Drafts replaced before this release already
+lost their payload and are released on the first pass unless something uses
+them.
+
+Upload expiry (artifact maintenance) runs the same in-use check: an expired
+temporary upload that a document, schedule, comment, workflow or job uses
+becomes an attachment instead of being deleted. Expiry waits while any document
+revision is not indexed yet. Controllers of an earlier release keep expiring
+uploads and deleting replaced drafts the old way while they run, which can
+remove content a document uses: stop them before controllers of this release
+start (a recreate rollout), not during a rolling upgrade.
+
+Deleting and purging need the **reference index**: the artifact and document
+references stored inside each document revision's payload (`content_references`).
+New revisions are indexed when they are written, and new video jobs record the
+files they read. Revisions written before the upgrade, and video jobs still
+running from before it, are indexed by the same maintenance pass; until all of them are
+indexed, deleting answers `references_not_ready` (503), purging waits and so
+does upload expiry. A release that changes what the index extracts indexes
+every revision again the same way. To index right away after the upgrade, run
+inside a controller pod:
+
+```bash
+kubectl exec -n <namespace> <controller-pod> -- cognis-controller artifacts references-backfill
+```
+
+It reads every document revision once (payload files from object storage, no
+database session open while reading), prints how many revisions and references
+it indexed, lists payloads that could not be read (they render nothing and are
+indexed without references) and storage errors (retried on the next run, exit
+status 1), and whether deleting is enabled. Reruns read only what is not indexed
+yet.
+
+Every chat that shows a file is recorded (`chat_attachments`): a message that
+attaches it, and a fork whose copied history shows it. A file reused in another
+chat is therefore in use there too. Attachments made before release 209 are
+only in each chat's history in Intaris. On an installation that had chats
+before the upgrade, deleting or purging any file answers `references_not_ready`
+until the chat attachments backfill has completed once; so does deleting a
+document with a chat copy or files of its own. New installations are marked
+complete when they start. Run it once after every controller runs this release:
+
+```bash
+kubectl exec -n <namespace> <controller-pod> -- cognis-controller artifacts chat-attachments-backfill
+```
+
+It reads the user messages of every root session of every live conversation
+from Intaris (`--concurrency` conversations at a time, default 4, one request
+at a time each; no database session open while reading) and records each file
+and chat once. It prints the conversations and sessions read, sessions Intaris
+does not know, attachments found and newly recorded, and conversations it could
+not read. A conversation counts as unread when Intaris reports a gap in one of
+its histories or a stream disappears while it is read. A run with unread
+conversations exits with status 1 and keeps its place: a rerun resumes after
+the last conversation read without a failure. The first run that reads every
+conversation enables deleting files.
+
+Releases before migration 210 do not record the files a fork shows. Downgrading
+the schema below 210 removes the completion marker, so after a later upgrade
+the backfill runs again. A rollback that runs an earlier release on the current
+schema (for example a binary-only rollback in `auto` schema mode) does not: in
+that case, before upgrading again, delete the settings
+`internal.chat_attachments_backfilled_at` and
+`internal.chat_attachments_backfill_cursor`, then run the backfill once every
+controller runs this release.
+
+Metrics: `cognis_content_trash_total{kind,scope,actor_kind}`,
+`cognis_content_restore_total{kind}`, `cognis_content_purge_total{kind,result}`
+(`purged`, `in_use`, `deferred`), `cognis_content_purge_bytes_total`,
+`cognis_content_in_use_blocks_total{actor_kind,ref_kind}` and
+`cognis_content_references_backfill_rows{outcome}`. The invariant report
+(`/system/invariants`) includes `content_trash_mirror_pairs`,
+`content_trash_rows_without_entry` and `content_trash_entries_without_rows`.
+
+Lifecycle rules run in one sweep at a time under the lease
+`maintenance:content-lifecycle-rules`; the lease holder checks every 5 minutes
+whether a sweep is due. Settings (admin, applied on the next sweep):
+`content.lifecycle_enabled` (on by default, but an upgrade keeps a stored value;
+rules and previews stay available while it is off), `content.lifecycle_sweep_minutes` (60, 5–1440),
+`content.lifecycle_max_trash_per_sweep` (500, 1–10,000; the rest waits for
+the next sweep). A sweep acts only while
+the reference index is complete and the chat attachments backfill has finished;
+until then each rule's run is recorded as `not_ready` and previews report
+`ready: false`. Each rule's run is recorded as `running` before the sweep removes
+anything, each removal's run item is written in the same transaction as the
+removal, and the counts and other items are saved after every page; a run left
+`running` by a stopped controller becomes `interrupted` on the next sweep, and
+its items are then the complete record of what it removed. Sweeps read
+candidates in pages of 2,000 documents, never hold a
+database session while they plan or while Trash moves content, and every
+removal goes through Trash with its in-use check, so a sweep that overlaps
+another after a lease loss cannot remove anything twice. Metrics:
+`cognis_lifecycle_sweep_seconds{outcome}`,
+`cognis_lifecycle_rule_matches_total{level,mode,state,action}`,
+`cognis_lifecycle_rule_trashed_total{level,mode,action}`,
+`cognis_lifecycle_regex_timeouts_total` and `cognis_lifecycle_sweep_capped_total`.
+Alert when one sweep trashes more than five times the median of the last 7
+days, or when sweeps stay capped for a day. Logs carry rule, run and sweep IDs
+and counts, never titles, file names, label values or patterns.
 
 ## Kubernetes and high availability
 

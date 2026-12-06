@@ -16,7 +16,8 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -46,7 +47,7 @@ from cognis.core.agent_loop import (
 )
 from cognis.core.agent_profiles import resolve_agent_profile
 from cognis.core.canonical_history import CanonicalHistoryUnavailable, read_complete_history
-from cognis.core.chat_modes import ResolvedChatMode
+from cognis.core.chat_modes import ResolvedChatMode, call_is_read_only
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.executor_recovery import ExecutorRecoveryTimeout
 from cognis.core.followups import FollowUpMetadata, FollowUpPolicy
@@ -56,6 +57,12 @@ from cognis.core.immutable_prefix import PREFIX_EVENT_TYPES, PREFIX_SOURCE_ORDER
 from cognis.core.program_guidance import PYTHON_EXECUTE_TOOL_NAME
 from cognis.core.project_runtime import build_project_context_message
 from cognis.core.runtime import ResolvedStepRuntime, TransientExecutorUnavailable
+from cognis.core.schedule_precheck import (
+    PrecheckError,
+    PrecheckIdle,
+    PrecheckOutcome,
+    PrecheckWork,
+)
 from cognis.core.session_fork import fork_session_events
 from cognis.core.step_evaluator import StepEvaluator, is_evaluator_malfunction
 from cognis.core.step_profiles import STEP_PROFILE_UNAVAILABLE, StepProfileUnavailableError
@@ -66,6 +73,7 @@ from cognis.core.task_execution import (
 )
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.task_tool_recovery import RecoveredTaskTools
+from cognis.core.tool_result_settlement import raw_output_digest
 from cognis.core.turn_timing import turn_stage
 from cognis.core.untrusted_content import strip_tool_result_framing
 from cognis.core.workflow_attachments import project_workflow_attachments
@@ -78,16 +86,19 @@ from cognis.core.workflow_rendering import (
     TruncatedToolOutputError,
     TruncatedToolResultValue,
     WorkflowRenderer,
+    WorkflowRenderError,
     build_render_audit_record,
+    has_template_syntax,
     normalize_deterministic_output,
 )
+from cognis.data_sql import SQL_USER_ERROR, user_error_text
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.artifact import AttachmentRef
 from cognis.models.deliverable import Deliverable, DeliverableStatus
 from cognis.models.session import SessionEvent, with_session_events_turn_id
-from cognis.models.task import TaskModel, TaskStatus
-from cognis.models.tool import ToolCall, ToolResult, stable_tool_id
+from cognis.models.task import TaskModel, TaskStatus, task_input_result_data
+from cognis.models.tool import ToolCall, ToolResult, is_wrapped_text_output, stable_tool_id
 from cognis.models.workflow import (
     CompletionConfig,
     CompletionDeliveryPolicy,
@@ -101,6 +112,7 @@ from cognis.models.workflow import (
     WorkflowState,
     effective_gate_options,
     merge_session_policies,
+    pin_effective_workflow,
     resolve_effective_input,
     resolve_source_names,
 )
@@ -111,6 +123,7 @@ from cognis.runtime_context import (
     current_workspace_root,
     scoped_runtime_context,
 )
+from cognis.store.content_liveness import deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.queries import (
     create_step_run,
@@ -245,7 +258,9 @@ def _program_digest(config: ProgramStepConfig) -> str:
     return canonical_digest(config.model_dump(mode="json", exclude_none=True))
 
 
-def _validate_program_tool_allowlist(tool_ids: list[str], registry: Any) -> None:
+def _validate_program_tool_allowlist(
+    tool_ids: list[str], registry: Any, *, allow_side_effects: bool = False
+) -> None:
     from cognis.core.program_plan import program_tool_exclusion_reason
 
     items = registry.items() if callable(getattr(registry, "items", None)) else None
@@ -260,7 +275,7 @@ def _validate_program_tool_allowlist(tool_ids: list[str], registry: Any) -> None
         definition = matches[0].definition
         reason = program_tool_exclusion_reason(
             definition,
-            read_only_required=True,
+            read_only_required=not allow_side_effects,
             exclude_model_invoking=True,
             workflow=True,
         )
@@ -270,7 +285,11 @@ def _validate_program_tool_allowlist(tool_ids: list[str], registry: Any) -> None
                     f"model-backed tool {tool_id!r} is not available to workflow programs"
                 )
             if "read-only" in reason:
-                raise PermissionError(f"program tool {tool_id!r} is not marked read-only")
+                raise PermissionError(
+                    f"program tool {tool_id!r} is not marked read-only; set "
+                    "program.allow_side_effects=true only for an intentionally authorized "
+                    "write step"
+                )
             raise PermissionError(f"program tool {tool_id!r} is unavailable: {reason}")
 
 
@@ -283,7 +302,16 @@ def _validate_program_tool_wrapper(registered: Any) -> None:
 
 def _program_result_metadata(envelope: dict[str, Any]) -> dict[str, Any]:
     metadata: dict[str, Any] = {}
-    for key in ("status", "kernel_generation", "child_call_references"):
+    # A program may catch a failed nested call and still emit; the counts keep
+    # that failure visible on the step.
+    for key in (
+        "status",
+        "kernel_generation",
+        "child_call_references",
+        "nested_admitted",
+        "nested_completed",
+        "nested_failed",
+    ):
         value = envelope.get(key)
         if value is not None:
             metadata[f"program_{key}"] = value
@@ -356,6 +384,88 @@ class _DeterministicStepResult:
     route_loop_key: str | None = None
     route_loop_iterations: int | None = None
     revision_context: str | None = None
+
+
+_DETERMINISTIC_STEP_TYPES = frozenset({"tool_call", "program", "condition", "complete"})
+# Bounds a whole schedule precheck, including an executor program and its calls.
+SCHEDULE_PRECHECK_TIMEOUT_SECONDS = 15 * 60
+_SCHEDULE_PRECHECK_INTENTION = "Run the deterministic checks of a schedule before it starts a task"
+# A data_sql call without these arguments reads only; nothing it does persists.
+_DATA_SQL_WRITE_ARGUMENTS = frozenset({"commit", "save_as", "session", "open", "close"})
+
+
+@dataclass(slots=True)
+class _PrecheckRun:
+    """One schedule fire's precheck: deterministic steps of a task that does not exist yet.
+
+    While set, deterministic steps run through the task path but write no step
+    runs, task events or receipts, use the schedule's daily precheck session,
+    and await ``before_write`` before a call that may write.
+    """
+
+    fire_id: str
+    attempt: int
+    trigger_context: dict[str, str]
+    before_write: Callable[[], Awaitable[None]]
+    session: tuple[Any, Any] | None = None
+
+    def step_run_id(self, step_name: str) -> str:
+        digest = hashlib.sha256(
+            f"{self.fire_id}\0{self.attempt}\0{step_name}".encode()
+        ).hexdigest()[:32]
+        return f"pck_{digest}"
+
+
+_CURRENT_PRECHECK: ContextVar[_PrecheckRun | None] = ContextVar(
+    "cognis_schedule_precheck", default=None
+)
+
+
+def task_runtime_context(
+    task: TaskModel, agent: AgentDefinition | None
+) -> contextlib.AbstractContextManager[None]:
+    """Bind the identity and paths that a run of ``task`` executes under.
+
+    Intaris, memory and tool calls that carry no explicit identity take it from
+    here instead of the controller's default identity, so a task's run and its
+    schedule's precheck both run inside it.
+    """
+    return scoped_runtime_context(
+        user_email=task.created_by,
+        agent_id=task.agent_id,
+        agent_owner_email=agent.owner_email if agent is not None else task.created_by,
+        workspace_root=task.workspace_root,
+        effective_working_directory=task.working_directory or task.workspace_root,
+    )
+
+
+def _precheck_wake_time(step_name: str, value: Any) -> datetime | None:
+    """Parse a step's ``outputs.next_wake_at``: a date and time, naive meaning UTC, or empty."""
+    if value is None or value == "":
+        return None
+    try:
+        wake = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    except ValueError as exc:
+        raise PrecheckError(
+            "invalid_wake_time",
+            f"Step '{step_name}' returned a next_wake_at that is not a date and time.",
+        ) from exc
+    # Stored as UTC: SQLite keeps no offset.
+    return wake.astimezone(UTC) if wake.tzinfo is not None else wake.replace(tzinfo=UTC)
+
+
+def _precheck_call_may_write(
+    tool_name: str,
+    rendered_args: dict[str, Any],
+    *,
+    tool_read_only: bool,
+    program_config: ProgramStepConfig | None,
+) -> bool:
+    if program_config is not None:
+        return program_config.allow_side_effects
+    if tool_read_only:
+        return False
+    return tool_name != "data_sql" or bool(_DATA_SQL_WRITE_ARGUMENTS & rendered_args.keys())
 
 
 class WorkflowEngine:
@@ -504,6 +614,22 @@ class WorkflowEngine:
         direct_step, controller_surface = direct_chat_inference_contract(
             platform_data, user_message
         )
+        from cognis.core.workflow_step_scope import continues_owner_chain
+
+        owner_chain = bool(
+            system_initiated
+            and follow_up is not None
+            and turn_id
+            and access_context.is_root_owner_primary_chat
+            and await continues_owner_chain(
+                self._session_factory,
+                owner_email=access_context.user_email or "",
+                conversation_id=conversation.conversation_id,
+                conversation_type=conversation.context.type,
+                turn_id=turn_id,
+                follow_up=follow_up,
+            )
+        )
         ctx = StepContext(
             step_definition=direct_step,
             session=session,
@@ -516,6 +642,7 @@ class WorkflowEngine:
             remember_user_event_seq=user_message_event_seq,
             remember_evidence_event_hash=remember_evidence_event_hash,
             user_origin=user_origin,
+            owner_chain=owner_chain,
             trusted_evidence_admission=trusted_evidence_admission,
             user_message=user_message,
             intention_eligible=intention_eligible,
@@ -757,32 +884,9 @@ class WorkflowEngine:
                                 state.status = "failed"
                                 break
 
-                    next_index = deterministic_result.next_step_index
-                    if next_index is None:
-                        next_index = state.current_step_index + 1
-                    if (
-                        deterministic_result.route_loop_key is not None
-                        and deterministic_result.route_loop_iterations is not None
-                    ):
-                        state.loop_iterations[deterministic_result.route_loop_key] = (
-                            deterministic_result.route_loop_iterations
-                        )
-                    if deterministic_result.revision_context is not None:
-                        state.last_revision_context = deterministic_result.revision_context
-                    self._apply_deterministic_route(
-                        state,
-                        workflow,
-                        source_index=state.current_step_index,
-                        target_index=next_index,
-                        reason=self._deterministic_route_reason(
-                            step_def,
-                            deterministic_result.output,
-                        ),
+                    self._advance_after_deterministic_step(
+                        state, workflow, step_def, deterministic_result
                     )
-                    state.current_step_status = None
-                    state.pending_pause_type = None
-                    state.pending_pause_payload = None
-                    state.current_step_index = next_index
                     await self._persist_workflow_state(task)
                     continue
 
@@ -1292,7 +1396,7 @@ class WorkflowEngine:
             task.result_summary = f"Workflow failed ({type(exc).__name__})."
             if isinstance(exc, ExecutorRecoveryTimeout):
                 task.result_summary = str(exc)
-                task.result_data = dict(exc.detail)
+                task.result_data = task_input_result_data(task.result_data) | dict(exc.detail)
             async with self._session_factory() as db_session:
                 await assert_task_execution_fence(db_session)
                 await fail_running_step_runs_for_task(
@@ -1333,6 +1437,303 @@ class WorkflowEngine:
 
         return task
 
+    def _advance_after_deterministic_step(
+        self,
+        state: WorkflowState,
+        workflow: Workflow,
+        step_def: StepDefinition,
+        result: _DeterministicStepResult,
+    ) -> None:
+        """Route to the next step after a deterministic step that did not end the workflow."""
+        next_index = result.next_step_index
+        if next_index is None:
+            next_index = state.current_step_index + 1
+        if result.route_loop_key is not None and result.route_loop_iterations is not None:
+            state.loop_iterations[result.route_loop_key] = result.route_loop_iterations
+        if result.revision_context is not None:
+            state.last_revision_context = result.revision_context
+        self._apply_deterministic_route(
+            state,
+            workflow,
+            source_index=state.current_step_index,
+            target_index=next_index,
+            reason=self._deterministic_route_reason(step_def, result.output),
+        )
+        state.current_step_status = None
+        state.pending_pause_type = None
+        state.pending_pause_payload = None
+        state.current_step_index = next_index
+
+    async def run_schedule_precheck(
+        self,
+        *,
+        task: TaskModel,
+        workflow: Workflow,
+        trigger_context: dict[str, str],
+        fire_id: str,
+        attempt: int,
+        before_write: Callable[[], Awaitable[None]],
+    ) -> PrecheckOutcome:
+        """Run a schedule fire's leading deterministic steps before its task exists.
+
+        Steps run through the task path (``_execute_deterministic_step``) and
+        change only the in-memory state. The precheck stops at the first step a
+        task has to run: an agent or gate step, a ``complete`` step that would
+        notify, a backward route, or the end of the workflow. A ``complete``
+        step that finishes silently makes the fire idle. Approvals cannot be
+        awaited: every call runs unattended, so an escalation is a denial.
+        """
+        for index, step in enumerate(workflow.steps):
+            reuse_source = resolve_effective_input(step, index, workflow.steps).reuse_session_from
+            if reuse_source is not None and any(
+                candidate.name == reuse_source and candidate.type in _DETERMINISTIC_STEP_TYPES
+                for candidate in workflow.steps
+            ):
+                raise PrecheckError(
+                    "unsupported_workflow",
+                    f"Step '{step.name}' continues the session of a deterministic step.",
+                )
+        state = pin_effective_workflow(WorkflowState(), workflow)
+        task = task.model_copy(
+            update={"workflow_state": state, "interaction_mode_override": "none"}
+        )
+        precheck = _PrecheckRun(
+            fire_id=fire_id,
+            attempt=attempt,
+            trigger_context=trigger_context,
+            before_write=before_write,
+        )
+        from cognis.core.agent_registry import AgentRegistry
+
+        token = _CURRENT_PRECHECK.set(precheck)
+        try:
+            async with asyncio.timeout(SCHEDULE_PRECHECK_TIMEOUT_SECONDS):
+                agent = await AgentRegistry(self._session_factory).get(
+                    task.agent_id, owner_email=task.created_by
+                )
+                # The scheduler is not a task run: bind the identity the task's
+                # own run of these steps would have.
+                with task_runtime_context(task, agent):
+                    return await self._run_precheck_steps(task, workflow, state)
+        except TimeoutError as exc:
+            raise PrecheckError(
+                "timeout",
+                f"The precheck did not finish within {SCHEDULE_PRECHECK_TIMEOUT_SECONDS} seconds.",
+            ) from exc
+        except (TransientExecutorUnavailable, ExecutorRecoveryTimeout) as exc:
+            raise PrecheckError("executor_unavailable", "No executor was available.") from exc
+        finally:
+            _CURRENT_PRECHECK.reset(token)
+
+    async def _run_precheck_steps(
+        self, task: TaskModel, workflow: Workflow, state: WorkflowState
+    ) -> PrecheckOutcome:
+        # Routes only move forward here (a backward route ends the precheck),
+        # so every step runs at most once.
+        wake: datetime | None = None
+        while state.current_step_index < len(workflow.steps):
+            index = state.current_step_index
+            step_def = workflow.steps[index]
+            if step_def.type not in _DETERMINISTIC_STEP_TYPES:
+                return PrecheckWork(state, f"Work for step '{step_def.name}'.", wake)
+            state.current_step_status = "running"
+            state.routing_skips.pop(step_def.name, None)
+            result = await self._execute_deterministic_step(
+                task, step_def, state, workflow, cancel_event=None
+            )
+            tool_error = bool(result.output.metadata.get("tool_error"))
+            if result.step_run_status == "failed" or result.error_action is not None or tool_error:
+                # Whatever its on_error or fail_on_error, a failed check must never
+                # read as nothing to do. A tool's error text is tool output; report
+                # only the step's summary then.
+                detail = (
+                    result.output.summary
+                    if tool_error or not result.output.error
+                    else result.output.error
+                )
+                raise PrecheckError(
+                    "step_failed",
+                    f"Step '{step_def.name}' failed: {' '.join(str(detail).split())[:200]}",
+                )
+            if result.step_run_status not in {"approved", "skipped"}:
+                raise PrecheckError("step_failed", f"Step '{step_def.name}' did not finish.")
+            if result.step_run_status == "approved" and "next_wake_at" in result.output.outputs:
+                wake = _precheck_wake_time(step_def.name, result.output.outputs["next_wake_at"])
+            if result.workflow_status is not None:
+                completed = state.model_copy(deep=True)
+                completed.step_outputs[step_def.name] = result.output.model_dump(mode="json")
+                mode, _ = self._resolve_applied_completion(
+                    task.model_copy(update={"status": TaskStatus.COMPLETED}), completed
+                )
+                if result.workflow_status == "completed" and mode == "silent":
+                    return PrecheckIdle(result.output.summary, wake)
+                # The task runs this step itself and delivers its result.
+                return PrecheckWork(state, f"Work for step '{step_def.name}'.", wake)
+            state.resume_failed_step = False
+            state.step_outputs[step_def.name] = result.output.model_dump(mode="json")
+            self._advance_after_deterministic_step(state, workflow, step_def, result)
+            if state.current_step_index <= index:
+                return PrecheckWork(state, f"Work for step '{step_def.name}'.", wake)
+        return PrecheckWork(state, "The workflow ended without a completion step.", wake)
+
+    async def _precheck_session(
+        self,
+        precheck: _PrecheckRun,
+        task: TaskModel,
+        agent: AgentDefinition,
+        *,
+        agent_profile_id: str | None,
+        session_policy: dict[str, Any],
+    ) -> tuple[Any, Any]:
+        """Return the schedule's precheck session for the current UTC day.
+
+        Each schedule has one hidden task-type conversation (context ref = the
+        schedule ID, never a task ID) with one root session per UTC day, owner,
+        agent, profile and project; ``_continue_shared_session`` continues or
+        rotates it, as for deliverable action keys. The scheduler holds the
+        schedule's fire lease, so one precheck uses it at a time.
+        """
+        if precheck.session is not None:
+            conversation, session = precheck.session
+            if session.agent_id == agent.agent_id and session.agent_profile_id == agent_profile_id:
+                return conversation, session
+        from sqlalchemy import select as sa_select
+
+        from cognis.core.session import _to_conversation_model, _to_session_model
+        from cognis.models.session import ConversationContext
+        from cognis.store.models import Conversation
+        from cognis.store.queries import get_session_row
+
+        schedule_id = task.source_ref
+        if not schedule_id:
+            raise PrecheckError("unsupported_workflow", "The precheck has no schedule.")
+        async with self._session_factory() as db_session:
+            conversation_row = (
+                await db_session.execute(
+                    sa_select(Conversation)
+                    .where(
+                        Conversation.context_type == "task",
+                        Conversation.context_ref == schedule_id,
+                        Conversation.user_email == task.created_by,
+                        Conversation.agent_id == agent.agent_id,
+                        Conversation.status != "deleted",
+                    )
+                    .order_by(Conversation.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            session_row = (
+                await get_session_row(db_session, conversation_row.active_session_id)
+                if conversation_row is not None and conversation_row.active_session_id
+                else None
+            )
+        continued = None
+        session = _to_session_model(session_row) if session_row is not None else None
+        if conversation_row is not None and session is not None:
+            continued = await self._continue_shared_session(
+                _to_conversation_model(conversation_row),
+                session,
+                task,
+                agent,
+                agent_profile_id=agent_profile_id,
+                session_policy=session_policy,
+                rotate=session.started_at is None
+                or session.started_at.astimezone(UTC).date() != datetime.now(UTC).date(),
+                intention=_SCHEDULE_PRECHECK_INTENTION,
+                runtime_task_id=None,
+                step_name=None,
+            )
+        if continued is None:
+            # Intaris derives project policy from the conversation's project, so
+            # a schedule moved to another project starts a new conversation; the
+            # schedule's previous session ends.
+            if session is not None and self._is_reusable_step_session_status(session.status):
+                await self._session_manager.mark_completed(
+                    session.session_id, completion_reason="rotated"
+                )
+            with scoped_runtime_context(
+                access_context=RuntimeAccessContext(
+                    user_email=task.created_by,
+                    agent_id=agent.agent_id,
+                    agent_owner_email=agent.owner_email,
+                    agent_type=agent.agent_type,
+                    session_id=None,
+                    conversation_id=None,
+                    workflow_step=True,
+                    interaction_mode_override="none",
+                    session_policy=session_policy,
+                )
+            ):
+                continued = await self._session_manager.create_conversation_with_root_session(
+                    user_email=task.created_by,
+                    agent_id=agent.agent_id,
+                    agent_profile_id=agent_profile_id,
+                    context=ConversationContext(type="task", ref=schedule_id),
+                    title=f"Schedule checks: {task.title}",
+                    title_source="manual",
+                    intention=_SCHEDULE_PRECHECK_INTENTION,
+                    project_id=task.project_id,
+                )
+        precheck.session = continued
+        return continued
+
+    async def _open_deterministic_step_run(
+        self,
+        task: TaskModel,
+        step_def: StepDefinition,
+        generation: int,
+    ) -> tuple[str, dict[str, Any], Any]:
+        """Return the step run of this generation, creating it when absent.
+
+        The third value is the existing step run to recover, or None for a new run.
+        """
+        async with self._session_factory() as db_session:
+            await assert_task_execution_fence(db_session)
+            latest = await get_latest_step_run_for_task_step(
+                db_session,
+                task.task_id,
+                step_def.name,
+                attempt_number=task.attempt_number,
+                current_revision_only=True,
+            )
+            latest_runtime = (
+                dict(latest.runtime_info)
+                if latest is not None and isinstance(latest.runtime_info, dict)
+                else {}
+            )
+            if latest is not None and latest_runtime.get("deterministic_generation") == generation:
+                return latest.step_run_id, latest_runtime, latest
+            step_run_id = f"sr_{uuid.uuid4().hex}"
+            runtime_info: dict[str, Any] = {
+                "deterministic_step": True,
+                "deterministic_substate": "rendering",
+                "deterministic_generation": generation,
+                "dispatch_started": False,
+            }
+            await create_step_run(
+                db_session,
+                task_id=task.task_id,
+                step_name=step_def.name,
+                step_type=step_def.type,
+                agent_id=task.agent_id,
+                attempt=generation + 1,
+                attempt_number=task.attempt_number,
+                step_run_id=step_run_id,
+                workspace_root=task.workspace_root,
+                working_directory=task.working_directory,
+                runtime_info=runtime_info,
+                status="pending",
+                started_at=datetime.now(UTC),
+            )
+            await update_step_run(
+                db_session,
+                step_run_id,
+                status="running",
+                runtime_info=runtime_info,
+            )
+            await db_session.commit()
+            return step_run_id, runtime_info, None
+
     async def _execute_deterministic_step(
         self,
         task: TaskModel,
@@ -1349,57 +1750,20 @@ class WorkflowEngine:
             task, step_def, state
         )
         generation = state.loop_iterations.get(f"deterministic_generation:{step_def.name}", 0)
-        step_run_id: str
-        runtime_info: dict[str, Any]
-        latest = None
-        async with self._session_factory() as db_session:
-            await assert_task_execution_fence(db_session)
-            latest = await get_latest_step_run_for_task_step(
-                db_session,
-                task.task_id,
-                step_def.name,
-                attempt_number=task.attempt_number,
-                current_revision_only=True,
+        precheck = _CURRENT_PRECHECK.get()
+        if precheck is not None:
+            step_run_id = precheck.step_run_id(step_def.name)
+            runtime_info: dict[str, Any] = {
+                "deterministic_step": True,
+                "deterministic_substate": "rendering",
+                "deterministic_generation": generation,
+                "dispatch_started": False,
+            }
+            latest = None
+        else:
+            step_run_id, runtime_info, latest = await self._open_deterministic_step_run(
+                task, step_def, generation
             )
-            latest_runtime = (
-                dict(latest.runtime_info)
-                if latest is not None and isinstance(latest.runtime_info, dict)
-                else {}
-            )
-            if latest is not None and latest_runtime.get("deterministic_generation") == generation:
-                step_run_id = latest.step_run_id
-                runtime_info = latest_runtime
-            else:
-                step_run_id = f"sr_{uuid.uuid4().hex}"
-                runtime_info = {
-                    "deterministic_step": True,
-                    "deterministic_substate": "rendering",
-                    "deterministic_generation": generation,
-                    "dispatch_started": False,
-                }
-                await create_step_run(
-                    db_session,
-                    task_id=task.task_id,
-                    step_name=step_def.name,
-                    step_type=step_def.type,
-                    agent_id=task.agent_id,
-                    attempt=generation + 1,
-                    attempt_number=task.attempt_number,
-                    step_run_id=step_run_id,
-                    workspace_root=task.workspace_root,
-                    working_directory=task.working_directory,
-                    runtime_info=runtime_info,
-                    status="pending",
-                    started_at=datetime.now(UTC),
-                )
-                await update_step_run(
-                    db_session,
-                    step_run_id,
-                    status="running",
-                    runtime_info=runtime_info,
-                )
-                await db_session.commit()
-                latest = None
 
         try:
             if latest is not None:
@@ -1427,17 +1791,18 @@ class WorkflowEngine:
                     await self._complete_deterministic_receipts(runtime_info)
                     return recovered
 
-            await self._event_bus.publish(
-                Event(
-                    type=EventType.STEP_STARTED,
-                    data={
-                        "task_id": task.task_id,
-                        "step_name": step_def.name,
-                        "step_run_id": step_run_id,
-                        "deterministic_step": True,
-                    },
+            if precheck is None:
+                await self._event_bus.publish(
+                    Event(
+                        type=EventType.STEP_STARTED,
+                        data={
+                            "task_id": task.task_id,
+                            "step_name": step_def.name,
+                            "step_run_id": step_run_id,
+                            "deterministic_step": True,
+                        },
+                    )
                 )
-            )
 
             renderer = WorkflowRenderer()
             context = self._deterministic_render_context(
@@ -1675,6 +2040,7 @@ class WorkflowEngine:
         if substate == "executing" and runtime_info.get("durable_tool_dispatch") is True:
             return None
         if substate == "executing" and runtime_info.get("tool_read_only") is not True:
+            runtime_info["ambiguous_side_effect"] = True
             message = (
                 "Program execution outcome is ambiguous after restart; the program was not replayed."
                 if runtime_info.get("program_execution") is True
@@ -2029,7 +2395,18 @@ class WorkflowEngine:
         reuse_source = resolve_effective_input(
             step_def, step_index, workflow.steps
         ).reuse_session_from
-        if reuse_source and not await self._has_prior_step_session(task, step_def):
+        precheck = _CURRENT_PRECHECK.get()
+        if precheck is not None:
+            # run_schedule_precheck rejects workflows whose steps continue sessions.
+            assert not reuse_source
+            conversation, session = await self._precheck_session(
+                precheck,
+                task,
+                agent,
+                agent_profile_id=profile.profile_id,
+                session_policy=session_policy,
+            )
+        elif reuse_source and not await self._has_prior_step_session(task, step_def):
             conversation, session, source_run, recovery = await self._reuse_source_step_session(
                 task,
                 step_def,
@@ -2074,9 +2451,14 @@ class WorkflowEngine:
                 session.status = "active"
         from cognis.core.workflow_step_scope import WorkflowStepScope, refresh_scope_origin
 
-        scope_task, scope_origin_reason = await refresh_scope_origin(task, self._session_factory)
+        scope_origin = await refresh_scope_origin(
+            task, self._session_factory, schedule_precheck=precheck is not None
+        )
+        scope_task = scope_origin.task
         # Local audit only: never extend the frozen declaration or Intaris evidence.
-        runtime_info["scope_origin_reason"] = scope_origin_reason
+        runtime_info["scope_origin_reason"] = scope_origin.reason
+        runtime_info["scope_authority"] = scope_task.creation_origin
+        runtime_info["scope_authorizing_agent_id"] = scope_origin.authorizing_agent_id
         # Persist resolved identity before dispatch. Continuation never broadens the
         # frozen step scope, and retries retain the target's conversation and receipts.
         await self._persist_deterministic_checkpoint(
@@ -2099,6 +2481,8 @@ class WorkflowEngine:
             rendered_args=rendered_args,
         )
         executor_agent = self._executor_agent_for_step(primary_agent, agent)
+        # A precheck's calls belong to its step session; the task does not exist yet.
+        runtime_task_id = None if precheck is not None else task.task_id
         from cognis.core.artifact_sharing import grant_referenced_inputs
 
         async with self._session_factory() as db_session:
@@ -2119,7 +2503,7 @@ class WorkflowEngine:
             agent_type=executor_agent.agent_type,
             session_id=session.session_id,
             conversation_id=conversation.conversation_id,
-            task_id=task.task_id,
+            task_id=runtime_task_id,
             step_name=step_def.name,
             step_run_id=step_run_id,
             parent_session_id=session.parent_session_id,
@@ -2138,7 +2522,7 @@ class WorkflowEngine:
             user_email=task.created_by,
             access_context=access_context,
             conversation_id=conversation.conversation_id,
-            task_id=task.task_id,
+            task_id=runtime_task_id,
             cancel_event=cancel_event,
             execution_fence=current_task_execution_fence(),
             only_tool=None if is_program or sql_uses_executor else tool_name,
@@ -2151,17 +2535,25 @@ class WorkflowEngine:
                 raise ValueError(f"deterministic step references unknown tool {tool_name!r}")
             if is_program:
                 _validate_program_tool_wrapper(registered)
-            read_only = registered.definition.read_only is True
-            allow_side_effects = (
-                tool_config.allow_side_effects if tool_config is not None else False
+            # A tool_call is judged by its rendered operation: manage_schedules
+            # status is a read, its delete is not.
+            read_only = (
+                registered.definition.read_only is True
+                if is_program
+                else call_is_read_only(registered.definition, rendered_args)
             )
-            if is_program:
-                assert program_config is not None
-                _validate_program_tool_allowlist(program_config.tools, registry)
-                if workflow_step_scope.authorized_by != "owner_configured":
-                    raise PermissionError(
-                        "program execution requires an owner-reviewed pinned workflow"
-                    )
+            allow_side_effects = (
+                tool_config.allow_side_effects
+                if tool_config is not None
+                else program_config.allow_side_effects
+                if program_config is not None
+                else False
+            )
+            if is_program and workflow_step_scope.authorized_by != "owner_configured":
+                raise PermissionError(
+                    "program execution requires a pinned workflow configured by the owner "
+                    "or the owner's own primary agent"
+                )
             runtime_info.update(
                 {
                     **(runtime.runtime_info or {}),
@@ -2181,8 +2573,9 @@ class WorkflowEngine:
                 runtime_info["program_digest"] = pinned_program_digest
             if not is_program and not read_only and not allow_side_effects:
                 raise PermissionError(
-                    "deterministic tool_call blocked because the tool is write-capable "
-                    "or lacks explicit read-only metadata; set allow_side_effects=true "
+                    "deterministic tool_call blocked because the call is write-capable "
+                    "or lacks explicit read-only metadata (a tool with operations must "
+                    "select a read operation); set allow_side_effects=true "
                     "only for an intentionally authorized workflow"
                 )
 
@@ -2194,7 +2587,7 @@ class WorkflowEngine:
                 agent=agent,
                 executor_agent=executor_agent,
                 task_step_profile_id=task.step_profile_id,
-                task_id=task.task_id,
+                task_id=runtime_task_id,
                 task_title=task.title,
                 task_description=task.description,
                 task_expected_output=task.expected_output,
@@ -2237,6 +2630,15 @@ class WorkflowEngine:
             # Before dispatch_started: a step whose profile is gone fails here,
             # never dispatched, so a retry after the fix can run it again.
             await self._agent_loop.prepare_dispatch_authority(ctx)
+            if is_program:
+                assert program_config is not None
+                # Judge nested tools by the classified inventory the program plan
+                # admits at runtime; raw MCP definitions are never read-only.
+                _validate_program_tool_allowlist(
+                    program_config.tools,
+                    registry.with_definition_overrides(ctx.classified_tool_definitions),
+                    allow_side_effects=program_config.allow_side_effects,
+                )
             tool_call = ToolCall(
                 call_id=call_identity,
                 name=tool_name,
@@ -2267,6 +2669,14 @@ class WorkflowEngine:
                     runtime_info,
                     workflow_id=workflow.workflow_id,
                 )
+            if precheck is not None and _precheck_call_may_write(
+                tool_name,
+                rendered_args,
+                tool_read_only=read_only,
+                program_config=program_config,
+            ):
+                # Once this returns, the scheduler never runs this precheck again.
+                await precheck.before_write()
             # One checkpoint records both the reported input and the executing
             # substate; it must precede the durable dispatch descriptor. From
             # here on the call may have run, which retry must respect.
@@ -2365,12 +2775,24 @@ class WorkflowEngine:
                     if isinstance(result.metadata, dict)
                     else None
                 )
-                result = await self._agent_loop.persist_controller_tool_output(
-                    ctx,
-                    tool_call,
-                    result,
-                )
-                if not canonical_result_exists:
+                if canonical_result_exists:
+                    # Stored when it was recorded; saving it again would replace the
+                    # producer's anchors and add another output artifact.
+                    result = result.model_copy(
+                        update={
+                            "metadata": {
+                                key: value
+                                for key, value in (result.metadata or {}).items()
+                                if key != "_raw_output"
+                            }
+                        }
+                    )
+                else:
+                    result = await self._agent_loop.persist_controller_tool_output(
+                        ctx,
+                        tool_call,
+                        result,
+                    )
                     await self._record_deterministic_tool_event(
                         ctx,
                         call_identity,
@@ -2385,6 +2807,15 @@ class WorkflowEngine:
                                     "has_full_output", False
                                 ),
                                 "recovery_call_id": (result.metadata or {}).get("recovery_call_id"),
+                                "tool_output_artifact_id": (result.metadata or {}).get(
+                                    "tool_output_artifact_id"
+                                ),
+                                # Recovery uses the stored copy only if it is this text.
+                                "raw_output_sha256": (
+                                    raw_output_digest(raw_output)
+                                    if isinstance(raw_output, str)
+                                    else None
+                                ),
                             },
                         ),
                     )
@@ -2392,20 +2823,36 @@ class WorkflowEngine:
                 end_phase("dispatch")
                 runtime_info["phase_seconds"] = phase_seconds
 
-            # Preserve controller provenance before workflow output templates and mappings.
-            runtime_info.pop("revision_conflict_head", None)
-            if (
-                result.is_error
-                and tool_name in {"artifact_write", "write_deliverable"}
-                and (result.metadata or {}).get("reason") == "supersedes_not_latest"
-            ):
-                runtime_info["revision_conflict_head"] = (result.metadata or {}).get(
-                    "latest_artifact_id"
-                ) or (result.metadata or {}).get("latest_deliverable_id")
             result_context = self._deterministic_tool_result_context(
                 result,
                 raw_output=raw_output,
+                output_schema=registered.definition.output_schema,
             )
+            # Preserve controller provenance before workflow output templates and mappings.
+            # Read it from the tool's own JSON payload, which the tool output store keeps,
+            # not from in-memory metadata: a step recovered from its canonical result
+            # after a controller restart then reaches the same outcome.
+            runtime_info.pop("revision_conflict_head", None)
+            runtime_info.pop("sql_user_error", None)
+            payload = result_context["value"] if result.is_error else None
+            if not isinstance(payload, dict):
+                payload = {}
+            if (
+                tool_name in {"artifact_write", "write_deliverable"}
+                and payload.get("reason") == "supersedes_not_latest"
+            ):
+                runtime_info["revision_conflict_head"] = payload.get(
+                    "latest_artifact_id"
+                ) or payload.get("latest_deliverable_id")
+            user_message = payload.get("message")
+            if (
+                tool_name == "data_sql"
+                and payload.get("code") == SQL_USER_ERROR
+                and isinstance(user_message, str)
+            ):
+                # The document's own error() text, re-bounded here because an
+                # executor-run batch reports it from outside the controller.
+                runtime_info["sql_user_error"] = user_error_text(user_message)
             if (
                 result.is_error
                 and not is_program
@@ -2455,6 +2902,17 @@ class WorkflowEngine:
                 if result.is_error:
                     outputs = {}
                     summary = f"Program failed: {program_config.description}"
+                    # The cause, not only the step's purpose, must reach the task and
+                    # schedule status. It goes first: a precheck shows only the start
+                    # of the summary.
+                    failure = result_context["value"]
+                    failure = failure.get("error") if isinstance(failure, dict) else None
+                    cause = failure.get("bounded_message") if isinstance(failure, dict) else None
+                    if isinstance(cause, str) and cause.strip():
+                        summary = (
+                            f"Program failed: {' '.join(cause.split())[:300]} "
+                            f"(program: {program_config.description})"
+                        )
                 else:
                     value = result_context["value"]
                     if original_bytes is not None:
@@ -2756,44 +3214,49 @@ class WorkflowEngine:
                 },
             }
         )
-        async with self._session_factory() as db_session:
-            await assert_task_execution_fence(db_session)
-            await update_step_run(
-                db_session,
-                step_run_id,
-                output=output.model_dump(mode="json"),
-                runtime_info=runtime_info,
-            )
-            await db_session.commit()
-        async with self._session_factory() as db_session:
-            await assert_task_execution_fence(db_session)
-            await update_step_run(
-                db_session,
-                step_run_id,
-                status=status,
-                completed_at=datetime.now(UTC),
-            )
-            await db_session.commit()
+        precheck = _CURRENT_PRECHECK.get()
+        if precheck is not None:
+            output.metadata["precheck_fire_id"] = precheck.fire_id
+        else:
+            async with self._session_factory() as db_session:
+                await assert_task_execution_fence(db_session)
+                await update_step_run(
+                    db_session,
+                    step_run_id,
+                    output=output.model_dump(mode="json"),
+                    runtime_info=runtime_info,
+                )
+                await db_session.commit()
+            async with self._session_factory() as db_session:
+                await assert_task_execution_fence(db_session)
+                await update_step_run(
+                    db_session,
+                    step_run_id,
+                    status=status,
+                    completed_at=datetime.now(UTC),
+                )
+                await db_session.commit()
 
-        await self._complete_deterministic_receipts(runtime_info)
-        await self._event_bus.publish(
-            Event(
-                type=EventType.STEP_COMPLETED,
-                data={
-                    "task_id": task.task_id,
-                    "step_name": step_def.name,
-                    "step_run_id": step_run_id,
-                    "status": status,
-                    "deterministic_step": True,
-                },
+            await self._complete_deterministic_receipts(runtime_info)
+            await self._event_bus.publish(
+                Event(
+                    type=EventType.STEP_COMPLETED,
+                    data={
+                        "task_id": task.task_id,
+                        "step_name": step_def.name,
+                        "step_run_id": step_run_id,
+                        "status": status,
+                        "deterministic_step": True,
+                    },
+                )
             )
-        )
         DETERMINISTIC_STEPS_TOTAL.labels(step_type=step_def.type, status=status).inc()
         logger.info(
             "workflow: deterministic step completed",
             extra={
                 "extra_data": {
                     "task_id": task.task_id,
+                    "precheck_fire_id": precheck.fire_id if precheck is not None else None,
                     "step": step_def.name,
                     "step_type": step_def.type,
                     "status": status,
@@ -2840,6 +3303,9 @@ class WorkflowEngine:
         session_id: str | None = None,
         intaris_session_id: str | None = None,
     ) -> None:
+        if _CURRENT_PRECHECK.get() is not None:
+            # A precheck has no step run; the scheduler owns its fire's state.
+            return
         kwargs: dict[str, Any] = {"runtime_info": runtime_info}
         if conversation_id is not None:
             kwargs["conversation_id"] = conversation_id
@@ -2852,6 +3318,38 @@ class WorkflowEngine:
             await assert_task_execution_fence(db_session)
             await update_step_run(db_session, step_run_id, **kwargs)
             await db_session.commit()
+
+    def _render_run_step_prompt(
+        self,
+        task: TaskModel,
+        step_def: StepDefinition,
+        state: WorkflowState,
+        workflow: Workflow,
+        *,
+        trigger_context: dict[str, str] | None,
+    ) -> str | None:
+        """Render a run step's Jinja prompt with the deterministic step context.
+
+        Returns ``None`` for a prompt without template syntax. The rendered text
+        carries values from earlier steps, so it reaches the model only as
+        untrusted step input; the owner's template stays the step instruction
+        and intention.
+        """
+        prompt = step_def.prompt or ""
+        if not has_template_syntax(prompt):
+            return None
+        context = self._deterministic_render_context(
+            task, state, workflow, step_def, trigger_context=trigger_context
+        )
+        try:
+            return WorkflowRenderer().render_text(prompt, context)
+        except WorkflowRenderError as exc:
+            cause = f": {exc.__cause__}" if exc.__cause__ is not None else ""
+            raise WorkflowRenderError(
+                f"Step '{step_def.name}' prompt could not be rendered ({exc}{cause}). "
+                "Earlier steps are available as steps.<name>.outputs; wrap literal braces "
+                "in {% raw %}...{% endraw %}."
+            ) from exc
 
     def _deterministic_render_context(
         self,
@@ -2890,14 +3388,11 @@ class WorkflowEngine:
                 "deliverable_id": raw.get("deliverable_id"),
                 "attachments": project_workflow_attachments(raw.get("attachments", [])),
             }
-        task_vars = (
-            task.result_data.get("vars", {})
-            if isinstance(task.result_data, dict) and isinstance(task.result_data.get("vars"), dict)
-            else {}
-        )
+        task_vars = task_input_result_data(task.result_data).get("vars", {})
         return {
             "task": {
                 "id": task.task_id,
+                "agent_id": task.agent_id,
                 "title": task.title,
                 "description": task.description,
                 "expected_output": task.expected_output,
@@ -2938,18 +3433,29 @@ class WorkflowEngine:
         result: ToolResult,
         *,
         raw_output: Any,
+        output_schema: Any,
     ) -> dict[str, Any]:
         """Project tool data for templates without model-only instructions or activation state."""
         raw_text = raw_output if isinstance(raw_output, str) else result.output
-        value: Any = raw_text
-        raw_bytes = len(raw_text.encode())
-        if raw_bytes <= MAX_CONTEXT_STRING_BYTES:
+        # MCP structured content is the typed result; its text may only preview it.
+        structured = (
+            result.structured_content
+            if not result.is_error and not is_wrapped_text_output(output_schema)
+            else None
+        )
+        value_bytes = (
+            len(json.encode(structured)) if structured is not None else len(raw_text.encode())
+        )
+        value: Any
+        if value_bytes > MAX_CONTEXT_STRING_BYTES:
+            value = _bounded_utf8(raw_text, MAX_CONTEXT_STRING_BYTES)
+        elif structured is not None:
+            value = structured
+        else:
             try:
                 value = json.loads(raw_text)
             except (TypeError, ValueError):
                 value = raw_text
-        else:
-            value = _bounded_utf8(raw_text, MAX_CONTEXT_STRING_BYTES)
         metadata = {
             key: item
             for key, item in (result.metadata or {}).items()
@@ -2970,7 +3476,9 @@ class WorkflowEngine:
             "value": value,
             # Oversized output is never parsed as JSON; templates and the run
             # inspector need to see why structured keys are absent.
-            "value_truncated_bytes": (raw_bytes if raw_bytes > MAX_CONTEXT_STRING_BYTES else None),
+            "value_truncated_bytes": (
+                value_bytes if value_bytes > MAX_CONTEXT_STRING_BYTES else None
+            ),
             "is_error": result.is_error,
             "metadata": metadata,
             "attachments": project_workflow_attachments(result.attachments),
@@ -3196,6 +3704,14 @@ class WorkflowEngine:
         # separate so a system step can never accidentally run on controller
         # fallback or a system-owned executor.
         primary_agent, agent = await self._resolve_step_agents(task, step_def)
+        trigger_context = await self._task_trigger_context(task)
+        try:
+            rendered_step_prompt = self._render_run_step_prompt(
+                task, step_def, state, workflow, trigger_context=trigger_context
+            )
+        except WorkflowRenderError as exc:
+            # Fails like any step error: retries, then the gate or task failure.
+            return StepOutput(summary="Step prompt could not be rendered", error=str(exc)), ""
         if primary_agent is None or agent is None:
             logger.warning(
                 "Could not resolve agent for step",
@@ -3839,9 +4355,9 @@ class WorkflowEngine:
                 ),
             )
             await db_session.commit()
-        trigger_context = await self._task_trigger_context(task)
         ctx = StepContext(
             step_definition=step_def,
+            rendered_step_prompt=rendered_step_prompt,
             session=session,
             conversation=conversation,
             agent=agent,
@@ -4522,6 +5038,8 @@ class WorkflowEngine:
                 state.pending_pause_payload = None
                 if instruction and action != "cancel":
                     state.last_operator_instruction = instruction
+                if action == "fail":
+                    state.gate_failed_attempt = task.attempt_number
                 task.status = TaskStatus.RUNNING
                 # The caller commits this consumption with its destination/retry
                 state.last_consumed_gate_id = pause_id
@@ -4754,6 +5272,9 @@ class WorkflowEngine:
         state.pending_pause_payload = None
         if instruction and action != "cancel":
             state.last_operator_instruction = instruction
+        if action == "fail":
+            # Recorded so schedule retry does not rerun a decided (or expired) gate.
+            state.gate_failed_attempt = task.attempt_number
         task.status = TaskStatus.RUNNING
         # Persist only in the caller together with the gate's resulting transition.
         state.last_consumed_gate_id = pause_id
@@ -5443,13 +5964,15 @@ class WorkflowEngine:
                     rejected_deliverable = await get_latest_rejected_deliverable_for_step_run(
                         db_session, prior_run.step_run_id
                     )
-                    if rejected_deliverable is not None:
-                        await update_deliverable_status(
-                            db_session,
-                            rejected_deliverable.deliverable_id,
-                            status=DeliverableStatus.APPROVED,
-                            evaluator_feedback=rejected_deliverable.evaluator_feedback,
-                        )
+                    # Approve only a draft that is still rejected: one moved to Trash
+                    # (or purged) since it was read stays where it is.
+                    if rejected_deliverable is not None and await update_deliverable_status(
+                        db_session,
+                        rejected_deliverable.deliverable_id,
+                        status=DeliverableStatus.APPROVED,
+                        evaluator_feedback=rejected_deliverable.evaluator_feedback,
+                        from_statuses=(DeliverableStatus.REJECTED,),
+                    ):
                         await update_step_run(
                             db_session,
                             prior_run.step_run_id,
@@ -5615,7 +6138,9 @@ class WorkflowEngine:
                 else task.source_session_id
             )
             origin_is_current = not conversation_origin or persisted_task is None
-            if origin_session_id is not None:
+            # A task created from a task step keeps that step's session as
+            # provenance; the step has no chat activity scope to compare.
+            if origin_session_id is not None and task.source_type != "task":
                 scope_conversation_id = (
                     task.source_ref
                     if conversation_origin and task.source_ref is not None
@@ -6143,15 +6668,27 @@ class WorkflowEngine:
             from cognis.core.deliverable_presentation import task_result_deliverable_event
 
             canonical_event = None
+            result_data = task.result_data or {}
+            final_deliverable_id = result_data.get("final_deliverable_id")
+            document_unavailable = False
             async with self._session_factory() as db:
                 target = await get_conversation(db, target_conversation_id)
                 if target is not None:
                     canonical_event = await task_result_deliverable_event(
                         db, task, recipient_email=target.user_email
                     )
-            result_data = task.result_data or {}
+                if isinstance(final_deliverable_id, str) and final_deliverable_id:
+                    final_row = await get_deliverable(db, final_deliverable_id)
+                    document_unavailable = final_row is not None and not (
+                        deliverable_row_is_readable(final_row)
+                    )
             content = result_data.get("final_channel_content") or result_data.get("final_content")
-            if result_data.get("final_format") == "html" or task.status != TaskStatus.COMPLETED:
+            # The saved text summarizes the document, so it goes when the document does.
+            if (
+                result_data.get("final_format") == "html"
+                or task.status != TaskStatus.COMPLETED
+                or document_unavailable
+            ):
                 content = None
             attachments = result_data.get("attachments", [])
             if canonical_event is None or attachments:
@@ -6358,8 +6895,10 @@ class WorkflowEngine:
                 type=EventType.FOLLOW_UP_TURN_REQUESTED,
                 data={
                     "conversation_id": target_conversation_id,
+                    # A task-step child's source session is provenance, not a
+                    # chat scope; its result belongs to the delivery session.
                     "origin_session_id": delivery_session_id
-                    if project_result
+                    if project_result or task.source_type == "task"
                     else task.source_session_id,
                     "follow_up": follow_up.model_dump(mode="json"),
                     "delivery_id": delivery_id,
@@ -6608,6 +7147,10 @@ class WorkflowEngine:
     async def _task_trigger_context(self, task: TaskModel) -> dict[str, str] | None:
         """Read immutable scheduler trigger metadata for a workflow task."""
 
+        precheck = _CURRENT_PRECHECK.get()
+        if precheck is not None:
+            # The fire is not linked to a task yet.
+            return precheck.trigger_context
         if task.source_type != "scheduler":
             return None
         from cognis.store.schedule_fires import get_task_schedule_trigger_context
@@ -6669,6 +7212,7 @@ class WorkflowEngine:
             return await fork_session_events(
                 providers=self._providers,
                 session_cache=self._session_cache,
+                session_factory=self._session_factory,
                 source_cognis_session_id=source_cognis_session_id,
                 source_intaris_session_id=source_intaris_session_id,
                 target_session=target_session,
@@ -7234,52 +7778,20 @@ class WorkflowEngine:
             return None
         shared = await action_sessions.latest_shared_session(self._session_factory, key)
         if shared is not None and shared.continuable_by(task.task_id):
-            conversation, session = shared.conversation, shared.session
-            if (
-                session.user_email == task.created_by
-                and session.agent_id == agent.agent_id
-                and session.agent_profile_id == agent_profile_id
-                and session.parent_session_id is None
-                and conversation.context.type == "task"
-                and conversation.project_id == task.project_id
-            ):
-                if self._is_reusable_step_session_status(
-                    session.status
-                ) and not action_sessions.needs_rotation(shared):
-                    if session.status == "idle" and not await self._session_manager.mark_active(
-                        session.session_id
-                    ):
-                        return None
-                    session.status = "active"
-                    return conversation, session
-                if self._is_reusable_step_session_status(session.status):
-                    await self._session_manager.mark_completed(
-                        session.session_id, completion_reason="rotated"
-                    )
-                with scoped_runtime_context(
-                    access_context=RuntimeAccessContext(
-                        user_email=task.created_by,
-                        agent_id=agent.agent_id,
-                        agent_owner_email=agent.owner_email,
-                        agent_type=agent.agent_type,
-                        session_id=None,
-                        conversation_id=conversation.conversation_id,
-                        task_id=task.task_id,
-                        step_name=step_def.name,
-                        workflow_step=True,
-                        interaction_mode_override=task.interaction_mode_override,
-                        session_policy=session_policy or {},
-                    )
-                ):
-                    successor = await self._session_manager.create_root_session(
-                        conversation_id=conversation.conversation_id,
-                        user_email=task.created_by,
-                        agent_id=agent.agent_id,
-                        agent_profile_id=agent_profile_id,
-                        previous_session_id=session.session_id,
-                        intention=_SHARED_ACTION_SESSION_INTENTION,
-                    )
-                return conversation, successor
+            continued = await self._continue_shared_session(
+                shared.conversation,
+                shared.session,
+                task,
+                agent,
+                agent_profile_id=agent_profile_id,
+                session_policy=session_policy or {},
+                rotate=action_sessions.needs_rotation(shared),
+                intention=_SHARED_ACTION_SESSION_INTENTION,
+                runtime_task_id=task.task_id,
+                step_name=step_def.name,
+            )
+            if continued is not None:
+                return continued
         return await self._create_step_session(
             task,
             step_def,
@@ -7289,6 +7801,78 @@ class WorkflowEngine:
             deterministic_chain=True,
             shared_action_session=True,
         )
+
+    async def _continue_shared_session(
+        self,
+        conversation: Any,
+        session: Any,
+        task: TaskModel,
+        agent: AgentDefinition,
+        *,
+        agent_profile_id: str | None,
+        session_policy: dict[str, Any],
+        rotate: bool,
+        intention: str,
+        runtime_task_id: str | None,
+        step_name: str | None,
+    ) -> tuple[Any, Any] | None:
+        """Continue the latest root session of a shared hidden conversation, or rotate it.
+
+        Deterministic runs that share a session across tasks (deliverable action
+        keys, schedule prechecks) keep one hidden task-type conversation per
+        owning resource. Its latest root session is continued for the same
+        owner, agent, profile and project unless ``rotate``; otherwise it is
+        completed and a successor root session starts in the same conversation.
+        None means the conversation cannot be continued, so the caller starts a
+        fresh one. Finding the session, deciding when to rotate and serializing
+        its users stay with the caller (action hold, schedule fire lease).
+        """
+        if not (
+            session.user_email == task.created_by
+            and session.agent_id == agent.agent_id
+            and session.agent_profile_id == agent_profile_id
+            and session.parent_session_id is None
+            and conversation.context.type == "task"
+            and conversation.project_id == task.project_id
+        ):
+            return None
+        reusable = self._is_reusable_step_session_status(session.status)
+        if reusable and not rotate:
+            if session.status != "idle" or await self._session_manager.mark_active(
+                session.session_id
+            ):
+                session.status = "active"
+                return conversation, session
+            # The session left the idle state meanwhile; its new owner settles
+            # it, and this run continues in a successor.
+        elif reusable:
+            await self._session_manager.mark_completed(
+                session.session_id, completion_reason="rotated"
+            )
+        with scoped_runtime_context(
+            access_context=RuntimeAccessContext(
+                user_email=task.created_by,
+                agent_id=agent.agent_id,
+                agent_owner_email=agent.owner_email,
+                agent_type=agent.agent_type,
+                session_id=None,
+                conversation_id=conversation.conversation_id,
+                task_id=runtime_task_id,
+                step_name=step_name,
+                workflow_step=True,
+                interaction_mode_override=task.interaction_mode_override,
+                session_policy=session_policy,
+            )
+        ):
+            successor = await self._session_manager.create_root_session(
+                conversation_id=conversation.conversation_id,
+                user_email=task.created_by,
+                agent_id=agent.agent_id,
+                agent_profile_id=agent_profile_id,
+                previous_session_id=session.session_id,
+                intention=intention,
+            )
+        return conversation, successor
 
     async def _current_input_source_runs(
         self,
@@ -7735,7 +8319,7 @@ class WorkflowEngine:
         state: WorkflowState,
         workflow: Workflow,
     ) -> dict[str, Any] | None:
-        result: dict[str, Any] = {}
+        result: dict[str, Any] = task_input_result_data(task.result_data)
         if task.status == TaskStatus.COMPLETED:
             final_deliverable = await self._resolve_final_deliverable(task, state, workflow)
             if final_deliverable is not None and final_deliverable.content.strip():
@@ -7803,11 +8387,15 @@ class WorkflowEngine:
         state: WorkflowState,
         workflow: Workflow,
     ) -> Deliverable | None:
-        """Return the final approved deliverable for a workflow, if any."""
+        """Return the final approved deliverable for a workflow, if any.
 
-        from cognis.core.workflow_output_contract import required_output_producers
+        A run with an optional deliverable that wrote one in this attempt owns
+        the result; without one it does not hide an earlier required producer.
+        """
 
-        for step in reversed(required_output_producers(workflow.steps)):
+        for step in reversed(workflow.steps):
+            if step.type != "run":
+                continue
             raw_output = state.step_outputs.get(step.name)
             step_executed = isinstance(raw_output, dict)
             deliverable_id = (
@@ -7852,6 +8440,8 @@ class WorkflowEngine:
                             "updated_at": row.updated_at,
                         }
                     )
+            if not step.require_deliverable:
+                continue
 
             async with self._session_factory() as db_session:
                 prior_run = await get_latest_step_run_for_task_step(

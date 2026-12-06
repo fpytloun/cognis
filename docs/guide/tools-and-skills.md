@@ -2,6 +2,8 @@
 
 The `Tools` workspace helps you understand what Cognis can execute and how those capabilities are exposed to agents.
 
+For a practical bundled skill with program tools, see [Journal](journal.md).
+
 ![Tools and skills registry](../assets/screenshots/tools-skills.webp)
 
 ## Tool registry
@@ -174,7 +176,10 @@ to replicas without chunked program results, still receive the model's preview.
 When the complete output is a JSON object or
 array, or matches the tool's declared output schema, `.data` holds the parsed
 value and `.format` is `"structured"`; otherwise `.data` is `None`. A truncated
-output is never parsed. Also inspect `.is_error`, `.truncated`, and any call or
+output is never parsed. An MCP tool's structured result (`structuredContent`)
+is `.data` even when its text is only a preview or is truncated; it is checked
+against the declared output schema in that schema's JSON Schema dialect, and a
+mismatch is an error. FastMCP results that only wrap text stay text. Also inspect `.is_error`, `.truncated`, and any call or
 recovery references. Runtime guidance is inserted only when the effective
 runtime exposes `python_execute`; it is not a substitute for the live plan.
 
@@ -224,14 +229,18 @@ for agent_id in inputs["agent_ids"]:
 await cognis.emit({"rows": rows, "errors": errors})
 ```
 
-While a kernel is live, every call must pass `expected_generation` set to the
-`kernel_generation` of the previous result; otherwise the runtime rejects it
-with `expected_generation_required`. Variables from earlier cells, such as
-`rows`, remain available while that generation lives. Once the kernel is gone
-(idle expiry, executor restart), a call without `expected_generation` runs in a
-fresh kernel and reports `kernel_reused: false` with `state_lost_reason`; a call
-that passes the old generation is rejected with `stale_generation`, so code
-that relies on lost variables does not run.
+A failed nested call (tool error, denial, timeout) raises `ToolExecutionError`.
+Caught, as above, the program continues; uncaught, the execution fails. An
+exception in your own code, such as a `KeyError`, fails that execution but
+keeps the kernel: variables from earlier cells, such as `rows`, remain
+available while that kernel generation lives.
+
+Pass `expected_generation` set to the `kernel_generation` of the previous
+result. A live kernel at another generation rejects the call with
+`stale_generation`, so code written for other state does not run against it.
+Once the kernel is gone (idle expiry, executor restart), the call runs in a
+fresh kernel whatever `expected_generation` says and reports
+`kernel_reused: false` with `state_lost_reason`: rebuild the variables you need.
 
 When you delegate this kind of work, describe the method positively ("collect
 the data with nested calls inside `python_execute`"). A brief that forbids the
@@ -261,8 +270,9 @@ tools such as `web_research` or `image_generate`. It never gains a tool the
 agent does not have: the agent's tool assignment, `deny_tools`, plan mode, and
 executor eligibility apply unchanged. Writable tools are eligible unless the
 session explicitly requires read-only access. Deterministic workflow programs
-remain read-only, exclude model-backed tools, and use their explicit canonical
-tool-ID allowlist.
+use their explicit canonical tool-ID allowlist, exclude model-backed tools, and
+accept write-capable tools only when the program step sets
+`allow_side_effects: true` (see [Workflows](workflows.md#program-steps-ptc)).
 
 A few tools cannot work inside a kernel cell and are excluded:
 
@@ -296,8 +306,10 @@ cell waits for the normal approval (the active-time budget pauses meanwhile);
 an unattended session denies it with a clear error instead. Do not issue a
 duplicate call while an approval is pending.
 
-If a child delivery outcome becomes uncertain, the program stops dispatching
-additional governed child tools, even if Python catches the reported error.
+A failed read-only child has a known outcome, and so has a write the tool
+reported as failed. If a write's delivery outcome is unknown, the program stops
+dispatching additional governed child tools and ends `uncertain`, even if
+Python catches the reported error.
 Already dispatched siblings may still need reconciliation. The bridge bounds
 concurrent reverse child calls to 64. On disconnect, accepted or unknown child
 calls are never replayed and an unadoptable pending child/approval is
@@ -628,6 +640,119 @@ Import security:
 
 Skills can define tools with execution recipes. These bundled executable tools appear as first-class tools in the agent's effective tool set. When called, the executor stages required assets into a temporary workspace, executes the recipe, and cleans up afterward.
 
+### Cognis-native tool files
+
+A skill can ship a tool as one self-describing Python file named
+`<name>.cognis.py`, anywhere among its assets (`tools/` by convention). The tool
+name is the file name stem and must match `^[a-z][a-z0-9_]{0,63}$`. The file
+carries its contract in two [PEP 723](https://packaging.python.org/en/latest/specifications/inline-script-metadata/)
+comment blocks, separated by an empty line, and its program in the body:
+
+```python
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["httpx>=0.27"]
+# ///
+
+# /// cognis-tool
+# description = "Count the open items of a journal."
+# side_effects = false
+# tools = ["builtin:data_sql", { mcp_tool = "get_events", server = "*" }]
+# assets = ["schema/v2.sql"]
+# limits = { wall_seconds = 60, max_calls = 20 }
+# credentials = [{ env = "TODOIST_API_TOKEN", id = "todoist", field = "token" }]
+# network = ["api.todoist.com"]
+#
+# [parameters]
+# type = "object"
+# required = ["journal"]
+# properties.journal = { type = "string" }
+#
+# [output_schema]
+# type = "object"
+# ///
+from journal_lib import summarize   # a plain .py asset of the same skill
+
+rows = await cognis.tools.data_sql(sources={"j": inputs["journal"]}, sql="SELECT ...")
+await cognis.emit(summarize(rows.data, inputs["_assets"]["schema/v2.sql"]))
+```
+
+The `cognis-tool` block is TOML; unknown keys are rejected:
+
+| Key | Meaning |
+|---|---|
+| `description` | Required. What the model sees. |
+| `side_effects` | Default `false`. Without it the tool is read-only and nested calls are held to read operations. |
+| `parameters`, `output_schema` | JSON Schema 2020-12 as TOML tables. Arguments are validated before dispatch; the single emitted value is validated against `output_schema`. |
+| `tools` | Nested tools the program may call: canonical IDs (`builtin:data_sql`) or MCP selectors `{ mcp_tool, server }` with a server-name glob, bound to the calling user's MCP tool at call time. A selector that matches two servers fails the call. Skill tools cannot be nested. |
+| `assets` | Text assets of the skill passed to the program as `inputs["_assets"][<filename>]`. |
+| `limits` | `wall_seconds` (≤ 300), `max_calls` (≤ 200), `concurrency` (≤ 4), `output_bytes` (≤ 1 MiB). |
+| `credentials` | `{ env, id, field }`: the credential `id` from the user's credential store, its payload `field`, and the environment variable the code reads. |
+| `network` | Hosts the code contacts. Shown to Intaris with the outer call; not enforced. |
+
+Every write that creates a skill version (`skill_write`, `skill_patch`, asset
+writes, import, reset, bundled-skill bootstrap) parses every `*.cognis.py` asset
+and derives the tool from its header. Any problem rejects the whole version
+write with the file, the line and the reason: invalid TOML or keys, invalid
+schemas or requirements, a syntax error, an import of a local module that does
+not exist, a listed asset that is missing or not text, a name that clashes with
+another tool. Program tools are never authored in `tools:`; a YAML recipe with
+`mode: program` is rejected. Exports omit the derived specs, and an import
+derives them again from the files.
+
+At runtime a program tool is an ordinary skill tool: it is visible as soon as
+its skill is attached (no `skill_load` needed), permission-checked, and
+evaluated by Intaris as `skill:<skill_id>:<name>` with its actual arguments.
+After approval the controller reads the tool file, its helper modules and its
+listed assets from the turn's pinned skill version (hash-verified) and runs
+them like a workflow program step: a fresh kernel per call, discarded
+afterwards; exactly one `cognis.emit(...)`, which becomes the tool result;
+`await` at top level; nested tools through `cognis.tools`. Every nested call is
+its own call, routed and evaluated by Intaris with its actual arguments, exactly
+as in `python_execute`. The nested plan is the file's allowlist, minus the
+program exclusions, minus whatever a hard step profile removes. A new skill
+version takes effect on the next turn.
+
+Failures follow programs: invalid arguments fail before dispatch; an uncaught
+exception or a missing emit fails the call; a lost executor or controller after
+a nested write settles as an uncertain result. Program tools are never
+replayed, even when `side_effects` is false, because their code can still reach
+the network or the filesystem.
+
+**Helper modules.** Plain `.py` assets are imported normally (`import
+journal_lib`, `from lib import x`). Imports are resolved at publish time,
+transitively, searching the tool file's directory first and then the skill
+root; modules may not shadow the standard library. The call ships them with
+the code and the kernel imports them from memory.
+
+**Dependencies.** The `script` block of the tool file and of its helper modules
+declares PEP 723 dependencies. The executor prepares one environment per user
+and dependency set (plus its own Python version and platform), adds
+`ipykernel`, and starts the kernel with that environment's interpreter. The
+first call installs; later calls of any tool with the same dependencies reuse
+it. Preparation has its own five-minute deadline. If it fails, the call returns
+`program_environment_unavailable` with the installer's message; no code ran,
+nothing falls back to another interpreter, and the next call prepares again.
+Tools without dependencies start on the executor's own Python.
+
+**Credentials.** Each declared credential is resolved for the calling agent
+(the owner's own active agent with the credential granted) when the call is
+dispatched. A missing or ungranted credential returns `credential_unavailable`
+before anything runs; store it with `request_credential` under the declared
+ID. Values are set only in the fresh kernel's environment. The executor
+replaces each value (literal, URL-encoded, JSON-escaped and base64 forms) in
+streamed output, the emitted value and error text, and refuses a nested call
+whose arguments contain one. Code that holds a token can still send it
+anywhere it can reach; installing the skill and granting the credential is the
+trust decision.
+
+Dependencies, `requires-python`, helper modules and credentials need an
+executor that supports `program-environments-v1`; an older executor returns
+`program_runtime_outdated` for those tools and keeps running tools without
+them. `skill_load` never prepares a tool file's dependencies in the skill's
+shared environment, except on such an older executor. Program tools need the
+program runtime on the selected executor, like `python_execute`.
+
 ### Linked runtime tools
 
 Skills can also point at existing runtime tools through `linked_tool_ids`. These are references to already-registered builtin or MCP tools. They are useful when a skill should expose a known tool surface without re-declaring a bundled executor-side tool recipe.
@@ -730,6 +855,9 @@ Supported recipe modes:
 
 - `script` -- execute a staged asset script with arguments
 - `command` -- run a declared command with templated arguments
+
+`program` recipes exist only as the derived form of a `<name>.cognis.py` file
+(see Cognis-native tool files below).
 
 The controller never executes skill recipes directly -- all execution goes through the executor.
 

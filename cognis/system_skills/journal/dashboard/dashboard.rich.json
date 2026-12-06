@@ -1,0 +1,201 @@
+{
+  "type": "dashboard",
+  "title": "${t:title}",
+  "timezone": "${timezone}",
+  "number_format": {"locale": "${t:locale}"},
+  "metadata": {"viewer_identity": {"label": "${t:title}", "icon": {"name": "check", "alt": "${t:title}"}, "accent": "teal"}},
+  "data_sources": {
+    "journal": {"artifact": "${journal}"}
+  },
+  "params": {
+    "search": {"type": "text", "default": "", "max_length": 120},
+    "agent": {"type": "enum", "multiple": true, "options": [], "default": []}
+  },
+  "actions": {
+    "done": {
+      "label": "${t:action_done}",
+      "inputs": {"id": {"type": "text", "label": "${t:input_item}", "max_length": 200, "required": true}},
+      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {
+        "sources": {"j": "${journal}"},
+        "params": {"id": "{{ inputs.id }}"},
+        "sql": [
+          "UPDATE j.items SET state = 'done', closed_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+          "INSERT INTO j.events SELECT now(), id, current_actor(), 'close', '${q:event_done}' FROM j.items WHERE id = $id AND updated_at = now()"
+        ],
+        "commit": "journal: done from dashboard"
+      }}}]}
+    },
+    "snooze": {
+      "label": "${t:action_snooze}",
+      "inputs": {
+        "id": {"type": "text", "label": "${t:input_item}", "max_length": 200, "required": true},
+        "days": {"type": "number", "label": "${t:input_days}", "integer": true, "min": 1, "max": 60, "default": 1}
+      },
+      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {
+        "sources": {"j": "${journal}"},
+        "params": {"id": "{{ inputs.id }}", "days": "{{ inputs.days }}"},
+        "sql": [
+          "UPDATE j.items SET next_at = greatest(coalesce(next_at, now()), now()) + to_days(CAST($days AS INTEGER)), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+          "INSERT INTO j.events SELECT now(), id, current_actor(), 'snooze', '${q:event_snoozed} ' || $days FROM j.items WHERE id = $id AND updated_at = now()"
+        ],
+        "commit": "journal: snooze from dashboard"
+      }}}]}
+    },
+    "drop": {
+      "label": "${t:action_drop}",
+      "confirm": true,
+      "inputs": {"id": {"type": "text", "label": "${t:input_item}", "max_length": 200, "required": true}},
+      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {
+        "sources": {"j": "${journal}"},
+        "params": {"id": "{{ inputs.id }}"},
+        "sql": [
+          "UPDATE j.items SET state = 'dropped', closed_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+          "INSERT INTO j.events SELECT now(), id, current_actor(), 'drop', '${q:event_dropped}' FROM j.items WHERE id = $id AND updated_at = now()"
+        ],
+        "commit": "journal: drop from dashboard"
+      }}}]}
+    },
+    "remind": {
+      "label": "${t:action_remind}",
+      "inputs": {
+        "title": {"type": "text", "label": "${t:input_what}", "max_length": 200, "required": true, "placeholder": "${t:input_what_placeholder}"},
+        "when": {"type": "datetime", "label": "${t:input_when}"},
+        "note": {"type": "text", "label": "${t:input_note}", "max_length": 500, "advanced": true}
+      },
+      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {
+        "sources": {"j": "${journal}"},
+        "params": {"title": "{{ inputs.title }}", "when": "{{ inputs.when or '' }}", "note": "{{ inputs.note or '' }}"},
+        "sql": [
+          "SELECT CASE WHEN nullif($when, '') IS NULL THEN error('${q:error_when}') END",
+          "INSERT INTO j.items SELECT 'rem:' || md5($title || $when), 'reminder', $title, (SELECT value FROM j.meta WHERE key = 'collector'), current_actor(), 'dashboard', NULL, NULL, 'open', 'immediate', NULL, CAST($when AS TIMESTAMPTZ), NULL, NULL, nullif($note, ''), now(), current_actor(), now(), current_actor(), NULL WHERE NOT EXISTS (SELECT 1 FROM j.items WHERE id = 'rem:' || md5($title || $when))",
+          "INSERT INTO j.events SELECT now(), id, current_actor(), 'add', title FROM j.items WHERE id = 'rem:' || md5($title || $when) AND created_at = now()"
+        ],
+        "commit": "journal: reminder from dashboard"
+      }}}]}
+    }
+  },
+  "pages": [
+    {
+      "id": "overview",
+      "title": "${t:page_you}",
+      "blocks": [
+        {"type": "hero", "title": "${t:title}", "dek": "${t:dek}"},
+        {"type": "grid", "blocks": [
+          {"type": "metric", "label": "${t:metric_waiting_you}", "unit": "none", "value": {"query": "SELECT count(*) AS value, CASE WHEN count(*) > 0 THEN 'warning' ELSE 'positive' END AS tone FROM journal.items WHERE owner LIKE 'user:%' AND kind NOT IN ('event', 'waiting_for') AND state NOT IN ('done', 'dropped')"}},
+          {"type": "metric", "label": "${t:metric_waiting_others}", "unit": "none", "value": {"query": "SELECT count(*) AS value FROM journal.items WHERE kind = 'waiting_for' AND owner LIKE 'ext:%' AND state NOT IN ('done', 'dropped')"}},
+          {"type": "metric", "label": "${t:metric_upcoming}", "unit": "none", "value": {"query": "SELECT count(*) AS value FROM journal.items WHERE kind IN ('event', 'deadline') AND state NOT IN ('done', 'dropped') AND due_at >= now() AND due_at < now() + INTERVAL 7 DAY"}},
+          {"type": "metric", "label": "${t:metric_closed}", "unit": "none", "value": {"query": "SELECT count(*) AS value FROM journal.items WHERE state IN ('done', 'dropped') AND closed_at >= now() - INTERVAL 7 DAY"}}
+        ]},
+        {"type": "search", "param": "search", "title": "${t:search}"},
+        {"type": "data_table", "title": "${t:table_waiting_you}", "row_key": "id",
+         "rows": {"query": "SELECT id, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'prep' THEN '${q:kind_prep}' ELSE '${q:kind_other}' END AS kind_label, title, CASE WHEN next_at IS NULL THEN '—' WHEN next_at <= now() THEN '${q:now}' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_datetime}') END AS remind, coalesce(strftime(timezone('${timezone}', due_at), '${q:fmt_date}'), '—') AS due, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS created_by, notes FROM journal.items WHERE owner LIKE 'user:%' AND kind NOT IN ('event', 'waiting_for') AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY CASE kind WHEN 'decision' THEN 0 WHEN 'deadline' THEN 1 ELSE 2 END, coalesce(next_at, due_at, created_at)"},
+         "columns": [
+           {"key": "kind_label", "label": "${t:col_kind}"},
+           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
+           {"key": "remind", "label": "${t:col_remind}"},
+           {"key": "due", "label": "${t:col_due}"},
+           {"key": "created_by", "label": "${t:col_added_by}"},
+           {"key": "notes", "label": "${t:col_details}", "wrap": true, "max_width": 40}
+         ],
+         "row_actions": [
+           {"run": "done", "label": "${t:action_done}", "icon": "check", "inputs": {"id": "id"}},
+           {"run": "snooze", "label": "${t:action_snooze}", "icon": "archive", "inputs": {"id": "id"}},
+           {"run": "drop", "label": "${t:action_drop}", "icon": "trash", "inputs": {"id": "id"}}
+         ]},
+        {"type": "data_table", "title": "${t:table_waiting_others}", "row_key": "id",
+         "rows": {"query": "SELECT id, substr(owner, 5) AS who, title, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') AS since, CASE WHEN next_at IS NULL THEN '—' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_date}') END AS remind, notes FROM journal.items WHERE kind = 'waiting_for' AND owner LIKE 'ext:%' AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY created_at"},
+         "columns": [
+           {"key": "who", "label": "${t:col_who}"},
+           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
+           {"key": "since", "label": "${t:col_since}"},
+           {"key": "remind", "label": "${t:col_remind}"},
+           {"key": "notes", "label": "${t:col_details}", "wrap": true, "max_width": 40}
+         ],
+         "row_actions": [
+           {"run": "done", "label": "${t:action_settled}", "icon": "check", "inputs": {"id": "id"}},
+           {"run": "snooze", "label": "${t:action_snooze}", "icon": "archive", "inputs": {"id": "id"}}
+         ]},
+        {"type": "data_table", "title": "${t:table_upcoming}", "row_key": "id",
+         "rows": {"query": "SELECT id, strftime(timezone('${timezone}', due_at), '${q:fmt_day_datetime}') AS at, title, CASE WHEN state = 'prepared' THEN '${q:prepared}' WHEN kind = 'deadline' THEN '${q:deadline}' WHEN next_at > now() THEN '${q:review_on}' || strftime(timezone('${timezone}', next_at), '${q:fmt_date}') ELSE '${q:in_review}' END AS prep FROM journal.items WHERE kind IN ('event', 'deadline') AND state NOT IN ('done', 'dropped') AND due_at >= now() AND due_at < now() + INTERVAL 14 DAY AND contains(lower(title), lower($search)) ORDER BY due_at"},
+         "columns": [
+           {"key": "at", "label": "${t:col_when}"},
+           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
+           {"key": "prep", "label": "${t:col_prep}"}
+         ]},
+        {"type": "actions", "items": [{"run": "remind", "label": "${t:action_remind}", "icon": "plus"}]}
+      ]
+    },
+    {
+      "id": "agents",
+      "title": "${t:page_agents}",
+      "blocks": [
+        {"type": "markdown", "content": "${t:agents_intro}"},
+        {"type": "select", "param": "agent", "title": "${t:col_agent}"},
+        {"type": "data_table", "title": "${t:agents_table}", "row_key": "id",
+         "rows": {"query": "SELECT id, substr(owner, 7) AS agent, title, CASE kind WHEN 'commitment' THEN '${q:agent_kind_commitment}' WHEN 'waiting_for' THEN '${q:agent_kind_waiting}' WHEN 'crew_health' THEN '${q:agent_kind_health}' ELSE kind END AS kind_label, CASE WHEN next_at IS NULL THEN '—' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_date}') END AS next, notes FROM journal.items WHERE owner LIKE 'agent:%' AND state NOT IN ('done', 'dropped') AND (len($agent) = 0 OR substr(owner, 7) IN (SELECT unnest($agent))) AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY owner, coalesce(next_at, created_at)"},
+         "columns": [
+           {"key": "agent", "label": "${t:col_agent}"},
+           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
+           {"key": "kind_label", "label": "${t:col_kind}"},
+           {"key": "next", "label": "${t:col_next}"},
+           {"key": "notes", "label": "${t:col_details}", "wrap": true, "max_width": 40}
+         ],
+         "row_actions": [
+           {"run": "done", "label": "${t:action_done}", "icon": "check", "inputs": {"id": "id"}},
+           {"run": "drop", "label": "${t:action_drop}", "icon": "trash", "inputs": {"id": "id"}}
+         ]}
+      ]
+    },
+    {
+      "id": "history",
+      "title": "${t:page_history}",
+      "blocks": [
+        {"type": "chart", "title": "${t:chart}", "source": "${t:title}", "observed_at": "${t:chart_observed}", "spec_version": "cognis.chart.v1", "chart_type": "bar", "time_bucket": {"interval": "1d", "aggregate": "sum", "fill": "zero"}, "series": {"query": "SELECT CAST(timezone('${timezone}', created_at) AS DATE) AS x, count(*) AS y, '${q:added}' AS series FROM journal.items WHERE created_at >= now() - INTERVAL 30 DAY GROUP BY 1 UNION ALL SELECT CAST(timezone('${timezone}', closed_at) AS DATE), count(*), '${q:closed}' FROM journal.items WHERE closed_at >= now() - INTERVAL 30 DAY GROUP BY 1 ORDER BY 1"}},
+        {"type": "data_table", "title": "${t:closed_table}", "row_key": "id",
+         "rows": {"query": "SELECT id, title, CASE state WHEN 'done' THEN '${q:state_done}' ELSE '${q:state_dropped}' END AS outcome, strftime(timezone('${timezone}', closed_at), '${q:fmt_datetime}') AS at, CASE WHEN updated_by LIKE 'user:%' THEN '${q:you}' ELSE updated_by END AS by, notes FROM journal.items WHERE state IN ('done', 'dropped') AND closed_at >= now() - INTERVAL 30 DAY AND contains(lower(title), lower($search)) ORDER BY closed_at DESC"},
+         "columns": [
+           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
+           {"key": "outcome", "label": "${t:col_outcome}"},
+           {"key": "at", "label": "${t:col_when}"},
+           {"key": "by", "label": "${t:col_by}"},
+           {"key": "notes", "label": "${t:col_details}", "wrap": true, "max_width": 40}
+         ]},
+        {"type": "data_table", "title": "${t:changes_table}", "row_key": "rk",
+         "rows": {"query": "SELECT row_number() OVER (ORDER BY e.ts DESC) AS rk, strftime(timezone('${timezone}', e.ts), '${q:fmt_datetime}') AS at, CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END AS actor, CASE e.action WHEN 'add' THEN '${q:action_add}' WHEN 'update' THEN '${q:action_update}' WHEN 'close' THEN '${q:action_close}' WHEN 'drop' THEN '${q:action_drop_event}' WHEN 'snooze' THEN '${q:action_snooze_event}' WHEN 'handoff' THEN '${q:action_handoff}' WHEN 'check' THEN '${q:action_check}' WHEN 'check_error' THEN '${q:action_check_error}' WHEN 'checks' THEN '${q:action_checks}' WHEN 'notify' THEN '${q:action_notify}' ELSE e.action END AS action, coalesce(i.title, '') AS item, e.detail FROM journal.events e LEFT JOIN journal.items i ON i.id = e.item_id ORDER BY e.ts DESC LIMIT 100"},
+         "columns": [
+           {"key": "at", "label": "${t:col_when}"},
+           {"key": "actor", "label": "${t:col_by}"},
+           {"key": "action", "label": "${t:col_happened}"},
+           {"key": "item", "label": "${t:col_item}", "wrap": true, "max_width": 50},
+           {"key": "detail", "label": "${t:col_detail}", "wrap": true, "max_width": 60}
+         ]}
+      ]
+    },
+    {
+      "id": "checks",
+      "title": "${t:page_checks}",
+      "blocks": [
+        {"type": "markdown", "content": "${t:checks_intro}"},
+        {"type": "data_table", "title": "${t:checks_table}", "row_key": "id",
+         "rows": {"query": "SELECT id, coalesce(recipe_id, '${q:custom_check}') AS recipe, description, CASE WHEN enabled THEN '${q:on}' ELSE '${q:off}' END AS status, interval_minutes, agent_id, consecutive_failures, coalesce(last_status, '—') AS last_status FROM journal.checks ORDER BY enabled DESC, id"},
+         "columns": [
+           {"key": "id", "label": "${t:col_check}"},
+           {"key": "recipe", "label": "${t:col_recipe}"},
+           {"key": "status", "label": "${t:col_status}"},
+           {"key": "interval_minutes", "label": "${t:col_every}", "unit": "suffix: min"},
+           {"key": "agent_id", "label": "${t:col_handler}"},
+           {"key": "consecutive_failures", "label": "${t:col_failures}"},
+           {"key": "last_status", "label": "${t:col_last}", "wrap": true, "max_width": 50},
+           {"key": "description", "label": "${t:col_watches}", "wrap": true, "max_width": 70}
+         ]},
+        {"type": "data_table", "title": "${t:notices_table}", "row_key": "rk",
+         "rows": {"query": "SELECT row_number() OVER (ORDER BY n.ts DESC) AS rk, strftime(timezone('${timezone}', n.ts), '${q:fmt_datetime}') AS at, n.channel, coalesce(i.title, n.item_id) AS item FROM journal.notify_log n LEFT JOIN journal.items i ON i.id = n.item_id WHERE n.ts >= now() - INTERVAL 30 DAY ORDER BY n.ts DESC"},
+         "columns": [
+           {"key": "at", "label": "${t:col_when}"},
+           {"key": "channel", "label": "${t:col_where}"},
+           {"key": "item", "label": "${t:col_item}", "wrap": true, "max_width": 70}
+         ]}
+      ]
+    }
+  ]
+}

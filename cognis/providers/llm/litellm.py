@@ -1971,7 +1971,9 @@ async def _responses_stream_to_chat_response(stream: AsyncIterator[Any]) -> dict
             entry = tool_calls.setdefault(
                 index,
                 {
-                    "id": str(tool_delta.get("id") or f"call_{index}"),
+                    # A provider without call IDs must not reuse one: saved outputs are
+                    # found by call ID.
+                    "id": str(tool_delta.get("id") or f"call_{uuid.uuid4().hex}"),
                     "type": "function",
                     "function": {"name": "", "arguments": ""},
                 },

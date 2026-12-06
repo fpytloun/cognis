@@ -125,6 +125,18 @@ class ActionFileRef(Definition):
     size_bytes: int
 
 
+class ImageCropInput(ActionInputPresentation):
+    """A square crop of a row's photo, submitted as ``[x1, y1, x2, y2]`` in percent.
+
+    A row action maps the input to the row's photo column (an ``art_`` id); the form
+    shows that photo and starts from the same row's ``<column>_crop``. Without a
+    photo there is nothing to crop, so an optional crop is submitted as null.
+    """
+
+    type: Literal["image_crop"]
+    required: bool = Field(default=True, exclude_if=lambda value: value is True)
+
+
 class DatetimeInput(ActionInputPresentation):
     type: Literal["datetime"]
     default: str | None = Field(default=None, max_length=64)
@@ -153,7 +165,8 @@ ActionInput = Annotated[
     | BooleanActionInput
     | TextActionInput
     | DatetimeInput
-    | FileInput,
+    | FileInput
+    | ImageCropInput,
     Field(discriminator="type"),
 ]
 REQUIRE_ANY_INPUTS = (NumberActionInput, TextActionInput, FileInput)
@@ -246,8 +259,13 @@ class ActionDefinition(Definition):
         return self
 
 
+# Each action is validated and resolved when the document is written, and a run
+# reads only its own definition; the 1 MB payload limit bounds the rest. The cap
+# keeps the action names document chat lists in its system prompt small.
+MAX_DOCUMENT_ACTIONS = 128
+
 ACTION_ADAPTER: TypeAdapter[dict[str, ActionDefinition]] = TypeAdapter(
-    Annotated[dict[str, ActionDefinition], Field(max_length=24)]
+    Annotated[dict[str, ActionDefinition], Field(max_length=MAX_DOCUMENT_ACTIONS)]
 )
 
 
@@ -258,7 +276,13 @@ class RowAction(Definition):
     input: str = Field(pattern=NAME_PATTERN)
 
 
-ROW_PREFILL_INPUTS = (NumberActionInput, TextActionInput, BooleanActionInput, EnumActionInput)
+ROW_PREFILL_INPUTS = (
+    NumberActionInput,
+    TextActionInput,
+    BooleanActionInput,
+    EnumActionInput,
+    ImageCropInput,
+)
 RowCellValue = Annotated[str, Field(max_length=2048)] | int | float | bool
 ROW_COLUMN = Field(min_length=1, max_length=128)
 
@@ -319,20 +343,20 @@ ACTION_LAUNCHERS_ADAPTER: TypeAdapter[list[ActionLauncher]] = TypeAdapter(
 
 
 def _validate_row_actions(
-    block: dict[str, Any], actions: dict[str, ActionDefinition]
+    value: Any, actions: dict[str, ActionDefinition], field: str = "row_actions"
 ) -> list[dict[str, Any]]:
-    row_actions = ROW_ACTIONS_ADAPTER.validate_python(block["row_actions"])
+    row_actions = ROW_ACTIONS_ADAPTER.validate_python(value)
     for row_action in row_actions:
         action = actions.get(row_action.run)
         if action is None:
-            raise ValueError(f"row_actions run {row_action.run!r} must name a declared action")
+            raise ValueError(f"{field} run {row_action.run!r} must name a declared action")
         for name in row_action.inputs:
             # Row cells are free-form; only inputs whose values the form can check
             # against the admission contract may be prefilled from them.
             if not isinstance(action.inputs.get(name), ROW_PREFILL_INPUTS):
                 raise ValueError(
-                    f"row_actions input {name!r} must be a declared number, text, boolean "
-                    f"or enum input of {row_action.run!r}"
+                    f"{field} input {name!r} must be a declared number, text, boolean, "
+                    f"enum or image_crop input of {row_action.run!r}"
                 )
     return [
         row_action.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -375,6 +399,86 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
                             "row_action must name a declared text, number or single enum input"
                         )
                     block["row_action"] = row_action.model_dump()
+                if block.get("type") == "map":
+                    for field in ("add_action", "move_action"):
+                        if field in block:
+                            block[field] = _validate_row_actions(
+                                [block[field]], actions, f"map {field}"
+                            )[0]
+                            mapping = block[field]
+                            for name, column in mapping["inputs"].items():
+                                # Point ids are strings or integers; only a text input
+                                # carries every one of them into the move form.
+                                if (
+                                    column == "id"
+                                    and field == "move_action"
+                                    and not isinstance(
+                                        actions[mapping["run"]].inputs[name], TextActionInput
+                                    )
+                                ):
+                                    raise ValueError(
+                                        f"map {field} input {name!r} of "
+                                        f"{mapping['run']!r} must be text for id"
+                                    )
+                                if column not in {"lat", "lon"}:
+                                    continue
+                                input_definition = actions[mapping["run"]].inputs[name]
+                                if not isinstance(input_definition, NumberActionInput):
+                                    raise ValueError(
+                                        f"map {field} input {name!r} of "
+                                        f"{mapping['run']!r} must be a number for {column}"
+                                    )
+                                bound = 90 if column == "lat" else 180
+                                if (
+                                    input_definition.integer
+                                    or input_definition.display == "stars"
+                                    or input_definition.min > -bound
+                                    or input_definition.max < bound
+                                ):
+                                    raise ValueError(
+                                        f"map {field} input {name!r} of {mapping['run']!r} "
+                                        f"must be decimal-capable and cover {-bound}..{bound} for {column}"
+                                    )
+                    if "point_actions" in block:
+                        block["point_actions"] = _validate_row_actions(
+                            block["point_actions"], actions, "map point_actions"
+                        )
+                if block.get("type") == "calendar":
+                    if "add_action" in block:
+                        add = _validate_row_actions(
+                            [block["add_action"]], actions, "calendar add_action"
+                        )[0]
+                        for name in add["inputs"]:
+                            # The form receives the clicked day as YYYY-MM-DD text.
+                            definition = actions[add["run"]].inputs[name]
+                            if (
+                                not isinstance(definition, TextActionInput)
+                                or definition.max_length < 10
+                            ):
+                                raise ValueError(
+                                    f"calendar add_action input {name!r} of {add['run']!r} "
+                                    "must be text with max_length of at least 10 for date"
+                                )
+                        block["add_action"] = add
+                    if "event_actions" in block:
+                        block["event_actions"] = _validate_row_actions(
+                            block["event_actions"], actions, "calendar event_actions"
+                        )
+                if block.get("type") == "person_profile":
+                    # Profile buttons prefill from the person row or a section row.
+                    if "actions" in block:
+                        block["actions"] = _validate_row_actions(
+                            block["actions"], actions, "person_profile actions"
+                        )
+                    for group in ("section_actions", "row_actions"):
+                        if isinstance(block.get(group), dict):
+                            block[group] = {
+                                section: _validate_row_actions(
+                                    items, actions, f"person_profile {group}.{section}"
+                                )
+                                for section, items in block[group].items()
+                            }
+                    continue
                 if "row_actions" in block:
                     if block.get("type") not in {"table", "data_table"}:
                         raise ValueError("row_actions is only supported on table and data_table")
@@ -382,7 +486,7 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
                         isinstance(block.get("row_key"), str) and 0 < len(block["row_key"]) <= 128
                     ):
                         raise ValueError("row_actions requires a bounded row_key column")
-                    block["row_actions"] = _validate_row_actions(block, actions)
+                    block["row_actions"] = _validate_row_actions(block["row_actions"], actions)
                 if "run" in block and (
                     block.get("type") != "action"
                     or not isinstance(block["run"], str)
@@ -444,6 +548,8 @@ class ActionRunResponse(Definition):
     status: str
     outcome_summary: str | None = None
     error: str | None = None
+    # "document" when ``error`` is the document's own error() text, shown as written.
+    error_source: Literal["document"] | None = None
     task_id: str | None = None
     submission_id: str | None = None
     conversation_id: str | None = None

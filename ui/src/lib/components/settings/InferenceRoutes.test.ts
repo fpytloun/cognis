@@ -29,7 +29,7 @@ afterEach(() => vi.unstubAllGlobals());
 describe('route target editor', () => {
   it('edits a reactive saved route without mutating the original and saves its revision', async () => {
     const route = {
-      route_id: 'saved-route', revision: 3, reference: 'cognis/chat',
+      route_id: 'saved-route', revision: 3, reference: 'cognis/chat', owner_scope: 'user',
       config: { name: 'chat', targets: [
         { provider_id: 'anthropic-demo', model: 'claude-opus-5-5', priority: 0 }
       ] }
@@ -44,7 +44,8 @@ describe('route target editor', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Save route' }));
     await waitFor(() => expect(routes.update).toHaveBeenCalledWith(
       expect.objectContaining({ route_id: 'saved-route', revision: 3 }),
-      expect.objectContaining({ name: 'updated' })
+      expect.objectContaining({ name: 'updated' }),
+      'user'
     ));
   });
 
@@ -96,7 +97,7 @@ describe('route target editor', () => {
     await waitFor(() => expect(routes.create).toHaveBeenCalledWith(expect.objectContaining({
       name: 'claude-opus-5-5',
       targets: [{ provider_id: 'anthropic-demo', model: 'claude-opus-5-5', priority: 0 }]
-    })));
+    }), 'user'));
   });
 
   it('preserves a supplied name and supports empty search results and Escape', async () => {

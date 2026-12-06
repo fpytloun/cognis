@@ -31,11 +31,16 @@ from cognis.core.task_execution import (
     bind_task_execution_fence,
     reset_task_execution_fence,
 )
-from cognis.core.workflow_engine import WorkflowEngine, reset_steps_for_reentry
+from cognis.core.workflow_engine import (
+    WorkflowEngine,
+    reset_steps_for_reentry,
+    task_runtime_context,
+)
 from cognis.core.workflow_registry import WorkflowRegistry
+from cognis.core.workflow_step_scope import AGENT_COMPOSED, OWNER_DELEGATED
 from cognis.logging import get_logger
 from cognis.models.session import next_event_page_after_seq
-from cognis.models.task import TaskDelivery, TaskModel, TaskStatus
+from cognis.models.task import TaskDelivery, TaskModel, TaskStatus, task_input_result_data
 from cognis.models.workflow import (
     CompletionDeliveryPolicy,
     SessionPolicy,
@@ -44,7 +49,6 @@ from cognis.models.workflow import (
     pin_effective_workflow,
     resolve_source_names,
 )
-from cognis.runtime_context import scoped_runtime_context
 from cognis.store.feedback_models import TaskRevisionReceiptRow
 from cognis.store.models import NotificationRow, StepProfileRow, Task
 from cognis.store.queries import (
@@ -343,6 +347,7 @@ class TaskQueue:
         priority: int = 0,
         created_by_agent_id: str | None = None,
         creation_origin: str | None = None,
+        configured_by_agent_id: str | None = None,
         source_type: str = "api",
         queue_name: str = "default",
         source_ref: str | None = None,
@@ -354,9 +359,11 @@ class TaskQueue:
         escalation_timeout_seconds: int | None = None,
         session_policy: SessionPolicy | dict[str, Any] | None = None,
         workflow_id: str | None = None,
+        workflow_state: WorkflowState | None = None,
         project_id: str | None = None,
         workspace_root: str | None = None,
         working_directory: str | None = None,
+        vars: dict[str, Any] | None = None,
         scheduled_for: datetime | None = None,
         status: str = "queued",
         task_id: str | None = None,
@@ -365,6 +372,8 @@ class TaskQueue:
         """Submit a task for execution.
 
         Creates the task in the DB and triggers dependency resolution.
+        ``vars`` are the workflow template's ``vars.*``; they live in the task's
+        ``result_data`` and survive retries and reruns.
         """
         if status not in {"draft", "queued", "ready"}:
             raise ValueError("Task create status must be draft, queued, or ready")
@@ -412,7 +421,13 @@ class TaskQueue:
                 status=status,
                 priority=priority,
                 created_by_agent_id=created_by_agent_id,
-                creation_origin="agent_composed" if created_by_agent_id else creation_origin,
+                # An agent-created task grants only when the agent acted for the owner.
+                creation_origin=(
+                    AGENT_COMPOSED
+                    if created_by_agent_id and creation_origin != OWNER_DELEGATED
+                    else creation_origin
+                ),
+                configured_by_agent_id=configured_by_agent_id,
                 source_type=source_type,
                 queue_name=queue_name,
                 source_ref=source_ref,
@@ -436,6 +451,10 @@ class TaskQueue:
                 working_directory=working_directory,
                 scheduled_for=scheduled_for,
             )
+            if workflow_state is not None:
+                row.workflow_state = workflow_state.model_dump(mode="json")
+            if vars:
+                row.result_data = {"vars": vars}
             if creation_participant is not None:
                 await creation_participant(db_session, row)
             await db_session.commit()
@@ -524,6 +543,7 @@ class TaskQueue:
         priority: int = 0,
         created_by_agent_id: str | None = None,
         creation_origin: str | None = None,
+        configured_by_agent_id: str | None = None,
         delivery: TaskDelivery | None = None,
         completion_delivery: CompletionDeliveryPolicy | None = None,
         interaction_mode_override: str | None = None,
@@ -534,6 +554,7 @@ class TaskQueue:
         project_id: str | None = None,
         workspace_root: str | None = None,
         working_directory: str | None = None,
+        vars: dict[str, Any] | None = None,
         source_type: str = "api",
         source_ref: str | None = None,
         source_session_id: str | None = None,
@@ -549,6 +570,7 @@ class TaskQueue:
             priority=priority,
             created_by_agent_id=created_by_agent_id,
             creation_origin=creation_origin,
+            configured_by_agent_id=configured_by_agent_id,
             delivery=delivery,
             completion_delivery=completion_delivery,
             interaction_mode_override=interaction_mode_override,
@@ -559,6 +581,7 @@ class TaskQueue:
             project_id=project_id,
             workspace_root=workspace_root,
             working_directory=working_directory,
+            vars=vars,
             source_type=source_type,
             source_ref=source_ref,
             source_session_id=source_session_id,
@@ -850,7 +873,11 @@ class TaskQueue:
                     task_row.attempt_number += 1
                 task_row.completed_at = None
                 task_row.result_summary = None
-                task_row.result_data = {"execution_recovery": recovery} if recovery else None
+                task_row.result_data = (
+                    task_input_result_data(task_row.result_data)
+                    | ({"execution_recovery": recovery} if recovery else {})
+                    or None
+                )
                 if not await update_task_status(db_session, task_id, "running"):
                     raise ValueError("Task could not be retried")
                 await db_session.commit()
@@ -1035,7 +1062,7 @@ class TaskQueue:
             task_row.status = "running"
             task_row.completed_at = None
             task_row.result_summary = None
-            task_row.result_data = None
+            task_row.result_data = task_input_result_data(task_row.result_data) or None
             task_row.workflow_state = state.model_dump(mode="json")
             task_row.updated_at = datetime.now(UTC)
             await self._execution_store.invalidate_task_lease(db_session, task_id)
@@ -1131,12 +1158,14 @@ class TaskQueue:
             expected_output=source_task.expected_output,
             priority=source_task.priority,
             created_by_agent_id=source_task.created_by_agent_id,
+            configured_by_agent_id=source_task.configured_by_agent_id,
             delivery=source_task.delivery,
             completion_delivery=source_task.completion_delivery,
             workflow_id=source_task.workflow_id,
             project_id=source_task.project_id,
             workspace_root=source_task.workspace_root,
             working_directory=source_task.working_directory,
+            vars=task_input_result_data(source_task.result_data).get("vars"),
             source_type=source_task.source_type,
             source_ref=source_task.source_ref,
             step_profile_id=source_task.step_profile_id,
@@ -1850,7 +1879,7 @@ class TaskQueue:
     async def _run_task(self, task: TaskModel, claim: TaskExecutionClaim) -> None:
         """Execute a task's workflow.
 
-        Runs inside ``scoped_runtime_context`` so that all downstream
+        Runs inside ``task_runtime_context`` so that all downstream
         Intaris calls (event recording, evaluation, delivery) use the
         correct user identity instead of the default ``system@example.com``.
         """
@@ -1866,13 +1895,7 @@ class TaskQueue:
             self._active_runs.pop(task.task_id, None)
             self._run_controls.pop(task.task_id, None)
             raise
-        with scoped_runtime_context(
-            user_email=task.created_by,
-            agent_id=task.agent_id,
-            agent_owner_email=(agent.owner_email if agent is not None else task.created_by),
-            workspace_root=task.workspace_root,
-            effective_working_directory=task.working_directory or task.workspace_root,
-        ):
+        with task_runtime_context(task, agent):
             try:
                 workflow_id = task.workflow_id or "system:general-task"
                 state_was_absent = task.workflow_state is None
@@ -2171,6 +2194,7 @@ def _row_to_task_model(row: Any) -> TaskModel:
         agent_profile_id=getattr(row, "agent_profile_id", None),
         created_by_agent_id=getattr(row, "created_by_agent_id", None),
         creation_origin=getattr(row, "creation_origin", None),
+        configured_by_agent_id=getattr(row, "configured_by_agent_id", None),
         source_type=row.source_type,
         source_ref=row.source_ref,
         source_session_id=getattr(row, "source_session_id", None),

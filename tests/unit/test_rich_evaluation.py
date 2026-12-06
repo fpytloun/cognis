@@ -456,6 +456,37 @@ async def test_all_readonly_formats_through_runtime(
         await runtime.close()
 
 
+async def test_find_strings_searches_every_value_of_every_table(runtime, tmp_path) -> None:
+    # The purpose check of a delete: which IDs a document's data actually holds.
+    people = tmp_path / "people.json"
+    people.write_text(
+        json.dumps(
+            [
+                {"name": "Ann", "photo": "art_shown_photo"},
+                {
+                    "name": "Bob",
+                    "photos": ["art_listed", "art_other"],
+                    "meta": {"icon": "art_nested"},
+                },
+            ]
+        )
+    )
+    orders = tmp_path / "orders.csv"
+    orders.write_text("id,scan\n1,art_scanned\n")
+    result = await runtime.evaluate(
+        {
+            "operation": "find_strings",
+            "sources": {
+                "people": {"path": str(people), "format": "json"},
+                "orders": {"path": str(orders), "format": "csv"},
+            },
+            "needles": ["art_shown_photo", "art_listed", "art_nested", "art_scanned", "art_unused"],
+            "directory": str(tmp_path),
+        }
+    )
+    assert result == {"found": ["art_listed", "art_nested", "art_scanned", "art_shown_photo"]}
+
+
 async def test_page_job_evaluates_that_page_and_the_document_header(runtime, tmp_path) -> None:
     def metric(label: str) -> dict:
         return {"type": "metric", "label": label, "value": {"bind": "{{ 1 }}"}}

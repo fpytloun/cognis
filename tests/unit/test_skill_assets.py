@@ -42,7 +42,7 @@ from cognis.tools.skill_service import prepare_skill_assets as prepare_controlle
 @pytest.mark.asyncio
 async def test_bundled_rich_examples_load_and_write_without_workspace(tmp_path, monkeypatch):
     from cognis.bootstrap import seed_builtin_management_skills
-    from cognis.core.rich_examples import store_rich_skill_assets
+    from cognis.core.system_skill_assets import store_system_skill_assets
     from cognis.store.queries import create_agent, create_conversation
     from cognis.tools.builtin.artifact_tools import handle_artifact_tool
 
@@ -65,7 +65,7 @@ async def test_bundled_rich_examples_load_and_write_without_workspace(tmp_path, 
         await db.commit()
         again = await get_skill_scoped(db, "cognis-rich-deliverable", owner_email=owner)
         assert again.current_version_id == version_id
-    await store_rich_skill_assets(store)
+    await store_system_skill_assets(store)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path / "executor"))
     executor = InProcessExecutorConnection(
@@ -91,6 +91,9 @@ async def test_bundled_rich_examples_load_and_write_without_workspace(tmp_path, 
             "rich-examples.md",
             "data-dashboard.md",
             "custom-block.md",
+            "genealogy.md",
+            "map.md",
+            "calendar.md",
         }
         for asset in assets:
             if not asset["filename"].endswith(".json"):
@@ -111,6 +114,102 @@ async def test_bundled_rich_examples_load_and_write_without_workspace(tmp_path, 
             )
             assert not written.is_error, written.output
             assert written.metadata["composition_hints"] == []
+    finally:
+        await executor.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_second_bundled_skill_seeds_its_packaged_assets(tmp_path, monkeypatch):
+    from cognis.bootstrap import seed_builtin_management_skills
+    from cognis.core import system_skill_assets
+    from cognis.store.queries import create_agent
+
+    packaged = tmp_path / "task_assets"
+    (packaged / "sql").mkdir(parents=True)
+    # A packaged tool file is validated and derived into the seeded version's tools.
+    journal_tool = (
+        '# /// cognis-tool\n# description = "List due items."\n# ///\nawait cognis.emit([])\n'
+    )
+    (packaged / "journal.cognis.py").write_text(journal_tool)
+    (packaged / "sql" / "due.sql").write_text("SELECT id FROM j.items\n")
+    (packaged / "schema.json").write_text('{"type": "object"}\n')
+    monkeypatch.setitem(
+        system_skill_assets.SYSTEM_SKILL_ASSET_DIRECTORIES, "cognis-task-manager", packaged
+    )
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/bundled.db")
+    await run_schema_bootstrap(engine)
+    factory = create_session_factory(engine)
+    store = ArtifactStore(ArtifactStoreConfig(path=str(tmp_path / "store")))
+    owner = "author@example.com"
+    async with factory() as db:
+        await create_user(db, email=owner, name="Author", password_hash="unused")
+        await create_agent(db, agent_id="author", owner_email=owner, name="Author", status="active")
+        await seed_builtin_management_skills(db)
+        await db.commit()
+        first = (
+            await get_skill_scoped(db, "cognis-task-manager", owner_email=owner)
+        ).current_version_id
+        seeded = await get_skill_version(db, first)
+        assert [tool["name"] for tool in seeded.tools if tool["recipe"]["mode"] == "program"] == [
+            "journal"
+        ]
+        rich = (
+            await get_skill_scoped(db, "cognis-rich-deliverable", owner_email=owner)
+        ).current_version_id
+    await system_skill_assets.store_system_skill_assets(store)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path / "executor"))
+    executor = InProcessExecutorConnection(
+        ExecutorHandle(executor_id="sample-executor", executor_type="in_process"),
+        ToolRegistry(),
+        CircuitBreaker(),
+    )
+    try:
+        loaded = await handle_skill_management_tool(
+            "skill_load",
+            {"skill_id": "cognis-task-manager", "require_assets_ready": True},
+            factory,
+            owner,
+            artifact_store=store,
+            executor=executor,
+        )
+        assert not loaded.is_error, loaded.output
+        assets = {
+            asset["filename"]: Path(asset["local_path"]).read_text()
+            for asset in json.loads(loaded.output)["asset_manifest"]
+        }
+        assert assets == {
+            "journal.cognis.py": journal_tool,
+            "schema.json": '{"type": "object"}\n',
+            "sql/due.sql": "SELECT id FROM j.items\n",
+        }
+
+        # A changed packaged file publishes a new version; other skills keep theirs.
+        (packaged / "sql" / "due.sql").write_text("SELECT id FROM j.items WHERE open\n")
+        async with factory() as db:
+            await seed_builtin_management_skills(db)
+            await db.commit()
+            changed = await get_skill_scoped(db, "cognis-task-manager", owner_email=owner)
+            same_rich = await get_skill_scoped(db, "cognis-rich-deliverable", owner_email=owner)
+        assert changed.current_version_id != first
+        assert same_rich.current_version_id == rich
+        await system_skill_assets.store_system_skill_assets(store)
+        reloaded = await handle_skill_management_tool(
+            "skill_load",
+            {"skill_id": "cognis-task-manager", "require_assets_ready": True},
+            factory,
+            owner,
+            artifact_store=store,
+            executor=executor,
+        )
+        assert not reloaded.is_error, reloaded.output
+        (due,) = [
+            asset
+            for asset in json.loads(reloaded.output)["asset_manifest"]
+            if asset["filename"] == "sql/due.sql"
+        ]
+        assert Path(due["local_path"]).read_text() == "SELECT id FROM j.items WHERE open\n"
     finally:
         await executor.close()
         await engine.dispose()

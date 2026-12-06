@@ -89,6 +89,10 @@ RICH_ICON_SYMBOLS = {
     "trend_down": "↓",
     "trend_up": "↑",
     "arrow_up_right": "↗",
+    "people": "👥",
+    "image": "🖼",
+    "place": "📍",
+    "tree": "🌳",
 }
 
 

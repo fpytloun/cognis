@@ -15,7 +15,7 @@ from cognis.core.event_timestamps import HISTORY_SOURCE_TIMESTAMP
 from cognis.core.session_cache import CachedEvent
 from cognis.core.session_fork import fork_session_events
 from cognis.models.session import EventReadResult
-from tests.unit.test_session_fork import _Guardrails, _SessionCache
+from tests.unit.test_session_fork import _Guardrails, _no_database, _SessionCache
 
 
 class _DurableReader:
@@ -39,6 +39,7 @@ async def test_fork_times_survive_durable_reload_and_refork() -> None:
         await fork_session_events(
             providers=SimpleNamespace(guardrails=guardrails),
             session_cache=cache,
+            session_factory=_no_database,
             source_cognis_session_id=f"source-{iteration}",
             source_intaris_session_id=f"source-intaris-{iteration}",
             target_session=SimpleNamespace(

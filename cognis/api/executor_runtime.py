@@ -30,7 +30,7 @@ from cognis.store.queries import (
     repair_executor_observed_tool_names,
     update_executor_runtime_state,
 )
-from cognis.tools.skills import resolve_skills_for_agent
+from cognis.tools.skills import executor_recipe_tools, resolve_skills_for_agent
 
 _logger = get_logger(__name__)
 
@@ -148,6 +148,14 @@ def schedule_executor_mcp_retries(
                         getattr(
                             getattr(connection, "capabilities", None),
                             "program_full_results",
+                            False,
+                        )
+                        is True
+                    )
+                    capabilities.program_environments = (
+                        getattr(
+                            getattr(connection, "capabilities", None),
+                            "program_environments",
                             False,
                         )
                         is True
@@ -500,6 +508,14 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                         )
                         is True
                     ),
+                    program_environments=(
+                        getattr(
+                            getattr(current_conn, "capabilities", None),
+                            "program_environments",
+                            False,
+                        )
+                        is True
+                    ),
                     background_shell_stop=(
                         getattr(
                             getattr(current_conn, "capabilities", None),
@@ -698,6 +714,12 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                 program_full_results=(
                     getattr(
                         getattr(current_conn, "capabilities", None), "program_full_results", False
+                    )
+                    is True
+                ),
+                program_environments=(
+                    getattr(
+                        getattr(current_conn, "capabilities", None), "program_environments", False
                     )
                     is True
                 ),
@@ -1228,7 +1250,7 @@ async def _build_configure_payload(
                             **t.model_dump(mode="json"),
                             "qualified_name": _qualified_skill_tool_name(skill.skill_id, t.name),
                         }
-                        for t in skill.tools
+                        for t in executor_recipe_tools(skill.tools)
                     ],
                     "asset_manifest": [a.model_dump(mode="json") for a in skill.asset_manifest],
                 }

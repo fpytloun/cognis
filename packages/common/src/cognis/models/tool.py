@@ -915,6 +915,9 @@ class ExecutorCapabilities(BaseModel):
     # Accepts complete nested program results (32 MiB per run) instead of the
     # model-facing previews; negotiated with ``PROGRAM_FULL_RESULTS_PROTOCOL``.
     program_full_results: bool = False
+    # Runs skill program tools with dependencies, helper modules and credentials;
+    # negotiated with ``PROGRAM_ENVIRONMENTS_PROTOCOL``.
+    program_environments: bool = False
     # Owner stop of background shells; negotiated with ``BACKGROUND_SHELL_STOP_PROTOCOL``.
     background_shell_stop: bool = False
     # Returns timed segments, accepts measured audio duration and reports
@@ -987,6 +990,25 @@ class ToolResult(BaseModel):
     duration_ms: int | None = None
     metadata: dict[str, Any] | None = None
     attachments: list[dict[str, Any]] | None = None
+    # MCP ``structuredContent``: the typed result behind ``output``. Programs and
+    # deterministic steps read it; the model sees ``output``.
+    structured_content: dict[str, Any] | None = None
+
+
+def is_wrapped_text_output(output_schema: Any) -> bool:
+    """Whether an output schema is FastMCP's ``{"result": string}`` wrapper.
+
+    FastMCP declares it for tools that return plain text. Their structured
+    content only repeats that text, so callers use the text instead.
+    """
+    if (
+        not isinstance(output_schema, dict)
+        or output_schema.get("x-fastmcp-wrap-result") is not True
+    ):
+        return False
+    properties = output_schema.get("properties")
+    result_schema = properties.get("result") if isinstance(properties, dict) else None
+    return isinstance(result_schema, dict) and result_schema.get("type") == "string"
 
 
 class EscalationRecord(BaseModel):

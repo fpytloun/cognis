@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import delete, event, select
@@ -17,7 +18,6 @@ from cognis.channels.bindings import (
 from cognis.channels.observed_targets import DatabaseObservedTargetRecorder
 from cognis.channels.target_refs import ChannelTargetRef, ChannelTargetRefCodec
 from cognis.core.agent_loop import AgentLoop
-from cognis.core.tool_output_store import FilesystemToolOutputBackend, ToolOutputStore
 from cognis.models.channel import ChannelAccountConfig, InboundMessage
 from cognis.models.tool import ExecutorHandle
 from cognis.store.database import create_engine, create_session_factory
@@ -47,6 +47,11 @@ from cognis.tools.builtin.channels import build_channel_tool_handlers
 from cognis.tools.builtin.tool_output import handle_tool_output_tool
 from cognis.tools.introspection import audit_tool_descriptors
 from cognis.tools.registry import ToolExecutionContext
+from tests.unit.conftest import (
+    TOOL_OUTPUT_CONVERSATION,
+    TOOL_OUTPUT_OWNER,
+    make_tool_output_store,
+)
 
 
 def test_public_channel_handlers_share_route_race_serialization_primitive() -> None:
@@ -1102,14 +1107,16 @@ async def test_read_channel_messages_paginates_and_emits_safe_output_anchors(
         assert "\\nOwner" in section
         assert "first line\\n" in section
 
-        output_store = ToolOutputStore(
-            FilesystemToolOutputBackend(tmp_path / "tool-output"),
-            ttl_hours=1,
-            max_size_mb=1,
-        )
+        (tmp_path / "tool-output").mkdir()
+        output_store = await make_tool_output_store(tmp_path / "tool-output")
         agent_loop = object.__new__(AgentLoop)
         agent_loop.tool_output_store = output_store
-        persisted, persisted_anchors = await agent_loop._save_tool_output_if_available(
+        saved_in = SimpleNamespace(
+            session=SimpleNamespace(user_email=TOOL_OUTPUT_OWNER, session_id="sess-1"),
+            conversation=SimpleNamespace(conversation_id=TOOL_OUTPUT_CONVERSATION),
+        )
+        persisted, persisted_anchors, _ = await agent_loop._save_tool_output_if_available(
+            saved_in,
             "call_channel_history",
             first,
             "read_channel_messages",
@@ -1124,6 +1131,7 @@ async def test_read_channel_messages_paginates_and_emits_safe_output_anchors(
             "list_tool_output_anchors",
             {"call_id": "call_channel_history"},
             output_store,
+            conversation_id=TOOL_OUTPUT_CONVERSATION,
         )
         assert "message:inbound:chin-1" in listed.output
         recovered = await handle_tool_output_tool(
@@ -1135,6 +1143,7 @@ async def test_read_channel_messages_paginates_and_emits_safe_output_anchors(
                 "after_lines": 0,
             },
             output_store,
+            conversation_id=TOOL_OUTPUT_CONVERSATION,
         )
         assert "inbound:chin-1" in recovered.output
         assert "inbound:chin-0" not in recovered.output
@@ -1166,7 +1175,8 @@ async def test_read_channel_messages_paginates_and_emits_safe_output_anchors(
             }
         ]
         assert second_messages[0]["attachments"][0]["artifact_id"] == "img-inbound-history"
-        persisted, _ = await agent_loop._save_tool_output_if_available(
+        persisted, _, _ = await agent_loop._save_tool_output_if_available(
+            saved_in,
             "call_channel_history_next",
             second,
             "read_channel_messages",
@@ -1181,6 +1191,7 @@ async def test_read_channel_messages_paginates_and_emits_safe_output_anchors(
                 "after_lines": 0,
             },
             output_store,
+            conversation_id=TOOL_OUTPUT_CONVERSATION,
         )
         assert "assistant direct" in recovered_delivery.output
         assert '"artifact_id": "img-history"' in recovered_delivery.output

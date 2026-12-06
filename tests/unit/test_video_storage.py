@@ -57,6 +57,7 @@ def test_http_video_stream_ranges_preserve_original(tmp_path, monkeypatch):
         mime_type="video/mp4",
         size_bytes=len(content),
         status="saved",
+        purpose="video",
         expires_at=None,
     )
     monkeypatch.setattr(

@@ -251,7 +251,26 @@ def violates_read_only_restriction(tool: ToolDefinition, arguments: dict[str, ob
     """
     if is_plan_command_tool(tool):
         return False
+    return not call_is_read_only(tool, arguments)
+
+
+def call_is_read_only(tool: ToolDefinition, arguments: dict[str, object]) -> bool:
+    """Return whether this concrete call is declared read-only.
+
+    A tool with native operations is judged by the operation the arguments
+    select, so ``manage_schedules`` ``status`` is a read while ``delete`` is
+    not; any other tool by its own ``read_only`` flag. An unresolved operation
+    is not read-only.
+    """
     if tool.native_operations:
         operation = selected_native_operation(tool, dict(arguments))
-        return operation is None or operation.mutation_kind is not ToolMutationKind.READ
-    return tool.read_only is not True
+        return operation is not None and operation.mutation_kind is ToolMutationKind.READ
+    return tool.read_only is True
+
+
+def has_read_operation(tool: ToolDefinition) -> bool:
+    """Return whether some call of this tool can be read-only."""
+    return tool.read_only is True or any(
+        operation.mutation_kind is ToolMutationKind.READ
+        for operation in tool.native_operations or ()
+    )

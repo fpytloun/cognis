@@ -18,6 +18,7 @@ from cognis.core.cluster_signals import (
     ClusterSignalScope,
 )
 from cognis.core.events import Event, EventBus, EventType
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.models import DELIVERABLE_LIVE_STATUSES, ArtifactRecordRow, DeliverableRow
 
 logger = logging.getLogger(__name__)
@@ -34,7 +35,12 @@ class LineageEvents:
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def publish(self, pointers: dict[str, str]) -> None:
-        """Deliver committed pointers to this controller's local subscribers."""
+        """Deliver committed pointers to this controller's local subscribers.
+
+        ``committed_here`` marks the one delivery of a commit on the controller
+        that committed it; other controllers receive the same pointer without
+        it, through PostgreSQL notify.
+        """
         for lineage, head in pointers.items():
             await self.bus.publish(
                 Event(
@@ -43,6 +49,7 @@ class LineageEvents:
                         "kind": ClusterSignalKind.LINEAGE_CHANGED,
                         "scope": {"lineage_id": lineage},
                         "revision": head,
+                        "committed_here": True,
                     },
                 )
             )
@@ -89,11 +96,17 @@ def _capture(session: Session, _context: Any, _instances: Any) -> None:
         # artifact table but have no revision lineage that views can watch.
         if not _DOCUMENT_LINEAGE.fullmatch(lineage):
             continue
-        live = (
-            row.status != "deleted"
-            if isinstance(row, ArtifactRecordRow)
-            else row.status is None or row.status in DELIVERABLE_LIVE_STATUSES
-        )
+        if isinstance(row, ArtifactRecordRow):
+            # A new row without an explicit status gets the live column default at insert.
+            live = (
+                row.deleted_at is None
+                if row.status is None and row in session.new
+                else artifact_row_is_live(row)
+            )
+        else:
+            live = (
+                row.status is None and row in session.new
+            ) or row.status in DELIVERABLE_LIVE_STATUSES
         pointers[lineage] = identifier if live and row not in session.deleted else "deleted"
 
 

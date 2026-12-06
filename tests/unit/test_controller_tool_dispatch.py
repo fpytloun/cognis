@@ -113,6 +113,102 @@ async def test_program_target_checks_actual_connection_before_prepare() -> None:
 
 
 @pytest.mark.asyncio
+async def test_program_children_bind_to_the_kernel_the_executor_started() -> None:
+    """A stale expected_generation runs in a fresh kernel; its children must be served."""
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=next(tool for tool in ALL_EXECUTOR_TOOLS if tool.name == "python_execute")
+        )
+    )
+    loop = object.__new__(AgentLoop)
+    loop.providers = SimpleNamespace(executor=None)
+    loop.session_manager = SimpleNamespace(session_factory=None)
+    loop.session_cache = SimpleNamespace(
+        get_loaded_skill_snapshots=lambda _: {},
+        get_events_since_compaction=lambda *_, **__: [],
+    )
+    loop._program_invocations = {}
+    loop._program_invocations_lock = asyncio.Lock()
+    handlers: list[object] = []
+    connection = SimpleNamespace(
+        executor_id="executor-a",
+        executor_instance_id="instance-a",
+        prepare_program_runtime=AsyncMock(),
+        register_program_tool_call_handler=lambda _binding, handler: handlers.append(handler),
+        unregister_program_tool_call_handler=lambda _binding: None,
+    )
+    lookups: list[dict[str, object]] = []
+
+    class _FreshKernelRouter(_Router):
+        async def execute(self, tool_call: ToolCall, *_args: object, **_kwargs: object):
+            binding = tool_call.runtime_metadata["program_runtime"]
+            # The idle-expired kernel is gone; the executor starts the next one.
+            fresh_generation = binding["expected_generation"] + 1
+            lookups.append(
+                await handlers[-1](
+                    {
+                        "program_id": binding["program_id"],
+                        "execution_id": binding["execution_id"],
+                        "kernel_generation": fresh_generation,
+                        "sequence": 1,
+                        "operation": "search",
+                        "query": "date",
+                        "scope_id": binding["scope_id"],
+                        "executor_id": binding["executor_id"],
+                        "executor_instance_id": binding["executor_instance_id"],
+                    }
+                )
+            )
+            return ToolResult(output="ok")
+
+    loop.tool_router = _FreshKernelRouter()
+    loop._resolve_target_connection = lambda **_: connection
+    agent = AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent")
+
+    async def program_policy(_connection: object) -> bool:
+        return True
+
+    ctx = StepContext(
+        step_definition=StepDefinition(name="run", type="run"),
+        session=SimpleNamespace(
+            session_id="session-1",
+            intaris_session_id="session-1",
+            conversation_id="conversation-1",
+            user_email="user@example.com",
+            parent_session_id=None,
+            delegation_mode=None,
+        ),
+        conversation=SimpleNamespace(
+            conversation_id="conversation-1",
+            context=SimpleNamespace(type="task", ref="task-1", platform_data={}),
+        ),
+        agent=agent,
+        tool_registry=registry,
+        executor_connection=connection,
+        active_executor_id="executor-a",
+        program_policy=program_policy,
+    )
+
+    result = await loop.execute_controller_tool(
+        ctx,
+        ToolCall(
+            call_id="call-ptc",
+            name="python_execute",
+            arguments={
+                "description": "Continue after an idle pause",
+                "code": "await cognis.tools.search('date')",
+                "expected_generation": 41,
+            },
+        ),
+    )
+
+    assert result.output == "ok", result.output
+    assert len(lookups) == 1
+    assert lookups[0].get("is_error") is not True, lookups[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_id,tool_name",
     [("gpt-6-astra", "edit"), ("gpt-5-codex", "write"), ("claude-sonnet-4-5", "apply_patch")],

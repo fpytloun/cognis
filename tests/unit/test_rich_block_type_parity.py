@@ -11,9 +11,10 @@ renderer didn't even recognize as valid and would immediately reject as
 
 This module has two responsibilities:
 
-1. Assert the Python and TypeScript `SUPPORTED_RICH_BLOCK_TYPES` sets are
-   byte-identical (parsed directly from the TS source, no build step
-   required).
+1. Assert the Python `SUPPORTED_RICH_BLOCK_TYPES` set equals the TypeScript
+   set plus the live-only blocks (`LIVE_BLOCKS`), which the web viewer
+   renders through its own live-only list instead of the static set (parsed
+   directly from the TS sources, no build step required).
 2. Assert every supported type actually renders through the Python static/
    PDF renderer without hitting the generic key-value fallback path in a
    way that loses the block's authored content.
@@ -30,10 +31,21 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from cognis.models.deliverable import SUPPORTED_RICH_BLOCK_TYPES
+from cognis.models.rich_live import LIVE_BLOCKS
 from cognis.rendering.deliverables import render_standalone_html
+from cognis.rendering.rich_pages import LIVE_BLOCK_STATIC_NOTES
 
 _UI_RICH_DELIVERABLE_TS = (
     Path(__file__).resolve().parents[2] / "ui" / "src" / "lib" / "rich-deliverable.ts"
+)
+_UI_RICH_BLOCK_VIEW = (
+    Path(__file__).resolve().parents[2]
+    / "ui"
+    / "src"
+    / "lib"
+    / "components"
+    / "rich"
+    / "RichBlockView.svelte"
 )
 
 
@@ -47,13 +59,23 @@ def _ts_supported_block_types() -> set[str]:
     return set(re.findall(r"'([a-z_]+)'", body))
 
 
+def _ts_live_block_types() -> set[str]:
+    source = _UI_RICH_BLOCK_VIEW.read_text(encoding="utf-8")
+    match = re.search(r"GENEALOGY_TYPES\s*=\s*\[(.*?)\]", source, re.DOTALL)
+    assert match is not None, "live-only block list not found in RichBlockView.svelte"
+    return set(re.findall(r"'([a-z_]+)'", match.group(1)))
+
+
 def test_python_and_typescript_supported_block_types_are_identical() -> None:
     ts_types = _ts_supported_block_types()
     assert ts_types, "failed to parse any block types from rich-deliverable.ts"
-    assert ts_types == SUPPORTED_RICH_BLOCK_TYPES, (
+    assert _ts_live_block_types() == set(LIVE_BLOCKS)
+    python_static = SUPPORTED_RICH_BLOCK_TYPES - set(LIVE_BLOCKS)
+    assert set(LIVE_BLOCKS) <= SUPPORTED_RICH_BLOCK_TYPES
+    assert ts_types == python_static, (
         "SUPPORTED_RICH_BLOCK_TYPES drift between Python and TypeScript.\n"
-        f"Python only: {sorted(SUPPORTED_RICH_BLOCK_TYPES - ts_types)}\n"
-        f"TypeScript only: {sorted(ts_types - SUPPORTED_RICH_BLOCK_TYPES)}"
+        f"Python only: {sorted(python_static - ts_types)}\n"
+        f"TypeScript only: {sorted(ts_types - python_static)}"
     )
 
 
@@ -180,10 +202,12 @@ def _render_block_dispatch_source() -> str:
 
 def test_every_supported_block_type_has_an_explicit_render_block_dispatch_branch() -> None:
     dispatch_source = _render_block_dispatch_source()
+    # Live-only blocks print their fallback note through one registry-driven branch.
+    assert "if block_type in LIVE_BLOCK_STATIC_NOTES:" in dispatch_source
     missing = [
         block_type
         for block_type in sorted(SUPPORTED_RICH_BLOCK_TYPES)
-        if f'"{block_type}"' not in dispatch_source
+        if f'"{block_type}"' not in dispatch_source and block_type not in LIVE_BLOCK_STATIC_NOTES
     ]
     assert not missing, (
         "Block types missing an explicit dispatch branch in _render_block "

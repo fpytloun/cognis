@@ -19,6 +19,11 @@ export function chatSelectionIntent(root: HTMLElement, initial: ChatIntentOption
   const unregister = registerChatSelectionRoot(root);
   let options = initial, pending: Range | null = null, requested = false, alive = true, generation = 0;
   let lease: DocumentLease | undefined;
+  // A source can resolve while the mouse still drags the selection. The adapter mounted by then
+  // reads the selection when the drag ends; replaying earlier would show comment UI under the pointer.
+  let dragging = false;
+  const press = (event: PointerEvent) => { if (event.pointerType === 'mouse' && (event.buttons & 1)) dragging = true; };
+  const release = () => { dragging = false; };
   function selected(): Range | null {
     const selection = root.ownerDocument.getSelection();
     if (!selection || selection.isCollapsed || selection.rangeCount !== 1
@@ -52,6 +57,7 @@ export function chatSelectionIntent(root: HTMLElement, initial: ChatIntentOption
     const range = pending, version = generation;
     if (!range || !options.binding) return;
     pending = null;
+    if (dragging) return;
     queueMicrotask(() => {
       const current = selected();
       if (!alive || generation !== version || !root.isConnected || !current || !same(range, current)) return;
@@ -62,6 +68,8 @@ export function chatSelectionIntent(root: HTMLElement, initial: ChatIntentOption
     });
   }
   root.ownerDocument.addEventListener('selectionchange', observe);
+  for (const type of ['pointerdown', 'pointermove'] as const) root.ownerDocument.addEventListener(type, press, true);
+  for (const type of ['pointerup', 'pointercancel'] as const) root.ownerDocument.addEventListener(type, release, true);
   root.addEventListener('pointerup', observe); root.addEventListener('keyup', observe);
   root.addEventListener('pointerover', table); root.addEventListener('focusin', table); root.addEventListener('pointerdown', table);
   return {
@@ -76,6 +84,8 @@ export function chatSelectionIntent(root: HTMLElement, initial: ChatIntentOption
     destroy() {
       alive = false; generation++; unregister();
       root.ownerDocument.removeEventListener('selectionchange', observe);
+      for (const type of ['pointerdown', 'pointermove'] as const) root.ownerDocument.removeEventListener(type, press, true);
+      for (const type of ['pointerup', 'pointercancel'] as const) root.ownerDocument.removeEventListener(type, release, true);
       root.removeEventListener('pointerup', observe); root.removeEventListener('keyup', observe);
       root.removeEventListener('pointerover', table); root.removeEventListener('focusin', table); root.removeEventListener('pointerdown', table);
     },

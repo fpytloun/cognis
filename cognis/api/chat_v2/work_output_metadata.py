@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.api.chat_v2.schemas import WorkProjectionResponse
+from cognis.store.content_liveness import artifact_live_clause
 from cognis.store.models import ArtifactRecordRow
 
 
@@ -23,7 +24,7 @@ async def hydrate_work_artifact_metadata(
                     [item.artifact_id for item in projection.artifacts]
                 ),
                 ArtifactRecordRow.owner_email == owner_email,
-                ArtifactRecordRow.deleted_at.is_(None),
+                artifact_live_clause(),
             )
         )
     ).all()
@@ -36,7 +37,7 @@ async def hydrate_work_artifact_metadata(
                 .where(
                     lineage.in_([row.lineage_id or row.artifact_id for row in rows]),
                     ArtifactRecordRow.owner_email == owner_email,
-                    ArtifactRecordRow.deleted_at.is_(None),
+                    artifact_live_clause(),
                 )
                 .group_by(lineage)
             )

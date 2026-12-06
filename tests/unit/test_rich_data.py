@@ -699,6 +699,21 @@ async def test_artifact_query_tool_binds_values_and_uses_the_same_lockdown(dashb
     )
     assert denied.is_error
     assert json.loads(denied.output)["code"] == "sql_invalid_statement"
+    assert json.loads(denied.output)["error_class"] == "PermissionException"
+    assert "passwd" not in denied.output
+    unknown = await handle_artifact_tool(
+        "artifact_read",
+        {"artifact_id": source.artifact_id, "query": "SELECT grams FROM data"},
+        **context,
+    )
+    assert unknown.is_error
+    details = json.loads(unknown.output)
+    assert (details["code"], details["error_class"], details["statement_index"]) == (
+        "sql_invalid_statement",
+        "BinderException",
+        0,
+    )
+    assert 'Referenced column "grams" not found in FROM clause!' in details["message"]
     unsupported = await handle_artifact_tool(
         "artifact_read",
         {"artifact_id": state.artifact_id, "query": "SELECT stock FROM data"},
@@ -1351,6 +1366,54 @@ async def test_runtime_memory_limit_replaces_worker(tmp_path) -> None:
         await runtime.close()
 
 
+async def test_data_sql_guard_view_of_many_checks_over_a_small_file_completes(tmp_path) -> None:
+    import duckdb
+
+    ledger = tmp_path / "ledger.duckdb"
+    connection = duckdb.connect(str(ledger))
+    try:
+        connection.execute(
+            "CREATE TABLE person AS SELECT printf('person-handle-%012d', range) AS handle "
+            "FROM range(200)"
+        )
+        connection.execute(
+            "CREATE TABLE note_ref AS SELECT handle AS owner FROM person "
+            "UNION ALL SELECT 'dangling-' || range FROM range(3)"
+        )
+        # Every NOT IN builds a hash join that holds its blocks until the statement ends.
+        checks = [
+            f"SELECT 'check_{index}' AS problem, (SELECT count(*) FROM note_ref "
+            "WHERE owner NOT IN (SELECT handle FROM person)) AS n"
+            for index in range(47)
+        ]
+        checks.append(
+            "SELECT 'person_without_ref' AS problem, (SELECT count(*) FROM person "
+            "WHERE handle NOT IN (SELECT owner FROM note_ref)) AS n"
+        )
+        connection.execute("CREATE VIEW v_integrity AS " + " UNION ALL ".join(checks))
+    finally:
+        connection.close()
+    directory = tmp_path / "job"
+    directory.mkdir()
+    runtime = EvaluationRuntime(workers=1)
+    try:
+        result = await runtime.evaluate(
+            {
+                "operation": "data_sql",
+                "actor": "agent-a",
+                "directory": str(directory),
+                "sql": "SELECT problem, n FROM db.v_integrity WHERE n > 0",
+                "sources": {"db": {"path": str(ledger), "format": "duckdb", "writable": True}},
+            }
+        )
+    finally:
+        await runtime.close()
+    assert sorted(row["problem"] for row in result["rows"]) == sorted(
+        f"check_{index}" for index in range(47)
+    )
+    assert {row["n"] for row in result["rows"]} == {3}
+
+
 async def test_websocket_watch_protocol_targets_only_watching_views(dashboard) -> None:
     from cognis.api.websocket import AuthenticatedWebSocket, _handle_document_watch
 
@@ -1428,6 +1491,60 @@ async def test_websocket_watch_protocol_targets_only_watching_views(dashboard) -
     finally:
         app.state.document_watches.unwatch(connection.connection_id)
         await connection.close()
+
+
+async def test_watching_a_document_counts_as_opening_it(dashboard) -> None:
+    from sqlalchemy import select
+
+    from cognis.api.websocket import AuthenticatedWebSocket, _handle_document_watch
+    from cognis.core.content_access import ContentAccessRecorder
+    from cognis.store.models import ContentAccessRow
+
+    client, factory, actor, _source, row, _service = dashboard
+    app = client._transport.app
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+
+    class Socket:
+        async def send_json(self, value: dict) -> None:
+            messages.put_nowait(value)
+
+        async def send_text(self, text: str) -> None:
+            messages.put_nowait(json.loads(text))
+
+        async def close(self, **_kwargs) -> None:
+            pass
+
+    connection = AuthenticatedWebSocket(
+        connection_id="watch-access",
+        websocket=Socket(),
+        user_email=actor.user_email,
+        role="user",
+    )
+    recorder = ContentAccessRecorder(factory)
+    await recorder.start()
+    try:
+        await _handle_document_watch(
+            app,
+            SimpleNamespace(send_error=None),
+            connection,
+            {
+                "type": "watch_document",
+                "view_id": "watch-access-view",
+                "deliverable_id": row.deliverable_id,
+                "mode": "pinned",
+            },
+        )
+        await asyncio.wait_for(messages.get(), 2)
+        await recorder.flush()
+    finally:
+        await recorder.stop()
+        app.state.document_watches.unwatch(connection.connection_id)
+        await connection.close()
+    async with factory() as session:
+        rows = (await session.execute(select(ContentAccessRow))).scalars().all()
+    assert {(item.kind, item.lineage_id, item.last_actor_kind) for item in rows} == {
+        ("deliverable", row.lineage_id, "person")
+    }
 
 
 async def test_public_sse_uses_publishable_head_and_rejects_expired_link(dashboard) -> None:

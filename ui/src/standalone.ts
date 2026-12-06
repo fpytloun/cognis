@@ -78,6 +78,8 @@ const mountViewer = () => mount(StandaloneViewer, {
   props: { feedbackShareToken: offline ? '' : template.dataset.feedbackShareToken ?? '', viewerProps: {
     content: data.content,
     instanceId: data.instanceId,
+    // Live data, sources and updates follow the same chat scope as the media.
+    accessorConversationId: new URLSearchParams(mediaQuery).get('accessor_conversation_id') ?? '',
     embeddedDocumentUrl: data.embeddedDocumentUrl,
     mediaUrlFor,
     payload: data.payload,

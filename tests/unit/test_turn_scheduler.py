@@ -82,6 +82,7 @@ from cognis.models.session import (
     SessionModel,
     SessionStatus,
 )
+from cognis.models.workflow import StepOutput
 from cognis.runtime_context import (
     current_agent_id,
     current_agent_owner_email,
@@ -12089,6 +12090,113 @@ async def test_managed_conversation_completion_clears_stale_last_error(tmp_path:
         assert refreshed.last_error is None
         assert refreshed.notify_on_completion is False
         assert refreshed.completed_at is not None
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_managed_turn_with_deliverable_reports_reference_and_final_message(
+    tmp_path: Path,
+) -> None:
+    deliverable_body = "# Library storage: visibility, trash and revision lifecycle\n\nLong body."
+    final_message = "I published the design. Key decisions: soft delete, 30 day trash."
+    step_output = StepOutput(
+        summary=final_message,
+        content=deliverable_body,
+        deliverable_id="dlv_0123456789abcdef0123456789abcdef",
+        deliverable_version=1,
+        deliverable_format="rich",
+        deliverable_title="Library storage design",
+    )
+    child_scheduler = TurnScheduler(
+        session_factory=SimpleNamespace(),
+        workflow_engine=SimpleNamespace(run_direct_turn=AsyncMock(return_value=step_output)),
+        decision_engine=SimpleNamespace(
+            decide=AsyncMock(return_value=SimpleNamespace(decision="inline"))
+        ),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(refresh_intaris_session_policy=AsyncMock()),
+        session_cache=SimpleNamespace(
+            refresh=AsyncMock(return_value=SimpleNamespace(last_event_seq=0)),
+            get_context_usage=MagicMock(return_value=None),
+            get_entry=MagicMock(return_value=None),
+        ),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=SimpleNamespace(),
+        pause_waiter=PauseWaiter(),
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(),
+        artifact_store=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    child_scheduler._touch_conversation = AsyncMock()  # type: ignore[method-assign]
+    child_scheduler._publish_turn_completed = AsyncMock()  # type: ignore[method-assign]
+    child_scheduler._notify_queue_updated = AsyncMock()  # type: ignore[method-assign]
+    await child_scheduler._run_turn(
+        conversation=SimpleNamespace(
+            conversation_id="conv-child", title="", user_email="user@example.com"
+        ),
+        session=SimpleNamespace(session_id="target-session"),
+        agent=SimpleNamespace(agent_id="target-agent", owner_email="user@example.com"),
+        content="write the design",
+        user_email="user@example.com",
+        attachments=[],
+        outbound_attachments=None,
+        attachment_notice=None,
+        attachment_context=None,
+        system_initiated=False,
+        channel_deliverable=False,
+        delivery_id=None,
+        delivery_fallback_text=None,
+        bootstrap_wait_for_intention=False,
+        cancel_event=AsyncMock(),
+        turn_control=_TurnControl(),
+        turn_observers=(),
+    )
+    child_result = child_scheduler._publish_turn_completed.await_args.args[0]
+    # Channel delivery keeps the deliverable body as the turn's final content.
+    assert child_result.final_content == deliverable_body.strip()
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-deliverable.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    _controller, target, link = await _create_managed_link_fixture(session_factory)
+    async with session_factory() as db_session:
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="running",
+            active_turn_id="turn-1",
+            notify_on_completion=True,
+        )
+        await db_session.commit()
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+    child_result.conversation_id = target.conversation_id
+    child_result.turn_id = "turn-1"
+    await scheduler._publish_turn_completed(child_result)
+
+    expected = (
+        "Deliverable: dlv_0123456789abcdef0123456789abcdef (Library storage design)\n\n"
+        + final_message
+    )
+    async with session_factory() as db_session:
+        refreshed = await get_managed_conversation_link(db_session, link.link_id)
+        assert refreshed is not None
+        assert refreshed.turn_state == "completed"
+        assert refreshed.last_result_summary == expected
+    assert len(follow_ups) == 1
+    # Follow-up summaries are whitespace-normalized for the controller notice.
+    assert follow_ups[0]["summary"] == " ".join(expected.split())
 
     await engine.dispose()
 

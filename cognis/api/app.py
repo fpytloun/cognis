@@ -49,6 +49,9 @@ from cognis.api.routes.artifact_documents import router as artifact_documents_ro
 from cognis.api.routes.artifacts import router as artifacts_router
 from cognis.api.routes.auth import router as auth_router
 from cognis.api.routes.channels import router as channels_router
+from cognis.api.routes.content_lifecycle_rules import (
+    router as content_lifecycle_rules_router,
+)
 from cognis.api.routes.conversations import router as conversations_router
 from cognis.api.routes.credentials import router as credentials_router
 from cognis.api.routes.dashboard import router as dashboard_router
@@ -98,6 +101,7 @@ from cognis.core.agent_loop import AgentLoop, PauseWaiter, SessionLock
 from cognis.core.agent_registry import AgentRegistry
 from cognis.core.chat_v2_runtime_relay import ChatV2RuntimeRedisRelay
 from cognis.core.compaction import CompactionStrategy
+from cognis.core.content_access import ContentAccessRecorder
 from cognis.core.context import ContextAssembler
 from cognis.core.decision import DecisionEngine
 from cognis.core.event_append_invalidation import EventAppendInvalidationDispatcher
@@ -121,6 +125,7 @@ from cognis.core.shutdown import (
 )
 from cognis.core.step_evaluator import StepEvaluator
 from cognis.core.step_profiles import StepProfileRegistry
+from cognis.core.storage_stats import StorageStatsService
 from cognis.core.task_queue import TaskQueue
 from cognis.core.tool_classification_queue import ToolClassificationQueue
 from cognis.core.tool_output_store import ToolOutputStore
@@ -138,6 +143,25 @@ from cognis.ui_assets import SPAMiddleware, resolve_ui_build_dir
 
 STARTUP_HEALTH_ATTEMPTS = 3
 STARTUP_HEALTH_RETRY_DELAY_SECONDS = 0.5
+
+
+def _configure_read_rate_limiters(app: FastAPI) -> None:
+    for name, limit in (
+        ("public_share_rate_limiter", 60),
+        ("public_share_client_rate_limiter", 120),
+        ("public_share_tile_rate_limiter", 600),
+        ("public_share_tile_client_rate_limiter", 1200),
+        ("map_tile_rate_limiter", 1200),
+    ):
+        setattr(
+            app.state,
+            name,
+            RequestRateLimiter(
+                read_requests_per_minute=limit,
+                write_requests_per_minute=0,
+                max_state_entries=10_000,
+            ),
+        )
 
 
 def _as_int(value: object, default: int) -> int:
@@ -693,6 +717,7 @@ def create_app(
             ToolOutputBackend,
         )
 
+        # Read-only legacy outputs until they expire; see tool_output_store.
         tool_output_backend: ToolOutputBackend
         if config_runtime.tool_output_backend == "s3":
             tool_output_backend = S3ToolOutputBackend(
@@ -705,11 +730,6 @@ def create_app(
         else:
             tool_output_backend = FilesystemToolOutputBackend(Path(config_runtime.data_dir))
 
-        tool_output_store = ToolOutputStore(
-            tool_output_backend,
-            ttl_hours=config_runtime.tool_output_ttl_hours,
-            max_size_mb=config_runtime.tool_output_max_size_mb,
-        )
         tool_output_spool = ToolOutputSpool()
         from cognis.core.tool_output_maintenance import ToolOutputMaintenanceService
         from cognis.store.coordination import DatabaseLeaseStore
@@ -722,12 +742,10 @@ def create_app(
             providers.llm,
             usage_observer=usage_runtime.quota.observe if usage_runtime else None,
             inbox=inbox_service,
+            capacity_observer=providers.llm.clear_inference_limits,
         )
         providers.llm.set_reauthorization_observer(provider_monitor.report_reauthorization_required)
         app.state.provider_monitor = provider_monitor
-        tool_output_maintenance = ToolOutputMaintenanceService(
-            tool_output_store, lease_store=maintenance_leases
-        )
 
         # Artifact store for images and other binary content
         from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
@@ -754,6 +772,16 @@ def create_app(
             )
         )
         context_assembler.set_artifact_store(artifact_store)
+        tool_output_store = ToolOutputStore(
+            artifact_store,
+            session_factory,
+            legacy=tool_output_backend,
+            ttl_hours=config_runtime.tool_output_ttl_hours,
+            max_size_mb=config_runtime.tool_output_max_size_mb,
+        )
+        tool_output_maintenance = ToolOutputMaintenanceService(
+            tool_output_store, lease_store=maintenance_leases
+        )
         from cognis.core.document_watches import DocumentWatches
         from cognis.core.evaluation_runtime import EvaluationRuntime
         from cognis.core.lineage_events import LineageEvents
@@ -772,9 +800,9 @@ def create_app(
         document_watches = DocumentWatches(session_factory, event_bus, artifact_store)
         app.state.document_watches = document_watches
         providers.llm.set_artifact_store(artifact_store)
-        from cognis.core.rich_examples import store_rich_skill_assets
+        from cognis.core.system_skill_assets import store_system_skill_assets
 
-        await store_rich_skill_assets(artifact_store)
+        await store_system_skill_assets(artifact_store)
 
         from cognis.core.artifact_maintenance import ArtifactMaintenanceService
         from cognis.store.deliverable_chart_migration import (
@@ -806,6 +834,34 @@ def create_app(
             recordings=recordings,
         )
         await artifact_maintenance.start()
+        from cognis.core.storage_inventory import StorageInventoryService
+
+        storage_inventory = StorageInventoryService(
+            session_factory=session_factory,
+            artifact_store=artifact_store,
+            lease_store=maintenance_leases,
+        )
+        await storage_inventory.start()
+        from cognis.core.content_dependencies import RichPurposeChecker
+        from cognis.core.content_lifecycle import ContentLifecycleService
+
+        content_lifecycle = ContentLifecycleService(
+            session_factory=session_factory,
+            artifact_store=artifact_store,
+            purpose_checker=RichPurposeChecker(session_factory, artifact_store, rich_data_service),
+            lease_store=maintenance_leases,
+        )
+        app.state.content_lifecycle = content_lifecycle
+        await content_lifecycle.start()
+        from cognis.core.content_lifecycle_rule_service import ContentLifecycleRuleService
+
+        content_lifecycle_rules = ContentLifecycleRuleService(
+            session_factory=session_factory,
+            lifecycle=content_lifecycle,
+            lease_store=maintenance_leases,
+        )
+        app.state.content_lifecycle_rules = content_lifecycle_rules
+        await content_lifecycle_rules.start()
 
         from cognis.knowledgebase.indexer import KnowledgebaseIndexer
         from cognis.knowledgebase.service import KnowledgebaseService
@@ -1531,6 +1587,8 @@ def create_app(
             event_bus=event_bus,
             controller_owner_id=controller_runtime.owner_id,
             notification_service=notification_service,
+            precheck_runner=workflow_engine.run_schedule_precheck,
+            workflow_registry=workflow_registry,
         )
         await scheduler.start()
         tool_router._scheduler = scheduler
@@ -1542,6 +1600,10 @@ def create_app(
         app.state.config = config_runtime
         app.state.engine = engine
         app.state.session_factory = session_factory
+        app.state.storage_stats = StorageStatsService(session_factory)
+        content_access = ContentAccessRecorder(session_factory)
+        await content_access.start()
+        app.state.content_access = content_access
         work_graph_resolver = AuthorizedWorkGraphResolver(session_factory)
         app.state.work_graph_resolver = work_graph_resolver
         app.state.settings_update_lock = asyncio.Lock()
@@ -1557,16 +1619,7 @@ def create_app(
             read_requests_per_minute=api_read_requests_per_minute,
             write_requests_per_minute=api_write_requests_per_minute,
         )
-        app.state.public_share_rate_limiter = RequestRateLimiter(
-            read_requests_per_minute=60,
-            write_requests_per_minute=0,
-            max_state_entries=10_000,
-        )
-        app.state.public_share_client_rate_limiter = RequestRateLimiter(
-            read_requests_per_minute=120,
-            write_requests_per_minute=0,
-            max_state_entries=10_000,
-        )
+        _configure_read_rate_limiters(app)
         app.state.provider_test_results = {}
         app.state.provider_test_cooldowns = {}
         app.state.mfa_cipher = mfa_cipher
@@ -1742,6 +1795,15 @@ def create_app(
         )
         agent_loop.configure_feedback_tools(feedback_agents, sharing=feedback.public)
         tool_router.configure_feedback_tools(feedback_agents, sharing=feedback.public)
+        from cognis.tools.builtin.artifact_tools import ContentTools
+
+        tool_router.configure_content_tools(
+            ContentTools(
+                lifecycle=content_lifecycle,
+                storage=app.state.storage_stats,
+                rules=content_lifecycle_rules,
+            )
+        )
         app.state.feedback = feedback
         feedback_reconciler = FeedbackReconciler(feedback)
         app.state.shared_chat_snapshot_cache = shared_chat_snapshot_cache
@@ -2213,9 +2275,14 @@ def create_app(
         side_thread_service.start()
         feedback_reconciler.start()
         await conversation_drivers.start()
+        from cognis.providers.map_tiles import MapTileService
+
+        map_tiles = MapTileService(config_runtime.map_tile_url)
+        app.state.map_tiles = map_tiles
         try:
             yield
         finally:
+            await map_tiles.close()
             # Loop timers start turns; stop them on every exit. Shutdown only
             # cancels and joins its own tasks, so the stops below still run.
             await conversation_drivers.shutdown()
@@ -2263,6 +2330,7 @@ def create_app(
         await tool_output_maintenance.stop()
         await provider_monitor.stop()
         await managed_conversation_maintenance.stop()
+        await content_access.stop()
         video_stop.set()
         untitled_title_stop.set()
         untitled_title_worker.cancel()
@@ -2286,6 +2354,9 @@ def create_app(
         await knowledgebase_indexer.stop()
         await deliverable_chart_migration.stop()
         await artifact_maintenance.stop()
+        await storage_inventory.stop()
+        await content_lifecycle_rules.stop()
+        await content_lifecycle.stop()
         await channel_delivery.stop()
         await mcp_oauth_service.shutdown()
         await channel_manager.stop_all()
@@ -2451,6 +2522,7 @@ def create_app(
     app.include_router(transfers_router)
     app.include_router(artifact_documents_router)
     app.include_router(library_router)
+    app.include_router(content_lifecycle_rules_router)
     app.include_router(channels_router)
     app.include_router(chat_v2_router)
     app.include_router(work_router)

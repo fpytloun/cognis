@@ -40,6 +40,31 @@ def is_allowed_managed_conversation_target(agent_id: str | None) -> bool:
     return bool(normalized)
 
 
+def managed_turn_result_text(
+    final_content: str | None,
+    *,
+    deliverable_id: str | None,
+    deliverable_title: str | None,
+    final_message: str | None,
+) -> str | None:
+    """Return the controller-facing result of one managed turn.
+
+    A turn that wrote a deliverable mirrors the deliverable body in its final
+    content. The controller needs the reference to attach or read it, so the
+    reference leads (it survives every downstream truncation), followed by the
+    child's own final message instead of the body.
+    """
+
+    if not deliverable_id:
+        return final_content
+    title = (deliverable_title or "").strip()
+    reference = f"Deliverable: {deliverable_id}" + (f" ({title})" if title else "")
+    message = (final_message or "").strip()
+    if not message or message == title:
+        return reference
+    return f"{reference}\n\n{message}"
+
+
 def managed_conversation_target_error(agent_id: str | None) -> str:
     """Return the user-facing rejection message for invalid managed targets."""
 

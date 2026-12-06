@@ -48,6 +48,13 @@ function excludePrivateFavoriteControls(offline: boolean): Plugin {
       if (offline && source.endsWith('/blocks/CustomView.svelte')) {
         return fileURLToPath(new URL('./src/lib/components/rich/blocks/CustomFallback.svelte', import.meta.url));
       }
+      // Offline publications have no map rows or tiles: the map shows its fallback, without Leaflet.
+      if (offline && source.endsWith('/map/MapBlock.svelte')) {
+        return fileURLToPath(new URL('./src/lib/components/rich/map/MapOffline.svelte', import.meta.url));
+      }
+      if (offline && source.endsWith('/calendar/CalendarBlock.svelte')) {
+        return fileURLToPath(new URL('./src/lib/components/rich/calendar/CalendarOffline.svelte', import.meta.url));
+      }
       // Hosted pages load research, decision and agenda renderers as their own chunks; the
       // page shell preloads the ones a document uses.
       if (!offline && /(?:^|\/)specialized-blocks$/.test(source)) {

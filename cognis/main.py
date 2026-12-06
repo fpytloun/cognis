@@ -11,6 +11,7 @@ import httpx  # noqa: E402
 import typer  # noqa: E402
 
 from cognis.cli.admin import admin_app, print_env_template  # noqa: E402
+from cognis.cli.artifacts import artifacts_app  # noqa: E402
 from cognis.cli.database import database_app  # noqa: E402
 from cognis.cli.executor import executor_app  # noqa: E402
 from cognis.cli.serve import serve  # noqa: E402
@@ -19,6 +20,7 @@ from cognis.config import load_config  # noqa: E402
 app = typer.Typer(invoke_without_command=True, help="Cognis controller")
 config_app = typer.Typer(help="Configuration helpers")
 app.add_typer(admin_app, name="admin")
+app.add_typer(artifacts_app, name="artifacts")
 app.add_typer(config_app, name="config")
 app.add_typer(database_app, name="db")
 app.add_typer(executor_app, name="executor")

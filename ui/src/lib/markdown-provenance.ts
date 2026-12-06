@@ -44,6 +44,8 @@ export class MarkdownProvenance {
   private spans: ({ text: string; units: MarkdownSourceMap['units'] })[] = [];
   private nonce = `cognis-map-${crypto.randomUUID()}`;
   private barriers: Located[] = [];
+  /** Fenced code tokens whose body is verbatim, with the body's offset in the token's raw. */
+  private codeBodies = new WeakMap<object, number>();
   constructor(private source: string, normalized: string, tokens: TokensList, offsets = preprocessingUnits(source, normalized)) {
     const root = { text: normalized, offsets };
     this.sequence(root, tokens, 0, normalized.length);
@@ -51,6 +53,8 @@ export class MarkdownProvenance {
   private sequence(frame: Frame, tokens: Token[], start: number, end: number) {
     let cursor = start;
     for (const token of tokens) {
+      // A task checkbox is a rendered control; its source sits before the item text frame.
+      if (token.type === 'checkbox') continue;
       const at = frame.text.indexOf(token.raw, cursor);
       if (at < cursor || at + token.raw.length > end) return;
       this.visit(frame, token as NestedToken, at);
@@ -61,6 +65,16 @@ export class MarkdownProvenance {
     const end = start + token.raw.length;
     this.positions.set(token, { start, end, frame });
     if (token.type === 'table') { this.table(frame, token as unknown as Tokens.Table, start); return; }
+    if (token.type === 'code') { this.code(frame, token as unknown as Tokens.Code, start, end); return; }
+    // Rules and inline tags are not source text, so selections may span them. Text between tags is
+    // its own token; a tag the sanitizer shows as text stays unmapped and selections cannot include it.
+    if (token.type === 'hr' || (token.type === 'html' && !(token as Tokens.HTML).block)) return;
+    if (token.type === 'blockquote' && token.tokens && typeof token.text === 'string') {
+      // The parser strips each line's `>` marker; map the quoted text through those markers.
+      const inner = this.aligned(frame, token.raw, token.text, start, 0, true, (raw, j) => raw.slice(j).match(/^ {0,3}>[ \t]?/)?.[0].length ?? 0);
+      if (inner) this.sequence(inner, token.tokens, 0, inner.text.length); else this.block(frame, start, end);
+      return;
+    }
     if (!['list', 'list_item', 'heading', 'strong', 'del', 'em', 'link', 'paragraph', 'text', 'codespan', 'escape', 'space', 'br'].includes(token.type)) {
       this.block(frame, start, end);
       return;
@@ -73,7 +87,7 @@ export class MarkdownProvenance {
       case 'strong': case 'del': prefix = 2; break;
       case 'em': prefix = 1; break;
       case 'link': prefix = token.raw.startsWith('[') || token.raw.startsWith('<') ? 1 : 0; break;
-      case 'list_item': prefix = token.raw.match(/^ {0,3}(?:[-+*]|\d+[.)])[ \t]+/)?.[0].length ?? 0; break;
+      case 'list_item': prefix = token.raw.match(/^ {0,3}(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/)?.[0].length ?? 0; break;
       case 'paragraph': case 'text': break;
       // Indentation-stripped blockquotes and other transformed containers stay unmapped.
       default: return;
@@ -84,22 +98,39 @@ export class MarkdownProvenance {
     }
     // A list item's continuation lines and nested lists lose their indentation in the parsed
     // text; map that text through the removed indentation instead of giving up on the item.
-    const inner = token.type === 'list_item' ? this.dedented(frame, token.raw, token.text, start + prefix, prefix) : null;
+    // Deeper-indented lines keep their excess indentation in the text, so only the difference goes.
+    const inner = token.type === 'list_item' ? this.aligned(frame, token.raw, token.text, start, prefix, false, (raw, j, text, i) => {
+      const indent = (value: string, at: number) => value.slice(at).match(/^[ \t]*/)![0].length;
+      return Math.max(0, indent(raw, j) - indent(text, i));
+    }) : null;
     if (!inner) { this.block(frame, start, end); return; }
     this.sequence(inner, token.tokens, 0, inner.text.length);
   }
-  /** Align item text with its raw source, skipping only leading indentation after a newline. */
-  private dedented(frame: Frame, raw: string, text: string, start: number, prefix: number): Frame | null {
+  /**
+   * Align parsed text with its raw source starting at raw index `from`, skipping at each line
+   * start only the source characters `strip` reports the parser removed there.
+   */
+  private aligned(frame: Frame, raw: string, text: string, start: number, from: number, lineStart: boolean,
+    strip: (raw: string, j: number, text: string, i: number) => number): Frame | null {
     const offsets: (number | null)[] = [];
-    let j = prefix, lineStart = false;
+    let j = from;
     for (let i = 0; i < text.length; i++) {
-      while (lineStart && text[i] !== raw[j] && (raw[j] === ' ' || raw[j] === '\t')) j++;
+      if (lineStart) j += strip(raw, j, text, i);
       if (text[i] !== raw[j]) return null;
-      offsets.push(frame.offsets[start + j - prefix] ?? null);
+      offsets.push(frame.offsets[start + j] ?? null);
       lineStart = text[i] === '\n';
       j++;
     }
     return { text, offsets };
+  }
+  /** A fenced block's code is verbatim between its fence lines; indented code stays unmapped. */
+  private code(frame: Frame, token: Tokens.Code, start: number, end: number) {
+    const fence = token.raw.match(/^ {0,3}(?:`{3,}|~{3,})[^\n]*\n/)?.[0];
+    if (fence && token.raw.slice(fence.length, fence.length + token.text.length) === token.text) {
+      this.codeBodies.set(token, fence.length);
+      return;
+    }
+    this.block(frame, start, end);
   }
   /**
    * Map each cell's inline text on its own source line (header, then body rows after the
@@ -144,10 +175,10 @@ export class MarkdownProvenance {
     const from = frame.offsets[start], to = frame.offsets[end - 1];
     if (from != null && to != null) this.barriers.push({ start: from, end: to + 1 });
   }
-  private rawUnits(frame: Frame, start: number, raw: string): MarkdownSourceMap['units'] {
+  private rawUnits(frame: Frame, start: number, raw: string, literal: boolean): MarkdownSourceMap['units'] {
     const result: MarkdownSourceMap['units'] = [];
     for (let i = 0; i < raw.length;) {
-      const entity = raw.slice(i).match(/^&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]+);/i)?.[0];
+      const entity = literal ? undefined : raw.slice(i).match(/^&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]+);/i)?.[0];
       const chunk = entity ?? raw[i];
       let decoded = chunk;
       if (entity) { const textarea = document.createElement('textarea'); textarea.innerHTML = entity; decoded = textarea.value; }
@@ -161,7 +192,7 @@ export class MarkdownProvenance {
     return result;
   }
   wrap(renderer: Renderer): void {
-    const text = renderer.text.bind(renderer), codespan = renderer.codespan.bind(renderer);
+    const text = renderer.text.bind(renderer), codespan = renderer.codespan.bind(renderer), code = renderer.code.bind(renderer);
     renderer.text = token => token.type === 'text' && token.tokens ? text(token)
       : this.mark(token, text(token), token.type === 'escape' ? 1 : 0);
     renderer.codespan = token => {
@@ -169,21 +200,27 @@ export class MarkdownProvenance {
       let body = token.raw.slice(delimiter, -delimiter).replace(/\n/g, ' ');
       let trim = 0;
       if (/^ .* $/.test(body) && /[^ ]/.test(body)) { body = body.slice(1, -1); trim = 1; }
-      return body === token.text ? this.mark(token, codespan(token), delimiter + trim, token.text.length) : codespan(token);
+      return body === token.text ? this.mark(token, codespan(token), delimiter + trim, token.text.length, true) : codespan(token);
+    };
+    renderer.code = token => {
+      const body = this.codeBodies.get(token);
+      return body === undefined ? code(token) : this.mark(token, code(token), body, token.text.length, true);
     };
   }
-  private mark(token: Token, html: string, skip = 0, length = token.raw.length - skip): string {
+  /** `literal` source (code) renders its characters as written, without entity decoding. */
+  private mark(token: Token, html: string, skip = 0, length = token.raw.length - skip, literal = false): string {
     const position = this.positions.get(token);
     if (!position) return html;
     const template = document.createElement('template');
     template.innerHTML = html;
     const text = template.content.textContent ?? '';
     const raw = token.raw.slice(skip, skip + length);
-    const units = this.rawUnits(position.frame, position.start + skip, raw);
+    const units = this.rawUnits(position.frame, position.start + skip, raw, literal);
     const decoded = document.createElement('textarea');
     decoded.innerHTML = raw.replace(/</g, '&lt;');
+    const rendered = literal ? raw : decoded.value;
     // Never infer a map when a parser transformation has not been characterized.
-    if (decoded.value.replace(/\n/g, token.type === 'codespan' ? ' ' : '\n') !== text || units.length !== text.length) {
+    if (rendered.replace(/\n/g, token.type === 'codespan' ? ' ' : '\n') !== text || units.length !== text.length) {
       this.block(position.frame, position.start, position.end); return html;
     }
     const index = this.spans.push({ text, units }) - 1;

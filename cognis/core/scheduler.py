@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -23,15 +25,24 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 from sqlalchemy.exc import IntegrityError
 
+from cognis.core.cluster_signals import ClusterSignalKind
+from cognis.core.content_access import system_reads
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.schedule_precheck import (
+    PrecheckError,
+    PrecheckIdle,
+    PrecheckRunner,
+)
 from cognis.core.workflow_management import (
     delete_materialized_workflow,
     get_attached_skill_workflow_source,
     materialize_skill_workflow,
 )
+from cognis.core.workflow_registry import WorkflowRegistry
+from cognis.core.workflow_step_scope import GRANTING_ORIGINS
 from cognis.logging import get_logger
-from cognis.models.task import TaskDelivery
-from cognis.models.workflow import CompletionDeliveryPolicy
+from cognis.models.task import TaskDelivery, TaskModel, TaskStatus
+from cognis.models.workflow import CompletionDeliveryPolicy, WorkflowState
 from cognis.store.coordination import DatabaseLeaseStore, database_now
 from cognis.store.queries import (
     count_active_tasks_for_schedule,
@@ -41,10 +52,15 @@ from cognis.store.queries import (
     get_task,
     list_due_schedules,
     list_schedules,
+    list_step_runs_for_task,
     update_schedule,
     update_schedule_fire_state,
 )
-from cognis.store.schedule_fires import ScheduleFireStore
+from cognis.store.schedule_fires import (
+    ScheduleFireStore,
+    schedule_fire_id,
+    schedule_trigger_context,
+)
 
 logger = get_logger(__name__)
 
@@ -59,6 +75,20 @@ _MAX_SLEEP_SECONDS = 60
 _DEFAULT_MAX_MISSED_ON_STARTUP = 5
 _DEFAULT_MISSED_STAGGER_SECONDS = 5
 _DEFAULT_MAX_CONSECUTIVE_ERRORS = 5
+
+# Fires that never created a task are kept this long.
+_UNLINKED_FIRE_RETENTION = timedelta(days=14)
+_FIRE_RETENTION_INTERVAL_SECONDS = 3600.0
+# Shutdown waits this long for prechecks to stop after cancellation.
+_PRECHECK_STOP_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class _PrecheckDispatch:
+    """A precheck fire creates its task: from the seeded state, or bypassed without one."""
+
+    workflow_state: WorkflowState | None
+    next_wake_at: datetime | None = None
 
 
 def _safe_schedule_error(value: object) -> str:
@@ -88,6 +118,8 @@ class Scheduler:
         max_consecutive_errors: int = _DEFAULT_MAX_CONSECUTIVE_ERRORS,
         controller_owner_id: str = "simple-controller",
         notification_service: Any | None = None,
+        precheck_runner: PrecheckRunner | None = None,
+        workflow_registry: WorkflowRegistry | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._task_queue = task_queue
@@ -108,11 +140,25 @@ class Scheduler:
         self._lease_store = DatabaseLeaseStore(session_factory)
         self._fire_store = ScheduleFireStore(session_factory)
         self._manual_triggers: dict[str, asyncio.Task[str | None]] = {}
+        self._precheck_runner = precheck_runner
+        self._workflow_registry = workflow_registry
+        # Precheck fires run apart from the timer, one per schedule, so a long
+        # executor check never delays other schedules.
+        self._precheck_fires: dict[str, asyncio.Task[str | None]] = {}
+        # Running precheck fires that advanced their schedule: the timer wakes
+        # once they end (the timer skips a schedule while its fire runs).
+        self._advanced_precheck_fires: set[str] = set()
+        self._next_fire_retention = 0.0
         event_bus.subscribe(EventType.TASK_COMPLETED, self._handle_task_terminal_event)
         event_bus.subscribe(EventType.TASK_FAILED, self._handle_task_terminal_event)
         event_bus.subscribe(EventType.TASK_CANCELLED, self._handle_task_terminal_event)
         event_bus.subscribe(EventType.SCHEDULE_ERROR, self._handle_schedule_action_event)
         event_bus.subscribe(EventType.SCHEDULE_DISABLED, self._handle_schedule_action_event)
+        # Only the committing controller requests a revision's check, so a
+        # database outage must not unsubscribe it for good.
+        event_bus.subscribe(
+            EventType.CLUSTER_SCOPE_INVALIDATED, self._handle_lineage_change, resilient=True
+        )
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -154,6 +200,12 @@ class Scheduler:
             except (TimeoutError, asyncio.CancelledError):
                 self._timer_task.cancel()
             self._timer_task = None
+        fires = list(self._precheck_fires.values())
+        for fire in fires:
+            # An interrupted precheck is reclaimed later; see begin_precheck.
+            fire.cancel()
+        if fires:
+            await asyncio.wait(fires, timeout=_PRECHECK_STOP_SECONDS)
         logger.info("Scheduler stopped")
 
     def wake(self) -> None:
@@ -189,9 +241,13 @@ class Scheduler:
         for sched_row in due:
             if self._stop_event.is_set():
                 break
+            if sched_row.precheck:
+                self._start_precheck_fire(sched_row.schedule_id, sched_row.next_fire_at)
+                continue
             await self._fire_schedule(
                 sched_row.schedule_id, expected_fire_at=sched_row.next_fire_at
             )
+        await self._prune_unlinked_fires()
 
         # Compute sleep duration
         sleep_seconds = await self._seconds_until_next()
@@ -209,7 +265,13 @@ class Scheduler:
 
             stmt = (
                 sa_select(Schedule.next_fire_at)
-                .where(Schedule.enabled.is_(True), Schedule.next_fire_at.isnot(None))
+                .where(
+                    Schedule.enabled.is_(True),
+                    Schedule.next_fire_at.isnot(None),
+                    # A running precheck fire that advances the schedule wakes
+                    # the timer when it ends.
+                    Schedule.schedule_id.notin_(list(self._precheck_fires)),
+                )
                 .order_by(Schedule.next_fire_at)
                 .limit(1)
             )
@@ -218,9 +280,83 @@ class Scheduler:
 
         if row is None:
             return _MAX_SLEEP_SECONDS
+        if row.tzinfo is None:
+            # SQLite returns stored UTC times without a zone.
+            row = row.replace(tzinfo=UTC)
 
         delta = (row - datetime.now(UTC)).total_seconds()
         return float(max(delta, 0.0))
+
+    def _start_precheck_fire(self, schedule_id: str, expected_fire_at: datetime | None) -> None:
+        """Run a precheck schedule's fire apart from the timer, one at a time per schedule."""
+        if schedule_id in self._precheck_fires:
+            return
+        fire = asyncio.create_task(
+            self._fire_schedule(schedule_id, expected_fire_at=expected_fire_at),
+            name=f"schedule-precheck-fire:{schedule_id}",
+        )
+        self._precheck_fires[schedule_id] = fire
+
+        # A fire that advanced the schedule wakes the timer for its next fire;
+        # waking it on every end would spin while another replica holds the
+        # schedule's lease.
+        def finished(task: asyncio.Task[str | None]) -> None:
+            if self._precheck_fires.get(schedule_id) is task:
+                self._precheck_fires.pop(schedule_id, None)
+            if schedule_id in self._advanced_precheck_fires:
+                self._advanced_precheck_fires.discard(schedule_id)
+                self.wake()
+            if not task.cancelled() and task.exception() is not None:
+                logger.error(
+                    "Schedule %s precheck fire failed",
+                    schedule_id,
+                    exc_info=task.exception(),
+                )
+
+        fire.add_done_callback(finished)
+
+    def _schedule_advanced(self, schedule_id: str) -> None:
+        """Wake the timer for a settled fire's next fire, once its running fire ends."""
+        if schedule_id in self._precheck_fires:
+            self._advanced_precheck_fires.add(schedule_id)
+        else:
+            self.wake()
+
+    async def _handle_lineage_change(self, event: Event) -> None:
+        """Request a precheck from schedules triggered by a new head of a lineage.
+
+        Only the controller that committed the revision requests it, so a
+        revision requests one check however many controllers hear of it; the
+        others pick the request up on their next tick. A controller stopping
+        between the commit and this delivery loses the request (lineage events
+        are best effort); the schedule's own cadence covers it.
+        """
+        if (
+            event.data.get("kind") != ClusterSignalKind.LINEAGE_CHANGED
+            or event.data.get("committed_here") is not True
+        ):
+            return
+        scope = event.data.get("scope")
+        lineage_id = scope.get("lineage_id") if isinstance(scope, dict) else None
+        revision = event.data.get("revision")
+        if not isinstance(lineage_id, str) or not isinstance(revision, str):
+            return
+        if revision == "deleted":
+            return
+        if await self._fire_store.request_recheck_for_lineage(lineage_id, revision):
+            self.wake()
+
+    async def _prune_unlinked_fires(self) -> None:
+        """Delete old fires without a task, at most once per interval on this replica."""
+        now = time.monotonic()
+        if now < self._next_fire_retention:
+            return
+        self._next_fire_retention = now + _FIRE_RETENTION_INTERVAL_SECONDS
+        deleted = await self._fire_store.prune_unlinked(
+            older_than=datetime.now(UTC) - _UNLINKED_FIRE_RETENTION
+        )
+        if deleted:
+            logger.info("Deleted %d schedule fires without a task", deleted)
 
     async def _interruptible_sleep(self, seconds: float) -> None:
         """Sleep for *seconds*, but wake early if signalled or stopped."""
@@ -382,6 +518,22 @@ class Scheduler:
         ):
             await self._lease_store.release(lease)
             return None
+        if getattr(sched, "precheck", False) and (
+            scheduled_fire_at is None
+            or scheduled_fire_at.replace(tzinfo=scheduled_fire_at.tzinfo or UTC) > datetime.now(UTC)
+        ):
+            # Not due by time: only a requested check fires it, once no task runs.
+            if sched.recheck_requested_at is None or not await self._fire_store.begin_recheck(
+                schedule_id=schedule_id, lease=lease
+            ):
+                await self._lease_store.release(lease)
+                return None
+            async with self._db_session() as db:
+                sched = await get_schedule(db, schedule_id)
+            if sched is None or sched.next_fire_at is None:
+                await self._lease_store.release(lease)
+                return None
+            scheduled_fire_at = sched.next_fire_at
         if scheduled_fire_at is None:
             scheduled_fire_at = datetime.now(UTC)
             async with self._db_session() as db:
@@ -462,6 +614,9 @@ class Scheduler:
                     lease=lease,
                 )
                 return None
+            if claim.status == "idle":
+                # Settled together with its schedule advance.
+                return None
             if not claim.should_dispatch:
                 await self._advance_claimed_fire(
                     sched,
@@ -474,6 +629,11 @@ class Scheduler:
             existing = None
             async with self._db_session() as db:
                 existing = await get_task(db, claim.task_id)
+            precheck: _PrecheckDispatch | None = None
+            if existing is None and sched.precheck:
+                precheck = await self._run_fire_precheck(sched, claim, lease, lease_lost)
+                if precheck is None:
+                    return None
             if existing is None:
                 if lease_lost.is_set():
                     return None
@@ -482,6 +642,7 @@ class Scheduler:
                         sched,
                         scheduled_fire_at,
                         claim.task_id,
+                        workflow_state=precheck.workflow_state if precheck is not None else None,
                     )
                 except IntegrityError:
                     async with self._db_session() as db:
@@ -496,7 +657,9 @@ class Scheduler:
                 if reconciled is not None:
                     task = reconciled
 
-            if not await self._fire_store.mark_dispatched(claim=claim, lease=lease):
+            if not await self._fire_store.mark_dispatched(
+                claim=claim, lease=lease, record_check=bool(sched.precheck)
+            ):
                 return None
             dispatched = True
             await self._advance_claimed_fire(
@@ -504,6 +667,7 @@ class Scheduler:
                 scheduled_fire_at,
                 status="success",
                 lease=lease,
+                wake=precheck.next_wake_at if precheck is not None else None,
             )
             await self._event_bus.publish(
                 Event(
@@ -569,6 +733,43 @@ class Scheduler:
                 lease_lost.set()
                 return
 
+    @staticmethod
+    def _task_fields(sched: Any) -> dict[str, Any]:
+        """Fields of the task a fire of this schedule creates."""
+        template: dict[str, Any] = dict(sched.task_template)
+        delivery_raw = template.get("delivery")
+        session_policy = template.get("session_policy")
+        return {
+            "created_by": sched.created_by,
+            "creation_origin": getattr(sched, "creation_origin", None),
+            "agent_id": sched.agent_id,
+            "agent_profile_id": getattr(sched, "agent_profile_id", None),
+            "title": str(template.get("title", sched.name)),
+            "description": str(template.get("description", sched.description or "")),
+            "expected_output": template.get("expected_output"),
+            "priority": int(template.get("priority", 0)),
+            "source_type": "scheduler",
+            "source_ref": sched.schedule_id,
+            "delivery": (
+                TaskDelivery(**delivery_raw)
+                if isinstance(delivery_raw, dict)
+                else TaskDelivery(mode="preferred_channel")
+            ),
+            "completion_delivery": CompletionDeliveryPolicy(
+                completion_mode_family=getattr(sched, "completion_mode_family", "default"),
+                allow_silent_completion=bool(getattr(sched, "allow_silent_completion", False)),
+                on_finish_instructions=getattr(sched, "on_finish_instructions", None),
+            ),
+            "interaction_mode_override": getattr(sched, "interaction_mode_override", None)
+            or "none",
+            "step_profile_id": getattr(sched, "step_profile_id", None),
+            "session_policy": session_policy if isinstance(session_policy, dict) else None,
+            "project_id": getattr(sched, "project_id", None),
+            "workspace_root": template.get("workspace_root"),
+            "working_directory": template.get("working_directory"),
+            "vars": template.get("vars") or None,
+        }
+
     async def _dispatch_claimed_fire(
         self,
         sched: Any,
@@ -576,20 +777,11 @@ class Scheduler:
         task_id: str,
         *,
         status: str = "queued",
+        workflow_state: WorkflowState | None = None,
     ) -> Any:
-        template: dict[str, Any] = dict(sched.task_template)
-        title = template.pop("title", sched.name)
-        description = template.pop("description", sched.description or "")
-        expected_output = template.pop("expected_output", None)
-        priority = template.pop("priority", 0)
-        template.pop("workflow_id", None)
-        template.pop("skill_id", None)
+        fields = self._task_fields(sched)
         workflow_id = sched.workflow_id
         created_workflow_id: str | None = None
-        workspace_root = template.pop("workspace_root", None)
-        working_directory = template.pop("working_directory", None)
-        session_policy = template.pop("session_policy", None)
-        template.pop("created_by_agent_id", None)
         if getattr(sched, "skill_id", None):
             async with self._db_session() as db:
                 agent_row = await get_agent(db, sched.agent_id)
@@ -607,45 +799,19 @@ class Scheduler:
                 skill_id=str(sched.skill_id),
                 lifecycle="ephemeral",
                 composition_source="manual",
-                composition_intent=str(description or title),
+                composition_intent=fields["description"] or fields["title"],
             )
             workflow_id = created_workflow.workflow_id
             created_workflow_id = created_workflow.workflow_id
 
-        delivery_raw = template.pop("delivery", None)
-        delivery: TaskDelivery | None = TaskDelivery(mode="preferred_channel")
-        if isinstance(delivery_raw, dict):
-            delivery = TaskDelivery(**delivery_raw)
-        completion_delivery = CompletionDeliveryPolicy(
-            completion_mode_family=getattr(sched, "completion_mode_family", "default"),
-            allow_silent_completion=bool(getattr(sched, "allow_silent_completion", False)),
-            on_finish_instructions=getattr(sched, "on_finish_instructions", None),
-        )
         try:
             return await self._task_queue.submit(
                 task_id=task_id,
-                created_by=sched.created_by,
-                creation_origin=getattr(sched, "creation_origin", None),
-                agent_id=sched.agent_id,
-                agent_profile_id=getattr(sched, "agent_profile_id", None),
-                title=str(title),
-                description=str(description),
-                expected_output=expected_output,
-                priority=int(priority),
-                source_type="scheduler",
-                source_ref=sched.schedule_id,
-                delivery=delivery,
-                completion_delivery=completion_delivery,
-                interaction_mode_override=getattr(sched, "interaction_mode_override", None)
-                or "none",
-                step_profile_id=getattr(sched, "step_profile_id", None),
-                session_policy=session_policy if isinstance(session_policy, dict) else None,
+                **fields,
                 workflow_id=workflow_id,
-                project_id=getattr(sched, "project_id", None),
-                workspace_root=workspace_root,
-                working_directory=working_directory,
                 scheduled_for=scheduled_fire_at,
                 status=status,
+                workflow_state=workflow_state,
             )
         except BaseException:
             if created_workflow_id is not None:
@@ -659,6 +825,229 @@ class Scheduler:
                         )
             raise
 
+    def _next_fire_after(
+        self, sched: Any, scheduled_fire_at: datetime, wake: datetime | None = None
+    ) -> datetime | None:
+        """Next fire after a fire: the next occurrence or the precheck's wake time, if earlier.
+
+        A precheck checks the present, so missed occurrences collapse into the
+        next one. A wake time that is not in the future is ignored. A trigger
+        schedule without a wake time waits for its artifact triggers.
+        """
+        if sched.schedule_type == "one_shot":
+            return None
+        if not sched.precheck:
+            return self._compute_next_fire(sched, scheduled_fire_at)
+        if scheduled_fire_at.tzinfo is None:
+            scheduled_fire_at = scheduled_fire_at.replace(tzinfo=UTC)
+        now = datetime.now(UTC)
+        occurrence = self._compute_next_fire(sched, max(scheduled_fire_at, now))
+        if wake is None or wake <= now:
+            return occurrence
+        return wake if occurrence is None else min(occurrence, wake)
+
+    async def _run_fire_precheck(
+        self,
+        sched: Any,
+        claim: Any,
+        lease: Any,
+        lease_lost: asyncio.Event,
+    ) -> _PrecheckDispatch | None:
+        """Run a claimed fire's precheck; None when the fire settled without a task."""
+        # The fire's own record decides first: a configuration change must not
+        # turn a possibly written prefix into a fresh full run of the same fire.
+        state = await self._fire_store.begin_precheck(claim=claim, lease=lease)
+        if state is None:
+            return None
+        if state.get("writes_started") and state.get("outcome") != "work":
+            await self._settle_precheck_failure(
+                sched,
+                claim,
+                lease,
+                PrecheckError(
+                    "interrupted",
+                    "An interrupted precheck may have written; it is not run again.",
+                ),
+            )
+            return None
+        if self._precheck_runner is None or self._workflow_registry is None:
+            await self._settle_precheck_failure(
+                sched,
+                claim,
+                lease,
+                PrecheckError("precheck_unavailable", "This controller cannot run prechecks."),
+            )
+            return None
+        # The same project-aware lookup the task would use; the engine rechecks
+        # the schedule's authority and this definition's digest before each call.
+        workflow = (
+            await self._workflow_registry.get(
+                sched.workflow_id, owner_email=sched.created_by, project_id=sched.project_id
+            )
+            if sched.workflow_id
+            else None
+        )
+        if state.get("outcome") == "work":
+            # The precheck finished before an interruption; its task starts from it,
+            # unless its workflow is no longer available to the schedule.
+            if workflow is None:
+                await self._settle_precheck_failure(
+                    sched,
+                    claim,
+                    lease,
+                    PrecheckError("workflow_unavailable", "The workflow is not available."),
+                )
+                return None
+            wake = state.get("next_wake_at")
+            return _PrecheckDispatch(
+                WorkflowState.model_validate(state["workflow_state"]),
+                datetime.fromisoformat(wake) if isinstance(wake, str) else None,
+            )
+        bypass = self._precheck_bypass_reason(sched) or (
+            "The workflow is not available; the task runs in full." if workflow is None else None
+        )
+        if bypass is not None:
+            # Recorded first, so a fire reclaimed after its task exists reports it.
+            if not await self._fire_store.store_precheck_outcome(
+                claim=claim, lease=lease, outcome="bypassed", summary=bypass
+            ):
+                return None
+            return _PrecheckDispatch(None)
+        assert workflow is not None
+        fields = self._task_fields(sched)
+        task_vars = fields.pop("vars")
+        task = TaskModel(
+            **{**fields, "session_policy": fields["session_policy"] or {}},
+            result_data={"vars": task_vars} if task_vars else None,
+            task_id=claim.task_id,
+            status=TaskStatus.QUEUED,
+            configured_by_agent_id=getattr(sched, "configured_by_agent_id", None),
+            workflow_id=sched.workflow_id,
+            scheduled_for=claim.scheduled_fire_at,
+        )
+
+        async def before_write() -> None:
+            if not await self._fire_store.mark_precheck_writes(claim=claim, lease=lease):
+                raise RuntimeError("The schedule fire lease was lost before a write.")
+
+        started = time.monotonic()
+        try:
+            # A precheck is system work: the documents its steps read are not "opened".
+            with system_reads():
+                outcome = await self._precheck_runner(
+                    task=task,
+                    workflow=workflow,
+                    trigger_context=schedule_trigger_context(
+                        fire_id=claim.fire_id,
+                        schedule_id=sched.schedule_id,
+                        scheduled_fire_at=claim.scheduled_fire_at,
+                        timezone=sched.timezone,
+                    ),
+                    fire_id=claim.fire_id,
+                    attempt=int(state["attempt"]),
+                    before_write=before_write,
+                )
+        except PrecheckError as exc:
+            await self._settle_precheck_failure(sched, claim, lease, exc)
+            return None
+        except Exception as exc:
+            logger.exception(
+                "Schedule %s precheck failed unexpectedly (fire %s)",
+                sched.schedule_id,
+                claim.fire_id,
+            )
+            await self._settle_precheck_failure(
+                sched, claim, lease, PrecheckError("internal", type(exc).__name__)
+            )
+            return None
+        logger.info(
+            "Schedule %s precheck %s in %.1fs (fire %s)",
+            sched.schedule_id,
+            "idle" if isinstance(outcome, PrecheckIdle) else "found work",
+            time.monotonic() - started,
+            claim.fire_id,
+        )
+        if lease_lost.is_set():
+            return None
+        if isinstance(outcome, PrecheckIdle):
+            settled = await self._fire_store.settle_precheck_idle(
+                claim=claim,
+                lease=lease,
+                summary=outcome.summary,
+                next_fire_at=self._next_fire_after(
+                    sched, claim.scheduled_fire_at, outcome.next_wake_at
+                ),
+            )
+            if settled:
+                self._schedule_advanced(sched.schedule_id)
+            if settled and sched.delete_after_run and sched.schedule_type == "one_shot":
+                async with self._db_session() as db:
+                    await delete_schedule(db, sched.schedule_id)
+                    await db.commit()
+            return None
+        if not await self._fire_store.store_precheck_outcome(
+            claim=claim,
+            lease=lease,
+            outcome="work",
+            summary=outcome.summary,
+            workflow_state=outcome.workflow_state.model_dump(mode="json"),
+            next_wake_at=outcome.next_wake_at,
+        ):
+            return None
+        return _PrecheckDispatch(outcome.workflow_state, outcome.next_wake_at)
+
+    @staticmethod
+    def _precheck_bypass_reason(sched: Any) -> str | None:
+        """Why a precheck schedule's fire creates its task without a precheck, if it does."""
+        if sched.creation_origin not in GRANTING_ORIGINS:
+            return "Not configured by the owner or the owner's own agent; the task runs in full."
+        if not sched.workflow_id or sched.skill_id:
+            return "Prechecks need a stored workflow; the task runs in full."
+        return None
+
+    async def _settle_precheck_failure(
+        self, sched: Any, claim: Any, lease: Any, error: PrecheckError
+    ) -> None:
+        """Settle a failed precheck: no task, backoff, and auto-disable after repeated errors."""
+        errors = int(sched.consecutive_check_errors or 0) + 1
+        disabled = errors >= self._max_consecutive_errors
+        backoff = self._compute_backoff_delay(errors)
+        reason = f"auto_precheck_failures:{errors}" if disabled else None
+        message = _safe_schedule_error(f"Precheck failed ({error.code}): {error.message}")
+        logger.warning(
+            "Schedule %s precheck failed with %s (fire %s, %d consecutive)",
+            sched.schedule_id,
+            error.code,
+            claim.fire_id,
+            errors,
+        )
+        settled = await self._fire_store.settle_precheck_failed(
+            claim=claim,
+            lease=lease,
+            error=message,
+            next_fire_at=None if disabled else datetime.now(UTC) + timedelta(seconds=backoff),
+            check_errors=errors,
+            disabled_reason=reason,
+        )
+        if not settled:
+            return
+        self._schedule_advanced(sched.schedule_id)
+        await self._event_bus.publish(
+            Event(
+                type=EventType.SCHEDULE_DISABLED if disabled else EventType.SCHEDULE_ERROR,
+                data={
+                    "schedule_id": sched.schedule_id,
+                    "consecutive_errors": errors,
+                    "next_retry_seconds": backoff,
+                    "created_by": sched.created_by,
+                    "agent_id": sched.agent_id,
+                    "schedule_name": sched.name,
+                    "error": message,
+                    **({"reason": reason} if reason is not None else {}),
+                },
+            )
+        )
+
     async def _advance_claimed_fire(
         self,
         sched: Any,
@@ -666,12 +1055,14 @@ class Scheduler:
         *,
         status: str,
         lease: Any,
+        wake: datetime | None = None,
     ) -> None:
-        next_fire = (
-            None
-            if sched.schedule_type == "one_shot"
-            else self._compute_next_fire(sched, scheduled_fire_at)
-        )
+        if wake is None and sched.precheck:
+            # A reclaim after the precheck settled keeps the wake time it saved.
+            wake = await self._fire_store.stored_precheck_wake(
+                schedule_fire_id(sched.schedule_id, scheduled_fire_at)
+            )
+        next_fire = self._next_fire_after(sched, scheduled_fire_at, wake)
         advanced = await self._fire_store.advance_schedule(
             schedule_id=sched.schedule_id,
             scheduled_fire_at=scheduled_fire_at,
@@ -680,6 +1071,8 @@ class Scheduler:
             consecutive_errors=sched.consecutive_errors,
             lease=lease,
         )
+        if advanced:
+            self._schedule_advanced(sched.schedule_id)
         if advanced and sched.delete_after_run and sched.schedule_type == "one_shot":
             async with self._db_session() as db:
                 await delete_schedule(db, sched.schedule_id)
@@ -729,6 +1122,7 @@ class Scheduler:
             workspace_root = template.pop("workspace_root", None)
             working_directory = template.pop("working_directory", None)
             session_policy = template.pop("session_policy", None)
+            task_vars = template.pop("vars", None) or None
             template.pop("created_by_agent_id", None)
             created_workflow_id: str | None = None
             created_task_id: str | None = None
@@ -787,6 +1181,7 @@ class Scheduler:
                 project_id=getattr(sched, "project_id", None),
                 workspace_root=workspace_root,
                 working_directory=working_directory,
+                vars=task_vars,
                 scheduled_for=now,
             )
             created_task_id = task.task_id
@@ -910,6 +1305,12 @@ class Scheduler:
             sched = await get_schedule(db, schedule_id)
             if sched is None:
                 return
+            repeats_effects = str(task.status).lower() == "failed" and _may_repeat_effects(
+                await list_step_runs_for_task(db, task_id), task.attempt_number
+            )
+        if sched.precheck and sched.recheck_requested_at is not None:
+            # A check requested while this task ran can run now.
+            self.wake()
 
         fire_at = _task_fire_at(task)
         status = str(getattr(task, "status", "") or "").lower()
@@ -987,6 +1388,8 @@ class Scheduler:
             if status == "failed"
             and bool(getattr(sched, "retry_failed_tasks", False))
             and not bool(event.data.get("suppress_schedule_retry"))
+            and not _failed_by_gate_decision(task)
+            and not repeats_effects
             and not disabled
             else sched.next_fire_at
         )
@@ -1235,7 +1638,9 @@ class Scheduler:
             cutoff, remaining_budget = catchup_state or (proposed_cutoff, 0)
             while remaining_budget > 0 and not lease_lost.is_set():
                 async with self._db_session() as db:
-                    due = await list_due_schedules(db, cutoff)
+                    # Precheck schedules are left to the timer: their next fire
+                    # checks the present, which covers every missed occurrence.
+                    due = [row for row in await list_due_schedules(db, cutoff) if not row.precheck]
                 if not due:
                     break
                 for sched_row in due:
@@ -1276,7 +1681,11 @@ class Scheduler:
                 while not lease_lost.is_set():
                     async with self._db_session() as db:
                         fresh_now = await database_now(db)
-                        remaining_due = await list_due_schedules(db, fresh_now)
+                        remaining_due = [
+                            row
+                            for row in await list_due_schedules(db, fresh_now)
+                            if not row.precheck
+                        ]
                     pending = False
                     for sched_row in remaining_due:
                         normalized = await self._skip_missed_backlog(
@@ -1390,6 +1799,42 @@ def _task_fire_at(task: Any) -> datetime | None:
     if isinstance(created_at, datetime):
         return created_at
     return None
+
+
+def _failed_by_gate_decision(task: Any) -> bool:
+    """Return true when the task's current attempt failed through a gate decision.
+
+    A gate resolved as "fail" (by a person or by its timeout) is a decision about
+    a paused task, not a transient error, so retrying it only repeats the question.
+    """
+
+    state = getattr(task, "workflow_state", None)
+    if not isinstance(state, dict):
+        return False
+    return state.get("gate_failed_attempt") == getattr(task, "attempt_number", None)
+
+
+def _may_repeat_effects(step_runs: list[Any], attempt_number: int | None) -> bool:
+    """Return true when rerunning the failed attempt could repeat external writes.
+
+    A fresh task replays nothing, but it runs a write-capable deterministic step
+    again. Once such a step may have dispatched, only a completed step
+    (``approved``) without a tool error has an outcome known to be safe to
+    repeat. An error, a timeout, a crash while recording, an interrupted run or
+    a write program that stopped part way (whatever ``on_error`` or
+    ``fail_on_error`` did) may have applied some effects, so it needs
+    reconciliation instead of an early automatic retry. The schedule still
+    fires at its next regular time.
+    """
+
+    return any(
+        run.attempt_number == attempt_number
+        and isinstance(run.runtime_info, dict)
+        and run.runtime_info.get("allow_side_effects") is True
+        and run.runtime_info.get("dispatch_started") is not False
+        and (run.status != "approved" or run.runtime_info.get("tool_error") is True)
+        for run in step_runs
+    )
 
 
 def _task_terminal_event_is_stale(

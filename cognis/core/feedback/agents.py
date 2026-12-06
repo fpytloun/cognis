@@ -29,6 +29,7 @@ from cognis.models.feedback_tools import (
 )
 from cognis.models.tool import ToolCall, ToolResult
 from cognis.store import feedback_models as rows
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.models import (
     Agent,
     ArtifactRecordRow,
@@ -757,7 +758,7 @@ class FeedbackAgents:
                 if (
                     artifact is None
                     or artifact.owner_agent_id != scope.agent_id
-                    or artifact.deleted_at is not None
+                    or not artifact_row_is_live(artifact)
                 ):
                     raise FeedbackError(
                         404, "not_found", "Result was not produced by this execution"

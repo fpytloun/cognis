@@ -39,6 +39,9 @@ from tests.unit.test_managed_channel_foundation import _seed_channel_link
 
 
 class _ScriptedLLM(_FakeReminderLLM):
+    async def clear_inference_limits(self, provider) -> int:
+        return 0
+
     async def stream_generate(self, messages, **kwargs):
         self.calls.append(messages)
         self.offered_tools = {tool["function"]["name"] for tool in kwargs.get("tools") or []}

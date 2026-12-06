@@ -2272,7 +2272,7 @@ async def test_scoped_tool_output_authorizes_recovery_id_and_reads_saved_key() -
     assert result.call_id == "call_saved"
     assert result.content == "saved output"
     request.app.state.tool_output_store.read.assert_awaited_once_with(
-        "call_saved", offset=1, limit=1000
+        "call_saved", conversation_id="conv-1", offset=1, limit=1000
     )
 
 

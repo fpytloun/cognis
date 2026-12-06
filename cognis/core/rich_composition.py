@@ -83,6 +83,10 @@ STRUCTURED_TYPES = {
     "evidence_report",
     "claim_cards",
     "custom",
+    "family_tree",
+    "person_profile",
+    "person_grid",
+    "photo_grid",
 }
 TEXT_FIELDS = {"title", "label", "content", "text", "body", "summary", "dek", "description"}
 

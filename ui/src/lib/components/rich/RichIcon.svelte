@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { Activity, AlertTriangle, ArrowUpRight, Calendar, Check, Clock, ExternalLink, Info, TrendingDown, TrendingUp } from 'lucide-svelte';
+  import {
+    Activity, AlertTriangle, ArrowUpRight, Calendar, Check, Clock, ExternalLink, Image, Info, MapPin, Network, TrendingDown,
+    TrendingUp, Users,
+  } from 'lucide-svelte';
 
   export let icon: unknown;
   export let label = '';
@@ -15,6 +18,10 @@
     trend_down: TrendingDown,
     trend_up: TrendingUp,
     arrow_up_right: ArrowUpRight,
+    people: Users,
+    image: Image,
+    place: MapPin,
+    tree: Network,
   };
 
   $: value = typeof icon === 'string' ? icon.trim() : '';

@@ -39,6 +39,29 @@ def api_exception(
     )
 
 
+async def unavailable_content_exception(
+    session_factory: Any, ref: str, user_email: str, *, message: str
+) -> HTTPException:
+    """404 for content a person cannot read.
+
+    Content in Trash that the person could see answers ``in_trash`` with its
+    restore deadline (``details.purge_after``) and, for people who may restore it,
+    ``details.trash_id``; everything else keeps ``not_found`` with ``message``.
+    """
+    from cognis.core.content_lifecycle import trashed_content
+
+    async with session_factory() as session:
+        state = await trashed_content(session, ref, user_email)
+    if state is not None:
+        return api_exception(
+            404,
+            "in_trash",
+            state.message,
+            details=state.model_dump(mode="json", include={"purge_after", "trash_id"}),
+        )
+    return api_exception(404, "not_found", message)
+
+
 def error_response(
     status_code: int,
     code: str,

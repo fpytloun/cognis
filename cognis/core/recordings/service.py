@@ -39,6 +39,7 @@ from cognis.models.recordings import (
     RecordingUploadView,
     RecordingView,
 )
+from cognis.store.content_liveness import artifact_live_clause, artifact_row_is_live
 from cognis.store.coordination import database_now
 from cognis.store.document_people import person_may_read_document
 from cognis.store.models import (
@@ -230,7 +231,7 @@ async def retire_recording(db: AsyncSession, recording: RecordingRow) -> None:
                 ArtifactRecordRow.owner_email == recording.owner_email,
                 ArtifactRecordRow.source_anchor == recording_id,
                 ArtifactRecordRow.namespace == NAMESPACE,
-                ArtifactRecordRow.status != "deleted",
+                artifact_live_clause(),
             )
         )
     ).all()
@@ -334,7 +335,7 @@ class RecordingService:
         if (
             row is None
             or artifact is None
-            or artifact.status == "deleted"
+            or not artifact_row_is_live(artifact)
             or not await person_may_read_document(db, artifact, principal.email)
         ):
             raise _not_found()
@@ -1111,7 +1112,7 @@ class RecordingService:
                                     ),
                                 ]
                             ),
-                            ArtifactRecordRow.status != "deleted",
+                            artifact_live_clause(),
                         )
                     )
                 ).all()
@@ -1193,7 +1194,7 @@ class RecordingService:
                 if recording.transcript_artifact_id
                 else None
             )
-        if head is None or head.status == "deleted":
+        if head is None or not artifact_row_is_live(head):
             raise RecordingError(404, "no_transcript", "Recording has no transcript yet")
         return await read_transcript(self.artifacts, head)
 
@@ -1283,7 +1284,7 @@ class RecordingService:
         async with self.sessions() as db:
             recording = await db.get(RecordingRow, recording_id)
             artifact = await db.get(ArtifactRecordRow, recording_id)
-            if recording is None or artifact is None or artifact.status == "deleted":
+            if recording is None or artifact is None or not artifact_row_is_live(artifact):
                 raise _not_found()
             if recording.owner_email != principal.email:
                 if await person_may_read_document(db, artifact, principal.email):

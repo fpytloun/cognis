@@ -36,7 +36,6 @@ from pydantic import ValidationError
 
 from cognis import json_codec as json
 from cognis.api.error_sanitizer import sanitize_client_error_detail
-from cognis.artifacts.store import sanitize_artifact_filename
 from cognis.core.agent_profiles import (
     ResolvedAgentProfile,
     agent_switch_eligible_profiles,
@@ -204,9 +203,11 @@ from cognis.core.managed_conversations import (
     managed_conversation_target_error,
     managed_link_owned_by_controller,
     managed_target_repeats_ancestry,
+    managed_turn_result_text,
     new_managed_turn_id,
     project_managed_conversation_state,
 )
+from cognis.core.markdown_attachments import markdown_image_artifact_refs
 from cognis.core.message_envelope import message_metadata
 from cognis.core.message_markers import (
     AUDIT_METADATA,
@@ -292,6 +293,15 @@ from cognis.core.session_cache import (
     drop_prompt_token_calibration_if_oversized,
 )
 from cognis.core.session_recovery import SESSION_TRANSIENT_MAX_ATTEMPTS, step_failure_traits
+from cognis.core.skill_program_tools import (
+    SKILL_PROGRAM_DISPATCH_KEY,
+    SKILL_PROGRAM_SCOPE_PREFIX,
+    SkillProgramUnavailable,
+    is_skill_program_tool,
+    load_skill_program_source,
+    resolve_program_allowlist,
+    skill_program_recipe,
+)
 from cognis.core.step_profiles import (
     SEED_PROFILE_REGISTRY,
     ResolvedStepProfile,
@@ -382,7 +392,7 @@ from cognis.core.workflow_prompt import (
     WorkflowPromptBlockKind,
     compose_workflow_prompt,
 )
-from cognis.core.workflow_step_scope import WorkflowStepScope
+from cognis.core.workflow_step_scope import WorkflowStepScope, agent_creation_origin
 from cognis.json_stream import merge_incremental_json_fragment, recover_trailing_json_object
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
@@ -413,6 +423,7 @@ from cognis.models.session import (
     next_event_page_after_seq,
     with_session_events_turn_id,
 )
+from cognis.models.skill import SkillToolRecipe
 from cognis.models.tool import (
     NativeToolDefinition,
     Permission,
@@ -422,6 +433,7 @@ from cognis.models.tool import (
     ToolMutationKind,
     ToolResult,
     ToolSource,
+    is_wrapped_text_output,
     stable_tool_id,
     tool_capabilities,
     tool_display_name,
@@ -499,7 +511,7 @@ from cognis.runtime_context import (
 )
 from cognis.store.coordination import DatabaseLeaseStore
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
-from cognis.store.models import DirectTurnRequestRow
+from cognis.store.models import DELIVERABLE_LIVE_STATUSES, DirectTurnRequestRow
 from cognis.store.queries import (
     get_artifact_record,
     get_child_session_continuation_chain,
@@ -511,6 +523,7 @@ from cognis.store.queries import (
     update_step_run,
 )
 from cognis.tools.builtin.orchestration import (
+    TASK_STATUS_READ_TOOL_NAMES,
     OrchestrationMode,
     enrich_orchestration_target_catalog,
     handle_delegate_tool_call,
@@ -521,6 +534,7 @@ from cognis.tools.builtin.orchestration import (
     is_task_tool,
     is_workflow_tool,
     orchestration_target_tool_available,
+    orchestration_tools,
 )
 from cognis.tools.builtin.tool_output import is_tool_output_tool
 from cognis.tools.builtin.tool_search import (
@@ -844,7 +858,7 @@ _DELEGATION_SALVAGE_MAX_TOOL_RESULTS = 20
 _DELEGATION_SALVAGE_MAX_INDEX_ENTRIES = 64
 _DELEGATION_SALVAGE_MAX_INDEX_CHARS = 5_000
 _DELEGATION_SALVAGE_RESULT_PREVIEW_CHARS = 2_000
-_DELEGATION_ACTIVE_DELIVERABLE_STATUSES = frozenset({"buffered", "approved", "delivered"})
+_DELEGATION_ACTIVE_DELIVERABLE_STATUSES = frozenset(DELIVERABLE_LIVE_STATUSES)
 CONTROLLER_TOOL_SURFACE_WORKFLOW = "workflow"
 CONTROLLER_TOOL_SURFACE_DIRECT_CHAT = "direct_chat"
 CONTROLLER_TOOL_SURFACE_TASK_CONTROL = "task_control"
@@ -902,6 +916,21 @@ class _DurableManagedTurnSettlement:
     recoverable: bool = True
     partial: bool = False
     finish_reason: str | None = None
+
+
+def _managed_settlement_text(waited: Any) -> str | None:
+    """Return a settled managed turn's controller-facing result.
+
+    A durable settlement already carries the composed link summary; a local
+    ``TurnResult`` still mirrors a written deliverable in ``final_content``.
+    """
+
+    return managed_turn_result_text(
+        waited.final_content,
+        deliverable_id=getattr(waited, "final_deliverable_id", None),
+        deliverable_title=getattr(waited, "final_deliverable_title", None),
+        final_message=getattr(waited, "final_message", None),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -5884,6 +5913,23 @@ class StepInterrupted(Exception):
 # ---------------------------------------------------------------------------
 
 
+def _bind_lazy_artifact_ref(ctx: StepContext, ref: str, source_conversation_id: str | None) -> None:
+    """Authorize a lazy ref advertised by this chat's output or a task step's.
+
+    ``source_conversation_id`` is None for the chat's own output. Refs carry only
+    a call ID and anchor, so a ref advertised from two different outputs names
+    neither: it stays ambiguous for the rest of the turn instead of rebinding.
+    """
+    if ref not in ctx.authorized_lazy_artifact_refs:
+        ctx.authorized_lazy_artifact_refs.add(ref)
+        if source_conversation_id is not None:
+            ctx.lazy_artifact_ref_conversations[ref] = source_conversation_id
+        return
+    bound = ctx.lazy_artifact_ref_conversations.get(ref, "")
+    if bound != (source_conversation_id or ""):
+        ctx.lazy_artifact_ref_conversations[ref] = None
+
+
 @dataclass
 class StepContext:
     """Runtime context for a step execution."""
@@ -5893,6 +5939,9 @@ class StepContext:
     conversation: ConversationModel
     agent: AgentDefinition
     executor_agent: AgentDefinition | None = None
+    # A run step's Jinja prompt rendered with earlier step outputs; presented
+    # as untrusted step input next to the owner's template.
+    rendered_step_prompt: str | None = None
     # Turn-owned: resolved once per turn so exposure, discovery, skill
     # activation and dispatch of one turn always read the same stored profile.
     tool_profile: ResolvedStepProfile | None = None
@@ -5981,6 +6030,9 @@ class StepContext:
         }
     )
     authorized_lazy_artifact_refs: set[str] = field(default_factory=set)
+    # Authorized refs whose output another conversation saved (task step logs);
+    # None marks a ref advertised by more than one conversation's output.
+    lazy_artifact_ref_conversations: dict[str, str | None] = field(default_factory=dict)
     validated_tool_call_fingerprints: set[str] = field(default_factory=set)
     validated_write_deliverable_states: dict[str, str] = field(default_factory=dict)
     loaded_skill_names: set[str] = field(default_factory=set)
@@ -6029,6 +6081,8 @@ class StepContext:
     remember_evidence_event_hash: str | None = None
     remember_assistant_event_hash: str | None = None
     user_origin: EvidenceOrigin | None = None
+    # A follow-up turn continuing a chain the owner started (``continues_owner_chain``).
+    owner_chain: bool = False
     trusted_evidence_admission: TrustedEvidenceAdmission | None = None
     current_deliverable_id: str | None = None
     current_deliverable_version: int | None = None
@@ -9741,6 +9795,14 @@ class AgentLoop:
         controller_tool_schemas, authorized_deferred_controller_tools = (
             self._exposable_controller_tools(ctx, controller_tool_exposure)
         )
+        markdown_attachments_available = (
+            ctx.controller_tool_surface == CONTROLLER_TOOL_SURFACE_DIRECT_CHAT
+            and getattr(getattr(ctx.conversation, "context", None), "type", None) == "web"
+            and any(
+                schema["function"]["name"] == ATTACH_ARTIFACT for schema in controller_tool_schemas
+            )
+            and ATTACH_ARTIFACT not in self._child_denied_controller_tools(ctx)
+        )
 
         # ---------------------------------------------------------------
         # Step 1: Build effective_user_message BEFORE recording so that
@@ -10153,11 +10215,24 @@ class AgentLoop:
             await ctx.execution_fence.assert_current()
         messages = list(context_result.messages)
         for message in messages:
+            # Replay promotes a step log's recovered refs into _lazy_artifact_refs.
+            recovered: dict[str, str] = {}
+            presentation = message.get("_tool_output_presentation")
+            if isinstance(presentation, dict) and presentation.get(
+                "controller_recovered_lazy_refs"
+            ):
+                source_conversation = presentation.get("recovered_lazy_artifact_conversation_id")
+                if isinstance(source_conversation, str):
+                    recovered = {
+                        ref: source_conversation
+                        for ref in presentation.get("recovered_lazy_artifact_refs") or []
+                        if isinstance(ref, str)
+                    }
             refs = message.get("_lazy_artifact_refs")
             if isinstance(refs, list):
-                ctx.authorized_lazy_artifact_refs.update(
-                    ref for ref in refs if isinstance(ref, str) and ref.strip()
-                )
+                for ref in refs:
+                    if isinstance(ref, str) and ref.strip():
+                        _bind_lazy_artifact_ref(ctx, ref, recovered.get(ref))
             materialized = message.get("_materialized_artifact_evidence")
             if isinstance(materialized, dict):
                 ctx.materialized_artifact_evidence.update(
@@ -10259,8 +10334,16 @@ class AgentLoop:
         pending_assistant_attachments = list(ctx.profile_switch_pending_assistant_attachments)
         assistant_content_by_phase: dict[int, str] = {}
 
+        def queue_assistant_attachment(attachment: AttachmentRef) -> None:
+            attachment_data = attachment.model_dump(exclude_none=True)
+            collected_attachments.append(attachment_data)
+            pending_assistant_attachments.append(attachment_data)
+            # Context-overflow recovery can recurse into a fresh local loop.
+            ctx.profile_switch_collected_attachments = collected_attachments
+            ctx.profile_switch_pending_assistant_attachments = pending_assistant_attachments
+
         def queue_terminal_attachment_event() -> None:
-            """Persist pending explicit media onto the terminal assistant phase."""
+            """Persist pending media onto the terminal assistant phase."""
 
             if not pending_assistant_attachments:
                 return
@@ -10964,6 +11047,11 @@ class AgentLoop:
                 async_delegate_visible=_schema_exposes_wait(delegate_schema),
                 async_managed_visible=any(
                     _schema_exposes_wait(schema) for schema in managed_schemas
+                ),
+                searchable_tool_names=(
+                    {tool.name for tool in authorized_deferred_controller_tools}
+                    if allow_tool_search
+                    else frozenset()
                 ),
             )
             orchestration_guidance_signature = (
@@ -13441,10 +13529,6 @@ class AgentLoop:
                                 else "delegation_completed"
                             ),
                         )
-                    visible_completion_content = merge_content_and_attachment_note(
-                        content,
-                        strip_attachment_payload_bytes(collected_attachments),
-                    )
                     current_deliverable: Deliverable | None = None
                     if (
                         not _is_delegated_child_context(ctx)
@@ -13481,6 +13565,24 @@ class AgentLoop:
                             content=str(messages[-1]["content"]),
                         )
                         continue
+
+                    if markdown_attachments_available:
+                        for ref in markdown_image_artifact_refs(content):
+                            if ref in ctx.pending_presentation_refs:
+                                continue
+                            try:
+                                attachment, _ = await self._resolve_attachable_content_ref(ctx, ref)
+                            except ValueError:
+                                # An unavailable reference must not break the rest of the reply.
+                                continue
+                            if attachment is not None and attachment.mime_type.startswith("image/"):
+                                _queue_turn_presentation_ref(ctx, ref)
+                                queue_assistant_attachment(attachment)
+
+                    visible_completion_content = merge_content_and_attachment_note(
+                        content,
+                        strip_attachment_payload_bytes(collected_attachments),
+                    )
 
                     if current_deliverable is not None:
                         summary = visible_completion_content.strip()
@@ -14846,16 +14948,7 @@ class AgentLoop:
                         continue
 
                     if attachment is not None:
-                        attachment_data = attachment.model_dump(exclude_none=True)
-                        collected_attachments.append(attachment_data)
-                        pending_assistant_attachments.append(attachment_data)
-                        # Context-overflow recovery can recurse into a fresh
-                        # local loop. Keep explicit final-presentation state on
-                        # ctx so recovery retains it.
-                        ctx.profile_switch_collected_attachments = collected_attachments
-                        ctx.profile_switch_pending_assistant_attachments = (
-                            pending_assistant_attachments
-                        )
+                        queue_assistant_attachment(attachment)
                     elif deliverable is not None:
                         if (
                             deliverable.step_run_id is None
@@ -17803,7 +17896,9 @@ class AgentLoop:
                         ctx, events_to_record, reason=f"tool_call:{tc.name}", on_token=on_token
                     )
                     document_result = await self._handle_document_chat_tool(tc, ctx=ctx)
-                    await self._save_tool_output_if_available(tc.call_id, document_result, tc.name)
+                    await self._save_tool_output_if_available(
+                        ctx, tc.call_id, document_result, tc.name
+                    )
                     messages.append(
                         _tool_result_message(
                             tc, document_result.output, is_error=document_result.is_error
@@ -17843,7 +17938,9 @@ class AgentLoop:
                         ctx, events_to_record, reason=f"tool_call:{tc.name}", on_token=on_token
                     )
                     feedback_result = await self._handle_feedback_tool(tc, ctx=ctx)
-                    await self._save_tool_output_if_available(tc.call_id, feedback_result, tc.name)
+                    await self._save_tool_output_if_available(
+                        ctx, tc.call_id, feedback_result, tc.name
+                    )
                     # Feedback reads return document and comment text; frame it like
                     # routed results.
                     feedback_output = frame_tool_result(
@@ -17931,7 +18028,7 @@ class AgentLoop:
                             on_tool_call=on_tool_call,
                             on_tool_result=on_tool_result,
                         )
-                    await self._save_tool_output_if_available(tc.call_id, orch_result, tc.name)
+                    await self._save_tool_output_if_available(ctx, tc.call_id, orch_result, tc.name)
                     # Orchestration results bypass the router but carry child-agent
                     # text derived from external sources; frame them the same way.
                     orch_output = frame_tool_result(
@@ -18849,8 +18946,9 @@ class AgentLoop:
                 ),
                 is_error=True,
             )
-        # Check orchestration mode
-        if ctx.orchestration_mode == OrchestrationMode.NONE:
+        # Check orchestration mode. Owner-scoped task status reads stay available.
+        status_read = tc.name in TASK_STATUS_READ_TOOL_NAMES
+        if ctx.orchestration_mode == OrchestrationMode.NONE and not status_read:
             return ToolResult(
                 output=json.dumps(
                     {
@@ -18876,7 +18974,11 @@ class AgentLoop:
             "agent_conversation_get",
         }
         # Restricted task modes never expose task/workflow creation or unrelated control.
-        if ctx.orchestration_mode == OrchestrationMode.DELEGATE_SYNC_ONLY and tc.name != "delegate":
+        if (
+            ctx.orchestration_mode == OrchestrationMode.DELEGATE_SYNC_ONLY
+            and tc.name != "delegate"
+            and not status_read
+        ):
             return ToolResult(
                 output=json.dumps(
                     {
@@ -18893,6 +18995,11 @@ class AgentLoop:
             ctx.orchestration_mode == OrchestrationMode.TASK_PRIMARY
             and tc.name != "delegate"
             and tc.name not in task_primary_managed_tools
+            and not status_read
+            and not (
+                (is_task_tool(tc.name) or is_workflow_tool(tc.name))
+                and self._task_step_acts_for_owner(ctx)
+            )
         ):
             return ToolResult(
                 output=json.dumps(
@@ -18900,13 +19007,39 @@ class AgentLoop:
                         "status": "error",
                         "message": (
                             f"Tool '{tc.name}' is not available in primary task steps. "
-                            "Use joined delegate or task-owned managed-conversation controls."
+                            "Use joined delegate, task-owned managed-conversation controls, "
+                            "or the task and workflow tools."
                         ),
                     }
                 ),
                 is_error=True,
             )
+        if ctx.orchestration_mode == OrchestrationMode.TASK_PRIMARY and (
+            is_task_tool(tc.name) or is_workflow_tool(tc.name)
+        ):
+            management_tool = next(
+                tool
+                for tool in orchestration_tools(OrchestrationMode.TASK_PRIMARY)
+                if tool.name == tc.name
+            )
+            if not step_profile_allows_tool(management_tool, self._tool_profile(ctx)):
+                return ToolResult(
+                    output=json.dumps(
+                        {
+                            "status": "rejected",
+                            "action": tc.name,
+                            "reason": TOOL_NOT_IN_PROFILE,
+                            "message": f"The step profile removes '{tc.name}' from this step.",
+                        }
+                    ),
+                    is_error=True,
+                    metadata={"code": TOOL_NOT_IN_PROFILE, "execution_state": "not_dispatched"},
+                )
 
+        if tc.name in {"create_workflow", "update_workflow"} and isinstance(tc.arguments, dict):
+            from cognis.core.workflow_management import workflow_arguments_without_unset
+
+            tc = tc.model_copy(update={"arguments": workflow_arguments_without_unset(tc.arguments)})
         validation_error = self._validate_controller_tool_arguments(tc.name, tc.arguments, ctx=ctx)
         if validation_error is not None:
             return ToolResult(
@@ -19209,6 +19342,7 @@ class AgentLoop:
                 copied = await fork_session_events(
                     providers=self.providers,
                     session_cache=self.session_manager.session_cache,
+                    session_factory=self.session_manager.session_factory,
                     source_cognis_session_id=source_row.session_id,
                     source_intaris_session_id=source_row.intaris_session_id,
                     target_session=child_session,
@@ -21364,7 +21498,7 @@ class AgentLoop:
                         "conversation_id": waited.conversation_id,
                         "session_id": waited.session_id,
                         "turn_id": waited.turn_id,
-                        "final_content": waited.final_content,
+                        "final_content": _managed_settlement_text(waited),
                         "delegated": waited.delegated,
                         "task_id": waited.task_id,
                     }
@@ -21373,7 +21507,7 @@ class AgentLoop:
                         "conversation_id": waited.conversation_id,
                         "session_id": waited.session_id,
                         "turn_id": waited.turn_id,
-                        "final_content": waited.final_content,
+                        "final_content": _managed_settlement_text(waited),
                         "delegated": waited.delegated,
                         "task_id": waited.task_id,
                     }
@@ -22989,6 +23123,26 @@ class AgentLoop:
         profile_error = profile_mutation_error(tc.arguments)
         if profile_error is not None:
             return profile_error
+        task_step = ctx.orchestration_mode == OrchestrationMode.TASK_PRIMARY
+        if (
+            task_step
+            and tc.name not in {"create_task", "list_tasks"}
+            and not tc.name.startswith("get_task")
+            and tc.arguments.get("task_id") == ctx.task_id
+        ):
+            return ToolResult(
+                output=json.dumps(
+                    {
+                        "status": "rejected",
+                        "reason": "own_task_not_controllable",
+                        "message": (
+                            "A task step cannot control the task it runs in. "
+                            "Finish or pause it through the step contract."
+                        ),
+                    }
+                ),
+                is_error=True,
+            )
 
         from cognis.core.management import (
             resolve_task_pause_action,
@@ -23015,6 +23169,9 @@ class AgentLoop:
             str(platform_data.get("task_id"))
             if platform_data.get("kind") == "task_control" and platform_data.get("task_id")
             else None
+        )
+        comment_source = (
+            "task_control_chat" if control_task_id else ("task_step" if task_step else "owner_chat")
         )
         scoped_task = None
         owner_chat_control = control_task_id is None and tc.name in {
@@ -23126,7 +23283,7 @@ class AgentLoop:
                     noop=intent == "record_only",
                     target_step=tc.arguments.get("target_step"),
                     attempt_number=scoped_task.attempt_number,
-                    metadata={"source": "task_control_chat" if control_task_id else "owner_chat"},
+                    metadata={"source": comment_source},
                 )
                 await db.commit()
             return ToolResult(
@@ -23195,7 +23352,7 @@ class AgentLoop:
                             target_step=tc.arguments.get("target_step"),
                             attempt_number=scoped_task.attempt_number,
                             metadata={
-                                "source": "task_control_chat" if control_task_id else "owner_chat",
+                                "source": comment_source,
                                 "action_result": revision_action_result,
                             },
                         )
@@ -23253,6 +23410,34 @@ class AgentLoop:
                     ),
                     is_error=True,
                 )
+            # A task step records its task as the parent and never hands its own
+            # step conversation to the child as a destination.
+            if task_step and ctx.task_id:
+                from cognis.core.task_lineage import TASK_SOURCE_TYPE
+
+                source_type, source_ref = TASK_SOURCE_TYPE, ctx.task_id
+                default_delivery_mode = "preferred_channel"
+            else:
+                source_type, source_ref = "agent", ctx.conversation.conversation_id
+                default_delivery_mode = "same_conversation"
+            delivery_mode = str(tc.arguments.get("delivery_mode") or default_delivery_mode)
+            delivery_error = await self._task_delivery_error(
+                ctx,
+                mode=delivery_mode,
+                target=tc.arguments.get("delivery_target"),
+                source_type=source_type,
+            )
+            if delivery_error is not None:
+                return delivery_error
+            if source_type == "task":
+                from cognis.core.task_lineage import child_task_admission_error
+
+                async with self.session_manager.session_factory() as db:
+                    lineage_error = await child_task_admission_error(
+                        db, parent_task_id=source_ref, owner_email=ctx.session.user_email
+                    )
+                if lineage_error is not None:
+                    return ToolResult(output=json.dumps(lineage_error), is_error=True)
             try:
                 from cognis.core.workflow_management import get_workflow_for_user
                 from cognis.models.task import TaskDelivery
@@ -23398,11 +23583,13 @@ class AgentLoop:
                     expected_output=tc.arguments.get("expected_output"),
                     priority=tc.arguments.get("priority", 0),
                     created_by_agent_id=ctx.agent.agent_id,
-                    source_type="agent",
-                    source_ref=ctx.conversation.conversation_id,
+                    creation_origin=self._agent_creation_origin(ctx),
+                    configured_by_agent_id=ctx.agent.agent_id,
+                    source_type=source_type,
+                    source_ref=source_ref,
                     source_session_id=ctx.session.session_id,
                     delivery=TaskDelivery(
-                        mode=tc.arguments.get("delivery_mode", "same_conversation"),
+                        mode=delivery_mode,
                         target=tc.arguments.get("delivery_target"),
                     ),
                     completion_delivery=(
@@ -23513,19 +23700,37 @@ class AgentLoop:
         elif tc.name == "list_tasks":
             status_filter = tc.arguments.get("status", "all")
             statuses = None if status_filter == "all" else [status_filter]
+            # Only the acting user's own tasks, whichever surface asks.
+            owner_email = getattr(ctx.session, "user_email", None) or ctx.agent.owner_email
+            schedule_id = tc.arguments.get("schedule_id")
             async with self.session_manager.session_factory() as db:
+                if schedule_id:
+                    from cognis.store.queries import get_schedule
+
+                    schedule_row = await get_schedule(db, schedule_id)
+                    if schedule_row is None or schedule_row.created_by != owner_email:
+                        return ToolResult(
+                            output=json.dumps(
+                                {
+                                    "status": "error",
+                                    "message": f"Schedule {schedule_id} not found.",
+                                }
+                            ),
+                            is_error=True,
+                        )
                 tasks = await list_tasks_for_agent(
                     db,
                     ctx.agent.agent_id,
                     statuses=statuses,
+                    limit=int(tc.arguments.get("limit") or 50),
                     deliverable_id=tc.arguments.get("deliverable_id"),
                     action=tc.arguments.get("action"),
+                    created_by=owner_email,
+                    schedule_id=schedule_id,
+                    project_id=tc.arguments.get("project_id"),
                 )
-            project_filter = tc.arguments.get("project_id")
             items = []
             for t in tasks:
-                if project_filter and getattr(t, "project_id", None) != project_filter:
-                    continue
                 items.append(
                     {
                         "task_id": t.task_id,
@@ -23535,6 +23740,8 @@ class AgentLoop:
                         "workflow_id": t.workflow_id,
                         "project_id": getattr(t, "project_id", None),
                         "created_at": str(t.created_at) if t.created_at else None,
+                        "completed_at": str(t.completed_at) if t.completed_at else None,
+                        "schedule_id": t.source_ref if t.source_type == "scheduler" else None,
                         "result_summary": t.result_summary,
                     }
                 )
@@ -23746,12 +23953,19 @@ class AgentLoop:
                 if selected_run is None:
                     return ToolResult(output=json.dumps({"error": select_error}), is_error=True)
                 intaris_session_id = getattr(selected_run, "intaris_session_id", None)
-                if not intaris_session_id and getattr(selected_run, "session_id", None):
+                step_conversation_id = None
+                if getattr(selected_run, "session_id", None):
                     session_row = await get_session_row(db, selected_run.session_id)
                     if session_row is not None:
-                        intaris_session_id = (
-                            session_row.intaris_session_id or session_row.session_id
-                        )
+                        row_intaris_id = session_row.intaris_session_id or session_row.session_id
+                        intaris_session_id = intaris_session_id or row_intaris_id
+                        # Its saved outputs are read there, not in this chat;
+                        # only the owner's step session whose events are read here qualifies.
+                        if (
+                            session_row.user_email == task_row.created_by
+                            and intaris_session_id == row_intaris_id
+                        ):
+                            step_conversation_id = session_row.conversation_id
             if not intaris_session_id:
                 return ToolResult(
                     output=json.dumps(
@@ -23783,6 +23997,7 @@ class AgentLoop:
             return self._build_task_step_logs_result(
                 task_id=task_id,
                 step_run=selected_run,
+                step_conversation_id=step_conversation_id,
                 events=list(event_result.events),
                 last_seq=event_result.last_seq,
                 has_more=event_result.has_more,
@@ -24030,6 +24245,16 @@ class AgentLoop:
                         ),
                         is_error=True,
                     )
+                if {"delivery_mode", "delivery_target"} & tc.arguments.keys():
+                    # Validate the destination exactly as it will be stored.
+                    delivery_error = await self._task_delivery_error(
+                        ctx,
+                        mode=tc.arguments.get("delivery_mode") or task_row.delivery_mode,
+                        target=tc.arguments.get("delivery_target", task_row.delivery_target),
+                        source_type=task_row.source_type,
+                    )
+                    if delivery_error is not None:
+                        return delivery_error
                 project_id_arg = tc.arguments.get("project_id")
                 project_id = project_id_arg if "project_id" in tc.arguments else task_row.project_id
                 if project_id_arg:
@@ -24086,6 +24311,10 @@ class AgentLoop:
                             ),
                             is_error=True,
                         )
+                replaces_workflow = tc.arguments.get("workflow_id") not in (
+                    None,
+                    task_row.workflow_id,
+                )
                 ok = await update_task_fields(
                     db,
                     task_id,
@@ -24118,6 +24347,15 @@ class AgentLoop:
                         "on_finish_instructions" in tc.arguments
                         and tc.arguments["on_finish_instructions"] is None
                     ),
+                    # A replaced workflow carries this agent's authority, not the
+                    # task's earlier grant.
+                    creation_origin=(
+                        self._agent_creation_origin(ctx) if replaces_workflow else None
+                    ),
+                    configured_by_agent_id=ctx.agent.agent_id if replaces_workflow else None,
+                    # The authority decision above used this read of the workflow.
+                    expected_workflow_id=task_row.workflow_id,
+                    check_workflow_id="workflow_id" in tc.arguments,
                 )
                 await db.commit()
             if ok:
@@ -24217,6 +24455,55 @@ class AgentLoop:
             is_error=True,
         )
 
+    @staticmethod
+    def _task_step_acts_for_owner(ctx: StepContext) -> bool:
+        """Return whether a primary task step runs the owner's own agent.
+
+        Only then does it manage tasks and workflows; a shared agent used by
+        another user keeps the status reads it had before.
+        """
+        return (
+            ctx.orchestration_mode == OrchestrationMode.TASK_PRIMARY
+            and ctx.agent.agent_type == "primary"
+            and not ctx.agent.is_system
+            and ctx.agent.owner_email == ctx.session.user_email
+            and not getattr(ctx.session, "parent_session_id", None)
+            and not getattr(ctx.session, "delegation_mode", None)
+        )
+
+    async def _task_delivery_error(
+        self,
+        ctx: StepContext,
+        *,
+        mode: str | None,
+        target: str | None,
+        source_type: str,
+    ) -> ToolResult | None:
+        """Reject a task destination the acting owner may not use."""
+
+        error: str | None = None
+        if mode == "same_conversation" and source_type not in {"chat", "agent"}:
+            error = (
+                "same_conversation is available only for tasks created from a chat; "
+                "use preferred_channel or specific_conversation."
+            )
+        elif mode == "specific_conversation":
+            if not target:
+                error = "specific_conversation delivery requires delivery_target."
+            else:
+                from cognis.store.queries import get_conversation
+
+                async with self.session_manager.session_factory() as db:
+                    conversation = await get_conversation(db, target)
+                if conversation is None or conversation.user_email != ctx.session.user_email:
+                    error = f"Conversation {target} not found."
+        if error is None:
+            return None
+        return ToolResult(
+            output=json.dumps({"status": "error", "code": "invalid_delivery", "message": error}),
+            is_error=True,
+        )
+
     async def _can_access_task(self, task_row: Any, ctx: StepContext) -> bool:
         task_owner = getattr(task_row, "created_by", None)
         current_user = getattr(ctx.session, "user_email", ctx.agent.owner_email)
@@ -24255,12 +24542,12 @@ class AgentLoop:
         return False
 
     async def _save_tool_output_if_available(
-        self, call_id: str, result: ToolResult, tool_name: str = ""
-    ) -> tuple[bool, list[dict[str, Any]]]:
-        """Persist full output and return only anchors confirmed by the store."""
+        self, ctx: StepContext, call_id: str, result: ToolResult, tool_name: str = ""
+    ) -> tuple[bool, list[dict[str, Any]], str | None]:
+        """Persist the full output; return whether it was saved, its anchors and artifact ID."""
 
         if self.tool_output_store is None or not result.metadata:
-            return False, []
+            return False, [], None
         stored_output = result.metadata.get("stored_output")
         raw_output = result.metadata.get("_raw_output")
         if isinstance(stored_output, str) and stored_output:
@@ -24268,7 +24555,7 @@ class AgentLoop:
         elif isinstance(raw_output, str) and raw_output:
             content = raw_output
         else:
-            return False, []
+            return False, [], None
         raw_drafts = result.metadata.get("output_anchors")
         if not isinstance(raw_drafts, list):
             raw_drafts = []
@@ -24290,94 +24577,23 @@ class AgentLoop:
         try:
             persisted_manifest = manifest.to_dict()
             persisted_manifest["anchors"] = anchors
-            persisted = await self.tool_output_store.save(
+            saved = await self.tool_output_store.save(
                 call_id,
                 content,
                 anchors=anchors,
                 anchor_manifest=persisted_manifest,
+                owner_email=getattr(ctx.session, "user_email", None),
+                conversation_id=getattr(ctx.conversation, "conversation_id", None),
+                session_id=getattr(ctx.session, "session_id", None),
             )
-            exists_checker = getattr(self.tool_output_store, "exists", None)
-            exists = await exists_checker(call_id) if callable(exists_checker) else True
-            if not exists:
-                return False, []
-            return True, safe_output_anchors(persisted)
-        except Exception:
+        except Exception as exc:
+            # No exception text: a failed INSERT can carry the manifest as parameters.
             logger.warning(
                 "failed to persist tool output",
-                extra={"extra_data": {"call_id": call_id}},
-                exc_info=True,
+                extra={"extra_data": {"call_id": call_id, "error_type": type(exc).__name__}},
             )
-            return False, []
-
-    async def _save_tool_output_artifact_if_available(
-        self,
-        ctx: StepContext,
-        call_id: str,
-        result: ToolResult,
-    ) -> str | None:
-        """Persist full tool output as a temporary Cognis artifact when possible."""
-
-        artifact_store = getattr(self, "artifact_store", None)
-        if artifact_store is None or self._session_factory is None or not result.metadata:
-            return None
-        stored_output = result.metadata.get("stored_output")
-        raw_output = result.metadata.get("_raw_output")
-        if isinstance(stored_output, str) and stored_output:
-            content = stored_output
-        elif isinstance(raw_output, str) and raw_output:
-            content = raw_output
-        else:
-            return None
-
-        artifact_id = artifact_store.generate_id("toolout")
-        filename = sanitize_artifact_filename(f"{call_id}.txt", default="tool-output.txt")
-        encoded = content.encode("utf-8")
-        ttl_seconds = int(getattr(self.tool_output_store, "ttl_seconds", 168 * 3600) or 168 * 3600)
-        expires_at = datetime.now(UTC) + timedelta(seconds=max(60, ttl_seconds))
-        saved_blob = False
-        try:
-            await artifact_store.async_save(
-                "tool-outputs",
-                artifact_id,
-                filename,
-                encoded,
-                "text/plain; charset=utf-8",
-                owner_email=getattr(ctx.session, "user_email", None),
-            )
-            saved_blob = True
-            from cognis.store.queries import create_artifact_record
-
-            async with self._session_factory() as session:
-                await create_artifact_record(
-                    session,
-                    artifact_id=artifact_id,
-                    namespace="tool-outputs",
-                    object_id=artifact_id,
-                    filename=filename,
-                    owner_email=getattr(ctx.session, "user_email", None),
-                    purpose="tool_output",
-                    kind="file",
-                    mime_type="text/plain; charset=utf-8",
-                    size_bytes=len(encoded),
-                    status="temporary",
-                    expires_at=expires_at,
-                    conversation_id=getattr(ctx.conversation, "conversation_id", None),
-                    session_id=getattr(ctx.session, "session_id", None),
-                    message_role="tool",
-                    source_tool_call_id=call_id,
-                )
-                await session.commit()
-        except Exception:
-            if saved_blob:
-                with contextlib.suppress(Exception):
-                    await artifact_store.async_delete_object("tool-outputs", artifact_id)
-            logger.warning(
-                "failed to save tool output artifact",
-                extra={"extra_data": {"call_id": call_id}},
-                exc_info=True,
-            )
-            return None
-        return str(artifact_id)
+            return False, [], None
+        return True, safe_output_anchors(saved.anchors), saved.artifact_id
 
     @staticmethod
     def _parse_attempt_argument(raw_attempt: Any) -> tuple[int | None, str | None]:
@@ -24623,6 +24839,7 @@ class AgentLoop:
         *,
         task_id: str,
         step_run: Any,
+        step_conversation_id: str | None,
         events: list[dict[str, Any]],
         last_seq: int,
         has_more: bool,
@@ -24631,7 +24848,13 @@ class AgentLoop:
         limit: int,
         missing_stream: bool,
     ) -> ToolResult:
-        """Build an anchored tool result for a task step session log."""
+        """Build an anchored tool result for a task step session log.
+
+        Saved outputs are found only in the conversation that saved them, so
+        full outputs are offered as historical references to the step's
+        session and lazy refs carry ``step_conversation_id``; neither is
+        offered when the step session is unknown.
+        """
 
         compact_builder = AnchoredTextBuilder()
         stored_builder = AnchoredTextBuilder()
@@ -24735,19 +24958,30 @@ class AgentLoop:
                         )
                     )
                     lazy_refs = [
-                        ref for ref in lazy_refs if isinstance(ref, str) and ref in valid_lazy_refs
+                        ref
+                        for ref in lazy_refs
+                        if isinstance(ref, str)
+                        and ref in valid_lazy_refs
+                        and step_conversation_id is not None
                     ]
                     recovered_lazy_refs.extend(
                         ref for ref in lazy_refs if ref not in recovered_lazy_refs
                     )
-                    note = (
-                        "Full tool output is available. Use the call_id above with "
-                        "read_tool_output or search_tool_output."
-                    )
-                    if anchor_names:
-                        note += " Persisted anchors are available through list_tool_output_anchors."
-                    compact_lines.append(note)
-                    stored_lines.append(note)
+                    if step_conversation_id is not None and isinstance(seq, int):
+                        reference = {
+                            "conversation_id": step_conversation_id,
+                            "session_id": step_run.session_id,
+                            "seq": seq,
+                            "kind": "tool_result",
+                            "call_id": data["call_id"],
+                        }
+                        note = (
+                            "Full tool output is available: read_tool_output("
+                            f"call_id={json.dumps(data['call_id'])}, "
+                            f"reference={json.dumps(reference)})."
+                        )
+                        compact_lines.append(note)
+                        stored_lines.append(note)
                     if lazy_refs:
                         refs_note = "Lazy artifact refs: " + ", ".join(
                             str(ref) for ref in lazy_refs if isinstance(ref, str)
@@ -24805,6 +25039,7 @@ class AgentLoop:
                 "stored_output": stored_output or compact_output,
                 "output_anchors": anchors,
                 "recovered_lazy_artifact_refs": recovered_lazy_refs,
+                "recovered_lazy_artifact_conversation_id": step_conversation_id,
                 "controller_recovered_lazy_refs": True,
             },
         )
@@ -24879,7 +25114,8 @@ class AgentLoop:
                     session_factory=self.session_manager.session_factory,
                     workflow_id=workflow_id,
                     owner_email=owner_email,
-                    agent_composed=True,
+                    editing_agent_id=ctx.agent.agent_id,
+                    editor_origin=self._agent_creation_origin(ctx),
                     payload={
                         key: value for key, value in tc.arguments.items() if key != "workflow_id"
                     },
@@ -25484,6 +25720,8 @@ class AgentLoop:
                     workflow_registry=workflow_registry,
                     owner_email=owner_email,
                     payload=schedule_payload,
+                    creation_origin=self._agent_creation_origin(ctx),
+                    configured_by_agent_id=ctx.agent.agent_id,
                 )
             except ValueError as exc:
                 await _cleanup_created_workflows()
@@ -25501,6 +25739,8 @@ class AgentLoop:
                     expected_output=expected_output,
                     priority=args.priority or 0,
                     created_by_agent_id=ctx.agent.agent_id,
+                    creation_origin=self._agent_creation_origin(ctx),
+                    configured_by_agent_id=ctx.agent.agent_id,
                     source_type="agent",
                     source_ref=ctx.conversation.conversation_id,
                     source_session_id=ctx.session.session_id,
@@ -27275,6 +27515,7 @@ class AgentLoop:
         # tool to a remote executor.
         registry = self._get_tool_registry(ctx)
         registered = registry.get(tc.name) if registry is not None else None
+        skill_recipe = skill_program_recipe(registered.definition if registered else None)
         if (
             target_executor_id is not None
             and registered is not None
@@ -27295,6 +27536,7 @@ class AgentLoop:
             target_executor_id is not None
             or registered is not None
             and registered.definition.source.type == "executor"
+            or skill_recipe is not None
             or tc.name == "data_sql"
             and executor_sql_required(tc.arguments)
         ) and not await self._refresh_executor_eligibility(ctx):
@@ -27394,7 +27636,7 @@ class AgentLoop:
             if (
                 target_executor_id is None
                 and registered is not None
-                and registered.definition.source.type == "executor"
+                and (registered.definition.source.type == "executor" or skill_recipe is not None)
             ):
                 pool = getattr(ctx, "executor_pool", None)
                 active_id = getattr(ctx, "active_executor_id", None)
@@ -27498,6 +27740,10 @@ class AgentLoop:
                     ctx, tc, registry, executor_connection
                 )
                 runtime_metadata["program_runtime"] = program_context.model_dump(mode="json")
+                # expected_generation is the executor's precondition only: without a
+                # live kernel it runs a fresh one at a new generation, so child calls
+                # bind to the generation they first report.
+                program_context = program_context.model_copy(update={"expected_generation": None})
                 if tc.name == "python_execute":
                     register_handler = getattr(
                         executor_connection, "register_program_tool_call_handler", None
@@ -27533,6 +27779,40 @@ class AgentLoop:
                             self._program_tool_rpc_handler(executor_connection),
                         )
                     program_registration_id = tc.call_id
+            if skill_recipe is not None and registered is not None:
+                prepared = await self._prepare_skill_program_call(
+                    ctx, tc, registered.definition, skill_recipe, registry, executor_connection
+                )
+                if isinstance(prepared, ToolResult):
+                    return prepared
+                program_context, program_plan, dispatch = prepared
+                runtime_metadata["program_runtime"] = program_context.model_dump(mode="json")
+                runtime_metadata[SKILL_PROGRAM_DISPATCH_KEY] = dispatch
+                record = _ProgramInvocation(
+                    context=ctx,
+                    parent_call=tc,
+                    connection=executor_connection,
+                    program_context=program_context,
+                    program_plan=program_plan,
+                    max_concurrency=min(
+                        self._program_limit(dispatch, "concurrency", 4, 4),
+                        1 if any(not item.read_only for item in program_plan.tools) else 4,
+                    ),
+                    max_calls=self._program_limit(dispatch, "max_calls", 50, 200),
+                )
+                async with self._program_invocations_lock:
+                    if tc.call_id in self._program_invocations:
+                        return ToolResult(
+                            output="Program call is already active.",
+                            is_error=True,
+                            metadata={"code": "program_call_conflict"},
+                        )
+                    self._program_invocations[tc.call_id] = record
+                    executor_connection.register_program_tool_call_handler(
+                        program_context,
+                        self._program_tool_rpc_handler(executor_connection),
+                    )
+                program_registration_id = tc.call_id
             if approval_call_id is not None:
                 runtime_metadata["approval_call_id"] = approval_call_id
             if target_executor_environment is not None:
@@ -27555,6 +27835,7 @@ class AgentLoop:
             routed_tool_call = tc.model_copy(update={"runtime_metadata": runtime_metadata})
             fences_executor_dispatch = (
                 (registered is not None and registered.definition.source.type == "executor")
+                or skill_recipe is not None
                 or (tc.name == "skill_load" and tc.arguments.get("require_assets_ready") is True)
                 or (tc.name == "data_sql" and executor_sql_required(tc.arguments))
             )
@@ -27590,17 +27871,24 @@ class AgentLoop:
                         )
                     }
                     if is_orchestration_tool(tc.name)
-                    and "_program_caller" in (tc.runtime_metadata or {})
+                    and (
+                        "_program_caller" in (tc.runtime_metadata or {})
+                        # Deterministic tool_call steps and prechecks read task status.
+                        or tc.name in TASK_STATUS_READ_TOOL_NAMES
+                    )
                     else {}
                 ),
                 output_chunk_callback=output_chunk_callback,
                 before_executor_send=(_before_executor_send if fences_executor_dispatch else None),
                 after_executor_send=(
                     _after_executor_send
-                    if registered is not None and registered.definition.source.type == "executor"
+                    if registered is not None
+                    and (
+                        registered.definition.source.type == "executor" or skill_recipe is not None
+                    )
                     else None
                 ),
-                workflow_step_scope=ctx.workflow_step_scope,
+                workflow_step_scope=self._declared_step_scope(ctx, tc),
                 workflow_executor_id=target_executor_id or ctx.active_executor_id,
                 admission_attempt=admission_attempt,
                 turn_id=ctx.turn_id,
@@ -27829,10 +28117,12 @@ class AgentLoop:
             workflow_tools = workflow_config.get("tools")
             workflow_input_schema = workflow_config.get("input_schema")
             workflow_output_schema = workflow_config.get("output_schema")
+            workflow_side_effects = workflow_config.get("allow_side_effects") is True
         else:
             workflow_tools = getattr(workflow_config, "tools", None)
             workflow_input_schema = getattr(workflow_config, "input_schema", None)
             workflow_output_schema = getattr(workflow_config, "output_schema", None)
+            workflow_side_effects = getattr(workflow_config, "allow_side_effects", False) is True
         if workflow_program and workflow_config is None:
             workflow_tools = getattr(ctx.step_definition, "tools", None)
             workflow_input_schema = getattr(ctx.step_definition, "input_schema", None)
@@ -27859,7 +28149,8 @@ class AgentLoop:
             )
         plan = build_effective_program_plan(
             registry,
-            read_only_required=workflow_program
+            # A workflow program calls write-capable tools only with its explicit opt-in.
+            read_only_required=(workflow_program and not workflow_side_effects)
             or bool(
                 ctx.session_policy.get("read_only_required")
                 if isinstance(ctx.session_policy, dict)
@@ -27922,6 +28213,160 @@ class AgentLoop:
             executor_instance_id=executor_instance_id,
         )
         return context, plan
+
+    async def _prepare_skill_program_call(
+        self,
+        ctx: StepContext,
+        tc: ToolCall,
+        definition: ToolDefinition,
+        recipe: SkillToolRecipe,
+        registry: Any,
+        executor_connection: Any,
+    ) -> tuple[ProgramRuntimeBinding, ProgramToolPlan, dict[str, Any]] | ToolResult:
+        """Bind a skill program tool call to a fresh workflow-mode program run.
+
+        The call keeps its own identity (``skill:<skill>:<tool>``) for
+        admission and Intaris; the router sends the pinned code to the
+        executor's program runtime after approval. Every refusal here is a
+        known outcome: nothing was dispatched.
+        """
+        from cognis.core.program_plan import build_effective_program_plan
+        from cognis.tools.executor.definitions import PYTHON_EXECUTE_TOOL
+
+        spec = recipe.program
+        assert spec is not None
+        try:
+            if ctx.program_policy is None or not await ctx.program_policy(executor_connection):
+                raise SkillProgramUnavailable(
+                    "program_runtime_disabled",
+                    "Program runtime is disabled for the selected executor.",
+                )
+            prepare_program_runtime = getattr(executor_connection, "prepare_program_runtime", None)
+            if callable(prepare_program_runtime):
+                try:
+                    prepared = await prepare_program_runtime()
+                except Exception as exc:
+                    raise SkillProgramUnavailable(
+                        "program_rpc_unavailable",
+                        f"The selected executor cannot establish governed program RPC: "
+                        f"{str(exc)[:300]}",
+                    ) from exc
+                if not prepared:
+                    raise SkillProgramUnavailable(
+                        "program_rpc_unavailable",
+                        "The selected executor does not support governed program RPC.",
+                    )
+            if not callable(
+                getattr(executor_connection, "register_program_tool_call_handler", None)
+            ):
+                raise SkillProgramUnavailable(
+                    "program_rpc_unavailable",
+                    "The selected executor does not support governed program RPC.",
+                )
+            if (
+                spec.needs_program_environments
+                and getattr(executor_connection, "program_environments", False) is not True
+            ):
+                raise SkillProgramUnavailable(
+                    "program_runtime_outdated",
+                    "This tool needs dependencies, requires-python, helper modules or "
+                    "credentials, which the selected executor's program runtime does not "
+                    "support (program-environments-v1). Update the executor.",
+                )
+            if not isinstance(registry, ToolRegistry):
+                raise SkillProgramUnavailable(
+                    "program_runtime_unavailable", "The effective tool registry is unavailable."
+                )
+            executor_id = getattr(executor_connection, "executor_id", None)
+            executor_instance_id = getattr(executor_connection, "executor_instance_id", None)
+            if not isinstance(executor_id, str) or not isinstance(executor_instance_id, str):
+                raise SkillProgramUnavailable(
+                    "program_runtime_unavailable",
+                    "Program runtime requires a bound executor instance.",
+                )
+            source = await load_skill_program_source(
+                self.session_manager.session_factory,
+                self.artifact_store,
+                skill_id=definition.source.skill_id or "",
+                version_id=definition.source.skill_version_id,
+                recipe=recipe,
+            )
+            allowed = resolve_program_allowlist(
+                spec, [registered.definition for registered in registry.items()]
+            )
+        except SkillProgramUnavailable as exc:
+            return exc.result()
+        tool_scope = self._tool_scope(ctx)
+        if tool_scope is not None:
+            # Nested calls get no more than the step itself.
+            in_scope = {
+                key
+                for registered in registry.items()
+                if tool_scope.admits(registered.definition)
+                for key in (stable_tool_id(registered.definition), registered.definition.name)
+            }
+            allowed = [tool_id for tool_id in allowed if tool_id in in_scope]
+        plan = build_effective_program_plan(
+            registry,
+            read_only_required=not spec.side_effects
+            or bool(
+                ctx.session_policy.get("read_only_required")
+                if isinstance(ctx.session_policy, dict)
+                else False
+            ),
+            exclude_model_invoking=True,
+            allowed_tool_ids=allowed,
+        )
+        description = (
+            f"Skill tool {definition.source.skill_id}:"
+            f"{definition.source.raw_tool_name or definition.name}"
+        )
+        binding = ProgramRuntimeBinding(
+            program_id=tc.call_id,
+            execution_id=uuid.uuid4().hex,
+            # One scope per call: a fresh kernel that is discarded afterwards,
+            # and an executor ledger record that refuses to run it again.
+            scope_id=f"{SKILL_PROGRAM_SCOPE_PREFIX}{tc.call_id}"[:1024],
+            description=description[:8192],
+            mode="workflow",
+            executor_policy=(
+                dict(ctx.session_policy) if isinstance(ctx.session_policy, dict) else {}
+            ),
+            program_digest=source.program_digest,
+            code_digest=hashlib.sha256(source.code.encode("utf-8")).hexdigest(),
+            tool_manifest_digest=plan.plan_hash,
+            output_schema=spec.output_schema,
+            executor_id=executor_id,
+            executor_instance_id=executor_instance_id,
+        )
+        python_execute = registry.get("python_execute")
+        contract = (
+            python_execute.definition
+            if python_execute is not None and python_execute.definition.source.type == "executor"
+            else PYTHON_EXECUTE_TOOL
+        )
+        dispatch: dict[str, Any] = {
+            "description": description[:8192],
+            "code": source.code,
+            "limits": spec.limits.model_dump(exclude_none=True),
+            "assets": source.assets,
+            "modules": source.modules,
+            "environment": (
+                {
+                    "key": spec.environment_key,
+                    "requirements": spec.dependencies,
+                    "requires_python": spec.requires_python,
+                }
+                if spec.dependencies
+                else None
+            ),
+            "requires_python": spec.requires_python,
+            "credentials": [item.model_dump(mode="json") for item in spec.credentials],
+            "contract_hash": (
+                contract.descriptor.schema_hash if contract.descriptor is not None else None
+            ),
+        }
+        return binding, plan, dispatch
 
     def _program_tool_rpc_handler(
         self, connection: Any
@@ -28088,12 +28533,18 @@ class AgentLoop:
                 text="Tool is no longer in the effective program plan.",
                 is_error=True,
             ).model_dump(mode="json")
+        validated_arguments = request.arguments
+        if descriptor.name in {"create_workflow", "update_workflow"}:
+            # get_workflow output round-trips here too: null means unset.
+            from cognis.core.workflow_management import workflow_arguments_without_unset
+
+            validated_arguments = workflow_arguments_without_unset(request.arguments)
         # Programs validate against the full Draft 2020-12 schema without
         # fetching external references before the shared argument validation.
         try:
             argument_validator = offline_draft202012_validator(descriptor.input_schema)
             argument_validator.check_schema(descriptor.input_schema)
-            schema_failure = next(iter(argument_validator.iter_errors(request.arguments)), None)
+            schema_failure = next(iter(argument_validator.iter_errors(validated_arguments)), None)
         except (SchemaError, Unresolvable):
             return ProgramToolValue(
                 text="Tool input schema cannot be validated offline.", is_error=True
@@ -28108,7 +28559,7 @@ class AgentLoop:
             ).model_dump(mode="json")
         validation_error = validate_tool_arguments(
             descriptor.name,
-            request.arguments,
+            validated_arguments,
             schema=descriptor.input_schema,
         )
         if validation_error is not None:
@@ -28174,24 +28625,26 @@ class AgentLoop:
         linkage: ProgramEventMetadata | None = None
         child_call_event_emitted = False
         child_result_event_emitted = False
+        child_result_recorded = False
+        # Certainty is about effects: a call that cannot change state leaves
+        # nothing to reconcile, so only a mutation's lost outcome is unknown.
+        child_read_only = False
         child_started_at = monotonic()
 
-        async def emit_failed_child_result(message: str) -> None:
-            nonlocal child_result_event_emitted
-            if (
-                child is None
-                or linkage is None
-                or not child_call_event_emitted
-                or child_result_event_emitted
-            ):
-                return
+        async def emit_failed_child_result(message: str, outcome_certainty: str) -> bool:
+            """Record the failed child's result; False while its call record stays unpaired."""
+            nonlocal child_result_event_emitted, child_result_recorded
+            if child is None or linkage is None or not child_call_event_emitted:
+                return True
+            if child_result_event_emitted:
+                return child_result_recorded
             from cognis.models.tool import ToolResult
 
             failure = ToolResult(
                 output=message,
                 is_error=True,
                 duration_ms=max(0, int((monotonic() - child_started_at) * 1000)),
-                metadata={"outcome_certainty": "unknown"},
+                metadata={"outcome_certainty": outcome_certainty},
             )
             try:
                 persisted = await asyncio.shield(
@@ -28216,7 +28669,7 @@ class AgentLoop:
                     "parent_call_id": linkage.parent_call_id,
                     "program_id": linkage.program_id,
                     "kernel_generation": linkage.kernel_generation,
-                    "outcome_certainty": "unknown",
+                    "outcome_certainty": outcome_certainty,
                     "caller": {
                         "type": "program",
                         "program_id": linkage.program_id,
@@ -28229,10 +28682,13 @@ class AgentLoop:
                 }
             )
             child_result_event_emitted = True
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.shield(
                     self._flush_events_incremental(ctx, events, reason="program_tool_result")
                 )
+            except Exception:
+                return False
+            child_result_recorded = True
             if ctx.on_tool_result_callback is not None:
                 with contextlib.suppress(Exception):
                     await _emit_tool_result_callback(
@@ -28249,6 +28705,7 @@ class AgentLoop:
                         turn_cycle_index=ctx.current_turn_cycle_index,
                         runtime_metadata=linkage,
                     )
+            return True
 
         async with invocation.admission_lock:
             if invocation.active_children < invocation.max_concurrency:
@@ -28307,13 +28764,19 @@ class AgentLoop:
                     program_id=request.program_id,
                     kernel_generation=request.kernel_generation,
                 )
+                child_metadata: dict[str, Any] = {"_program_caller": caller}
+                if invocation.program_plan.read_only_required:
+                    # The plan admits tools with a read operation; the router
+                    # holds each call to one.
+                    child_metadata["read_only_required"] = True
                 child = ToolCall(
                     call_id=call_id,
                     name=current_descriptor.name,
                     arguments=request.arguments,
                     execution_scope_id=program_context.scope_id,
-                    runtime_metadata={"_program_caller": caller},
+                    runtime_metadata=child_metadata,
                 )
+                child_read_only = _tool_is_read_only(child.name, registry, child.arguments)
                 events: list[SessionEvent] = []
                 _append_tool_call_event(
                     events,
@@ -28450,68 +28913,17 @@ class AgentLoop:
                 stored_output = (result.metadata or {}).get("stored_output")
                 persisted = await self.persist_controller_tool_output(ctx, child, result)
                 metadata = persisted.metadata or {}
+                # A write that timed out may still have happened.
                 outcome_certainty = (
-                    "unknown" if metadata.get("outcome_certainty") == "unknown" else "known"
-                )
-                if outcome_certainty == "unknown":
-                    invocation.uncertain = True
-                events = []
-                _append_tool_result_event(
-                    events,
-                    child,
-                    persisted.output,
-                    persisted.is_error,
-                    duration_ms=persisted.duration_ms,
-                    tool_id=current_descriptor.tool_id,
-                    has_full_output=bool((persisted.metadata or {}).get("has_full_output", False)),
-                    recovery_call_id=(persisted.metadata or {}).get("recovery_call_id"),
-                    output_size=(persisted.metadata or {}).get(
-                        "output_size", len(persisted.output)
-                    ),
-                    agent_visible_truncated=bool(
-                        (persisted.metadata or {}).get("agent_visible_truncated", False)
-                    ),
-                    controller_turn_id=ctx.turn_id,
-                    turn_cycle_index=ctx.current_turn_cycle_index,
-                )
-                events[-1].data.update(
-                    {
-                        "parent_call_id": invocation.parent_call.call_id,
-                        "program_id": request.program_id,
-                        "kernel_generation": request.kernel_generation,
-                        "caller": {
-                            "type": "program",
-                            "program_id": request.program_id,
-                            "parent_call_id": invocation.parent_call.call_id,
-                        },
-                        "program": {
-                            "execution_id": request.execution_id,
-                            "sequence": sequence,
-                        },
-                        "outcome_certainty": outcome_certainty,
-                    }
-                )
-                child_result_event_emitted = True
-                await self._flush_events_incremental(ctx, events, reason="program_tool_result")
-                if ctx.on_tool_result_callback is not None:
-                    await _emit_tool_result_callback(
-                        ctx.on_tool_result_callback,
-                        call_id=child.call_id,
-                        tool_name=child.name,
-                        result=persisted.output,
-                        is_error=persisted.is_error,
-                        duration_ms=persisted.duration_ms,
-                        evaluation=metadata.get("evaluation"),
-                        attachments=persisted.attachments or [],
-                        file_diffs=(
-                            metadata.get("file_diffs")
-                            if isinstance(metadata.get("file_diffs"), list)
-                            else []
-                        ),
-                        presentation=metadata.get("presentation"),
-                        turn_cycle_index=ctx.current_turn_cycle_index,
-                        runtime_metadata=linkage,
+                    "unknown"
+                    if not child_read_only
+                    and (
+                        metadata.get("outcome_certainty") == "unknown"
+                        or metadata.get("uncertain") is True
+                        or metadata.get("code") == "tool_execution_timeout"
                     )
+                    else "known"
+                )
                 truncated = (
                     bool(metadata.get("agent_visible_truncated", False))
                     or metadata.get("producer_truncated") is True
@@ -28537,60 +28949,72 @@ class AgentLoop:
                     else None
                 )
                 output_schema = current_descriptor.output_schema
-                format_kind = "text"
                 data: Any = None
-                if isinstance(output_schema, dict) and not truncated:
-                    try:
-                        data = json.loads(program_text)
-                    except (TypeError, ValueError, RecursionError):
-                        value = ProgramToolValue(
-                            text="Tool output was not valid JSON for its declared output schema.",
-                            call_id=child.call_id,
-                            attachments=persisted.attachments or [],
-                            is_error=True,
-                            outcome_certainty=outcome_certainty,
-                        )
+                wrapped_text = is_wrapped_text_output(output_schema)
+                # MCP structured content is the complete typed result, and the
+                # text may only preview it. Runtimes that take complete results
+                # get it; older ones keep the parsed preview.
+                structured = (
+                    persisted.structured_content
+                    if full_results and not wrapped_text and not persisted.is_error
+                    else None
+                )
+                schema_checked = (
+                    isinstance(output_schema, dict)
+                    and not wrapped_text
+                    and not persisted.is_error
+                    and (structured is not None or not truncated)
+                )
+                invalid_output: str | None = None
+                if schema_checked:
+                    assert isinstance(output_schema, dict)
+                    if structured is not None:
+                        data = structured
                     else:
-                        from cognis.json_schema import offline_draft202012_validator
+                        try:
+                            data = json.loads(program_text)
+                        except (TypeError, ValueError, RecursionError):
+                            invalid_output = (
+                                "Tool output was not valid JSON for its declared output schema."
+                            )
+                    if invalid_output is None:
+                        from cognis.json_schema import offline_declared_dialect_validator
 
                         failures = list(
-                            offline_draft202012_validator(output_schema).iter_errors(data)
+                            offline_declared_dialect_validator(output_schema).iter_errors(data)
                         )
                         if failures:
-                            value = ProgramToolValue(
-                                text="Tool output did not match its declared output schema.",
-                                call_id=child.call_id,
-                                attachments=persisted.attachments or [],
-                                is_error=True,
-                                outcome_certainty=outcome_certainty,
-                            )
-                        else:
-                            format_kind = "structured"
-                            value = ProgramToolValue(
-                                data=data,
-                                text=program_text,
-                                format=format_kind,
-                                call_id=child.call_id,
-                                attachments=persisted.attachments or [],
-                                truncated=False,
-                                recovery_reference=metadata.get("recovery_call_id"),
-                                is_error=persisted.is_error,
-                                outcome_certainty=outcome_certainty,
-                                trust=trust,
-                            )
+                            invalid_output = "Tool output did not match its declared output schema."
+                elif structured is not None:
+                    data = structured
                 else:
                     # Tools without an output schema still often return JSON;
                     # programs get it parsed when the complete output is a
                     # JSON object or array.
                     data = (
                         _program_json_payload(program_text)
-                        if value_trust and not truncated
+                        if value_trust and not truncated and not wrapped_text
                         else None
                     )
+                if invalid_output is not None and not child_read_only:
+                    # The write ran, but nothing says what it did: reconcile it
+                    # rather than let a caught error invite a duplicate.
+                    outcome_certainty = "unknown"
+                if outcome_certainty == "unknown":
+                    invocation.uncertain = True
+                if invalid_output is not None:
+                    value = ProgramToolValue(
+                        text=invalid_output,
+                        call_id=child.call_id,
+                        attachments=persisted.attachments or [],
+                        is_error=True,
+                        outcome_certainty=outcome_certainty,
+                    )
+                else:
                     value = ProgramToolValue(
                         data=data,
                         text=program_text,
-                        format="text" if data is None else "structured",
+                        format="structured" if schema_checked or data is not None else "text",
                         call_id=child.call_id,
                         attachments=persisted.attachments or [],
                         truncated=truncated,
@@ -28601,33 +29025,110 @@ class AgentLoop:
                     )
                 if full_results:
                     value = _program_value_within_input_budget(value)
+                # The audit records what the program saw: a result that broke the
+                # declared schema is the error the program received, not success.
+                events = []
+                _append_tool_result_event(
+                    events,
+                    child,
+                    persisted.output,
+                    persisted.is_error or invalid_output is not None,
+                    duration_ms=persisted.duration_ms,
+                    tool_id=current_descriptor.tool_id,
+                    has_full_output=bool(metadata.get("has_full_output", False)),
+                    recovery_call_id=metadata.get("recovery_call_id"),
+                    output_size=metadata.get("output_size", len(persisted.output)),
+                    agent_visible_truncated=bool(metadata.get("agent_visible_truncated", False)),
+                    controller_turn_id=ctx.turn_id,
+                    turn_cycle_index=ctx.current_turn_cycle_index,
+                )
+                events[-1].data.update(
+                    {
+                        "parent_call_id": invocation.parent_call.call_id,
+                        "program_id": request.program_id,
+                        "kernel_generation": request.kernel_generation,
+                        "caller": {
+                            "type": "program",
+                            "program_id": request.program_id,
+                            "parent_call_id": invocation.parent_call.call_id,
+                        },
+                        "program": {
+                            "execution_id": request.execution_id,
+                            "sequence": sequence,
+                        },
+                        "outcome_certainty": outcome_certainty,
+                        **({"program_error": invalid_output} if invalid_output is not None else {}),
+                    }
+                )
+                child_result_event_emitted = True
+                await self._flush_events_incremental(ctx, events, reason="program_tool_result")
+                child_result_recorded = True
+                if ctx.on_tool_result_callback is not None:
+                    await _emit_tool_result_callback(
+                        ctx.on_tool_result_callback,
+                        call_id=child.call_id,
+                        tool_name=child.name,
+                        result=persisted.output,
+                        is_error=persisted.is_error or invalid_output is not None,
+                        duration_ms=persisted.duration_ms,
+                        evaluation=metadata.get("evaluation"),
+                        attachments=persisted.attachments or [],
+                        file_diffs=(
+                            metadata.get("file_diffs")
+                            if isinstance(metadata.get("file_diffs"), list)
+                            else []
+                        ),
+                        presentation=metadata.get("presentation"),
+                        turn_cycle_index=ctx.current_turn_cycle_index,
+                        runtime_metadata=linkage,
+                    )
         except asyncio.CancelledError:
-            unknown_outcome = child_call_event_emitted
-            if unknown_outcome:
+            effects_unknown = child_call_event_emitted and not child_read_only
+            if effects_unknown:
                 invocation.uncertain = True
+            # Unresolved until the failure is recorded: a read whose call record
+            # has no result must not let the program complete as if settled.
             value = ProgramToolValue(
                 text="Program child call was cancelled.",
                 call_id=child.call_id if child is not None else None,
                 is_error=True,
-                outcome_certainty="unknown" if unknown_outcome else "known",
+                outcome_certainty="unknown" if child_call_event_emitted else "known",
             )
             with contextlib.suppress(Exception):
-                await asyncio.shield(emit_failed_child_result("Program child call was cancelled."))
+                recorded = await asyncio.shield(
+                    emit_failed_child_result(
+                        "Program child call was cancelled.",
+                        "unknown" if effects_unknown else "known",
+                    )
+                )
+                if recorded and not effects_unknown:
+                    value = value.model_copy(update={"outcome_certainty": "known"})
+            if value.outcome_certainty == "unknown":
+                invocation.uncertain = True
             raise
         except Exception as exc:
-            unknown_outcome = child_call_event_emitted
-            if unknown_outcome:
+            effects_unknown = child_call_event_emitted and not child_read_only
+            if effects_unknown:
                 invocation.uncertain = True
             value = ProgramToolValue(
                 text=f"Program child call was rejected: {str(exc)[:500]}",
                 call_id=child.call_id if child is not None else None,
                 is_error=True,
-                outcome_certainty="unknown" if unknown_outcome else "known",
+                outcome_certainty="unknown" if child_call_event_emitted else "known",
             )
             with contextlib.suppress(Exception):
-                await emit_failed_child_result(
-                    f"Program child call failed with unknown outcome: {type(exc).__name__}."
+                recorded = await emit_failed_child_result(
+                    (
+                        f"Program child call failed with unknown outcome: {type(exc).__name__}."
+                        if effects_unknown
+                        else f"Program child call failed: {type(exc).__name__}."
+                    ),
+                    "unknown" if effects_unknown else "known",
                 )
+                if recorded and not effects_unknown:
+                    value = value.model_copy(update={"outcome_certainty": "known"})
+            if value.outcome_certainty == "unknown":
+                invocation.uncertain = True
         finally:
             async with invocation.admission_lock:
                 if active_slot:
@@ -28791,15 +29292,15 @@ class AgentLoop:
         persisted_anchors: list[dict[str, Any]] = []
         artifact_id: str | None = None
         if (stored_output or raw_output) and self.tool_output_store is not None:
-            output_persisted, persisted_anchors = await self._save_tool_output_if_available(
-                tool_call.call_id,
-                result,
-                tool_call.name,
-            )
-            artifact_id = await self._save_tool_output_artifact_if_available(
+            (
+                output_persisted,
+                persisted_anchors,
+                artifact_id,
+            ) = await self._save_tool_output_if_available(
                 ctx,
                 tool_call.call_id,
                 result,
+                tool_call.name,
             )
 
         metadata.pop("_raw_output", None)
@@ -28841,7 +29342,9 @@ class AgentLoop:
 
     def _tool_safe_for_same_executor_retry(self, registered: Any | None) -> bool:
         definition = getattr(registered, "definition", None)
-        if definition is None:
+        if definition is None or is_skill_program_tool(definition):
+            # A program tool's code can reach the network or the filesystem even
+            # when it declares no side effects; like python_execute, never replay it.
             return False
         explicit_capabilities = getattr(definition, "capabilities", None)
         if not explicit_capabilities:
@@ -29104,6 +29607,11 @@ class AgentLoop:
                     duration_ms=payload.get("duration_ms"),
                     metadata=metadata,
                     attachments=payload.get("attachments"),
+                    structured_content=(
+                        payload.get("structured_content")
+                        if isinstance(payload.get("structured_content"), dict)
+                        else None
+                    ),
                 )
                 finalize = getattr(self.tool_router, "finalize_recovered_executor_result", None)
                 if finalize is None or registered is None:
@@ -29705,7 +30213,7 @@ class AgentLoop:
                     output_chunk_callback=output_chunk_callback,
                     before_executor_send=_before_retry_send,
                     after_executor_send=_after_retry_send,
-                    workflow_step_scope=ctx.workflow_step_scope,
+                    workflow_step_scope=self._declared_step_scope(ctx, tc),
                     workflow_executor_id=getattr(conn, "executor_id", None),
                     turn_id=ctx.turn_id,
                     **(
@@ -30181,14 +30689,11 @@ class AgentLoop:
         output_persisted = False
         persisted_anchors: list[dict[str, Any]] = []
         if (stored_output or raw_output) and self.tool_output_store is not None:
-            output_persisted, persisted_anchors = await self._save_tool_output_if_available(
-                tc.call_id, result, tc.name
-            )
-            tool_output_artifact_id = await self._save_tool_output_artifact_if_available(
-                ctx,
-                tc.call_id,
-                result,
-            )
+            (
+                output_persisted,
+                persisted_anchors,
+                tool_output_artifact_id,
+            ) = await self._save_tool_output_if_available(ctx, tc.call_id, result, tc.name)
 
         agent_visible_output, agent_visible_truncated = middle_truncate(
             result.output,
@@ -30263,19 +30768,27 @@ class AgentLoop:
             for name in materializable_anchor_names
             if recovery_call_id
         ]
-        ctx.authorized_lazy_artifact_refs.update(safe_lazy_refs)
+        for ref in safe_lazy_refs:
+            _bind_lazy_artifact_ref(ctx, ref, None)
         recovered_lazy_refs = (
             result.metadata.get("recovered_lazy_artifact_refs") if result.metadata else None
+        )
+        recovered_conversation_id = (
+            result.metadata.get("recovered_lazy_artifact_conversation_id")
+            if result.metadata
+            else None
         )
         if (
             tc.name == "get_task_step_logs"
             and result.metadata
             and result.metadata.get("controller_recovered_lazy_refs") is True
             and isinstance(recovered_lazy_refs, list)
+            and isinstance(recovered_conversation_id, str)
         ):
-            ctx.authorized_lazy_artifact_refs.update(
-                ref for ref in recovered_lazy_refs if isinstance(ref, str) and ref.strip()
-            )
+            for ref in recovered_lazy_refs:
+                if isinstance(ref, str) and ref.strip():
+                    # The task step's conversation saved the output, not this one.
+                    _bind_lazy_artifact_ref(ctx, ref, recovered_conversation_id)
         anchor_projections = public_anchor_projections(persisted_anchors)
         lazy_ref_by_anchor = {ref.rsplit(":", 1)[-1]: ref for ref in safe_lazy_refs}
         for projection in anchor_projections:
@@ -30353,6 +30866,10 @@ class AgentLoop:
                 result.metadata.get("stored_output_size") if result.metadata else None
             ),
         }
+        if presentation_meta["controller_recovered_lazy_refs"] and isinstance(
+            recovered_conversation_id, str
+        ):
+            presentation_meta["recovered_lazy_artifact_conversation_id"] = recovered_conversation_id
         materialized_artifact_evidence: dict[str, str] = {}
         if tc.name == "artifact_read" and not result.is_error and result.metadata:
             artifact_id = result.metadata.get("artifact_id")
@@ -33178,7 +33695,11 @@ class AgentLoop:
                 if step_run is not None and isinstance(step_run.deliverable_id, str)
                 else None
             )
-        if row is None or row.step_run_id != deliverable_step_run_id or row.status == "superseded":
+        if (
+            row is None
+            or row.step_run_id != deliverable_step_run_id
+            or row.status not in DELIVERABLE_LIVE_STATUSES
+        ):
             self._clear_cached_deliverable(ctx)
             return None
         if self.artifact_store is not None:
@@ -33988,6 +34509,43 @@ class AgentLoop:
                 exc_info=True,
             )
 
+    @staticmethod
+    def _declared_step_scope(ctx: StepContext, tc: ToolCall) -> WorkflowStepScope | None:
+        """Return the step scope a call declares; a program's nested calls declare none.
+
+        The scope binds the step's own call. Each nested call of a workflow
+        program is evaluated by Intaris as an ordinary call of the step session.
+        """
+        if "_program_caller" in (tc.runtime_metadata or {}):
+            return None
+        return ctx.workflow_step_scope
+
+    @staticmethod
+    def _agent_creation_origin(ctx: StepContext) -> str:
+        """Return the provenance of tasks, schedules and workflow edits this turn makes."""
+        origin = ctx.user_origin
+        return agent_creation_origin(
+            RuntimeAccessContext(
+                user_email=ctx.session.user_email,
+                agent_id=ctx.agent.agent_id,
+                agent_owner_email=ctx.agent.owner_email,
+                agent_type=ctx.agent.agent_type,
+                session_id=ctx.session.session_id,
+                conversation_id=ctx.conversation.conversation_id,
+                task_id=ctx.task_id,
+                step_run_id=ctx.step_run_id,
+                parent_session_id=getattr(ctx.session, "parent_session_id", None),
+                delegation_mode=getattr(ctx.session, "delegation_mode", None),
+                workflow_step=bool(ctx.task_id or ctx.step_run_id),
+            ),
+            ctx.conversation.context,
+            # The owner's authenticated input, or a follow-up of a chain it started.
+            owner_admitted=(
+                origin is not None and origin.authenticated and not origin.system_initiated
+            )
+            or ctx.owner_chain,
+        )
+
     def _tool_runtime_metadata(self, ctx: StepContext) -> dict[str, Any]:
         metadata: dict[str, Any] = {}
         runtime_agent = ctx.executor_agent or ctx.agent
@@ -34051,6 +34609,7 @@ class AgentLoop:
             "platform_data": dict(ctx.conversation.context.platform_data or {}),
         }
         metadata["authorized_lazy_artifact_refs"] = sorted(ctx.authorized_lazy_artifact_refs)
+        metadata["lazy_artifact_ref_conversations"] = dict(ctx.lazy_artifact_ref_conversations)
         return metadata
 
     @staticmethod
@@ -34077,9 +34636,14 @@ class AgentLoop:
         metadata = self._tool_runtime_metadata(ctx)
         metadata["tool_call_id"] = tool_call.call_id
         metadata["tool_name"] = tool_call.name
+        if tool_call.name == "manage_schedules":
+            # The router-owned schedule tool cannot see the turn's admission.
+            metadata["agent_creation_origin"] = self._agent_creation_origin(ctx)
         for key in ("executor_retry_attempt", "_bash_retryable"):
             if key in tool_call.runtime_metadata:
                 metadata[key] = tool_call.runtime_metadata[key]
+        if tool_call.runtime_metadata.get("read_only_required") is True:
+            metadata["read_only_required"] = True
         from cognis.core.guardrails_context import loaded_skills_context, recent_outcomes
 
         snapshots = self.session_cache.get_loaded_skill_snapshots(ctx.session.session_id)
@@ -34988,6 +35552,7 @@ class AgentLoop:
             project_context=ctx.project_context,
             step=ctx.step_definition,
             step_prompt=ctx.step_definition.prompt,
+            rendered_step_prompt=ctx.rendered_step_prompt,
             prior_output_text=self._format_prior_step_outputs(ctx),
             todos=ctx.todos,
             reviewer_feedback=getattr(state, "last_evaluation_feedback", None),
@@ -35477,7 +36042,28 @@ class AgentLoop:
                 continue
             if not self._controller_tool_in_scope(ctx, tool_def):
                 continue
-            if not task_control_surface and is_task_tool(tool_def.name):
+            if (
+                orchestration_mode == OrchestrationMode.TASK_PRIMARY
+                and (is_task_tool(tool_def.name) or is_workflow_tool(tool_def.name))
+                and (
+                    not step_profile_allows_tool(tool_def, self._tool_profile(ctx))
+                    or (
+                        tool_def.name not in TASK_STATUS_READ_TOOL_NAMES
+                        and not self._task_step_acts_for_owner(ctx)
+                    )
+                )
+            ):
+                # A step or task profile's exclusions remove task-step management;
+                # only the owner's own agent manages the owner's tasks and workflows.
+                continue
+            if not task_control_surface and (
+                is_task_tool(tool_def.name)
+                or (
+                    orchestration_mode == OrchestrationMode.TASK_PRIMARY
+                    and is_workflow_tool(tool_def.name)
+                )
+            ):
+                # Search-only: most steps never manage tasks or workflows.
                 _defer(tool_def)
             else:
                 tools.append(_to_schema(tool_def))
@@ -36435,13 +37021,16 @@ class AgentLoop:
         Task-tool recovery and deterministic ``tool_call`` steps dispatch before
         (or without) the exposure pass that normally resolves the profile and
         classifies the inventory. Without this they would judge calls by a
-        replica's older profile snapshot or by unclassified definitions. Raises
+        replica's older profile snapshot or by unclassified definitions. Program
+        steps always need the classified inventory: their nested tools are
+        admitted by the same classification the program plan applies. Raises
         ``StepProfileUnavailableError`` when a referenced profile is gone, so
         callers can fail before recording a dispatch.
         """
 
         profile = await self._resolve_turn_tool_profile(ctx)
-        if not step_profile_is_hard(profile) or ctx.classified_tool_definitions:
+        program_step = getattr(ctx.step_definition, "type", None) == "program"
+        if ctx.classified_tool_definitions or not (step_profile_is_hard(profile) or program_step):
             return
         inventory = self._get_tool_registry(ctx).list_tools()
         if self._session_factory is not None:

@@ -16,10 +16,12 @@ from typing import Any
 async def prepare_skill_assets(params: dict[str, Any]) -> dict[str, Any]:
     """Verify and atomically cache a version-pinned bundle on this executor."""
     result = await asyncio.to_thread(_prepare_skill_assets, params)
+    # A <name>.cognis.py tool file runs only in its own program environment,
+    # prepared by its approved call, never in the skill's shared environment.
     scripts = {
         asset["filename"]: base64.b64decode(asset["content_b64"], validate=True)
         for asset in params["assets"]
-        if asset["filename"].endswith(".py")
+        if asset["filename"].endswith(".py") and not asset["filename"].endswith(".cognis.py")
     }
     if scripts:
         from cognis.executor.skill_python import prepare_python_environment

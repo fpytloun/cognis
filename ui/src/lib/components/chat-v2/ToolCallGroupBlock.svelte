@@ -49,6 +49,12 @@
     searchSelectedId !== null && row.items.some((item: ToolGroupRow['items'][number]) => item.id === searchSelectedId)
   );
 
+  // A group that opened because its code was running closes a moment after the
+  // run finishes, as a reload would show it, unless the user has chosen.
+  const AUTO_COLLAPSE_DELAY_MS = 4000;
+  let autoOpened = false;
+  let collapseTimer: number | null = null;
+
   $effect(() => {
     if (initializedGroupId !== row.id) {
       const remembered = untrack(() => disclosures?.read('tool_group', memberIds));
@@ -60,7 +66,30 @@
     if (userChoice !== undefined) disclosures?.remember('tool_group', memberIds, userChoice);
     if (selectedChildVisible || (row.defaultExpanded && userChoice === undefined)) {
       expanded = true;
+      if (row.defaultExpanded) autoOpened = true;
     }
+  });
+
+  $effect(() => {
+    if (row.defaultExpanded) {
+      // Running again (another call joined): wait for this run to finish.
+      if (collapseTimer !== null) window.clearTimeout(collapseTimer);
+      collapseTimer = null;
+      return;
+    }
+    if (!autoOpened || userChoice !== undefined || collapseTimer !== null) return;
+    collapseTimer = window.setTimeout(() => {
+      collapseTimer = null;
+      autoOpened = false;
+      if (userChoice === undefined && !selectedChildVisible) {
+        instantDisclosure = false;
+        expanded = false;
+      }
+    }, AUTO_COLLAPSE_DELAY_MS);
+  });
+
+  $effect(() => () => {
+    if (collapseTimer !== null) window.clearTimeout(collapseTimer);
   });
 
   function toggleExpanded(): void {

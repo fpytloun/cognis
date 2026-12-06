@@ -479,6 +479,10 @@ class InferenceRecovery:
                             recoverable = category in _RECOVERABLE
                             quota = category == "quota_exhausted"
                             reset_after = _retry_after(payload)
+                            # A recorded limit owns a known reset. Copying it into the
+                            # route circuit would keep blocking after the account
+                            # limit is lifted (clear_account_limits).
+                            circuit_block = reset_after
                             if quota or (category == "rate_limit" and reset_after):
                                 limit_key = (
                                     candidate.account_fingerprint
@@ -490,7 +494,9 @@ class InferenceRecovery:
                                         await self.availability.limit(
                                             limit_key,
                                             block_seconds=reset_after or policy.cooldown_seconds,
+                                            account=candidate.account_fingerprint,
                                         )
+                                        circuit_block = 0
                                     except RedisUnavailableError:
                                         logger.warning("Unable to report shared inference limit")
                             if committed:
@@ -500,7 +506,7 @@ class InferenceRecovery:
                                         permit,
                                         policy,
                                         request_id=request_id,
-                                        retry_after_seconds=_retry_after(payload),
+                                        retry_after_seconds=circuit_block,
                                         failure_category=str(category),
                                     )
                                 raise self._exhausted(exc) from exc
@@ -529,7 +535,7 @@ class InferenceRecovery:
                                     permit,
                                     policy,
                                     request_id=request_id,
-                                    retry_after_seconds=_retry_after(payload),
+                                    retry_after_seconds=circuit_block,
                                     failure_category=str(category),
                                 )
                                 break

@@ -7,10 +7,12 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.schedule_management import next_fire_for_update
 from cognis.core.scheduler import Scheduler
 from cognis.models.schedule import (
     ScheduleModel,
@@ -527,6 +529,7 @@ async def test_scheduler_task_failure_propagates_to_schedule_state(
         source_ref="sched_1",
         status="failed",
         result_summary="LLMStreamProviderError: usage_limit_reached",
+        attempt_number=1,
         created_at=datetime(2026, 5, 4, 7, 1, tzinfo=UTC),
     )
     sched_row = _schedule_row(consecutive_errors=1)
@@ -547,6 +550,7 @@ async def test_scheduler_task_failure_propagates_to_schedule_state(
     bus.subscribe_all(_capture)
     monkeypatch.setattr("cognis.core.scheduler.get_task", _get_task)
     monkeypatch.setattr("cognis.core.scheduler.get_schedule", _get_schedule)
+    monkeypatch.setattr("cognis.core.scheduler.list_step_runs_for_task", AsyncMock(return_value=[]))
 
     scheduler = Scheduler.__new__(Scheduler)
     scheduler._db_session = lambda: _Session()  # type: ignore[attr-defined]
@@ -567,9 +571,66 @@ async def test_scheduler_task_failure_propagates_to_schedule_state(
     assert events[-1].data["task_id"] == "task_1"
 
 
+def _step_run(
+    status: str = "failed", attempt_number: int = 1, **runtime_info: Any
+) -> SimpleNamespace:
+    return SimpleNamespace(attempt_number=attempt_number, status=status, runtime_info=runtime_info)
+
+
+_WRITE_PROGRAM = {"program_execution": True, "allow_side_effects": True}
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("step_runs", "retried"),
+    [
+        ([], True),
+        # A read-only program or tool may run again.
+        ([_step_run(program_execution=True, allow_side_effects=False, error="x")], True),
+        ([_step_run(tool_error=True, error="x")], True),
+        # A write tool that reported an error or timed out may still have applied.
+        ([_step_run(allow_side_effects=True, tool_error=True, error="x")], False),
+        (
+            [
+                _step_run(
+                    allow_side_effects=True,
+                    tool_error=True,
+                    error="Tool execution timed out.",
+                    dispatch_started=True,
+                )
+            ],
+            False,
+        ),
+        # A failed write program may have applied earlier nested writes ...
+        ([_step_run(**_WRITE_PROGRAM, error="x")], False),
+        # ... also when on_error skipped or continued past it.
+        ([_step_run("skipped", **_WRITE_PROGRAM, error="x")], False),
+        ([_step_run("skipped", allow_side_effects=True, ambiguous_side_effect=True)], False),
+        # A write whose outcome is unknown needs reconciliation first.
+        ([_step_run(allow_side_effects=True, ambiguous_side_effect=True)], False),
+        # A dispatched write that never recorded its outcome (crash while
+        # recording, or interrupted while running) is not known to have failed.
+        ([_step_run(**_WRITE_PROGRAM)], False),
+        ([_step_run("running", **_WRITE_PROGRAM)], False),
+        ([_step_run(allow_side_effects=True, dispatch_started=True)], False),
+        # A completed write program has a known outcome; the task reruns as before.
+        ([_step_run("approved", **_WRITE_PROGRAM), _step_run(error="later")], True),
+        # fail_on_error: false continues past a write tool error or timeout.
+        (
+            [
+                _step_run("approved", allow_side_effects=True, tool_error=True),
+                _step_run(error="later"),
+            ],
+            False,
+        ),
+        # A write step that never dispatched applied nothing.
+        ([_step_run(**_WRITE_PROGRAM, error="x", dispatch_started=False)], True),
+        # Only the failed attempt counts.
+        ([_step_run(attempt_number=0, **_WRITE_PROGRAM, error="x")], True),
+    ],
+)
 async def test_scheduler_task_failure_retries_when_enabled(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, step_runs: list[Any], retried: bool
 ) -> None:
     task_row = SimpleNamespace(
         task_id="task_1",
@@ -577,6 +638,7 @@ async def test_scheduler_task_failure_retries_when_enabled(
         source_ref="sched_1",
         status="failed",
         result_summary="failed",
+        attempt_number=1,
         created_at=datetime(2026, 5, 4, 7, 1, tzinfo=UTC),
     )
     sched_row = _schedule_row(consecutive_errors=0, retry_failed_tasks=True)
@@ -589,6 +651,9 @@ async def test_scheduler_task_failure_retries_when_enabled(
 
     monkeypatch.setattr("cognis.core.scheduler.get_task", _get_task)
     monkeypatch.setattr("cognis.core.scheduler.get_schedule", _get_schedule)
+    monkeypatch.setattr(
+        "cognis.core.scheduler.list_step_runs_for_task", AsyncMock(return_value=step_runs)
+    )
     scheduler = Scheduler.__new__(Scheduler)
     scheduler._db_session = lambda: _Session()  # type: ignore[attr-defined]
     scheduler._event_bus = EventBus()  # type: ignore[attr-defined]
@@ -600,7 +665,7 @@ async def test_scheduler_task_failure_retries_when_enabled(
         Event(type=EventType.TASK_FAILED, data={"task_id": "task_1"})
     )
 
-    assert fire_store.projections[0]["next_fire_at"] != sched_row.next_fire_at
+    assert (fire_store.projections[0]["next_fire_at"] != sched_row.next_fire_at) is retried
 
 
 @pytest.mark.asyncio
@@ -653,6 +718,7 @@ async def test_scheduler_projects_older_task_terminal_event_once(
         source_ref="sched_1",
         status="failed",
         result_summary="old failure",
+        attempt_number=1,
         created_at=datetime(2026, 5, 4, 7, 0, tzinfo=UTC),
     )
     sched_row = _schedule_row(
@@ -676,6 +742,7 @@ async def test_scheduler_projects_older_task_terminal_event_once(
     bus.subscribe_all(_capture)
     monkeypatch.setattr("cognis.core.scheduler.get_task", _get_task)
     monkeypatch.setattr("cognis.core.scheduler.get_schedule", _get_schedule)
+    monkeypatch.setattr("cognis.core.scheduler.list_step_runs_for_task", AsyncMock(return_value=[]))
 
     scheduler = Scheduler.__new__(Scheduler)
     scheduler._db_session = lambda: _Session()  # type: ignore[attr-defined]
@@ -994,7 +1061,7 @@ class TestScheduleToolDefinitionOutput:
             last_fired_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
 
-        next_fire = schedule_mod._compute_next_fire_for_update(
+        next_fire = next_fire_for_update(
             existing,
             {
                 "schedule_type": "one_shot",
@@ -1287,6 +1354,14 @@ def _schedule_row(**overrides: Any) -> SimpleNamespace:
         "last_run_status": "success",
         "consecutive_errors": 0,
         "disabled_reason": None,
+        "precheck": False,
+        "last_checked_at": None,
+        "last_check_outcome": None,
+        "last_check_summary": None,
+        "consecutive_check_errors": 0,
+        "idle_checks_since_run": 0,
+        "trigger_lineages": None,
+        "recheck_requested_at": None,
         "created_by": "user@example.com",
         "created_at": datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
         "updated_at": datetime(2026, 5, 4, 7, 0, tzinfo=UTC),

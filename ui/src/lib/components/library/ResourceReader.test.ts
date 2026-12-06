@@ -119,6 +119,21 @@ describe('Library reader fullscreen and panels', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
+  it('shows the size of all revisions in Details when the document has them', async () => {
+    mocks.signedUrl.mockResolvedValue({ url: '/file.md' });
+    mocks.textPreview.mockResolvedValue({ content: '# Doc', rich_payload: null, truncated: false });
+    // Shared with the reader, so Details loads no sharing controls.
+    const file = { ...item('text/markdown'), kind: 'artifact' as const, is_readonly: true };
+    const { unmount } = render(ResourceReader, { item: { ...file, revision_count: 12, lineage_original_bytes: 340 * 1024 * 1024 }, sidebarOpen: true });
+    const row = await screen.findByTestId('document-sidebar-storage');
+    expect(row).toHaveTextContent('All revisions');
+    expect(row).toHaveTextContent('12 · 340 MB');
+    unmount();
+    render(ResourceReader, { item: { ...file, revision_count: null, lineage_original_bytes: null }, sidebarOpen: true });
+    await screen.findByTestId('document-sidebar');
+    expect(screen.queryByTestId('document-sidebar-storage')).toBeNull();
+  });
+
   it('opens a document with Details collapsed and stores nothing for the default', async () => {
     localStorage.clear();
     mocks.signedUrl.mockResolvedValue({ url: '/file.md' });

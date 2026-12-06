@@ -4932,6 +4932,7 @@ async def _handle_document_watch(
     connection: AuthenticatedWebSocket,
     message: dict[str, Any],
 ) -> None:
+    from cognis.core.content_access import note_content_access
     from cognis.core.deliverable_reads import readable_deliverables
     from cognis.models.rich_data import WatchDocument
     from cognis.store.queries import get_deliverable_lineage_head
@@ -4956,6 +4957,7 @@ async def _handle_document_watch(
                 session,
                 [definition.deliverable_id],
                 connection.user_email,
+                accessor_conversation_id=definition.accessor_conversation_id,
             )
             if not rows:
                 return None
@@ -4970,10 +4972,12 @@ async def _handle_document_watch(
                     session,
                     [head.deliverable_id],
                     connection.user_email,
+                    accessor_conversation_id=definition.accessor_conversation_id,
                 )
                 if not heads:
                     return None
                 row = heads[head.deliverable_id].row
+        note_content_access("deliverable", row.deliverable_id, "person")
         return row
 
     try:

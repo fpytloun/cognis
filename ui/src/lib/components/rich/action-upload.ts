@@ -1,4 +1,4 @@
-import type { ActionFileRef } from './actions';
+import { actionFileType, type ActionFileRef } from './actions';
 
 /** Stream to the action staging adapter with browser upload progress. */
 export function uploadActionFile(
@@ -13,7 +13,7 @@ export function uploadActionFile(
     const settle = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
     xhr.open('POST', path);
     xhr.withCredentials = credentials;
-    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('Content-Type', actionFileType(file));
     for (const [key, value] of Object.entries(headers)) xhr.setRequestHeader(key, value);
     xhr.upload.onprogress = event => {
       arm();

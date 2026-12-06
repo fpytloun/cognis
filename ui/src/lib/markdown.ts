@@ -347,6 +347,8 @@ function resolveImageToken(src: string, context: MarkdownRenderContext | undefin
   if (!isSafeImageSrc(src)) return null;
   const resolved = context?.resolveImage?.(src);
   if (resolved === null) return null;
+  // Bare artifact IDs are attachment references, not relative image URLs.
+  if (resolved === undefined && /^(?:art|att|img)_[0-9a-f]{32}$/.test(src)) return null;
   const result = typeof resolved === 'string' ? { src: resolved } : resolved ?? { src };
   return isSafeImageSrc(result.src) ? result : null;
 }

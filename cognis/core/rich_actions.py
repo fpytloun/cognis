@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
@@ -20,10 +21,12 @@ from cognis.core.cluster_signals import (
     ClusterSignalScope,
     ClusterSignalService,
 )
+from cognis.core.content_access import note_content_access
 from cognis.core.evaluation_runtime import EvaluationError
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.feedback.primitives import Actor, FeedbackError, digest, encode
 from cognis.core.feedback.service import FeedbackService
+from cognis.core.image_variants import heif_to_jpeg, is_heif
 from cognis.core.project_access import resolve_project_role_by_id
 from cognis.core.rich_data import RichDataService
 from cognis.core.staged_attachments import stage_attachment
@@ -52,6 +55,8 @@ from cognis.models.workflow import (
     WorkflowState,
     pin_effective_workflow,
 )
+from cognis.rendering.render_worker import RenderWorkerError
+from cognis.store.content_liveness import deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.feedback_models import FeedbackSubmissionRow
 from cognis.store.models import (
@@ -70,6 +75,8 @@ from cognis.store.queries import (
     get_deliverable_lineage_head,
     insert_row_if_absent,
 )
+
+logger = logging.getLogger(__name__)
 
 
 async def resolve_action_workflow(
@@ -274,7 +281,11 @@ class RichActions:
                     existing.submission_id,
                 )
             return await self.get(actor, subject_id, run_id)
-        if viewed is None or viewed.lineage_id != head.lineage_id:
+        if (
+            viewed is None
+            or viewed.lineage_id != head.lineage_id
+            or not deliverable_row_is_readable(viewed)
+        ):
             raise FeedbackError(404, "not_found", "Deliverable not found")
         await hydrate_deliverable_payload(head, self.store)
         if admits is not None and not admits(head):
@@ -511,7 +522,10 @@ class RichActions:
         if not 0 <= slot < field.max_files:
             raise FeedbackError(422, "too_many_files", "File slot exceeds the input limit")
         mime = mime.split(";", 1)[0].strip().lower()
-        if not file_mime_allowed(field, mime):
+        # HEIF photos are stored as JPEG, so an input that takes JPEG takes them whatever
+        # type the browser declared; their bytes decide below.
+        converts = file_mime_allowed(field, "image/jpeg")
+        if not (converts or file_mime_allowed(field, mime)):
             raise FeedbackError(422, "invalid_mime", "This file type is not accepted")
         limit = file_size_limit(actor, field)
         if size < 1 or size > limit:
@@ -559,16 +573,57 @@ class RichActions:
             else definition.limit_per_minute or 6,
         )
         total = 0
+        # The first bytes tell a HEIF photo apart whatever type the browser declared.
+        prefix = b""
+        async for chunk in chunks:
+            prefix += chunk
+            if len(prefix) >= 12:
+                break
 
         async def bounded() -> AsyncIterator[bytes]:
             nonlocal total
-            async for chunk in chunks:
+
+            async def received() -> AsyncIterator[bytes]:
+                if prefix:
+                    yield prefix
+                async for chunk in chunks:
+                    yield chunk
+
+            async for chunk in received():
                 total += len(chunk)
                 if total > limit:
                     raise FeedbackError(413, "file_too_large", f"File exceeds {limit} bytes")
                 yield chunk
             if not total:
                 raise FeedbackError(422, "empty_file", "File is empty")
+
+        upload: AsyncIterator[bytes] = bounded()
+        heif = converts and is_heif(prefix)
+        if not heif and not file_mime_allowed(field, mime):
+            raise FeedbackError(422, "invalid_mime", "This file type is not accepted")
+        if heif:
+            original = b"".join([chunk async for chunk in upload])
+            try:
+                converted = await heif_to_jpeg(original)
+            except (TimeoutError, RenderWorkerError) as exc:
+                logger.info(
+                    "Action upload HEIF conversion failed: action=%s input=%s error=%s",
+                    action,
+                    name,
+                    getattr(exc, "category", type(exc).__name__),
+                )
+                raise FeedbackError(
+                    422, "invalid_image", "The photo could not be converted to JPEG"
+                ) from exc
+            del original
+            if len(converted) > limit:
+                raise FeedbackError(413, "file_too_large", f"File exceeds {limit} bytes")
+
+            async def single() -> AsyncIterator[bytes]:
+                yield converted
+
+            upload, mime, size = single(), "image/jpeg", len(converted)
+            filename = (filename.rsplit(".", 1)[0] if "." in filename else filename) + ".jpg"
 
         async def validate_image(row: ArtifactRecordRow) -> None:
             if not mime.startswith("image/"):
@@ -579,7 +634,11 @@ class RichActions:
 
             def verify_image() -> None:
                 with Image.open(io.BytesIO(content)) as image:
-                    if Image.MIME.get(image.format or "") != mime:
+                    # iPhone photos with an HDR gain map are MPO: a JPEG with extra images.
+                    actual = {Image.MIME.get(image.format or "")}
+                    if image.format == "MPO":
+                        actual.add("image/jpeg")
+                    if mime not in actual:
                         raise ValueError("Image MIME does not match its bytes")
                     image.verify()
 
@@ -604,7 +663,7 @@ class RichActions:
                 mime_type=mime,
                 kind="image" if mime.startswith("image/") else "file",
                 size_bytes=size,
-                chunks=bounded(),
+                chunks=upload,
                 owner_email=subject.owner_email,
                 author_email=actor.user_email,
                 purpose="action_input",
@@ -639,6 +698,8 @@ class RichActions:
             row = await db.get(ArtifactRecordRow, artifact_id)
         if row is None or row.purpose != "action_input" or row.status != "attached":
             raise FeedbackError(404, "not_found", "Action file not found")
+        # Signed URLs count when issued; fetching them records nothing.
+        note_content_access("artifact", row.artifact_id, "public" if actor.share_id else "person")
         return {
             "url": self.store.get_public_url(
                 row.namespace,
@@ -861,6 +922,7 @@ class RichActions:
         conversation_id = None
         steps: list[ActionStepResponse] = []
         owner_attention = None
+        error_source = None
         if row.submission_id:
             async with self.factory() as db:
                 submission = await db.get(FeedbackSubmissionRow, row.submission_id)
@@ -909,11 +971,12 @@ class RichActions:
                             (step for step in reversed(recorded) if step.step_name == failed_name),
                             None,
                         )
-                        head = (
-                            (failed.runtime_info or {}).get("revision_conflict_head")
+                        info = (
+                            (failed.runtime_info or {})
                             if failed is not None and failed.status == "failed"
-                            else None
+                            else {}
                         )
+                        head = info.get("revision_conflict_head")
                         if isinstance(head, str) and re.fullmatch(
                             r"(?:art|dlv)_[0-9a-f]{32}", head
                         ):
@@ -921,6 +984,11 @@ class RichActions:
                                 f"Source revision conflict. Latest head: {head}. "
                                 "Refresh and run again."
                             )
+                        elif isinstance(info.get("sql_user_error"), str):
+                            # The document's own check refused the change; its bounded
+                            # error() text is what every reader of the run sees.
+                            row.error = info["sql_user_error"]
+                            error_source = "document"
                     statuses = {step.step_name: step.status for step in recorded}
                     steps = [
                         ActionStepResponse(
@@ -952,6 +1020,7 @@ class RichActions:
                     "steps": steps,
                     "owner_attention": owner_attention,
                     "conversation_id": conversation_id,
+                    "error_source": error_source,
                 }
             )
             await db.commit()

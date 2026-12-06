@@ -21,7 +21,7 @@ from cognis.rendering.rich_visuals import (
     upgrade_legacy_chart_payload,
 )
 from cognis.store.deliverable_storage import DELIVERABLE_CHART_V1_RICH_KEY_PREFIX
-from cognis.store.models import DeliverableRow
+from cognis.store.models import CONTENT_DELETED_STATUS, DeliverableRow
 
 logger = get_logger(__name__)
 
@@ -56,7 +56,7 @@ class _ArtifactStore(Protocol):
         content: bytes,
         content_type: str,
         owner_email: str | None = None,
-    ) -> None: ...
+    ) -> object: ...
 
     async def async_delete(self, namespace: str, object_id: str, filename: str) -> None: ...
 
@@ -321,12 +321,15 @@ class DeliverableChartPayloadMigration:
                         DeliverableRow.deliverable_id == candidate.deliverable_id,
                         DeliverableRow.rich_key == candidate.rich_key,
                         DeliverableRow.rich_hash == candidate.rich_hash,
-                        DeliverableRow.status != "superseded",
+                        # A tombstone's prefix may already be reaped; never write into it.
+                        DeliverableRow.status.not_in(("superseded", CONTENT_DELETED_STATUS)),
                     )
                     .values(
                         rich_key=staged_key,
                         rich_size=len(migrated_bytes),
                         rich_hash=migrated_hash,
+                        # The storage inventory measures the new Rich file.
+                        stored_bytes=None,
                     )
                     .execution_options(synchronize_session=False)
                 )

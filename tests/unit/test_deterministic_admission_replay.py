@@ -588,3 +588,257 @@ async def test_changed_arguments_are_never_replayed_by_restart_or_retry(tmp_path
         assert await _step_run_renders(rt) == dispatched
     finally:
         await rt.db.dispose()
+
+
+_REFUSAL = "Osoba Jan Novák už má vlastního otce (Josef Dvořák); nic nebylo uloženo."
+
+
+_ADD_EVA = "INSERT INTO db.parent VALUES ('Eva Nováková', 'Karel Novák')"
+_ADD_SECOND_FATHER = "INSERT INTO db.parent VALUES ('Jan Novák', 'Josef Dvořák')"
+
+
+async def _guarded_sql_write_interrupted(tmp_path, monkeypatch, insert):
+    """Run a guarded data_sql write; its controller stops once the result is canonical."""
+    import duckdb
+
+    from cognis.core.artifact_revisions import ContentActor, write_artifact_document
+    from cognis.core.evaluation_runtime import EvaluationRuntime
+    from cognis.core.rich_data import RichDataService
+    from cognis.core.tool_output_store import ToolOutputStore
+    from cognis.models.session import SessionModel
+    from cognis.store.queries import create_session
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+
+    rt = await _durable_runtime(tmp_path, monkeypatch)
+    loop = rt.engine._agent_loop
+    loop._session_factory = rt.factory
+    loop.tool_output_store = ToolOutputStore(loop.artifact_store, rt.factory)
+    rt.outputs = loop.tool_output_store
+    rt.pool = EvaluationRuntime(workers=1)
+    rt.service = RichDataService(rt.factory, loop.artifact_store, rt.pool)
+    rt.factory.configure(info={"rich_data_service": rt.service})
+    rt.engine._resolve_step_runtime.return_value.tool_registry.register(
+        RegisteredTool(definition=DATA_SQL_TOOL)
+    )
+    async with rt.factory() as db:
+        # Artifact input grants need the step session to exist.
+        row = await create_session(
+            db,
+            rt.engine._reuse_or_create_step_session.return_value[1].conversation_id,
+            rt.task.created_by,
+            rt.task.agent_id,
+        )
+        row.intaris_session_id = row.session_id
+        await db.commit()
+        session = SessionModel.model_validate(row, from_attributes=True)
+    conversation = rt.engine._reuse_or_create_step_session.return_value[0]
+    rt.engine._reuse_or_create_step_session.return_value = (conversation, session, False)
+    rt.conversation_id = conversation.conversation_id
+    ledger_file = tmp_path / "ledger.duckdb"
+    with duckdb.connect(str(ledger_file)) as connection:
+        connection.execute("CREATE TABLE parent (child VARCHAR, father VARCHAR)")
+        connection.execute("INSERT INTO parent VALUES ('Jan Novák', 'Karel Novák')")
+        connection.execute(
+            "CREATE VIEW v_father_check AS SELECT CASE WHEN count(*) > 1 THEN error('Osoba ' "
+            "|| child || ' už má vlastního otce (' || min(father) || '); nic nebylo uloženo.') "
+            "END AS ok FROM parent GROUP BY child"
+        )
+    ledger, _ = await write_artifact_document(
+        session_factory=rt.factory,
+        artifact_store=loop.artifact_store,
+        actor=ContentActor(session.user_email, session.agent_id, None, None),
+        content=ledger_file.read_bytes(),
+        filename="ledger.duckdb",
+        mime_type="application/vnd.duckdb",
+        kind="file",
+        purpose="artifact_write",
+    )
+    workflow = _executor_step_workflow(
+        {
+            "tool": "data_sql",
+            "allow_side_effects": True,
+            "args": {
+                "sources": {"db": ledger.artifact_id},
+                "sql": [insert, "SELECT * FROM db.v_father_check"],
+                "commit": "Add a parent",
+                "expected": {"db": ledger.artifact_id},
+            },
+        }
+    )
+    record_events = rt.ledger.record_events
+    stopped = False
+
+    async def stop_once_the_result_is_canonical(**kwargs):
+        nonlocal stopped
+        appended = await record_events(**kwargs)
+        if not stopped and any(event.type == "tool_result" for event in kwargs["events"]):
+            stopped = True
+            raise _ControllerStopped
+        return appended
+
+    rt.ledger.record_events = stop_once_the_result_is_canonical
+    rt.ledger_id = ledger.artifact_id
+    rt.sql_workflow = workflow
+    first = _Controller.start(rt.factory)
+    claim = await first.store.claim_existing(rt.task.task_id, statuses={"running"})
+    with pytest.raises(_ControllerStopped):
+        await first.run(rt, claim, workflow)
+    return rt
+
+
+async def _sql_step_state(rt):
+    from cognis.store.models import ArtifactRecordRow
+    from cognis.store.queries import get_artifact_lineage_head
+
+    async with rt.factory() as db:
+        head = await get_artifact_lineage_head(db, rt.ledger_id)
+        step_run = (
+            await db.execute(select(StepRun).where(StepRun.step_name == "append"))
+        ).scalar_one()
+        task = await db.get(TaskRow, rt.task.task_id)
+        output_artifacts = (
+            await db.execute(
+                select(ArtifactRecordRow).where(ArtifactRecordRow.purpose == "tool_output")
+            )
+        ).scalars()
+        return SimpleNamespace(
+            head=head,
+            step_run=step_run,
+            recovery=(task.result_data or {}).get("execution_recovery"),
+            output_artifacts=[row.artifact_id for row in output_artifacts],
+        )
+
+
+async def _close_sql_runtime(rt):
+    await rt.pool.close()
+    await rt.service.close()
+    await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("insert", "refused"), [(_ADD_EVA, False), (_ADD_SECOND_FATHER, True)])
+async def test_guarded_sql_write_settles_from_its_canonical_result_after_a_restart(
+    tmp_path, monkeypatch, insert, refused
+):
+    rt = await _guarded_sql_write_interrupted(tmp_path, monkeypatch, insert)
+    try:
+        written = await _sql_step_state(rt)
+        assert written.head.revision == (1 if refused else 2)
+        assert len(written.output_artifacts) == 1
+
+        second = _Controller.start(rt.factory)
+        claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        recovered = await second.run(rt, claim, rt.sql_workflow)
+
+        outputs = recovered.workflow_state.step_outputs["append"]["outputs"]
+        state = await _sql_step_state(rt)
+        if refused:
+            assert recovered.status == TaskStatus.FAILED
+            assert (outputs["code"], outputs["message"]) == ("sql_user_error", _REFUSAL)
+            assert state.step_run.runtime_info["sql_user_error"] == _REFUSAL
+        else:
+            assert recovered.status == TaskStatus.COMPLETED, _outcome(recovered)
+            assert outputs["revisions"] == {
+                "db": {"artifact_id": state.head.artifact_id, "revision": 2}
+            }
+            assert "sql_user_error" not in state.step_run.runtime_info
+        # The recorded result settled the step: the SQL ran and was admitted once,
+        # and its stored output was neither saved again nor lost from the outputs.
+        assert outputs["tool_output_artifact_id"] == written.output_artifacts[0]
+        assert state.output_artifacts == written.output_artifacts
+        # The step's output artifact is the only copy read_tool_output pages from.
+        call_id = state.step_run.runtime_info["call_identity"]
+        stored = await rt.outputs.fetch(call_id, conversation_id=rt.conversation_id)
+        content, _ = await rt.outputs._artifacts.async_load(
+            "tool-outputs", written.output_artifacts[0], f"{call_id}.txt"
+        )
+        assert stored is not None and content.decode() == stored
+        assert state.head.artifact_id == written.head.artifact_id
+        assert len(rt.ledger.admissions) == 1
+        assert rt.ledger.conflicts == []
+        assert state.step_run.runtime_info["durable_tool_result_recorded"] is True
+        assert not state.recovery
+    finally:
+        await _close_sql_runtime(rt)
+
+
+@pytest.mark.asyncio
+async def test_recovery_waits_for_an_unreachable_recorded_output(tmp_path, monkeypatch):
+    rt = await _guarded_sql_write_interrupted(tmp_path, monkeypatch, _ADD_EVA)
+    artifacts = rt.outputs._artifacts
+    load = artifacts.async_load
+
+    async def unreadable(namespace, *args, **kwargs):
+        if namespace == "tool-outputs":
+            raise PermissionError("tool output storage is unreachable")
+        return await load(namespace, *args, **kwargs)
+
+    try:
+        # The stored output exists but cannot be read, like an object store outage.
+        with monkeypatch.context() as outage:
+            outage.setattr(artifacts, "async_load", unreadable)
+            second = _Controller.start(rt.factory)
+            claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+            deferred = await second.run(rt, claim, rt.sql_workflow)
+        assert deferred.status == TaskStatus.READY
+        assert (await _sql_step_state(rt)).recovery
+
+        await _make_due(rt, rt.task.task_id)
+        third = _Controller.start(rt.factory)
+        resumed = await third.run(rt, await third.store.claim_ready(), rt.sql_workflow)
+        assert resumed.status == TaskStatus.COMPLETED, _outcome(resumed)
+        state = await _sql_step_state(rt)
+        assert resumed.workflow_state.step_outputs["append"]["outputs"]["revisions"] == {
+            "db": {"artifact_id": state.head.artifact_id, "revision": 2}
+        }
+        assert len(rt.ledger.admissions) == 1
+    finally:
+        await _close_sql_runtime(rt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["missing", "replaced", "recorded_before_upgrade"])
+async def test_recovery_never_settles_a_step_from_a_preview(tmp_path, monkeypatch, stored):
+    rt = await _guarded_sql_write_interrupted(tmp_path, monkeypatch, _ADD_EVA)
+    try:
+        call_id = (await _sql_step_state(rt)).step_run.runtime_info["call_identity"]
+        if stored == "missing":
+            from cognis.store.queries import find_saved_tool_output
+
+            async with rt.factory() as session:
+                row = await find_saved_tool_output(
+                    session, source_tool_call_id=call_id, conversation_id=rt.conversation_id
+                )
+                assert row is not None
+                row.status = "deleted"
+                await session.commit()
+        elif stored == "replaced":
+            await rt.outputs.save(
+                call_id,
+                '{"revisions": {}}',
+                owner_email=rt.task.created_by,
+                conversation_id=rt.conversation_id,
+            )
+        else:
+            # The previous writer recorded the same result without the output digest.
+            (recorded,) = [
+                event
+                for log in rt.ledger._events.values()
+                for event in log
+                if event["type"] == "tool_result" and event["data"]["call_id"] == call_id
+            ]
+            del recorded["data"]["raw_output_sha256"]
+            del recorded["data"]["tool_output_artifact_id"]
+
+        second = _Controller.start(rt.factory)
+        claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        recovered = await second.run(rt, claim, rt.sql_workflow)
+
+        assert recovered.status == TaskStatus.FAILED
+        error = recovered.workflow_state.step_outputs["append"]["error"]
+        assert "cannot be verified" in error and "was not replayed" in error
+        state = await _sql_step_state(rt)
+        assert state.head.revision == 2
+        assert len(rt.ledger.admissions) == 1
+    finally:
+        await _close_sql_runtime(rt)

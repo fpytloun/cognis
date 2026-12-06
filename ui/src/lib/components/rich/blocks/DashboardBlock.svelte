@@ -1,13 +1,19 @@
 <script lang="ts">
   import { renderInlineMarkdown, renderInlineMarkdownNoLinks } from '$lib/markdown';
-  import { blockDescription, blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
+  import { blockChildren, blockDescription, blockText, blockTitle, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import { blockTone, deltaText, objectList, valueText } from '../block-helpers';
+  import RichBlockList from '../RichBlockList.svelte';
   import RichIcon from '../RichIcon.svelte';
 
   export let block: RichBlock;
+  export let sources: Record<string, unknown>[] = [];
   export let type = 'dashboard';
+  export let mediaUrlFor: RichMediaUrlFor = () => '';
 
-  $: cards = objectList(block.metrics ?? block.items ?? block.cards ?? block.data ?? block.blocks);
+  // `metrics`/`items`/`cards`/`data` hold plain item objects; `blocks` holds typed blocks that
+  // render through the shared block views, so a metric looks the same in every container.
+  $: cards = objectList(block.metrics ?? block.items ?? block.cards ?? block.data);
+  $: children = blockChildren(block);
 
   function sparklinePoints(value: unknown): string {
     const values = Array.isArray(value)
@@ -41,6 +47,7 @@
   </div>
   {/if}
 
+  {#if cards.length}
   <div class="rich-dashboard-grid">
     {#each cards as card, index}
       <article class="rich-dashboard-card tone-{String(card.tone ?? card.status ?? 'neutral')}">
@@ -84,6 +91,16 @@
       </article>
     {/each}
   </div>
+  {/if}
+  {#if children.length}
+    <div
+      class="rich-grid rich-dashboard-blocks"
+      class:with-items={cards.length > 0}
+      data-rich-metrics={children.every(child => child.type === 'metric') ? 'true' : undefined}
+    >
+      <RichBlockList blocks={children} {sources} {mediaUrlFor} />
+    </div>
+  {/if}
 </section>
 
 <style>
@@ -129,6 +146,10 @@
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
     gap: 0.85rem;
     align-items: start;
+  }
+
+  .rich-dashboard-blocks.with-items {
+    margin-top: 0.85rem;
   }
 
   .rich-dashboard-card {

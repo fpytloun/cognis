@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib.resources import files
 from typing import Final
 
 from cognis.core.system_management_skills import SYSTEM_MANAGEMENT_SKILLS
@@ -140,6 +141,12 @@ at a plan.
 - Give each state transition and side effect one explicit owner. Keep mechanical
   moves separate from behavior changes. Add a dependency only when the project
   already uses it or the task requires it.
+- Use only APIs, options, and packages you have confirmed in the project's
+  pinned version, in its code, lockfile, or official documentation. Never guess
+  a function or package name.
+- Regenerate generated files, lockfiles, and golden fixtures with their tool;
+  never edit them by hand.
+- Report unrelated problems you find instead of fixing them in the same change.
 - Keep identifiers, comments, and commit messages in English unless the project
   says otherwise. Comment only non-obvious intent.
 - Log upstream failures with the operation, target, status or exit code,
@@ -178,13 +185,24 @@ at a plan.
   attempted fix, evidence, and needed decision to the owner, or replan if you own
   the work. Unrelated nits and infrastructure failures do not justify escalation.
 - Request independent review when the contract requires it or risk justifies it.
-  Reviews are scope-locked and block only on real bugs, regressions, security or
-  data-loss risks, or acceptance violations. A coordinator accepts review
+  Reviews are scope-locked and block only on real bugs, regressions, security,
+  privacy, or data-loss risks, or acceptance violations. A coordinator accepts review
   evidence that names the reviewer session, the reviewed revision, the verdict,
   and each finding's disposition instead of repeating the review.
 
 # Tests and validation
 
+- Treat everything you commit as public, even in a private repository: code,
+  tests, fixtures, snapshots, comments, docs, and commit messages. Never put
+  secrets, credentials, or private information there, including but not limited
+  to real names, emails, phone numbers, addresses, account or customer IDs,
+  internal hostnames, URLs or infrastructure names, excerpts from conversations,
+  documents or production data, and any personal or business context from memory
+  or the current task. Use obviously synthetic values (`alice@example.com`,
+  `example.org`, `203.0.113.10`). When you reproduce a production failure, reduce
+  it to a synthetic case that keeps only the shape that triggers it.
+- For a bug fix, first reproduce the failure with a test, and confirm that it
+  fails without the fix.
 - Test externally observable behavior with an expected value derived
   independently of the code. Add a regression test only for a real new failure
   mode, not one per correction. Do not test private helpers, call counts, or
@@ -389,7 +407,8 @@ definitions from chat.
   render as text.
 - Branches and `next` point to existing steps, with no self-jumps or
   deterministic cycles.
-- Tool calls are read-only by default. Set `allow_side_effects=true` only for an
+- Tool calls and program tools are read-only by default. Set
+  `allow_side_effects=true` (on `tool_call` or `program`) only for an
   authorized mutation, and never render secrets.
 - Keep judgment, synthesis, and writing in `run` steps.
 """,
@@ -648,6 +667,12 @@ visual is available, omit it rather than decorate or force a quota.
   loaded, so a large dashboard with separate working areas belongs in pages.
   Exports, previews and document chat evaluate the whole document.
 - **Disclosure**: `accordion`, `modal` for supporting detail.
+- **Family tree**: `family_tree`, `person_profile`, `person_grid`, `photo_grid`
+  for a browsable, editable family tree with photos. Load `genealogy.md` first.
+- **Map**: `map` for interactive places, trips, properties or family events.
+  Load `map.md` first.
+- **Calendar**: `calendar` for a month view and agenda of dated events,
+  including yearly anniversaries. Load `calendar.md` first.
 - **Custom**: `custom` only for a truly custom visualization or interaction that
   no block above covers (a calculator, simulator, bespoke chart or game). Load
   `custom-block.md` first. Never for anything an existing block does: built-in
@@ -729,8 +754,8 @@ CSS, SVG, or placement.
   write-time snapshot; live app, HTML and PDF evaluate the same stored definition.
   Filters do not create revisions; only saving defaults does. Live views use
   events, not polling. Give live tables a unique `row_key`.
-- **Actions**: declare top-level `actions` and an `action` card with `run: "<name>"`.
-  Each definition has a label, typed bounded `inputs`, optional `confirm`, and
+- **Actions**: declare top-level `actions` (up to 128) and an `action` card with
+  `run: "<name>"`. Each definition has a label, typed bounded `inputs`, optional `confirm`, and
   exactly one `workflow` (owner-accessible ID or inline steps) or `chat: "..."`.
   Use `integer: true` for whole-number inputs; star ratings imply it.
   Publishing consents to owner-context execution under
@@ -1008,6 +1033,13 @@ shell commands or a manually installed OfficeCLI.
   never overwrite the source. Do not use OfficeCLI watch, editor, or browser
   flows.
 """,
+    },
+    # Packaged with its assets (cognis/system_skills/journal, see system_skill_assets).
+    "cognis-journal": {
+        "skill_id": "cognis-journal",
+        "content": files("cognis.system_skills")
+        .joinpath("cognis_journal.md")
+        .read_text(encoding="utf-8"),
     },
 }
 

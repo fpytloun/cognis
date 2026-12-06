@@ -183,6 +183,16 @@ ARTIFACT_PUBLISH_TOOL = ToolDefinition(
                     "Files published in shared project work join that project automatically."
                 ),
             },
+            "labels": {
+                "type": "object",
+                "maxProperties": 32,
+                "additionalProperties": {"type": "string", "maxLength": 256},
+                "description": (
+                    'Optional document labels to set with this publish, e.g. {"app": "journal"}; '
+                    "other labels stay. Keys: lowercase a-z, 0-9, _ . -; values up to 256 "
+                    "characters."
+                ),
+            },
         },
         "required": ["path"],
     },

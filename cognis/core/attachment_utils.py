@@ -5,13 +5,13 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.models.artifact import ArtifactKind
+from cognis.store.content_liveness import artifact_mirror_is_readable, artifact_row_is_live
 from cognis.store.models import RECORDING_FAMILY_PURPOSES, ArtifactRecordRow
 
 _CANONICAL_ATTACHMENT_KEYS = {
@@ -97,6 +97,20 @@ def attachment_refs_to_dicts(
     return normalized
 
 
+def user_attachment_ids(event_type: str, data: Any) -> set[str]:
+    """IDs of the files a person attached to the message an event records.
+
+    A user message (``user_message``, or ``message`` with the user role) shows its
+    attachments in the chat; other events and other roles attach nothing.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("attachments"), list):
+        return set()
+    role = data.get("role", "user" if event_type == "user_message" else None)
+    if event_type not in {"user_message", "message"} or role != "user":
+        return set()
+    return {str(ref["artifact_id"]) for ref in normalize_attachment_refs(data["attachments"])}
+
+
 def normalize_attachment_refs(attachments: Iterable[dict[str, Any] | Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
@@ -144,13 +158,15 @@ class _HydrationRecord:
     owner_email: str | None
     conversation_id: str | None
     session_id: str | None
-    status: str
-    deleted_at: datetime | None
     purpose: str | None = None
     authorized: bool = False
+    # Authorized but no longer readable revisions render as a placeholder.
+    readable: bool = False
 
     @classmethod
-    def from_row(cls, row: ArtifactRecordRow, *, authorized: bool = False) -> _HydrationRecord:
+    def from_row(
+        cls, row: ArtifactRecordRow, *, authorized: bool = False, readable: bool = False
+    ) -> _HydrationRecord:
         return cls(
             artifact_id=row.artifact_id,
             namespace=row.namespace,
@@ -162,10 +178,9 @@ class _HydrationRecord:
             owner_email=row.owner_email,
             conversation_id=row.conversation_id,
             session_id=row.session_id,
-            status=row.status,
-            deleted_at=row.deleted_at,
             purpose=row.purpose,
             authorized=authorized,
+            readable=readable,
         )
 
 
@@ -201,14 +216,23 @@ async def _load_hydration_records(
             agent_id=None,
             conversation_id=conversation_id,
             session_id=session_id,
+            include_tombstones=True,
         )
         result = await session.execute(
             sa.select(ArtifactRecordRow).where(ArtifactRecordRow.artifact_id.in_(artifact_ids))
         )
-        return {
-            row.artifact_id: _HydrationRecord.from_row(row, authorized=row.artifact_id in allowed)
-            for row in result.scalars().all()
-        }
+        records: dict[str, _HydrationRecord] = {}
+        for row in result.scalars().all():
+            authorized = row.artifact_id in allowed
+            readable = (
+                authorized
+                and artifact_row_is_live(row)
+                and await artifact_mirror_is_readable(session, row)
+            )
+            records[row.artifact_id] = _HydrationRecord.from_row(
+                row, authorized=authorized, readable=readable
+            )
+        return records
 
 
 async def hydrate_attachment_refs(
@@ -323,7 +347,7 @@ async def hydrate_attachment_ref_groups(
                 continue
             if not row.authorized:
                 continue
-            if row.status == "deleted":
+            if not row.readable:
                 legacy = _deleted_attachment_fallback(attachment, row)
                 if legacy is not None:
                     hydrated.append(legacy)

@@ -4,6 +4,7 @@
   import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
   import MessageCircle from 'lucide-svelte/icons/message-circle';
   import Share2 from 'lucide-svelte/icons/share-2';
+  import Trash2 from 'lucide-svelte/icons/trash-2';
   import UserRound from 'lucide-svelte/icons/user-round';
   import AgentAvatar from '../AgentAvatar.svelte';
   import DocumentFavoriteButton from '../DocumentFavoriteButton.svelte';
@@ -12,8 +13,13 @@
   import Tooltip from '../ui/Tooltip.svelte';
   import ResourceThumb from './ResourceThumb.svelte';
   import { formatLabel, libraryHref, originLabel, sharingLabel, type LibraryItem } from '$lib/library';
+  import { auth } from '$lib/stores/auth';
 
-  let { item, onOpen, runStart = '' }: { item: LibraryItem; onOpen?: (item: LibraryItem) => void; runStart?: string } = $props();
+  let { item, onOpen, onDelete, runStart = '' }: {
+    item: LibraryItem; onOpen?: (item: LibraryItem) => void;
+    /** Offered where the person may move the item to Trash; the dialog explains anything that blocks it. */
+    onDelete?: (item: LibraryItem) => void; runStart?: string;
+  } = $props();
   const date = $derived(new Date(item.updated_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }));
   const source = $derived(item.source_title || (item.task_title ? `Task: ${item.task_title}` : item.conversation_title));
   const sharing = $derived(sharingLabel(item));
@@ -67,6 +73,14 @@
             </Tooltip>
           {/if}
           <DocumentFavoriteButton kind={item.kind} id={item.id} initial={item} compact />
+          {#if onDelete && item.can_trash && $auth.user?.role !== 'viewer'}
+            <Tooltip text="Delete" placement="top">
+              <Button variant="ghost" size="icon" aria-label={`Delete ${item.title || 'item'}`} data-testid="resource-delete"
+                class="h-7 w-7 min-h-0 rounded-md text-muted hover:text-danger md:h-7 md:w-7" onclick={() => onDelete(item)}>
+                <Trash2 size={16} aria-hidden="true" />
+              </Button>
+            </Tooltip>
+          {/if}
         </span>
         <ArrowUpRight size={14} aria-hidden="true" class="pointer-events-none shrink-0 text-quiet group-hover:text-accent-hover" />
       </div>

@@ -27,6 +27,7 @@ from cognis.store.models import (
     Agent,
     ArtifactRecordRow,
     Base,
+    DeliverableRow,
     KnowledgebaseArtifactRow,
     KnowledgebaseChunkRow,
     KnowledgebaseIndexJobRow,
@@ -347,6 +348,107 @@ async def test_replacement_activates_new_generation_then_cleans_old_vectors(
         )
         assert result is not None
         assert [match.artifact_id for match in result.matches] == ["artifact-new"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_indexed_text_is_hidden_while_its_source_artifact_is_not_live(
+    tmp_path: Path,
+) -> None:
+    engine, factory, vector = await _seed_replacement(tmp_path)
+    try:
+        assert await _indexer(factory, vector, _EmbeddingProvider()).run_once()
+        service = _service(factory, vector)
+        request = KnowledgebaseSearchRequest(query="replacement")
+        async with factory() as session:
+            chunk_id = (await list_knowledgebase_chunks(session, knowledgebase_id="kb-1"))[
+                0
+            ].chunk_id
+        live = await service.search(
+            owner_email="owner@example.com", knowledgebase_id="kb-1", payload=request
+        )
+        assert [match.chunk_id for match in live.matches] == [chunk_id]
+
+        async with factory() as session:
+            await session.execute(
+                sa.update(ArtifactRecordRow)
+                .where(ArtifactRecordRow.artifact_id == "artifact-new")
+                .values(status="parked")
+            )
+            await session.commit()
+
+        hidden = await service.search(
+            owner_email="owner@example.com", knowledgebase_id="kb-1", payload=request
+        )
+        assert hidden.matches == []
+        assert (
+            await service.source_context(
+                owner_email="owner@example.com", knowledgebase_id="kb-1", chunk_id=chunk_id
+            )
+            is None
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_indexed_deliverable_text_is_hidden_while_the_deliverable_is_not_readable(
+    tmp_path: Path,
+) -> None:
+    engine, factory, vector = await _seed_replacement(tmp_path)
+    try:
+        # A published deliverable is attached through its artifact mirror, which
+        # shares the deliverable's ID and stays attached when only the deliverable
+        # changes status.
+        async with factory() as session:
+            await session.execute(
+                sa.update(ArtifactRecordRow)
+                .where(ArtifactRecordRow.artifact_id == "artifact-new")
+                .values(purpose="conversation_deliverable")
+            )
+            session.add(
+                DeliverableRow(
+                    deliverable_id="artifact-new",
+                    owner_email="owner@example.com",
+                    storage_object_id="artifact-new",
+                    content_mime="text/markdown",
+                    content_hash="0" * 64,
+                    format="markdown",
+                    status="delivered",
+                )
+            )
+            await session.commit()
+        assert await _indexer(factory, vector, _EmbeddingProvider()).run_once()
+        service = _service(factory, vector)
+        request = KnowledgebaseSearchRequest(query="replacement")
+        async with factory() as session:
+            chunk_id = (await list_knowledgebase_chunks(session, knowledgebase_id="kb-1"))[
+                0
+            ].chunk_id
+        live = await service.search(
+            owner_email="owner@example.com", knowledgebase_id="kb-1", payload=request
+        )
+        assert [match.chunk_id for match in live.matches] == [chunk_id]
+
+        async with factory() as session:
+            await session.execute(
+                sa.update(DeliverableRow)
+                .where(DeliverableRow.deliverable_id == "artifact-new")
+                .values(status="parked")
+            )
+            await session.commit()
+
+        hidden = await service.search(
+            owner_email="owner@example.com", knowledgebase_id="kb-1", payload=request
+        )
+        assert hidden.matches == []
+        assert (
+            await service.source_context(
+                owner_email="owner@example.com", knowledgebase_id="kb-1", chunk_id=chunk_id
+            )
+            is None
+        )
     finally:
         await engine.dispose()
 

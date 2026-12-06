@@ -1,17 +1,23 @@
-"""TTL-bound artifact storage for full tool outputs, keyed by call_id.
+"""Full tool outputs, found by call_id within the caller's conversation lineage.
 
-Stores the complete executor output so the LLM can later explore it via
-``read_tool_output`` and ``search_tool_output`` built-in tools.  Files
-are automatically cleaned up based on a configurable TTL and a
-directory-wide size cap.
+The complete output of a tool call is one temporary ``toolout_*`` artifact:
+its text is the artifact object and its anchor manifest is on the artifact
+row, so both expire, are attached and are deleted together. The LLM explores
+it through ``read_tool_output``, ``search_tool_output`` and the anchor tools.
+Providers can reuse call IDs, so every reader names the conversation it reads
+for and finds only outputs saved in that conversation's lineage.
 
-Supports two backends:
-- **filesystem** (default): local controller artifact filesystem.
-- **s3**: MinIO/S3-compatible artifact object storage for shared access.
+Earlier releases saved the same artifact without a manifest; its anchors are
+parsed from the text. They also kept a copy in the legacy tool-output store
+(``{call_id}.txt`` plus ``.anchors.json``, filesystem or S3 backend), which
+records no owner and is therefore never read; those files only expire through
+their own TTL/size-cap maintenance. Remove
+the legacy backends, their maintenance and ``COGNIS_TOOL_OUTPUT_BACKEND`` /
+``_S3_*`` / ``_MAX_SIZE_MB`` once every deployment has run this release for
+longer than the tool-output TTL (7 days by default).
 
-The store is backend-agnostic at the API level.  ``read()`` and
-``search()`` load the full content into memory for line-based operations
-— acceptable for TTL-bound tool outputs (typically < 1 MB).
+Readers load the full text into memory for line-based operations, which is
+acceptable for tool outputs (typically < 1 MB).
 """
 
 from __future__ import annotations
@@ -19,20 +25,24 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import os
 import re
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from cognis import json_codec as json
+from cognis.artifacts.store import sanitize_artifact_filename
 from cognis.core.anchored_output import markdown_heading_anchors
 from cognis.logging import get_logger
+from cognis.store.content_liveness import artifact_row_is_live
 
 logger = get_logger(__name__)
+
+TOOL_OUTPUT_NAMESPACE = "tool-outputs"
+_TOOL_OUTPUT_MIME_TYPE = "text/plain; charset=utf-8"
 
 
 @dataclass
@@ -55,6 +65,14 @@ async def _maintenance_thread(operation: Any) -> RetentionResult:
 
 class ToolOutputIntegrityError(RuntimeError):
     """Raised when a tool output cannot be saved and verified exactly."""
+
+
+@dataclass(frozen=True, slots=True)
+class SavedToolOutput:
+    """A saved full output: its artifact and the anchors recorded for it."""
+
+    artifact_id: str
+    anchors: list[dict[str, Any]]
 
 
 @dataclass(slots=True)
@@ -222,16 +240,11 @@ def _anchor_kind(anchor: str) -> str:
 
 @runtime_checkable
 class ToolOutputBackend(Protocol):
-    """Protocol for tool output storage backends."""
+    """Legacy store of outputs saved before tool outputs became artifacts.
 
-    async def save(self, call_id: str, output: str) -> None: ...
-    async def save_anchors(self, call_id: str, anchors: object) -> None: ...
-    async def load(self, call_id: str) -> str | None: ...
-    async def load_anchors(self, call_id: str) -> object | None: ...
-    async def exists(self, call_id: str) -> bool: ...
-    async def delete(self, call_id: str) -> None: ...
-    async def cleanup_expired(self, ttl_seconds: int) -> int: ...
-    async def enforce_size_cap(self, max_size_bytes: int) -> int: ...
+    It records no owner, so it is never read; it is only expired.
+    """
+
     async def maintain(self, ttl_seconds: int, max_size_bytes: int) -> RetentionResult: ...
 
 
@@ -241,106 +254,11 @@ class ToolOutputBackend(Protocol):
 
 
 class FilesystemToolOutputBackend:
-    """Store tool outputs on the local filesystem."""
+    """Legacy tool outputs on the local filesystem."""
 
     def __init__(self, base_dir: Path) -> None:
         self._base_dir = base_dir / "tool-outputs"
         self._base_dir.mkdir(parents=True, exist_ok=True)
-
-    def _path(self, call_id: str) -> Path:
-        safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", call_id)
-        return self._base_dir / f"{safe_id}.txt"
-
-    def _anchors_path(self, call_id: str) -> Path:
-        safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", call_id)
-        return self._base_dir / f"{safe_id}.anchors.json"
-
-    async def save(self, call_id: str, output: str) -> None:
-        path = self._path(call_id)
-        temporary_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=path.parent,
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as temporary:
-                temporary.write(output.encode("utf-8"))
-                temporary.flush()
-                os.fsync(temporary.fileno())
-                temporary_path = Path(temporary.name)
-            os.replace(temporary_path, path)
-        except OSError:
-            if temporary_path is not None:
-                with contextlib.suppress(OSError):
-                    temporary_path.unlink()
-            logger.warning(
-                "tool_output_store: failed to save output",
-                extra={"extra_data": {"call_id": call_id}},
-                exc_info=True,
-            )
-            raise
-
-    async def save_anchors(self, call_id: str, anchors: object) -> None:
-        path = self._anchors_path(call_id)
-        temporary_path: Path | None = None
-        try:
-            if anchors:
-                with tempfile.NamedTemporaryFile(
-                    dir=path.parent,
-                    prefix=f".{path.name}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as temporary:
-                    temporary.write(json.dumps(anchors, separators=(",", ":")).encode("utf-8"))
-                    temporary.flush()
-                    os.fsync(temporary.fileno())
-                    temporary_path = Path(temporary.name)
-                os.replace(temporary_path, path)
-            else:
-                path.unlink(missing_ok=True)
-        except OSError:
-            if temporary_path is not None:
-                with contextlib.suppress(OSError):
-                    temporary_path.unlink()
-            logger.warning(
-                "tool_output_store: failed to save anchors",
-                extra={"extra_data": {"call_id": call_id}},
-                exc_info=True,
-            )
-            raise
-
-    async def load(self, call_id: str) -> str | None:
-        path = self._path(call_id)
-        if not path.exists():
-            return None
-        try:
-            return path.read_text(encoding="utf-8")
-        except OSError:
-            return None
-
-    async def load_anchors(self, call_id: str) -> object | None:
-        path = self._anchors_path(call_id)
-        if not path.exists():
-            return None
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        return raw if isinstance(raw, (list, dict)) else None
-
-    async def exists(self, call_id: str) -> bool:
-        return self._path(call_id).exists()
-
-    async def delete(self, call_id: str) -> None:
-        import contextlib
-
-        path = self._path(call_id)
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
-        anchors_path = self._anchors_path(call_id)
-        with contextlib.suppress(OSError):
-            anchors_path.unlink(missing_ok=True)
 
     def _sync_cleanup_expired(
         self, ttl_seconds: int, stopped: threading.Event | None = None
@@ -352,7 +270,15 @@ class FilesystemToolOutputBackend:
                 if stopped is not None and stopped.is_set():
                     break
                 try:
-                    if not path.is_file() or not path.name.endswith(".txt"):
+                    if not path.is_file():
+                        continue
+                    if path.name.endswith(".anchors.json"):
+                        # Normally removed with its text; a stray sidecar expires alone.
+                        text = self._base_dir / (path.name.removesuffix(".anchors.json") + ".txt")
+                        if not text.exists() and (now - path.stat().st_mtime) > ttl_seconds:
+                            path.unlink(missing_ok=True)
+                        continue
+                    if not path.name.endswith(".txt"):
                         continue
                     if (now - path.stat().st_mtime) > ttl_seconds:
                         path.unlink(missing_ok=True)
@@ -369,9 +295,6 @@ class FilesystemToolOutputBackend:
                 raise
             logger.warning("tool_output_store: cleanup_expired failed", exc_info=True)
         return deleted
-
-    async def cleanup_expired(self, ttl_seconds: int) -> int:
-        return await asyncio.to_thread(self._sync_cleanup_expired, ttl_seconds)
 
     def _sync_enforce_size_cap(
         self, max_size_bytes: int, stopped: threading.Event | None = None
@@ -429,9 +352,6 @@ class FilesystemToolOutputBackend:
                 pass
         return deleted
 
-    async def enforce_size_cap(self, max_size_bytes: int) -> int:
-        return await asyncio.to_thread(self._sync_enforce_size_cap, max_size_bytes)
-
     async def maintain(self, ttl_seconds: int, max_size_bytes: int) -> RetentionResult:
         def run(stopped: threading.Event) -> RetentionResult:
             result = RetentionResult()
@@ -457,7 +377,7 @@ class FilesystemToolOutputBackend:
 
 
 class S3ToolOutputBackend:
-    """Store tool outputs in S3/MinIO-compatible object storage.
+    """Legacy tool outputs in S3/MinIO-compatible object storage.
 
     Objects are stored as UTF-8 text under the key
     ``tool-outputs/{safe_call_id}.txt``.  TTL cleanup uses object
@@ -506,180 +426,6 @@ class S3ToolOutputBackend:
                     exc_info=True,
                 )
 
-    def _key(self, call_id: str) -> str:
-        safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", call_id)
-        return f"tool-outputs/{safe_id}.txt"
-
-    def _anchors_key(self, call_id: str) -> str:
-        safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", call_id)
-        return f"tool-outputs/{safe_id}.anchors.json"
-
-    def _sync_save(self, call_id: str, output: str) -> None:
-        self._client.put_object(
-            Bucket=self._bucket,
-            Key=self._key(call_id),
-            Body=output.encode("utf-8"),
-            ContentType="text/plain; charset=utf-8",
-        )
-
-    async def save(self, call_id: str, output: str) -> None:
-        try:
-            await asyncio.to_thread(self._sync_save, call_id, output)
-        except Exception:
-            logger.warning(
-                "tool_output_store: S3 save failed",
-                extra={"extra_data": {"call_id": call_id}},
-                exc_info=True,
-            )
-            raise
-
-    def _sync_save_anchors(self, call_id: str, anchors: object) -> None:
-        if not anchors:
-            self._client.delete_object(Bucket=self._bucket, Key=self._anchors_key(call_id))
-            return
-        self._client.put_object(
-            Bucket=self._bucket,
-            Key=self._anchors_key(call_id),
-            Body=json.dumps(anchors).encode("utf-8"),
-            ContentType="application/json",
-        )
-
-    async def save_anchors(self, call_id: str, anchors: object) -> None:
-        try:
-            await asyncio.to_thread(self._sync_save_anchors, call_id, anchors)
-        except Exception:
-            logger.warning(
-                "tool_output_store: S3 save anchors failed",
-                extra={"extra_data": {"call_id": call_id}},
-                exc_info=True,
-            )
-            raise
-
-    def _sync_load(self, call_id: str) -> str | None:
-        try:
-            response = self._client.get_object(Bucket=self._bucket, Key=self._key(call_id))
-            return str(response["Body"].read().decode("utf-8"))
-        except self._client.exceptions.NoSuchKey:
-            return None
-
-    async def load(self, call_id: str) -> str | None:
-        try:
-            return await asyncio.to_thread(self._sync_load, call_id)
-        except Exception:
-            logger.warning(
-                "tool_output_store: S3 load failed",
-                extra={"extra_data": {"call_id": call_id}},
-                exc_info=True,
-            )
-            return None
-
-    def _sync_load_anchors(self, call_id: str) -> object | None:
-        try:
-            response = self._client.get_object(Bucket=self._bucket, Key=self._anchors_key(call_id))
-            raw = json.loads(response["Body"].read().decode("utf-8"))
-        except self._client.exceptions.NoSuchKey:
-            return None
-        return raw if isinstance(raw, (list, dict)) else None
-
-    async def load_anchors(self, call_id: str) -> object | None:
-        try:
-            return await asyncio.to_thread(self._sync_load_anchors, call_id)
-        except Exception:
-            logger.warning(
-                "tool_output_store: S3 load anchors failed",
-                extra={"extra_data": {"call_id": call_id}},
-                exc_info=True,
-            )
-            return None
-
-    def _sync_exists(self, call_id: str) -> bool:
-        try:
-            self._client.head_object(Bucket=self._bucket, Key=self._key(call_id))
-            return True
-        except Exception:
-            return False
-
-    async def exists(self, call_id: str) -> bool:
-        return await asyncio.to_thread(self._sync_exists, call_id)
-
-    def _sync_delete(self, call_id: str) -> None:
-        self._client.delete_object(Bucket=self._bucket, Key=self._key(call_id))
-        self._client.delete_object(Bucket=self._bucket, Key=self._anchors_key(call_id))
-
-    async def delete(self, call_id: str) -> None:
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(self._sync_delete, call_id)
-
-    def _sync_cleanup_expired(self, ttl_seconds: int) -> int:
-        deleted = 0
-        now = time.time()
-        text_objects: dict[str, Any] = {}
-        paginator = self._client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=self._bucket, Prefix="tool-outputs/"):
-            for obj in page.get("Contents", []):
-                key = obj["Key"]
-                if key.endswith(".txt"):
-                    text_objects[key.removeprefix("tool-outputs/").removesuffix(".txt")] = obj
-        for safe_id, obj in text_objects.items():
-            last_modified = obj["LastModified"].timestamp()
-            if (now - last_modified) > ttl_seconds:
-                self._client.delete_object(Bucket=self._bucket, Key=f"tool-outputs/{safe_id}.txt")
-                self._client.delete_object(
-                    Bucket=self._bucket,
-                    Key=f"tool-outputs/{safe_id}.anchors.json",
-                )
-                deleted += 1
-        return deleted
-
-    async def cleanup_expired(self, ttl_seconds: int) -> int:
-        """Delete objects older than TTL based on LastModified."""
-        try:
-            return await asyncio.to_thread(self._sync_cleanup_expired, ttl_seconds)
-        except Exception:
-            logger.warning("tool_output_store: S3 cleanup_expired failed", exc_info=True)
-            return 0
-
-    def _sync_enforce_size_cap(self, max_size_bytes: int) -> int:
-        pairs: dict[str, dict[str, Any]] = {}
-        paginator = self._client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=self._bucket, Prefix="tool-outputs/"):
-            for obj in page.get("Contents", []):
-                key = obj["Key"]
-                if key.endswith(".txt"):
-                    safe_id = key.removeprefix("tool-outputs/").removesuffix(".txt")
-                    pairs.setdefault(safe_id, {"size": 0, "last_modified": obj["LastModified"]})
-                    pairs[safe_id]["size"] += obj["Size"]
-                    pairs[safe_id]["last_modified"] = obj["LastModified"]
-                elif key.endswith(".anchors.json"):
-                    safe_id = key.removeprefix("tool-outputs/").removesuffix(".anchors.json")
-                    pairs.setdefault(safe_id, {"size": 0, "last_modified": obj["LastModified"]})
-                    pairs[safe_id]["size"] += obj["Size"]
-
-        total_size = sum(int(pair["size"]) for pair in pairs.values())
-        if total_size <= max_size_bytes:
-            return 0
-
-        ordered_pairs = sorted(pairs.items(), key=lambda item: item[1]["last_modified"])
-        deleted = 0
-        for safe_id, pair in ordered_pairs:
-            if total_size <= max_size_bytes:
-                break
-            self._client.delete_object(Bucket=self._bucket, Key=f"tool-outputs/{safe_id}.txt")
-            self._client.delete_object(
-                Bucket=self._bucket, Key=f"tool-outputs/{safe_id}.anchors.json"
-            )
-            total_size -= int(pair["size"])
-            deleted += 1
-        return deleted
-
-    async def enforce_size_cap(self, max_size_bytes: int) -> int:
-        """Delete oldest objects if total size exceeds cap."""
-        try:
-            return await asyncio.to_thread(self._sync_enforce_size_cap, max_size_bytes)
-        except Exception:
-            logger.warning("tool_output_store: S3 enforce_size_cap failed", exc_info=True)
-            return 0
-
     async def maintain(self, ttl_seconds: int, max_size_bytes: int) -> RetentionResult:
         def run(stopped: threading.Event) -> RetentionResult:
             from cognis.core.retention_inventory import retention_inventory
@@ -694,7 +440,9 @@ class S3ToolOutputBackend:
                                 return result
                             key = obj["Key"].removeprefix("tool-outputs/")
                             suffix = ".anchors.json" if key.endswith(".anchors.json") else ".txt"
-                            if key.endswith(suffix):
+                            # Legacy keys are flat; nested keys are artifacts
+                            # (`tool-outputs/<artifact_id>/...`) when a bucket is shared.
+                            if "/" not in key and key.endswith(suffix):
                                 inventory.add(
                                     key.removesuffix(suffix),
                                     text=suffix == ".txt",
@@ -757,21 +505,27 @@ class S3ToolOutputBackend:
 
 
 class ToolOutputStore:
-    """TTL-bound storage for full tool outputs.
+    """Full tool outputs as temporary artifacts, found by call_id and conversation.
 
-    Delegates to a pluggable backend (filesystem or S3).
+    The artifact store owns the text; the artifact row owns the anchor
+    manifest. ``legacy`` is the legacy store, which is only expired.
     """
 
     def __init__(
         self,
-        backend: ToolOutputBackend,
+        artifact_store: Any,
+        session_factory: Any,
         *,
-        ttl_hours: int = 24,
+        legacy: ToolOutputBackend | None = None,
+        ttl_hours: int = 168,
         max_size_mb: int = 500,
     ) -> None:
-        self._backend = backend
+        self._artifacts = artifact_store
+        self._session_factory = session_factory
+        self._legacy = legacy
         self._ttl_seconds = ttl_hours * 3600
-        self._max_size_bytes = max_size_mb * 1024 * 1024
+        self._legacy_max_size_bytes = max_size_mb * 1024 * 1024
+        self._cleanups: set[asyncio.Future[None]] = set()
 
     @property
     def ttl_seconds(self) -> int:
@@ -790,51 +544,180 @@ class ToolOutputStore:
         *,
         anchors: list[dict[str, Any]] | None = None,
         anchor_manifest: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Save output and return the anchor manifest confirmed by round trip."""
-        await self._backend.save(call_id, output)
-        expected = output.encode("utf-8")
-        persisted_output = await self._backend.load(call_id)
-        if (
-            persisted_output is None
-            or len(persisted_output.encode("utf-8")) != len(expected)
-            or hashlib.sha256(persisted_output.encode("utf-8")).hexdigest()
-            != hashlib.sha256(expected).hexdigest()
-        ):
-            raise ToolOutputIntegrityError(
-                f"Stored tool output failed integrity verification for call_id {call_id!r}."
+        owner_email: str | None = None,
+        conversation_id: str | None = None,
+        session_id: str | None = None,
+    ) -> SavedToolOutput:
+        """Save the output as a temporary artifact carrying its anchor manifest.
+
+        The bytes are verified by read-back before the row is committed, so no
+        reader or artifact listing ever sees a row without its bytes. A failure
+        before the commit is sent removes the written object; when the commit
+        outcome is unknown the object is kept. Either way the error is raised.
+        """
+        from cognis.store.queries import create_artifact_record
+
+        encoded = output.encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+        manifest = dict(anchor_manifest) if anchor_manifest is not None else {}
+        manifest.setdefault("anchors", list(anchors or []))
+        artifact_id = str(self._artifacts.generate_id("toolout"))
+        filename = sanitize_artifact_filename(f"{call_id}.txt", default="tool-output.txt")
+        expires_at = datetime.now(UTC) + timedelta(seconds=max(60, self._ttl_seconds))
+        write = asyncio.ensure_future(
+            self._artifacts.async_save(
+                TOOL_OUTPUT_NAMESPACE,
+                artifact_id,
+                filename,
+                encoded,
+                _TOOL_OUTPUT_MIME_TYPE,
+                owner_email=owner_email,
             )
-        persisted_payload: object = (
-            anchor_manifest if anchor_manifest is not None else anchors or []
         )
-        await self._backend.save_anchors(call_id, persisted_payload)
-        if not await self._backend.exists(call_id):
-            raise ToolOutputIntegrityError(
-                f"Stored tool output disappeared before verification for call_id {call_id!r}."
+        commit_sent = False
+        try:
+            await asyncio.shield(write)
+            stored, _ = await self._artifacts.async_load(
+                TOOL_OUTPUT_NAMESPACE, artifact_id, filename
             )
-        if not anchors:
-            return []
-        persisted = await self._backend.load_anchors(call_id)
-        if persisted != persisted_payload:
-            raise ToolOutputIntegrityError(
-                f"Stored anchor manifest failed verification for call_id {call_id!r}."
-            )
-        if isinstance(persisted, dict) and isinstance(persisted.get("anchors"), list):
-            return [item for item in persisted["anchors"] if isinstance(item, dict)]
-        return (
-            [item for item in persisted if isinstance(item, dict)]
-            if isinstance(persisted, list)
-            else []
+            if hashlib.sha256(stored).hexdigest() != digest:
+                raise ToolOutputIntegrityError(
+                    f"Stored tool output failed integrity verification for call_id {call_id!r}."
+                )
+            async with self._session_factory() as session:
+                await create_artifact_record(
+                    session,
+                    artifact_id=artifact_id,
+                    namespace=TOOL_OUTPUT_NAMESPACE,
+                    object_id=artifact_id,
+                    filename=filename,
+                    owner_email=owner_email,
+                    purpose="tool_output",
+                    kind="file",
+                    mime_type=_TOOL_OUTPUT_MIME_TYPE,
+                    size_bytes=len(encoded),
+                    status="temporary",
+                    expires_at=expires_at,
+                    conversation_id=conversation_id,
+                    session_id=session_id,
+                    message_role="tool",
+                    content_hash=digest,
+                    source_tool_call_id=call_id,
+                    anchor_manifest=manifest,
+                )
+                commit_sent = True
+                await session.commit()
+        except BaseException:
+            if commit_sent:
+                # The row may have committed, or may still commit, although this
+                # call failed; another connection cannot tell yet. Keep the bytes.
+                logger.warning(
+                    "tool_output_store: save outcome unknown; object kept",
+                    extra={"extra_data": {"call_id": call_id, "artifact_id": artifact_id}},
+                )
+                raise
+            # Nothing was committed. Cancellation does not stop the write's worker
+            # thread, so the cleanup waits for it before deleting the object; it
+            # finishes even if this save is cancelled again.
+            cleanup = asyncio.ensure_future(self._discard_unwritten(write, artifact_id))
+            self._cleanups.add(cleanup)
+            cleanup.add_done_callback(self._cleanups.discard)
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(cleanup)
+            raise
+        saved_anchors = manifest["anchors"] if anchors else []
+        return SavedToolOutput(
+            artifact_id=artifact_id,
+            anchors=[item for item in saved_anchors if isinstance(item, dict)],
         )
+
+    async def _discard_unwritten(self, write: asyncio.Future[Any], artifact_id: str) -> None:
+        """Delete the object of a save that committed no row, once its write settled."""
+        await asyncio.wait([write])
+        try:
+            await self._artifacts.async_delete_object(TOOL_OUTPUT_NAMESPACE, artifact_id)
+        except Exception:
+            logger.warning(
+                "tool_output_store: failed save cleanup failed; object left unreferenced",
+                extra={"extra_data": {"artifact_id": artifact_id}},
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------
     # Read
     # ------------------------------------------------------------------
 
+    async def _load(
+        self, call_id: str, *, conversation_id: str, with_anchors: bool = False
+    ) -> tuple[str, object | None] | None:
+        """Return the output text and its raw anchor manifest; failures raise.
+
+        Only an output saved in the lineage of ``conversation_id`` is found;
+        providers can reuse call IDs across users and conversations.
+        """
+        from cognis.store.queries import find_saved_tool_output
+
+        async with self._session_factory() as session:
+            row = await find_saved_tool_output(
+                session, source_tool_call_id=call_id, conversation_id=conversation_id
+            )
+            if row is None:
+                return None
+            expires_at = row.expires_at
+            if expires_at is not None and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            live = artifact_row_is_live(row) and (
+                expires_at is None or expires_at > datetime.now(UTC)
+            )
+            if not live:
+                # The newest save was removed; an older save must not answer for it.
+                return None
+            namespace, object_id, filename = row.namespace, row.object_id, row.filename
+            manifest: object | None = row.anchor_manifest
+        try:
+            content, _ = await self._artifacts.async_load(namespace, object_id, filename)
+        except FileNotFoundError:
+            # The sweeper deletes objects only after tombstoning the row, so
+            # this is a deletion racing this read or lost bytes.
+            logger.warning(
+                "tool_output_store: saved output object missing",
+                extra={"extra_data": {"call_id": call_id, "object_id": object_id}},
+            )
+            return None
+        # Rows of earlier releases have no manifest; their anchors are parsed
+        # from the text. The legacy sidecar files carry no owner, so they are
+        # never read.
+        return content.decode("utf-8"), manifest
+
+    async def _load_or_none(
+        self, call_id: str, *, conversation_id: str, with_anchors: bool = False
+    ) -> tuple[str, object | None] | None:
+        """Line readers report an unreadable output as absent, as before."""
+        try:
+            return await self._load(
+                call_id, conversation_id=conversation_id, with_anchors=with_anchors
+            )
+        except Exception:
+            logger.warning(
+                "tool_output_store: load failed",
+                extra={"extra_data": {"call_id": call_id}},
+                exc_info=True,
+            )
+            return None
+
+    async def fetch(self, call_id: str, *, conversation_id: str) -> str | None:
+        """Return the complete stored output, or ``None`` if it does not exist.
+
+        Unlike the line readers, a storage failure raises instead of looking absent.
+        """
+        loaded = await self._load(call_id, conversation_id=conversation_id)
+        return None if loaded is None else loaded[0]
+
     async def read(
         self,
         call_id: str,
         *,
+        conversation_id: str,
         offset: int = 1,
         limit: int = 200,
     ) -> ReadResult | None:
@@ -842,9 +725,10 @@ class ToolOutputStore:
 
         Returns ``None`` if the output does not exist.
         """
-        content = await self._backend.load(call_id)
-        if content is None:
+        loaded = await self._load_or_none(call_id, conversation_id=conversation_id)
+        if loaded is None:
             return None
+        content = loaded[0]
 
         all_lines = content.splitlines()
         total_lines = len(all_lines)
@@ -876,17 +760,18 @@ class ToolOutputStore:
         call_id: str,
         pattern: str,
         *,
+        conversation_id: str,
         context_lines: int = 3,
     ) -> SearchResult | None:
         """Regex search within stored output.
 
         Returns ``None`` if the output does not exist.
         """
-        content = await self._backend.load(call_id)
-        if content is None:
+        loaded = await self._load_or_none(call_id, conversation_id=conversation_id)
+        if loaded is None:
             return None
 
-        all_lines = content.splitlines()
+        all_lines = loaded[0].splitlines()
 
         try:
             regex = re.compile(pattern, re.IGNORECASE)
@@ -925,81 +810,35 @@ class ToolOutputStore:
             truncated=total_matches > _MAX_SEARCH_MATCHES,
         )
 
-    async def list_anchors(self, call_id: str) -> list[OutputAnchor] | None:
+    async def list_anchors(
+        self, call_id: str, *, conversation_id: str
+    ) -> list[OutputAnchor] | None:
         """Return stored anchors for a tool output."""
-        content = await self._backend.load(call_id)
-        if content is None:
+        loaded = await self._load_or_none(
+            call_id, conversation_id=conversation_id, with_anchors=True
+        )
+        if loaded is None:
             return None
-        raw = await self._backend.load_anchors(call_id)
-        if raw is None:
-            return _augment_with_markdown_heading_anchors(content, _parse_inline_anchors(content))
-        if isinstance(raw, dict):
-            raw = raw.get("anchors")
-        if not isinstance(raw, list):
-            return _augment_with_markdown_heading_anchors(content, _parse_inline_anchors(content))
-        anchors: list[OutputAnchor] = []
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            anchor = item.get("anchor")
-            kind = item.get("kind")
-            start_line = item.get("start_line")
-            end_line = item.get("end_line")
-            if not isinstance(anchor, str) or not isinstance(kind, str):
-                continue
-            locator = item.get("locator")
-            valid_lines = isinstance(start_line, int) and isinstance(end_line, int)
-            if not valid_lines and not isinstance(locator, dict):
-                continue
-            label = item.get("label")
-            format_name = item.get("format")
-            recovery_op = item.get("recovery_op")
-            priority = item.get("priority")
-            anchors.append(
-                OutputAnchor(
-                    anchor=anchor,
-                    label=label if isinstance(label, str) else None,
-                    kind=kind,
-                    start_line=start_line if isinstance(start_line, int) else None,
-                    end_line=end_line if isinstance(end_line, int) else None,
-                    artifact_candidate=item.get("artifact_candidate")
-                    if isinstance(item.get("artifact_candidate"), dict)
-                    else None,
-                    anchor_id=item.get("anchor_id")
-                    if isinstance(item.get("anchor_id"), str)
-                    else None,
-                    format=format_name if isinstance(format_name, str) else "text",
-                    summary=item.get("summary") if isinstance(item.get("summary"), str) else None,
-                    locator=item.get("locator") if isinstance(item.get("locator"), dict) else None,
-                    recovery_op=recovery_op if isinstance(recovery_op, str) else "read_lines",
-                    priority=priority if isinstance(priority, int) else 50,
-                    promote=item.get("promote") is True,
-                    lazy_artifact_ref=item.get("lazy_artifact_ref")
-                    if isinstance(item.get("lazy_artifact_ref"), str)
-                    else None,
-                )
-            )
-        if not anchors:
-            anchors = _parse_inline_anchors(content)
-        return _augment_with_markdown_heading_anchors(content, anchors)
+        return _stored_anchors(*loaded)
 
     async def read_anchor(
         self,
         call_id: str,
         anchor: str,
         *,
+        conversation_id: str,
         before_lines: int = 0,
         after_lines: int = 0,
     ) -> AnchorReadResult | None:
         """Read a stored anchored section with optional surrounding context."""
-        anchors = await self.list_anchors(call_id)
-        if anchors is None:
+        loaded = await self._load_or_none(
+            call_id, conversation_id=conversation_id, with_anchors=True
+        )
+        if loaded is None:
             return None
-        selected = next((item for item in anchors if item.anchor == anchor), None)
+        content = loaded[0]
+        selected = next((item for item in _stored_anchors(*loaded) if item.anchor == anchor), None)
         if selected is None:
-            return None
-        content = await self._backend.load(call_id)
-        if content is None:
             return None
 
         locator = selected.locator or {}
@@ -1036,39 +875,61 @@ class ToolOutputStore:
             numbered.append(f"{i}: {line}")
         return AnchorReadResult(anchor=selected, content="\n".join(numbered))
 
-    # ------------------------------------------------------------------
-    # Existence / Deletion
-    # ------------------------------------------------------------------
-
-    async def exists(self, call_id: str) -> bool:
-        return await self._backend.exists(call_id)
-
-    async def delete(self, call_id: str) -> None:
-        await self._backend.delete(call_id)
-
-    async def cleanup_session(self, call_ids: list[str]) -> None:
-        """Delete outputs for specific call_ids (session cleanup)."""
-        for call_id in call_ids:
-            await self.delete(call_id)
-
-    # ------------------------------------------------------------------
-    # Lifecycle cleanup
-    # ------------------------------------------------------------------
-
-    async def cleanup_expired(self) -> int:
-        """Delete outputs older than TTL.  Returns count deleted."""
-        deleted = await self._backend.cleanup_expired(self._ttl_seconds)
-        if deleted:
-            logger.info(
-                "tool_output_store: expired outputs cleaned up",
-                extra={"extra_data": {"deleted": deleted}},
-            )
-        return deleted
-
-    async def enforce_size_cap(self) -> int:
-        """If storage exceeds max size, delete oldest outputs first."""
-        return await self._backend.enforce_size_cap(self._max_size_bytes)
-
     async def maintain(self) -> RetentionResult:
-        """Run one cancellation-aware pass; S3 uses a single inventory."""
-        return await self._backend.maintain(self._ttl_seconds, self._max_size_bytes)
+        """Expire legacy outputs; saved artifacts expire with their rows."""
+        if self._legacy is None:
+            return RetentionResult()
+        return await self._legacy.maintain(self._ttl_seconds, self._legacy_max_size_bytes)
+
+
+def _stored_anchors(content: str, raw: object | None) -> list[OutputAnchor]:
+    """Anchors from a stored manifest, else inline markers, plus Markdown headings."""
+    if raw is None:
+        return _augment_with_markdown_heading_anchors(content, _parse_inline_anchors(content))
+    if isinstance(raw, dict):
+        raw = raw.get("anchors")
+    if not isinstance(raw, list):
+        return _augment_with_markdown_heading_anchors(content, _parse_inline_anchors(content))
+    anchors: list[OutputAnchor] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        anchor = item.get("anchor")
+        kind = item.get("kind")
+        start_line = item.get("start_line")
+        end_line = item.get("end_line")
+        if not isinstance(anchor, str) or not isinstance(kind, str):
+            continue
+        locator = item.get("locator")
+        valid_lines = isinstance(start_line, int) and isinstance(end_line, int)
+        if not valid_lines and not isinstance(locator, dict):
+            continue
+        label = item.get("label")
+        format_name = item.get("format")
+        recovery_op = item.get("recovery_op")
+        priority = item.get("priority")
+        anchors.append(
+            OutputAnchor(
+                anchor=anchor,
+                label=label if isinstance(label, str) else None,
+                kind=kind,
+                start_line=start_line if isinstance(start_line, int) else None,
+                end_line=end_line if isinstance(end_line, int) else None,
+                artifact_candidate=item.get("artifact_candidate")
+                if isinstance(item.get("artifact_candidate"), dict)
+                else None,
+                anchor_id=item.get("anchor_id") if isinstance(item.get("anchor_id"), str) else None,
+                format=format_name if isinstance(format_name, str) else "text",
+                summary=item.get("summary") if isinstance(item.get("summary"), str) else None,
+                locator=item.get("locator") if isinstance(item.get("locator"), dict) else None,
+                recovery_op=recovery_op if isinstance(recovery_op, str) else "read_lines",
+                priority=priority if isinstance(priority, int) else 50,
+                promote=item.get("promote") is True,
+                lazy_artifact_ref=item.get("lazy_artifact_ref")
+                if isinstance(item.get("lazy_artifact_ref"), str)
+                else None,
+            )
+        )
+    if not anchors:
+        anchors = _parse_inline_anchors(content)
+    return _augment_with_markdown_heading_anchors(content, anchors)

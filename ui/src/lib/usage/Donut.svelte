@@ -61,7 +61,7 @@
       {#if caption}<text x="50%" y="62%" text-anchor="middle" class="fill-secondary text-xs">{caption}</text>{/if}
     </g>
   </svg>
-  <ul class="m-0 grid min-w-[180px] flex-1 list-none gap-1.5 p-0 text-sm">
+  <ul class="m-0 grid min-w-[180px] flex-1 list-none gap-1.5 p-0 text-sm" aria-label={label}>
     {#each arcs as arc (arc.slice.key)}
       <li class="flex min-w-0 items-center gap-2" onmouseenter={() => hover = arc.slice.key} onmouseleave={() => hover = null}>
         <i class="h-2.5 w-2.5 shrink-0 rounded-sm" style:background={arc.slice.color} aria-hidden="true"></i>

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.artifacts.store import ArtifactStore
 from cognis.models.recordings import RecordingSpeakerName, RecordingTranscript
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.coordination import database_now
 from cognis.store.models import ArtifactRecordRow, RecordingRow
 from cognis.store.queries import create_artifact_record
@@ -188,7 +189,7 @@ async def agent_text(
         return None
     transcript = (
         await read_transcript(artifacts, head)
-        if head is not None and head.status != "deleted"
+        if head is not None and artifact_row_is_live(head)
         else None
     )
     calendar = (recording.context or {}).get("calendar_event") or {}
@@ -224,7 +225,7 @@ async def rename_speakers(
         recording = await service._owned(db, principal, recording_id, lock=False)
         head_id = recording.transcript_artifact_id
         head = await db.get(ArtifactRecordRow, head_id) if head_id else None
-    if head is None:
+    if head is None or not artifact_row_is_live(head):
         from cognis.core.recordings.service import RecordingError
 
         raise RecordingError(409, "no_transcript", "Recording has no transcript yet")

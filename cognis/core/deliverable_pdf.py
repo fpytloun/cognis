@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from sqlalchemy import update
 
+from cognis.core.content_access import AccessActor, note_contents_access
 from cognis.rendering.deliverables import (
     PDF_CACHE_FILENAME,
     deliverable_cache_key,
@@ -23,8 +24,13 @@ async def cached_deliverable_pdf(
     artifact_store: Any,
     session_factory: Any,
     params: dict[str, Any] | None = None,
+    reader: AccessActor | None = None,
 ) -> bytes:
     """Return the PDF of one hydrated, already-authorized revision.
+
+    ``reader`` is who a data-backed PDF is served to; its data sources and media count
+    as read once the PDF rendered. A cached static PDF cannot tell which media its
+    earlier render embedded, so its readers count for the document only.
 
     Static documents are cached next to their payload and rendered once per cache key
     across concurrent callers. Data-backed documents are rendered for ``params`` each
@@ -33,14 +39,19 @@ async def cached_deliverable_pdf(
     if (row.rich_payload or {}).get("data_sources"):
         from cognis.core.deliverable_preview import prepare_deliverable_html
 
+        embedded: list[str] = []
         html = await prepare_deliverable_html(
             row,
             artifact_store=artifact_store,
             session_factory=session_factory,
             require_all=False,
             params=params,
+            embedded=embedded,
         )
-        return (await render_pdf_bytes(html)).content
+        pdf = (await render_pdf_bytes(html)).content
+        if reader is not None:
+            note_contents_access("artifact", embedded, reader)
+        return pdf
     namespace, object_id = deliverable_storage_ref(row)
     cache_key = deliverable_cache_key(row)
     if row.pdf_cache_key == cache_key and await artifact_store.async_exists(

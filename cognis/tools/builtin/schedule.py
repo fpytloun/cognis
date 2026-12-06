@@ -12,7 +12,13 @@ from typing import Any
 from cognis import json_codec as json
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import normalize_agent_profile_id, resolve_agent_profile
+from cognis.core.schedule_management import (
+    next_fire_for_update,
+    timing_changed,
+    validated_trigger_lineages,
+)
 from cognis.core.workflow_registry import SYSTEM_WORKFLOWS
+from cognis.core.workflow_step_scope import AGENT_COMPOSED, OWNER_DELEGATED
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.schedule import (
@@ -29,6 +35,7 @@ from cognis.models.tool import (
     ToolValueSemantics,
 )
 from cognis.models.workflow import CompletionDeliveryPolicy, CompletionModeFamily, SessionPolicy
+from cognis.store.document_locks import ContentUnavailableError
 from cognis.store.queries import (
     count_active_tasks_for_schedule,
     create_schedule,
@@ -88,8 +95,11 @@ _BASE_SCHEMA: dict[str, Any] = {
         },
         "schedule_type": {
             "type": "string",
-            "enum": ["cron", "interval", "one_shot"],
-            "description": "Type of schedule trigger. Default: cron.",
+            "enum": ["cron", "interval", "one_shot", "trigger"],
+            "description": (
+                "Type of schedule trigger. Default: cron. 'trigger' fires only on "
+                "trigger_lineages changes and precheck wake times."
+            ),
         },
         "cron_expr": {
             "type": "string",
@@ -158,10 +168,14 @@ _BASE_SCHEMA: dict[str, Any] = {
                 "in_app_notifications",
             ],
             "description": (
-                "How task results are delivered. "
-                "'preferred_channel' uses the configured preferred channel (default); "
+                "How task results are delivered. On create, omit delivery_mode and "
+                "completion_mode_family: the default is 'preferred_channel' with 'auto', so "
+                "failures get agent handling. On update, omitting them keeps the current values. "
                 "'latest_active_for_agent' delivers to the most recent active conversation; "
-                "'specific_conversation' requires delivery_target."
+                "'specific_conversation' requires delivery_target. "
+                "'in_app_notifications' (requires 'direct') sends every outcome only to the "
+                "inbox, where no agent sees or repairs failures; use it only when the user "
+                "explicitly asks for inbox-only results."
             ),
         },
         "delivery_target": {
@@ -182,7 +196,8 @@ _BASE_SCHEMA: dict[str, Any] = {
                 "'auto' (Default) uses Direct on success and Agent otherwise. "
                 "'default' (Agent, legacy wire value) uses agent handling for every outcome. "
                 "'direct' notifies without an agent turn, "
-                "including on failure or cancellation. in_app_notifications requires direct."
+                "including on failure or cancellation, so nothing repairs a failure; use it "
+                "only when the user explicitly asks. in_app_notifications requires direct."
             ),
         },
         "allow_silent_completion": {
@@ -214,6 +229,27 @@ _BASE_SCHEMA: dict[str, Any] = {
             "type": "boolean",
             "description": "Fail paused tasks at the next regular fire. Defaults to true.",
         },
+        "precheck": {
+            "type": "boolean",
+            "description": (
+                "Run the workflow's leading deterministic steps when the schedule fires and "
+                "create a task only when they reach an agent or gate step or a notifying "
+                "completion; a silent completion records an idle check instead. Requires a "
+                "workflow_id. Defaults to false. A precheck step output named next_wake_at "
+                "(ISO date and time) makes the schedule fire again by then."
+            ),
+        },
+        "trigger_lineages": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^(art|dlv)_[0-9a-f]{32}$"},
+            "maxItems": 20,
+            "description": (
+                "Artifact or deliverable lineage IDs; a new revision of any of them runs "
+                "the precheck (requires precheck). Revisions written by this schedule's "
+                "own precheck or tasks do not. Changes while a check or task runs collapse "
+                "into one check afterwards. An empty list removes the triggers."
+            ),
+        },
         "interaction_mode_override": {
             "type": "string",
             "enum": ["none", "explicit_gates", "step_requests"],
@@ -224,6 +260,14 @@ _BASE_SCHEMA: dict[str, Any] = {
             "description": (
                 "Optional Intaris session policy for created tasks. Supports "
                 "allow_policies and deny_policies; prefer plain English strings."
+            ),
+        },
+        "vars": {
+            "type": "object",
+            "description": (
+                "JSON values that workflow templates of the schedule's tasks and prechecks "
+                "read as vars.<name>, for example a journal artifact ID. On update, the given "
+                "object replaces the stored vars; an empty object removes them."
             ),
         },
         "include_definition": {
@@ -324,8 +368,11 @@ _DEFINITION_FIELDS = (
     "delete_after_run",
     "retry_failed_tasks",
     "fail_paused_task_on_next_fire",
+    "precheck",
+    "trigger_lineages",
     "interaction_mode_override",
     "session_policy",
+    "vars",
 )
 _SCHEDULE_OPTIONS = [
     ToolDynamicOption(path="$.agent_id", source="schedule.visible_agents"),
@@ -440,7 +487,7 @@ MANAGE_SCHEDULES_TOOL = ToolDefinition(
 
 _TOOL_NAMES = {"manage_schedules"}
 _ACTIONS = ("list", "get", "create", "update", "delete", "trigger", "status")
-_SCHEDULE_TYPES = ("cron", "interval", "one_shot")
+_SCHEDULE_TYPES = ("cron", "interval", "one_shot", "trigger")
 _DELIVERY_MODES = (
     "preferred_channel",
     "latest_active_for_agent",
@@ -469,14 +516,31 @@ async def handle_schedule_tool(
     scheduler: Any | None,
     user_email: str,
     agent_id: str | None = None,
+    creation_origin: str | None = None,
 ) -> ToolResult:
-    """Handle a schedule management tool call."""
+    """Handle a schedule management tool call.
+
+    ``creation_origin`` is the calling turn's agent provenance, decided by the
+    agent loop; only ``owner_delegated`` keeps a created or changed schedule
+    granting.
+    """
+    origin = OWNER_DELEGATED if creation_origin == OWNER_DELEGATED else AGENT_COMPOSED
     from cognis.core.intaris_policy import profile_mutation_error
 
     profile_error = profile_mutation_error(arguments)
     if profile_error is not None:
         return profile_error
+    # An empty trigger list removes the triggers; it is not an omitted placeholder.
+    clears_triggers = arguments.get("trigger_lineages") == []
+    # Vars are user data: empty values inside them are values, and an empty
+    # object removes them on update.
+    has_vars = "vars" in arguments and arguments["vars"] is not None
+    schedule_vars = arguments.get("vars")
     arguments = strip_empty_optional_values(dict(arguments), MANAGE_SCHEDULES_TOOL.parameters)
+    if clears_triggers:
+        arguments["trigger_lineages"] = []
+    if has_vars:
+        arguments["vars"] = schedule_vars
     action = arguments.get("action", "")
 
     try:
@@ -485,9 +549,18 @@ async def handle_schedule_tool(
         if action == "get":
             return await _handle_get(session_factory, user_email, arguments)
         if action == "create":
-            return await _handle_create(session_factory, scheduler, user_email, agent_id, arguments)
+            return await _handle_create(
+                session_factory, scheduler, user_email, agent_id, arguments, origin
+            )
         if action == "update":
-            return await _handle_update(session_factory, scheduler, user_email, arguments)
+            return await _handle_update(
+                session_factory,
+                scheduler,
+                user_email,
+                arguments,
+                agent_id=agent_id,
+                creation_origin=origin,
+            )
         if action == "delete":
             return await _handle_delete(session_factory, scheduler, user_email, arguments)
         if action == "trigger":
@@ -574,6 +647,7 @@ async def _handle_create(
     user_email: str,
     agent_id: str | None,
     arguments: dict[str, Any],
+    creation_origin: str = AGENT_COMPOSED,
 ) -> ToolResult:
     """Create a new schedule."""
     name = arguments.get("name")
@@ -608,6 +682,8 @@ async def _handle_create(
         task_template["expected_output"] = arguments["expected_output"]
     if isinstance(arguments.get("session_policy"), dict):
         task_template["session_policy"] = arguments["session_policy"]
+    if arguments.get("vars"):
+        task_template["vars"] = arguments["vars"]
 
     delivery, delivery_error = _resolve_delivery(arguments)
     if delivery_error is not None:
@@ -616,6 +692,8 @@ async def _handle_create(
     target_agent = arguments.get("agent_id") or agent_id
     if not target_agent:
         return ToolResult(output="'agent_id' is required.", is_error=True)
+    if arguments.get("precheck") and not arguments.get("workflow_id"):
+        return ToolResult(output="precheck requires a workflow_id.", is_error=True)
     try:
         target_agent_profile = normalize_agent_profile_id(arguments.get("agent_profile_id"))
     except ValueError as exc:
@@ -646,6 +724,17 @@ async def _handle_create(
             )
             if delivery_error is not None:
                 return delivery_error
+        try:
+            trigger_lineages = await validated_trigger_lineages(
+                db,
+                arguments.get("trigger_lineages"),
+                schedule_type=stype,
+                precheck=bool(arguments.get("precheck", False)),
+                owner_email=user_email,
+                agent_id=target_agent,
+            )
+        except ValueError as exc:
+            return ToolResult(output=str(exc), is_error=True)
 
     task_template["delivery"] = delivery
 
@@ -669,33 +758,39 @@ async def _handle_create(
     next_fire = sched_inst._compute_next_fire(temp, now)
 
     async with session_factory() as db:
-        row = await create_schedule(
-            db,
-            name=name,
-            description=arguments.get("description"),
-            schedule_type=stype,
-            cron_expr=cron_expr,
-            interval_seconds=interval_seconds,
-            one_shot_at=one_shot_at,
-            timezone=arguments.get("timezone", "UTC"),
-            agent_id=target_agent,
-            agent_profile_id=target_agent_profile,
-            workflow_id=arguments.get("workflow_id"),
-            task_template=task_template,
-            project_id=arguments.get("project_id"),
-            enabled=arguments.get("enabled", True),
-            max_concurrent_runs=arguments.get("max_concurrent_runs", 1),
-            delete_after_run=arguments.get("delete_after_run", False),
-            retry_failed_tasks=arguments.get("retry_failed_tasks", False),
-            fail_paused_task_on_next_fire=arguments.get("fail_paused_task_on_next_fire", True),
-            completion_mode_family=arguments.get("completion_mode_family", "auto"),
-            allow_silent_completion=arguments.get("allow_silent_completion", False),
-            on_finish_instructions=arguments.get("on_finish_instructions"),
-            interaction_mode_override=arguments.get("interaction_mode_override", "none"),
-            next_fire_at=next_fire,
-            created_by=user_email,
-            creation_origin="agent_composed",
-        )
+        try:
+            row = await create_schedule(
+                db,
+                name=name,
+                description=arguments.get("description"),
+                schedule_type=stype,
+                cron_expr=cron_expr,
+                interval_seconds=interval_seconds,
+                one_shot_at=one_shot_at,
+                timezone=arguments.get("timezone", "UTC"),
+                agent_id=target_agent,
+                agent_profile_id=target_agent_profile,
+                workflow_id=arguments.get("workflow_id"),
+                task_template=task_template,
+                project_id=arguments.get("project_id"),
+                enabled=arguments.get("enabled", True),
+                max_concurrent_runs=arguments.get("max_concurrent_runs", 1),
+                delete_after_run=arguments.get("delete_after_run", False),
+                retry_failed_tasks=arguments.get("retry_failed_tasks", False),
+                fail_paused_task_on_next_fire=arguments.get("fail_paused_task_on_next_fire", True),
+                precheck=bool(arguments.get("precheck", False)),
+                trigger_lineages=trigger_lineages,
+                completion_mode_family=arguments.get("completion_mode_family", "auto"),
+                allow_silent_completion=arguments.get("allow_silent_completion", False),
+                on_finish_instructions=arguments.get("on_finish_instructions"),
+                interaction_mode_override=arguments.get("interaction_mode_override", "none"),
+                next_fire_at=next_fire,
+                created_by=user_email,
+                creation_origin=creation_origin,
+                configured_by_agent_id=agent_id,
+            )
+        except ContentUnavailableError as exc:
+            return ToolResult(output=str(exc), is_error=True)
         await db.commit()
         schedule_id = row.schedule_id
 
@@ -717,6 +812,9 @@ async def _handle_update(
     scheduler: Any | None,
     user_email: str,
     arguments: dict[str, Any],
+    *,
+    agent_id: str | None = None,
+    creation_origin: str = AGENT_COMPOSED,
 ) -> ToolResult:
     """Update an existing schedule."""
     schedule_id = arguments.get("schedule_id")
@@ -749,6 +847,7 @@ async def _handle_update(
             "delete_after_run",
             "retry_failed_tasks",
             "fail_paused_task_on_next_fire",
+            "precheck",
             "completion_mode_family",
             "allow_silent_completion",
             "on_finish_instructions",
@@ -806,6 +905,7 @@ async def _handle_update(
             "delivery_target",
             "expected_output",
             "session_policy",
+            "vars",
         }
         if template_keys & arguments.keys():
             template = dict(existing.task_template)
@@ -817,6 +917,11 @@ async def _handle_update(
                 template["priority"] = arguments["task_priority"]
             if arguments.get("expected_output") is not None:
                 template["expected_output"] = arguments["expected_output"]
+            if "vars" in arguments:
+                if arguments["vars"]:
+                    template["vars"] = arguments["vars"]
+                else:
+                    template.pop("vars", None)
             if "session_policy" in arguments:
                 from cognis.core.intaris_policy import tool_session_policy
 
@@ -841,25 +946,50 @@ async def _handle_update(
                 template["delivery"] = delivery
             fields["task_template"] = template
 
+        if "trigger_lineages" in arguments and arguments["trigger_lineages"] is not None:
+            fields["trigger_lineages"] = arguments["trigger_lineages"]
         if not fields:
             return ToolResult(output="No fields to update.")
+        if fields.get("precheck", existing.precheck) and not fields.get(
+            "workflow_id", existing.workflow_id
+        ):
+            return ToolResult(output="precheck requires a workflow_id.", is_error=True)
+        try:
+            fields["trigger_lineages"] = await validated_trigger_lineages(
+                db,
+                fields.get("trigger_lineages", existing.trigger_lineages),
+                schedule_type=fields.get("schedule_type", existing.schedule_type),
+                precheck=bool(fields.get("precheck", existing.precheck)),
+                owner_email=user_email,
+                agent_id=effective_agent_id,
+            )
+        except ValueError as exc:
+            return ToolResult(output=str(exc), is_error=True)
         if fields.get("enabled") is False:
             fields["disabled_reason"] = "disabled_by_user"
         elif fields.get("enabled") is True:
             fields["disabled_reason"] = None
             fields["consecutive_errors"] = 0
+            fields["consecutive_check_errors"] = 0
 
-        if _requires_next_fire_recompute(fields):
-            fields["next_fire_at"] = _compute_next_fire_for_update(existing, fields)
+        if timing_changed(existing, fields):
+            fields["next_fire_at"] = next_fire_for_update(existing, fields)
 
-        fields["creation_origin"] = "agent_composed"
-        row = await update_schedule(db, schedule_id, **fields)
+        # Any agent change re-derives authority: the owner's own agent in the
+        # owner's chat keeps it granting, every other agent demotes it.
+        fields["creation_origin"] = creation_origin
+        fields["configured_by_agent_id"] = agent_id
+        try:
+            row = await update_schedule(db, schedule_id, **fields)
+        except ContentUnavailableError as exc:
+            return ToolResult(output=str(exc), is_error=True)
         active_tasks = await count_active_tasks_for_schedule(db, schedule_id)
         output = _schedule_definition_payload(row or existing, active_tasks=active_tasks)
         await db.commit()
 
     if scheduler is not None:
-        await scheduler.notify_schedule_changed(schedule_id)
+        # The edit committed its next fire; the timer only needs to re-evaluate.
+        scheduler.wake()
 
     return ToolResult(output=json.dumps(output, indent=2))
 
@@ -1025,13 +1155,24 @@ def _schedule_definition_payload(row: Any, *, active_tasks: int | None = None) -
         "fail_paused_task_on_next_fire": bool(getattr(row, "fail_paused_task_on_next_fire", True)),
         "interaction_mode_override": getattr(row, "interaction_mode_override", "none"),
         "session_policy": template.get("session_policy") or {},
+        "vars": template.get("vars") or {},
         "last_fired_at": _iso(row.last_fired_at),
         "next_fire_at": _iso(row.next_fire_at),
         "last_run_status": row.last_run_status,
         "consecutive_errors": row.consecutive_errors,
         "disabled_reason": row.disabled_reason,
+        "precheck": row.precheck,
+        "last_checked_at": _iso(row.last_checked_at),
+        "last_check_outcome": row.last_check_outcome,
+        "last_check_summary": row.last_check_summary,
+        "consecutive_check_errors": row.consecutive_check_errors,
+        "idle_checks_since_run": row.idle_checks_since_run,
+        "trigger_lineages": list(row.trigger_lineages or []),
+        "recheck_requested_at": _iso(row.recheck_requested_at),
         "active_tasks": active_tasks,
         "created_by": row.created_by,
+        # owner_configured / owner_delegated grant a precheck; agent_composed bypasses it.
+        "creation_origin": getattr(row, "creation_origin", None),
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
         "task_template": _redact_sensitive(template),
@@ -1128,6 +1269,10 @@ def _resolve_timing_fields(
                 "one_shot_at": one_shot_at,
             }
         )
+        return fields, None
+
+    if stype == "trigger":
+        fields.update({"cron_expr": None, "interval_seconds": None, "one_shot_at": None})
         return fields, None
 
     return {}, ToolResult(output=f"Invalid schedule_type: {stype!r}.", is_error=True)
@@ -1274,47 +1419,6 @@ def _validate_enum_value(
         output=f"Invalid {field_name}: {value!r}. Use one of: {', '.join(allowed)}.",
         is_error=True,
     )
-
-
-def _requires_next_fire_recompute(fields: dict[str, Any]) -> bool:
-    timing_keys = {
-        "schedule_type",
-        "cron_expr",
-        "interval_seconds",
-        "one_shot_at",
-        "timezone",
-        "enabled",
-    }
-    return bool(timing_keys & fields.keys())
-
-
-def _compute_next_fire_for_update(existing: Any, fields: dict[str, Any]) -> datetime | None:
-    if fields.get("enabled", existing.enabled) is False:
-        return None
-
-    from cognis.core.scheduler import Scheduler
-
-    schedule_type = fields.get("schedule_type", existing.schedule_type)
-    last_fired_at = existing.last_fired_at
-    if schedule_type == "one_shot" and (
-        fields.get("schedule_type") == "one_shot" or "one_shot_at" in fields
-    ):
-        last_fired_at = None
-
-    temp = type(
-        "_S",
-        (),
-        {
-            "schedule_type": schedule_type,
-            "cron_expr": fields.get("cron_expr", existing.cron_expr),
-            "interval_seconds": fields.get("interval_seconds", existing.interval_seconds),
-            "one_shot_at": fields.get("one_shot_at", existing.one_shot_at),
-            "timezone": fields.get("timezone", existing.timezone),
-            "last_fired_at": last_fired_at,
-        },
-    )()
-    sched_inst = Scheduler.__new__(Scheduler)
-    return sched_inst._compute_next_fire(temp, datetime.now(UTC))
 
 
 _SENSITIVE_KEY_PARTS = (

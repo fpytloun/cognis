@@ -329,6 +329,7 @@ async def _routes(
             deps.llm,
             actor,
             NamedRouteConfig.model_validate(args["config"]),
+            owner_scope=args.get("owner_scope"),
             preview=preview,
         )
     if action == "named_update":
@@ -340,6 +341,7 @@ async def _routes(
             route_management.RouteUpdate(
                 config=NamedRouteConfig.model_validate(args["config"]),
                 expected_revision=args["expected_revision"],
+                owner_scope=args.get("owner_scope"),
             ),
             preview=preview,
         )

@@ -20,17 +20,19 @@ from cognis import json_codec as json
 
 _RUNTIME_GUIDE_PREAMBLE = """\
 `cognis` is pre-imported. Tool wrappers are async: use top-level `await`.
-Variables survive cells and compaction only while this kernel generation lives.
-No tasks may outlive a cell.
+Variables survive cells and compaction only while this kernel generation lives;
+an exception in a cell keeps them. No tasks may outlive a cell.
+A failed nested call raises `ToolExecutionError`; catch it to continue.
 
 Each cell has its own description of what it will do and why. Helpers and tool
 wrappers retained from earlier cells use the current execution context when
 invoked; do not supply or override caller context in tool arguments.
 
 Use the shown signatures. Discover deferred tools with the runtime's documented
-search/describe/load API, and do not guess names or fields. `.data` holds parsed
-JSON or declared structured output; it is `None` for other or truncated output,
-so inspect `.text`. Check truncation and preserve call/recovery/source references.
+search/describe/load API, and do not guess names or fields. `.data` holds the
+tool's structured output or parsed JSON; it is `None` for other or truncated text,
+so inspect `.text`. Structured output stays complete when `.text` is truncated.
+Check truncation and preserve call/recovery/source references.
 Nested results stay in the kernel and count against `input_bytes` for the whole
 run; only the emitted value and printed output count against `output_bytes` and
 return to the model. Stay within the displayed concurrency, retry, time, input,

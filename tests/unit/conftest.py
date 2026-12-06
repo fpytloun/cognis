@@ -11,7 +11,7 @@ from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.core.task_execution import TaskExecutionFence, TaskExecutionStore
 from cognis.providers.llm.usage_capture import UsageCapture
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import Agent, Base, User
+from cognis.store.models import Agent, Base, Conversation, User
 from cognis.store.queries import (
     create_conversation,
     create_deliverable,
@@ -75,6 +75,62 @@ async def claimed_task_execution(
         yield factory, fence
     finally:
         await fence.close()
+
+
+TOOL_OUTPUT_OWNER = "owner@example.com"
+TOOL_OUTPUT_CONVERSATION = "conv-1"
+
+
+async def add_tool_output_conversation(
+    session_factory: Any, conversation_id: str, owner_email: str, **lineage: Any
+) -> None:
+    """Add a conversation, and its owner, that tool outputs are saved and read in."""
+    async with session_factory() as session:
+        agent_id = f"agent-{owner_email}"
+        if await session.get(User, owner_email) is None:
+            session.add(User(email=owner_email, name=owner_email, role="user"))
+            await session.flush()
+            session.add(Agent(agent_id=agent_id, owner_email=owner_email, name="Agent"))
+            await session.flush()
+        session.add(
+            Conversation(
+                conversation_id=conversation_id,
+                user_email=owner_email,
+                agent_id=agent_id,
+                context_type="agent_direct",
+                **lineage,
+            )
+        )
+        await session.commit()
+
+
+async def make_tool_output_store(tmp_path: Any, *, legacy: Any = None, ttl_hours: int = 168) -> Any:
+    """Real tool-output store: zstd filesystem artifacts plus a SQLite metadata DB.
+
+    The DB holds conversation ``TOOL_OUTPUT_CONVERSATION`` of ``TOOL_OUTPUT_OWNER``.
+    """
+    from cognis.core.tool_output_store import ToolOutputStore
+
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/tool-outputs.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    artifact_store = ArtifactStore(
+        ArtifactStoreConfig(
+            path=str(tmp_path / "artifacts"),
+            base_url="http://testserver",
+            signing_secret="test-secret",
+            compression="zstd",
+        )
+    )
+    session_factory = create_session_factory(engine)
+    await add_tool_output_conversation(session_factory, TOOL_OUTPUT_CONVERSATION, TOOL_OUTPUT_OWNER)
+    return ToolOutputStore(artifact_store, session_factory, legacy=legacy, ttl_hours=ttl_hours)
+
+
+@pytest.fixture
+async def tool_output_store(tmp_path: Any) -> Any:
+    """A real tool-output store backed by temporary storage."""
+    return await make_tool_output_store(tmp_path)
 
 
 @pytest.fixture

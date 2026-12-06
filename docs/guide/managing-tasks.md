@@ -331,6 +331,30 @@ Task detail also presents authentication challenges. If attention data cannot
 be refreshed, existing actions remain visible with a warning and a retry control
 instead of silently disappearing.
 
+## Tasks started from task steps
+
+A step run by your own primary agent can create and manage your tasks and
+workflows, as in your chat. A scheduled journal handler, for example, can notice
+that a supplier replied or that a pull request got review changes and start a
+task for the real work. Secondary agents, delegated sub-sessions and restricted
+steps cannot.
+
+- The new task reports to your **preferred channel** unless the step names a
+  specific conversation that you own. A step's own conversation is never the
+  destination, so `same_conversation` is rejected.
+- The task records the creating task as its source (`source_type: task`,
+  `source_ref`: the parent task ID).
+- Tasks created from task steps nest at most three levels below the task that
+  started the chain, and one task creates at most ten tasks. Above the limit,
+  `create_task` returns an error the agent can read.
+- A step can inspect and control your other tasks, but not the task it runs in;
+  that task finishes through its step contract.
+- These tasks and workflow changes are agent-composed, so their program steps do
+  not run (see [Workflows](workflows.md)). Every call is still evaluated as usual.
+
+The tools are search-only by default, and a step or task profile can remove them
+(see [Step tool profiles](workflows.md#step-tool-profiles)).
+
 ## When to use tasks instead of chat
 
 Prefer tasks when the work needs:

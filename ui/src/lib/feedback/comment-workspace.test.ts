@@ -79,6 +79,17 @@ it('showing the comments turns on comment mode and closing them turns it off', (
   expect(get(workspace.state)).toMatchObject({ enabled: false, list: false });
   expect(get(current.state).mode).toBe('view');
 });
+it('a selection in the active source replaces the open comment list with its target', () => {
+  const current = owner();
+  current.presenter.compose();
+  current.presenter.close();
+  expect(get(workspace.state).active).toBe(current);
+  workspace.showComments();
+  current.presenter.publish({ candidate: { locator: { kind: 'whole' } }, label: 'Selected text', geometry: () => null,
+    surface_id: 'surface', instance_id: 'instance' });
+  expect(get(workspace.state)).toMatchObject({ active: current, list: false, enabled: true });
+  expect(get(current.presenter.state).target?.label).toBe('Selected text');
+});
 it('unsubscribes once when a source unmounts after the workspace was reset', () => {
   const current = owner();
   workspace.dispose();

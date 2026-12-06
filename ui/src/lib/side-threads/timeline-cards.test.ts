@@ -38,6 +38,29 @@ describe('btw cards in the main conversation timeline', () => {
     expect(order(view.container)).toEqual(['message:user:m1', 'message:assistant:m2', 'a', 'message:user:m3', 'b', 'c']);
   });
 
+  it('wait for the mounted window to reach a loaded item instead of trailing the newest rows', async () => {
+    const loaded = [...items, message('m4', 'assistant', '4')];
+    const store = new SideThreadStore(
+      { listSideThreads: async () => [], createSideThread: vi.fn(), sendSideThreadMessage: vi.fn() },
+      { subscribe: () => () => {}, state: { subscribe: (fn) => { fn({ status: 'connected' }); return () => {}; } } },
+    );
+    const hub = new SideThreadHub(async () => store);
+    hub.bind('c1', true);
+    await hub.ensureStore();
+    store.upsert(thread('a', 'm1'));
+    store.upsert(thread('b', 'm3'));
+    const scope: TimelineScope = { key: 'conversation:c1', kind: 'conversation', conversation_id: 'c1' };
+    const view = render(TimelineHarness, { hub, items: loaded.slice(2), loadedItems: loaded, scope });
+    await waitFor(() => expect(view.container.querySelectorAll('[data-side-thread-card]')).toHaveLength(1));
+    expect(order(view.container)).toEqual(['message:user:m3', 'b', 'message:assistant:m4']);
+
+    await view.rerender({ hub, items: loaded, loadedItems: loaded, scope });
+    await waitFor(() => expect(view.container.querySelectorAll('[data-side-thread-card]')).toHaveLength(2));
+    expect(order(view.container)).toEqual([
+      'message:user:m1', 'a', 'message:assistant:m2', 'message:user:m3', 'b', 'message:assistant:m4',
+    ]);
+  });
+
   it('never appear in a child transcript or another conversation', async () => {
     const child = await mount({ key: 'session:s1', kind: 'session', session_id: 's1', conversation_id: null });
     await new Promise((resolve) => setTimeout(resolve, 200));

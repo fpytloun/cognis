@@ -2,6 +2,7 @@ import { getContext, setContext } from 'svelte';
 import { writable } from 'svelte/store';
 import type { RichParameter } from '$lib/rich-deliverable';
 import type { createActionsRuntime } from './actions-runtime';
+import { cropRegion, type Crop } from './image-crop';
 
 export interface RowAction { run: string; input: string }
 type RowCellValue = string | number | boolean;
@@ -35,6 +36,13 @@ export function rowActionValues(
     const input = definition?.inputs?.[name];
     const cell = row[column];
     if (!input || cell === null || cell === undefined) continue;
+    if (input.type === 'image_crop') {
+      // The photo column itself; its crop column starts the editor.
+      if (typeof cell === 'string' && /^art_[0-9a-f]{32}$/.test(cell)) {
+        values[name] = { image: cell, crop: cropRegion(row[`${column}_crop`]) } satisfies ImageCropPrefill;
+      }
+      continue;
+    }
     const value = rowCellValue(input, cell, choices[name]);
     if (value !== undefined) values[name] = value;
   }
@@ -74,9 +82,23 @@ export type ActionInput = ActionInputPresentation & (
     required?: boolean; placeholder?: string | null; display?: 'stars' | null; integer?: boolean;
   }
   | { type: 'text'; max_length: number; default?: Bound<string>; required?: boolean; placeholder?: string | null }
-  | { type: 'datetime'; default?: string } | FileActionInput);
+  | { type: 'datetime'; default?: string } | FileActionInput | ImageCropActionInput);
+/** A square crop of a row's photo, submitted as `[x1, y1, x2, y2]` in percent (`ImageCropInput`). */
+export interface ImageCropActionInput { type: 'image_crop'; required?: boolean }
+/** Row prefill of an `image_crop` input: the photo artifact and the row's current crop. */
+export interface ImageCropPrefill { image: string; crop: Crop | null }
 export const ACTION_IMAGE_PREVIEW = /^image\/(avif|bmp|gif|jpeg|png|webp|x-icon)$/;
 export interface FileActionInput { type: 'file'; accept: string[]; max_bytes: number; max_files: number; required?: boolean }
+/** Picker filter: the server stores HEIF photos (iPhone) as JPEG, so a JPEG input offers them too. */
+export function actionFileAccept(accept: string[]): string {
+  const extra = accept.includes('image/jpeg') || accept.includes('image/*')
+    ? ['image/heic', 'image/heif', '.heic', '.heif'].filter(item => !accept.includes(item)) : [];
+  return [...accept, ...extra].join(',');
+}
+/** Upload type; browsers without HEIF support report an empty type for it. */
+export function actionFileType(file: File): string {
+  return file.type || (/\.hei[cf]$/i.test(file.name) ? 'image/heic' : 'application/octet-stream');
+}
 export function actionInputLabel(name: string, input?: ActionInputPresentation): string {
   if (input?.label) return input.label;
   const label = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').toLowerCase();
@@ -110,6 +132,8 @@ export interface ActionRun {
   run_id: string; deliverable_id: string; action: string; triggered_by: string;
   surface: 'owner' | 'grant' | 'project' | 'link'; guest_label: string | null;
   status: string; outcome_summary: string | null; error: string | null;
+  /** 'document' when error is the document's own error() text, shown as written. */
+  error_source?: 'document' | null;
   task_id: string | null; submission_id: string | null; created_at: string; completed_at: string | null;
   conversation_id: string | null; share_id: string | null;
   inputs: Record<string, unknown>; params: Record<string, unknown>;

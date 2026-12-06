@@ -75,6 +75,7 @@ from cognis.providers.llm.stt_segments import (
     stt_capabilities,
 )
 from cognis.providers.llm.usage_attribution import controller_request
+from cognis.store.content_liveness import artifact_live_clause, artifact_row_is_live
 from cognis.store.coordination import database_now
 from cognis.store.models import (
     ArtifactRecordRow,
@@ -660,7 +661,7 @@ class RecordingTranscriptionService:
                     await db.scalars(
                         sa.select(ArtifactRecordRow).where(
                             ArtifactRecordRow.artifact_id.in_([s.segment_id for s in segments]),
-                            ArtifactRecordRow.status != "deleted",
+                            artifact_live_clause(),
                         )
                     )
                 ).all()
@@ -937,7 +938,7 @@ class RecordingTranscriptionService:
     async def _load_result(self, artifact_id: str) -> dict[str, Any]:
         async with self.sessions() as db:
             row = await db.get(ArtifactRecordRow, artifact_id)
-        if row is None or row.status == "deleted":
+        if row is None or not artifact_row_is_live(row):
             raise _Stop("failed", "media_missing")
         content, _ = await self.artifacts.async_load(row.namespace, row.object_id, row.filename)
         data: dict[str, Any] = json.loads(content)
@@ -1436,7 +1437,7 @@ async def _live_results(db: AsyncSession, prior: Any) -> dict[str, RecordingTran
             await db.scalars(
                 sa.select(ArtifactRecordRow.artifact_id).where(
                     ArtifactRecordRow.artifact_id.in_([p.result_artifact_id for p in candidates]),
-                    ArtifactRecordRow.status != "deleted",
+                    artifact_live_clause(),
                 )
             )
         ).all()

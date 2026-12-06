@@ -509,7 +509,9 @@ class InferenceRouter:
                     entry = tool_calls.setdefault(
                         index,
                         {
-                            "id": str(tool_delta.get("id") or f"call_{index}"),
+                            # A provider without call IDs must not reuse one: saved outputs are
+                            # found by call ID.
+                            "id": str(tool_delta.get("id") or f"call_{uuid.uuid4().hex}"),
                             "type": "function",
                             "function": {"name": "", "arguments": ""},
                         },

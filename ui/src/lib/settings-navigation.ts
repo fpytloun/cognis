@@ -5,7 +5,7 @@ export const ALL_SETTINGS_TABS = [
 ] as const;
 export type SettingsTab = typeof ALL_SETTINGS_TABS[number];
 export const USER_SETTINGS_TABS: readonly SettingsTab[] = [
-  'providers', 'secrets', 'notifications', 'display', 'tools', 'executors', 'account',
+  'providers', 'routing', 'secrets', 'notifications', 'display', 'tools', 'executors', 'account',
 ];
 export function settingsTabVisible(tab: SettingsTab, admin: boolean): boolean {
   return admin || USER_SETTINGS_TABS.includes(tab);

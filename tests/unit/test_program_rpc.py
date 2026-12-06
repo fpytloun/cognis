@@ -375,7 +375,8 @@ async def test_real_websocket_disconnect_fails_pending_program_rpc(
     program_id = uuid.uuid4().hex
     execution_id = uuid.uuid4().hex
     approval_started = asyncio.Event()
-    descriptor = _web_search_descriptor()
+    # A write whose connection drops in transit may still run on the controller.
+    descriptor = _web_search_descriptor().model_copy(update={"read_only": False})
 
     async def controller_peer(ws: Any) -> None:
         request = await _recv_tool_call(ws, descriptor)
@@ -569,8 +570,13 @@ async def test_real_websocket_disconnect_does_not_retry_accepted_nested_mutation
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read_only", "retained"),
+    # retained: the wrapper was loaded in an earlier cell and is called later.
+    [(True, False), (False, False), (True, True)],
+)
 async def test_real_websocket_approval_deadline_cancels_pending_child_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool, retained: bool
 ) -> None:
     monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
     monkeypatch.setattr(runner_module, "_PROGRAM_RPC_ACTIVE_TIMEOUT_SECONDS", 10.0)
@@ -587,7 +593,8 @@ async def test_real_websocket_approval_deadline_cancels_pending_child_call(
     program_id = uuid.uuid4().hex
     execution_id = uuid.uuid4().hex
     cancellation: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-    descriptor = _web_search_descriptor()
+    # The controller's descriptor answer says whether the call can change state.
+    descriptor = _web_search_descriptor().model_copy(update={"read_only": read_only})
 
     async def controller_peer(ws: Any) -> None:
         request = await _recv_tool_call(ws, descriptor)
@@ -626,17 +633,24 @@ async def test_real_websocket_approval_deadline_cancels_pending_child_call(
                 runner._fail_program_rpcs_for_connection(ws)
 
         message_task = asyncio.create_task(receive_until_disconnect())
+        load = (
+            f"descriptor = (await cognis.tools.search({json.dumps(descriptor.name)}))[0]\n"
+            "tool = cognis.tools.load(descriptor)\n"
+        )
+        call = (
+            "try:\n"
+            "    await tool(query='approval deadline')\n"
+            "except ToolExecutionError:\n"
+            "    await cognis.emit({'caught': True})\n"
+            "else:\n"
+            "    await cognis.emit({'caught': False})"
+        )
         request = ProgramExecutionRequest(
             program_id=program_id,
             execution_id=execution_id,
             scope_id=scope_id,
             description="Expire at the independent approval deadline.",
-            code=(
-                f"descriptor = (await cognis.tools.search({json.dumps(descriptor.name)}))[0]\n"
-                "tool = cognis.tools.load(descriptor)\n"
-                "value = await tool(query='approval deadline')\n"
-                "await cognis.emit(value.text)"
-            ),
+            code=call if retained else load + call,
             limits=ProgramLimits(wall_seconds=10),
         )
 
@@ -653,6 +667,19 @@ async def test_real_websocket_approval_deadline_cancels_pending_child_call(
             )
 
         try:
+            if retained:
+                loaded = await runtime.execute(
+                    ProgramExecutionRequest(
+                        program_id=uuid.uuid4().hex,
+                        execution_id=uuid.uuid4().hex,
+                        scope_id=scope_id,
+                        description="Load the tool for a later cell.",
+                        code=load + "await cognis.emit(None)",
+                        limits=ProgramLimits(wall_seconds=10),
+                    ),
+                    tool_call_handler=call_controller,
+                )
+                assert loaded.status == "completed", loaded.error
             execution = asyncio.create_task(
                 runtime.execute(request, tool_call_handler=call_controller)
             )
@@ -662,9 +689,16 @@ async def test_real_websocket_approval_deadline_cancels_pending_child_call(
             assert cancellation_message["params"]["execution_id"] == execution_id
             assert cancellation_message["params"]["sequence"] == 1
             result = await asyncio.wait_for(execution, timeout=5)
-            assert result.status == "uncertain"
-            assert result.error is not None
-            assert result.error.outcome_certainty == "unknown"
+            if read_only:
+                # The expired read changed nothing: the program caught it and went on.
+                assert result.status == "completed", result.error
+                assert result.result == {"caught": True}
+                assert result.nested_failed == 1
+            else:
+                # A write whose approval expired in transit may still run.
+                assert result.status == "uncertain"
+                assert result.error is not None
+                assert result.error.outcome_certainty == "unknown"
         finally:
             await ws.close()
             await asyncio.gather(message_task, return_exceptions=True)

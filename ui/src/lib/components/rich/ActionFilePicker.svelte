@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import Button from '$lib/components/ui/Button.svelte';
-  import { ACTION_IMAGE_PREVIEW, type FileActionInput } from './actions';
+  import { ACTION_IMAGE_PREVIEW, actionFileAccept, type FileActionInput } from './actions';
   export let label: string;
   export let description = '';
   export let input: FileActionInput;
@@ -56,12 +56,12 @@
   <span class="text-sm">{label}{#if input.required === false}<span class="text-muted"> (optional)</span>{/if}</span>
   {#if description}<p class="text-xs text-secondary">{description}</p>{/if}
   <p class="text-xs text-muted">{fileHint}</p>
-  <input bind:this={picker} class="sr-only" type="file" accept={input.accept.join(',')} multiple={input.max_files > 1} {disabled}
+  <input bind:this={picker} class="sr-only" type="file" accept={actionFileAccept(input.accept)} multiple={input.max_files > 1} {disabled}
     aria-label={label} on:change={event => select(Array.from(event.currentTarget.files ?? []))} />
   <div class="flex flex-wrap gap-2">
     <Button variant="secondary" {disabled} onclick={() => picker.click()}>Choose file</Button>
     {#if imagesOnly}
-      <input bind:this={camera} class="sr-only" type="file" accept={input.accept.join(',')} capture="environment" {disabled}
+      <input bind:this={camera} class="sr-only" type="file" accept={actionFileAccept(input.accept)} capture="environment" {disabled}
         aria-label={`Take photo for ${label}`} on:change={event => select(Array.from(event.currentTarget.files ?? []))} />
       <Button variant="secondary" {disabled} onclick={() => camera.click()}>Take photo</Button>
     {/if}

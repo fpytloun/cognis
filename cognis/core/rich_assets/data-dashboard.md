@@ -151,7 +151,10 @@ Jinja supports `sum,min,max,avg,round,selectattr,rejectattr,map,sort,groupby,uni
 first,last,count,list`, the helpers `date_bucket`, `days_between` and `now`, and
 `*` between numbers. It reads JSON-like values only. Use SQL for sources larger
 than the Jinja input/row budget. Use `data_sql` in deterministic steps for
-tabular refreshes and button writes. The JSON object recipe above still uses
+tabular refreshes and button writes. To refuse an invalid write, end the batch
+with a check such as `SELECT CASE WHEN … THEN error('Why it was refused') END`:
+nothing is published and the reader sees that text (one line, at most 500
+characters); other SQL errors stay generic. The JSON object recipe above still uses
 `artifact_write` with a patch. See **SQL and exploration** in the Rich
 deliverables guide for publishing a table from an executor session.
 

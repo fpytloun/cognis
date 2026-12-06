@@ -6,9 +6,10 @@ import asyncio
 import hashlib
 import ipaddress
 import socket
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urljoin, urlparse
 
 import httpcore
@@ -40,6 +41,26 @@ from cognis.core.attachment_compat import (
     supports_native_video_input,
     video_size_error,
 )
+from cognis.core.content_access import note_content_access
+from cognis.core.content_labels import (
+    LABELS_JSON_SCHEMA,
+    LabelError,
+    LabelKind,
+    LabelSet,
+    agent_label_target,
+    document_labels,
+    label_kind,
+    labels_version,
+    merge_labels,
+    replace_labels,
+    validate_labels,
+)
+from cognis.core.content_lifecycle import (
+    ContentLifecycleError,
+    ContentLifecycleService,
+    LifecycleActor,
+)
+from cognis.core.content_lifecycle_rule_service import ContentLifecycleRuleService
 from cognis.core.content_refs import (
     build_deliverable_public_url,
     continuation_scope_task_id,
@@ -53,6 +74,8 @@ from cognis.core.feedback.comment_links import create_comment_link
 from cognis.core.feedback.primitives import FeedbackError
 from cognis.core.feedback.public import PublicFeedback
 from cognis.core.json_utils import extract_text_from_response
+from cognis.core.storage_stats import StorageStatsService
+from cognis.core.tool_arguments import validate_tool_arguments
 from cognis.logging import get_logger
 from cognis.models.artifact import ArtifactKind, AttachmentRef
 from cognis.models.deliverable import DeliverableRevisionError
@@ -63,16 +86,26 @@ from cognis.models.tool import (
     ToolResult,
     ToolSource,
     ToolValueSemantics,
+    tool_input_schema,
 )
-from cognis.store.models import DeliverableRow
+from cognis.store.content_liveness import artifact_row_is_live
+from cognis.store.models import ArtifactRecordRow, DeliverableRow
 from cognis.store.queries import (
     create_artifact_record,
     discover_task_deliverables,
+    find_saved_tool_output,
     find_tool_artifact_record,
-    find_tool_output_artifact_record,
     get_artifact_record,
     list_recent_artifact_records,
     search_artifact_records,
+)
+from cognis.tools.builtin.lifecycle_rule_tool import (
+    ARTIFACT_LIFECYCLE_RULE_TOOL,
+    PreviewLedger,
+    handle_lifecycle_rule_tool,
+)
+from cognis.tools.builtin.lifecycle_rule_tool import (
+    WRITE_ACTIONS as LIFECYCLE_RULE_WRITE_ACTIONS,
 )
 
 _SOURCE = ToolSource(type="builtin")
@@ -472,6 +505,11 @@ _DOCUMENT_PATCH_SCHEMA: dict[str, Any] = {
     ],
 }
 
+_WRITE_LABELS_DESCRIPTION = (
+    'Optional document labels to set with this write, e.g. {"app": "journal"}; other '
+    "labels stay. Keys: lowercase a-z, 0-9, _ . -; values up to 256 characters."
+)
+
 ARTIFACT_WRITE_TOOL = ToolDefinition(
     name="artifact_write",
     examples=[{"filename": "notes.md", "content": "Decision and next step."}],
@@ -542,6 +580,10 @@ ARTIFACT_WRITE_TOOL = ToolDefinition(
             "purpose": {
                 "type": "string",
                 "description": "Optional purpose label (default artifact_write).",
+            },
+            "labels": {
+                **LABELS_JSON_SCHEMA,
+                "description": _WRITE_LABELS_DESCRIPTION,
             },
         },
         "anyOf": [
@@ -671,6 +713,226 @@ ARTIFACT_SHARE_TOOL = ToolDefinition(
 )
 
 
+ARTIFACT_SET_LABELS_TOOL = ToolDefinition(
+    name="artifact_set_labels",
+    description=(
+        "Replace the labels of a whole document (every revision) by art_ or dlv_ ID. Labels "
+        "are short key/value metadata that lifecycle rules and people filter by, for example "
+        '{"app": "journal", "keep": "yes"}. Pass the complete new set and the '
+        "labels_version returned by artifact_get_metadata; a changed set fails with the "
+        "current labels. Requires the same write access as a new revision."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "content_ref": {
+                "type": "string",
+                "description": "art_ or dlv_ ID of any revision of the document.",
+            },
+            "labels": {
+                **LABELS_JSON_SCHEMA,
+                "description": (
+                    "The whole new label set; {} removes all labels. Keys: lowercase a-z, "
+                    "0-9, _ . -, at most 64 characters; values up to 256 characters."
+                ),
+            },
+            "expected_version": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "labels_version from artifact_get_metadata.",
+            },
+        },
+        "required": ["content_ref", "labels", "expected_version"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="artifact",
+    read_only=False,
+    mutation_kind="update",
+    side_effects=["Changes the labels of every revision of the document."],
+    timeout_seconds=15,
+    max_result_size=20_000,
+)
+
+
+ARTIFACT_DELETE_TOOL = ToolDefinition(
+    name="artifact_delete",
+    description=(
+        "Move a document of the user (art_ or dlv_ ID, every revision) or one older "
+        "revision (scope=revision) to Trash. Trash is restorable with artifact_restore until "
+        "purge_after; agents cannot delete permanently. Content that anything still uses "
+        "(a document image or embed, data source, knowledgebase, chat attachment, task, "
+        "schedule, comment thread) is refused with every user listed; remove those uses "
+        "first. Plain links to it do not block and are returned as broken_links. The "
+        "current revision can only go with its document."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "content_ref": {
+                "type": "string",
+                "minLength": 1,
+                "description": "art_ or dlv_ ID; for scope=revision the exact older revision.",
+            },
+            "scope": {
+                "type": "string",
+                "enum": ["document", "revision"],
+                "default": "document",
+                "description": "document: every revision; revision: one older revision only.",
+            },
+            "include_exclusive_dependencies": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "For a deliverable document: also trash the user's files that only this "
+                    "document uses, in the same Trash entry."
+                ),
+            },
+            "reason": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "Short reason recorded with the Trash entry.",
+            },
+        },
+        "required": ["content_ref"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="artifact",
+    read_only=False,
+    non_bypassable=True,
+    mutation_kind="delete",
+    side_effects=[
+        "Makes the document or revision unavailable everywhere until it is restored; "
+        "it is deleted permanently after the Trash period."
+    ],
+    timeout_seconds=60,
+    max_result_size=20_000,
+)
+
+ARTIFACT_RESTORE_TOOL = ToolDefinition(
+    name="artifact_restore",
+    description=(
+        "Restore content from Trash by trash_id (from artifact_trash_list or artifact_delete) "
+        "or by the art_/dlv_ ID of trashed content. Shares, links and labels come back "
+        "unchanged. Give exactly one of trash_id or content_ref."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "trash_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "content_ref": {"type": "string", "minLength": 1, "maxLength": 128},
+        },
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="artifact",
+    read_only=False,
+    non_bypassable=True,
+    mutation_kind="update",
+    side_effects=["Makes the trashed document or revision available again."],
+    timeout_seconds=30,
+    max_result_size=20_000,
+)
+
+ARTIFACT_TRASH_LIST_TOOL = ToolDefinition(
+    name="artifact_trash_list",
+    description=(
+        "List the user's restorable Trash entries, newest first, with what each holds, "
+        "who removed it and when it is deleted permanently (purge_after)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["artifact", "deliverable"]},
+            "project_id": {"type": "string", "minLength": 1, "maxLength": 160},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            "cursor": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "next_cursor of the previous page.",
+            },
+        },
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="artifact",
+    read_only=True,
+    timeout_seconds=15,
+    max_result_size=30_000,
+)
+
+ARTIFACT_STORAGE_SUMMARY_TOOL = ToolDefinition(
+    name="artifact_storage_summary",
+    description=(
+        "Storage used by the user's documents and files, as in Library Analysis. "
+        "section=summary: bytes per category (current revisions, older revisions, "
+        "temporary uploads); breakdown: largest values of one dimension; lineages: those of "
+        "the user's 50 biggest or most-revised documents this agent may read; growth: bytes "
+        "added per day."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "scope": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160,
+                "default": "mine",
+                "description": "mine, or project:<project_id> for a project the user belongs to.",
+            },
+            "section": {
+                "type": "string",
+                "enum": ["summary", "breakdown", "lineages", "growth"],
+                "default": "summary",
+            },
+            "dimension": {
+                "type": "string",
+                "enum": ["kind", "purpose", "mime", "project", "owner", "access_age"],
+                "default": "kind",
+                "description": "Breakdown dimension.",
+            },
+            "order": {
+                "type": "string",
+                "enum": ["total_bytes", "revision_count"],
+                "default": "total_bytes",
+                "description": "Lineages order.",
+            },
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+            "days": {"type": "integer", "minimum": 1, "maximum": 365, "default": 30},
+        },
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="artifact",
+    read_only=True,
+    timeout_seconds=30,
+    max_result_size=30_000,
+)
+
+# Artifact tools the router sends through Intaris before they run.
+ARTIFACT_EVALUATED_TOOL_NAMES = frozenset({"artifact_delete", "artifact_restore"})
+
+ARTIFACT_LIFECYCLE_TOOLS = (
+    ARTIFACT_DELETE_TOOL,
+    ARTIFACT_RESTORE_TOOL,
+    ARTIFACT_TRASH_LIST_TOOL,
+    ARTIFACT_STORAGE_SUMMARY_TOOL,
+    ARTIFACT_LIFECYCLE_RULE_TOOL,
+)
+
+
+def artifact_call_evaluated(name: str, arguments: dict[str, Any]) -> bool:
+    """Whether Intaris decides this artifact call before it runs: Trash changes and
+    every lifecycle rule write; rule reads and previews change nothing."""
+    if name == ARTIFACT_LIFECYCLE_RULE_TOOL.name:
+        action = arguments.get("action")
+        # A malformed action takes the evaluated path, whose validation rejects it first.
+        return not isinstance(action, str) or action in LIFECYCLE_RULE_WRITE_ACTIONS
+    return name in ARTIFACT_EVALUATED_TOOL_NAMES
+
+
 def artifact_tools() -> list[ToolDefinition]:
     """Return artifact tool definitions."""
     from cognis.tools.builtin.workflow import DATA_SQL_TOOL
@@ -685,13 +947,19 @@ def artifact_tools() -> list[ToolDefinition]:
         ARTIFACT_GET_CONTENT_TOOL,
         ARTIFACT_WRITE_TOOL,
         ARTIFACT_SHARE_TOOL,
+        ARTIFACT_SET_LABELS_TOOL,
+        *ARTIFACT_LIFECYCLE_TOOLS,
     ]
 
 
 def is_artifact_tool(name: str) -> bool:
     """Return whether a tool belongs to the artifact builtin set."""
 
-    return name in ARTIFACT_TOOL_NAMES or name == ARTIFACT_SHARE_TOOL.name
+    return name in ARTIFACT_TOOL_NAMES or name in (
+        ARTIFACT_SHARE_TOOL.name,
+        ARTIFACT_SET_LABELS_TOOL.name,
+        *(tool.name for tool in ARTIFACT_LIFECYCLE_TOOLS),
+    )
 
 
 def attachment_supports_model(attachment: AttachmentRef, model_info: Any) -> bool:
@@ -775,8 +1043,22 @@ async def handle_artifact_tool(
     source_tool_call_id: str | None = None,
     comment_sharing: PublicFeedback | None = None,
     comment_actor_email: str | None = None,
+    content_tools: ContentTools | None = None,
 ) -> ToolResult:
     """Handle artifact inspection tools."""
+
+    lifecycle_tool = next(
+        (tool for tool in ARTIFACT_LIFECYCLE_TOOLS if tool.name == tool_name), None
+    )
+    if lifecycle_tool is not None:
+        return await _handle_lifecycle_tool(
+            lifecycle_tool,
+            arguments,
+            content_tools=content_tools,
+            session_factory=session_factory,
+            user_email=user_email,
+            runtime_metadata=runtime_metadata,
+        )
 
     if tool_name == "artifact_read" and "output_schema" in arguments:
         from cognis.core.structured_analysis import analysis_schema
@@ -828,6 +1110,13 @@ async def handle_artifact_tool(
             write_participant=write_participant,
             write_fence=write_fence,
             source_tool_call_id=source_tool_call_id,
+        )
+    if tool_name == ARTIFACT_SET_LABELS_TOOL.name:
+        return await _handle_artifact_set_labels(
+            arguments,
+            session_factory=session_factory,
+            user_email=user_email,
+            runtime_metadata=runtime_metadata,
         )
     if tool_name == ARTIFACT_SHARE_TOOL.name:
         from cognis.core.artifact_sharing import manage_document_shares
@@ -1089,6 +1378,7 @@ async def _handle_artifact_read(
                 scope_task_id=scope_task_id,
             )
         await record_deliverable_access(session_factory, ref)
+        note_content_access("deliverable", ref.artifact_id, "agent")
         if arguments.get("rendered") is True and ref.deliverable.format != "rich":
             return ToolResult(
                 output="Rendered inspection requires a Rich deliverable.", is_error=True
@@ -1127,9 +1417,10 @@ async def _handle_artifact_read(
 
     async with session_factory() as session:
         row = await get_artifact_record(session, artifact_id)
-    if row is None or row.status == "deleted" or _is_expired_artifact_row(row):
+    if row is None or not artifact_row_is_live(row) or _is_expired_artifact_row(row):
         return ToolResult(output=f"Artifact not found: {artifact_id}", is_error=True)
     # Access was authorized at dispatch (owner rules or a project document).
+    note_content_access("artifact", row.artifact_id, "agent")
     return await _read_authorized_artifact(
         row,
         artifact_store=artifact_store,
@@ -1698,12 +1989,19 @@ async def _handle_artifact_get_metadata(
                     accessor_session_id=accessor_session_id,
                 )
             )
+            item.update(
+                await _label_facts(
+                    session,
+                    "deliverable",
+                    ref.deliverable.lineage_id or ref.deliverable.deliverable_id,
+                )
+            )
         item["download_url_tool"] = ARTIFACT_GET_URL_TOOL.name
         return ToolResult(output=json.dumps(item, indent=2, sort_keys=True), metadata=item)
 
     async with session_factory() as session:
         row = await get_artifact_record(session, artifact_id)
-        if row is None or row.status == "deleted" or _is_expired_artifact_row(row):
+        if row is None or not artifact_row_is_live(row) or _is_expired_artifact_row(row):
             return ToolResult(output=f"Artifact not found: {artifact_id}", is_error=True)
         # Access was authorized at dispatch (owner rules or a project document).
         item = _artifact_metadata_item(row)
@@ -1717,8 +2015,300 @@ async def _handle_artifact_get_metadata(
                 accessor_session_id=accessor_session_id,
             )
         )
+        item.update(
+            await _label_facts(
+                session, label_kind(row.artifact_id), row.lineage_id or row.artifact_id
+            )
+        )
     item["download_url_tool"] = ARTIFACT_GET_URL_TOOL.name
     return ToolResult(output=json.dumps(item, indent=2, sort_keys=True), metadata=item)
+
+
+@dataclass(frozen=True, slots=True)
+class ContentTools:
+    """Services behind artifact_delete, artifact_restore, artifact_trash_list,
+    artifact_storage_summary and artifact_lifecycle_rule, bound once by the
+    application."""
+
+    lifecycle: ContentLifecycleService
+    storage: StorageStatsService
+    rules: ContentLifecycleRuleService
+    rule_previews: PreviewLedger = field(default_factory=PreviewLedger)
+
+
+def _lifecycle_error(exc: ContentLifecycleError) -> ToolResult:
+    payload = {"error": exc.code, "message": exc.message, **exc.details}
+    return ToolResult(output=json.dumps(payload), is_error=True, metadata=payload)
+
+
+def _content_kind(ref: str) -> Literal["artifact", "deliverable"] | None:
+    if ref.startswith("dlv_"):
+        return "deliverable"
+    if ref.startswith("art_"):
+        return "artifact"
+    return None
+
+
+async def _handle_lifecycle_tool(
+    definition: ToolDefinition,
+    arguments: dict[str, Any],
+    *,
+    content_tools: ContentTools | None,
+    session_factory: Any | None,
+    user_email: str | None,
+    runtime_metadata: dict[str, Any] | None,
+) -> ToolResult:
+    """Trash, restore, Trash listing and storage analysis for the agent's person."""
+    validation_error = validate_tool_arguments(
+        definition.name, arguments, schema=tool_input_schema(definition)
+    )
+    if validation_error is not None:
+        return ToolResult(
+            output=json.dumps(validation_error.as_tool_result()),
+            is_error=True,
+            metadata={"code": "invalid_tool_arguments"},
+        )
+    conversation_id, agent_id = _deliverable_accessor(runtime_metadata)
+    if content_tools is None or session_factory is None or not user_email or not agent_id:
+        return ToolResult(output="Artifact access context is unavailable.", is_error=True)
+    actor = LifecycleActor(
+        kind="agent",
+        email=user_email,
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+        session_id=(runtime_metadata or {}).get("session_id"),
+    )
+    if definition is ARTIFACT_LIFECYCLE_RULE_TOOL:
+        return await handle_lifecycle_rule_tool(
+            arguments,
+            rules=content_tools.rules,
+            previews=content_tools.rule_previews,
+            session_factory=session_factory,
+            user_email=user_email,
+            runtime_metadata=runtime_metadata,
+        )
+    lifecycle = content_tools.lifecycle
+    try:
+        if definition is ARTIFACT_DELETE_TOOL:
+            ref = str(arguments["content_ref"])
+            kind = _content_kind(ref)
+            if kind is None:
+                return ToolResult(
+                    output=f"Not an artifact or deliverable ID: {ref}. Pass an art_ or dlv_ ID.",
+                    is_error=True,
+                )
+            scope = arguments.get("scope", "document")
+            # Trash exactly what was previewed: the links it reports are the links that break.
+            impact = await lifecycle.deletion_impact(actor, kind, ref, scope=scope)
+            with_files = bool(arguments.get("include_exclusive_dependencies", False))
+            trashed = await lifecycle.trash(
+                actor,
+                kind,
+                ref,
+                scope=scope,
+                include_exclusive_dependencies=with_files,
+                impact_digest=impact.impact_digest,
+                reason=arguments.get("reason") or None,
+            )
+            broken = [*impact.links, *(impact.dependency_links if with_files else [])]
+            payload: dict[str, Any] = {
+                "status": "trashed",
+                **trashed.entry.model_dump(
+                    mode="json",
+                    include={"trash_id", "kind", "lineage_id", "scope", "title", "purge_after"},
+                ),
+                "items": [item.id for item in trashed.items],
+                "original_bytes": trashed.entry.original_bytes,
+                "broken_links": [link.model_dump(mode="json") for link in broken],
+            }
+        elif definition is ARTIFACT_RESTORE_TOOL:
+            trash_id, content_ref = arguments.get("trash_id"), arguments.get("content_ref")
+            if bool(trash_id) == bool(content_ref):
+                return ToolResult(
+                    output="Give exactly one of trash_id or content_ref.", is_error=True
+                )
+            if trash_id:
+                restored = await lifecycle.restore(actor, str(trash_id))
+            else:
+                ref = str(content_ref)
+                kind = _content_kind(ref)
+                if kind is None:
+                    return ToolResult(
+                        output=f"Not an artifact or deliverable ID: {ref}.", is_error=True
+                    )
+                restored = await lifecycle.restore_content(actor, kind, ref)
+            payload = {
+                "status": "restored",
+                "trash_id": restored.entry.trash_id,
+                "kind": restored.entry.kind,
+                "items": [item.id for item in restored.items],
+                "head_id": restored.head_id,
+            }
+        elif definition is ARTIFACT_TRASH_LIST_TOOL:
+            try:
+                page = await lifecycle.list_trash(
+                    actor,
+                    kind=arguments.get("kind"),
+                    project_id=arguments.get("project_id"),
+                    limit=int(arguments.get("limit", 20)),
+                    cursor=arguments.get("cursor"),
+                )
+            except ValueError:
+                return ToolResult(output="Invalid cursor; start without one.", is_error=True)
+            payload = page.model_dump(mode="json")
+        else:
+            return await _storage_summary(
+                content_tools.storage,
+                arguments,
+                session_factory=session_factory,
+                actor=actor,
+            )
+    except ContentLifecycleError as exc:
+        return _lifecycle_error(exc)
+    return ToolResult(output=json.dumps(payload), metadata=payload)
+
+
+_LINEAGE_POOL = 50  # the Library's own maximum for this list
+
+
+async def _storage_summary(
+    storage: StorageStatsService,
+    arguments: dict[str, Any],
+    *,
+    session_factory: Any,
+    actor: LifecycleActor,
+) -> ToolResult:
+    """Library Analysis for the agent; instance scope stays with administrators in the UI."""
+    from cognis.core.artifact_access import content_read_predicate
+    from cognis.core.storage_stats import StorageScopeError, StorageViewer
+
+    assert actor.email is not None
+    viewer = StorageViewer(email=actor.email, is_admin=False)
+    scope = str(arguments.get("scope", "mine"))
+    section = arguments.get("section", "summary")
+    result: Any
+    try:
+        if section == "summary":
+            result = await storage.summary(viewer, scope)
+        elif section == "breakdown":
+            result = await storage.breakdown(viewer, scope, arguments.get("dimension", "kind"))
+        elif section == "growth":
+            result = await storage.growth(viewer, scope, int(arguments.get("days", 30)))
+        else:
+            limit = int(arguments.get("limit", 10))
+            # Rank the person's largest pool the Library offers, then keep the documents
+            # this agent may read, so an unreadable top entry does not empty the answer.
+            result = await storage.lineages(
+                viewer, scope, arguments.get("order", "total_bytes"), _LINEAGE_POOL
+            )
+            readable: set[str] = set()
+            async with session_factory() as session:
+                for model, key in (
+                    (DeliverableRow, DeliverableRow.deliverable_id),
+                    (ArtifactRecordRow, ArtifactRecordRow.artifact_id),
+                ):
+                    ids = [
+                        item.id
+                        for item in result.items
+                        if item.id.startswith("dlv_" if model is DeliverableRow else "art_")
+                    ]
+                    if not ids:
+                        continue
+                    predicate = await content_read_predicate(
+                        session,
+                        owner_email=actor.email,
+                        agent_id=actor.agent_id,
+                        conversation_id=actor.conversation_id,
+                        session_id=actor.session_id,
+                        model=model,
+                    )
+                    readable |= set(
+                        await session.scalars(sa_select(key).where(key.in_(ids), predicate))
+                    )
+            result = result.model_copy(
+                update={"items": [item for item in result.items if item.id in readable][:limit]}
+            )
+    except StorageScopeError as exc:
+        payload = {"error": exc.code, "message": str(exc)}
+        return ToolResult(output=json.dumps(payload), is_error=True, metadata=payload)
+    payload = result.model_dump(mode="json")
+    return ToolResult(output=json.dumps(payload), metadata=payload)
+
+
+def _label_error(exc: LabelError) -> ToolResult:
+    payload = {"error": exc.code, "message": exc.message, **exc.details}
+    return ToolResult(output=json.dumps(payload), is_error=True, metadata=payload)
+
+
+async def _handle_artifact_set_labels(
+    arguments: dict[str, Any],
+    *,
+    session_factory: Any | None,
+    user_email: str | None,
+    runtime_metadata: dict[str, Any] | None,
+) -> ToolResult:
+    """Replace a document's labels under the agent's write access."""
+    conversation_id, agent_id = _deliverable_accessor(runtime_metadata)
+    if session_factory is None or not user_email or not agent_id:
+        return ToolResult(output="Artifact access context is unavailable.", is_error=True)
+    try:
+        labels = validate_labels(arguments.get("labels"))
+        async with session_factory() as session:
+            kind, lineage_id = await agent_label_target(
+                session,
+                str(arguments["content_ref"]),
+                user_email=user_email,
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+                session_id=(runtime_metadata or {}).get("session_id"),
+            )
+            result = await replace_labels(
+                session,
+                kind,
+                lineage_id,
+                labels,
+                expected_version=str(arguments["expected_version"]),
+                email=user_email,
+                agent_id=agent_id,
+            )
+            await session.commit()
+    except LabelError as exc:
+        return _label_error(exc)
+    payload = {"status": "saved", "lineage_id": lineage_id, **result.as_dict()}
+    return ToolResult(output=json.dumps(payload), metadata=payload)
+
+
+def labels_write_participant(
+    labels: dict[str, str] | None,
+    *,
+    user_email: str,
+    agent_id: str | None,
+    inner: ArtifactWriteParticipant | None,
+) -> ArtifactWriteParticipant | None:
+    """Set labels in the transaction that writes the revision; a replayed write sets none."""
+    if not labels:
+        return inner
+
+    async def participant(session: Any, content_ref: str, created: bool) -> None:
+        if inner is not None:
+            await inner(session, content_ref, created)
+        if not created:
+            return
+        kind = label_kind(content_ref)
+        model: Any = DeliverableRow if kind == "deliverable" else ArtifactRecordRow
+        row = await session.get(model, content_ref)
+        if row is None:
+            raise ValueError(f"Written document {content_ref} is unavailable.")
+        lineage_id = row.lineage_id or content_ref
+        await merge_labels(session, kind, lineage_id, labels, email=user_email, agent_id=agent_id)
+
+    return participant
+
+
+async def _label_facts(session: Any, kind: LabelKind, lineage_id: str) -> dict[str, Any]:
+    """Document labels and the version artifact_set_labels must name."""
+    labels = (await document_labels(session, kind, [lineage_id])).get(lineage_id, {})
+    return LabelSet(labels, labels_version(labels)).as_dict()
 
 
 async def _handle_artifact_get_url(
@@ -1774,6 +2364,7 @@ async def _handle_artifact_get_url(
                 scope_task_id=scope_task_id,
             )
         await record_deliverable_access(session_factory, ref)
+        note_content_access("deliverable", ref.artifact_id, "agent")
         if mode == "view" and not supports_artifact_view(ref.filename, ref.mime_type):
             return ToolResult(
                 output=f"Artifact preview is not supported: {artifact_id}",
@@ -1821,7 +2412,7 @@ async def _handle_artifact_get_url(
 
     async with session_factory() as session:
         row = await get_artifact_record(session, artifact_id)
-    if row is None or row.status == "deleted" or _is_expired_artifact_row(row):
+    if row is None or not artifact_row_is_live(row) or _is_expired_artifact_row(row):
         return ToolResult(output=f"Artifact not found: {artifact_id}", is_error=True)
     # Access was authorized at dispatch (owner rules or a project document).
     if mode == "view" and not supports_artifact_view(row.filename, str(row.mime_type)):
@@ -1831,6 +2422,7 @@ async def _handle_artifact_get_url(
         )
 
     ttl_seconds = _clamp_ttl_to_artifact_expiry(row, ttl_seconds)
+    note_content_access("artifact", row.artifact_id, "agent")
     if allow_comments:
         return await _comment_url_result(
             comment_sharing,
@@ -2802,34 +3394,55 @@ async def materialize_tool_artifact_ref(
     if parsed is None:
         return ToolResult(output=f"Invalid tool artifact ref: {tool_artifact_ref}", is_error=True)
     call_id, anchor_name = parsed
+    conversation_id = _runtime_conversation_id(runtime_metadata)
+    if conversation_id is None:
+        # Saved outputs are found only within the caller's conversation lineage.
+        return ToolResult(output=f"Tool artifact access denied: {tool_artifact_ref}", is_error=True)
     authorized_refs = _runtime_authorized_lazy_artifact_refs(runtime_metadata)
     runtime_authorized = tool_artifact_ref in (authorized_refs or set())
+    # The conversation whose saved output holds the anchor: the caller's, or
+    # the task step's for refs the controller recovered from its logs.
+    source_conversation_id = conversation_id
+    if runtime_authorized:
+        ref_conversations = _runtime_lazy_artifact_ref_conversations(runtime_metadata)
+        if tool_artifact_ref in ref_conversations:
+            bound = ref_conversations[tool_artifact_ref]
+            if bound is None:
+                # Advertised by more than one output in this turn's context.
+                return _ambiguous_tool_artifact_ref(tool_artifact_ref)
+            source_conversation_id = bound
     persisted_authorized = False
     if not runtime_authorized:
-        conversation_id = _runtime_conversation_id(runtime_metadata)
-        if conversation_id is not None:
-            async with session_factory() as session:
-                source_row = await find_tool_output_artifact_record(
-                    session,
-                    owner_email=owner_email,
-                    source_tool_call_id=call_id,
-                )
-                from cognis.core.artifact_access import artifact_authorized_for_conversation
+        async with session_factory() as session:
+            # The same output the store reads below.
+            source_row = await find_saved_tool_output(
+                session, source_tool_call_id=call_id, conversation_id=conversation_id
+            )
+            from cognis.core.artifact_access import artifact_authorized_for_conversation
 
-                persisted_authorized = await artifact_authorized_for_conversation(
-                    session,
-                    artifact=source_row,
-                    owner_email=owner_email,
-                    conversation_id=conversation_id,
-                    agent_id=(runtime_metadata or {}).get("agent_id"),
-                    session_id=(runtime_metadata or {}).get("session_id"),
-                )
+            persisted_authorized = await artifact_authorized_for_conversation(
+                session,
+                artifact=source_row,
+                owner_email=owner_email,
+                conversation_id=conversation_id,
+                agent_id=(runtime_metadata or {}).get("agent_id"),
+                session_id=(runtime_metadata or {}).get("session_id"),
+            )
     if not runtime_authorized and not persisted_authorized:
         return ToolResult(output=f"Tool artifact access denied: {tool_artifact_ref}", is_error=True)
+    if source_conversation_id != conversation_id:
+        # A recovered ref names the step's output only when the caller's own
+        # lineage has no output under the same call ID; never pick one silently.
+        async with session_factory() as session:
+            own_row = await find_saved_tool_output(
+                session, source_tool_call_id=call_id, conversation_id=conversation_id
+            )
+        if own_row is not None and own_row.conversation_id != source_conversation_id:
+            return _ambiguous_tool_artifact_ref(tool_artifact_ref)
     tool_output_store = _runtime_tool_output_store(runtime_metadata)
     if tool_output_store is None:
         return ToolResult(output="Tool output store is not available.", is_error=True)
-    anchors = await tool_output_store.list_anchors(call_id)
+    anchors = await tool_output_store.list_anchors(call_id, conversation_id=source_conversation_id)
     if not anchors:
         return ToolResult(output=f"Tool output anchors not found: {call_id}", is_error=True)
     anchor = next(
@@ -2897,12 +3510,19 @@ async def materialize_tool_artifact_ref(
     )
     evidence_source_url = source_page_url or url
 
+    # A materialized artifact is reused by (conversation, call ID, anchor@source
+    # conversation). The source qualifier keeps a task step's anchor apart from
+    # the caller's own, and never matches rows cached before lookups were
+    # scoped, which may hold another conversation's bytes. The key is non-null,
+    # so startup backfills leave it alone.
+    cache_anchor = f"{anchor_name}@{source_conversation_id}"
     async with session_factory() as session:
         existing = await find_tool_artifact_record(
             session,
             owner_email=owner_email,
+            conversation_id=conversation_id,
             source_tool_call_id=call_id,
-            source_anchor=anchor_name,
+            source_anchor=cache_anchor,
         )
         if existing is not None:
             from cognis.core.artifact_access import artifact_authorized_for_conversation
@@ -2951,7 +3571,7 @@ async def materialize_tool_artifact_ref(
     session_id = _runtime_session_id(runtime_metadata)
     artifact_id = artifact_store.generate_id("doc" if kind is ArtifactKind.PDF else "att")
     namespace = "documents" if kind is ArtifactKind.PDF else "attachments"
-    await artifact_store.async_save(
+    stored_bytes = await artifact_store.async_save(
         namespace,
         artifact_id,
         filename,
@@ -2971,6 +3591,7 @@ async def materialize_tool_artifact_ref(
             kind=kind.value,
             mime_type=mime_type,
             size_bytes=len(content),
+            stored_bytes=stored_bytes,
             status="attached",
             expires_at=None,
             conversation_id=conversation_id,
@@ -2978,7 +3599,7 @@ async def materialize_tool_artifact_ref(
             message_role="assistant",
             content_hash=content_hash,
             source_tool_call_id=call_id,
-            source_anchor=anchor_name,
+            source_anchor=cache_anchor,
         )
         await session.commit()
     metadata = _artifact_metadata_item(row)
@@ -3167,6 +3788,37 @@ def _runtime_tool_output_store(runtime_metadata: dict[str, Any] | None) -> Any |
     if isinstance(shared, dict):
         return shared.get("tool_output_store")
     return None
+
+
+def _ambiguous_tool_artifact_ref(tool_artifact_ref: str) -> ToolResult:
+    return ToolResult(
+        output=(
+            f"Tool artifact ref {tool_artifact_ref} is ambiguous: more than one tool output "
+            "uses the same call ID. Read a task step's output with the read_tool_output "
+            "reference from its logs."
+        ),
+        is_error=True,
+    )
+
+
+def _runtime_lazy_artifact_ref_conversations(
+    runtime_metadata: dict[str, Any] | None,
+) -> dict[str, str | None]:
+    """Conversations that saved the outputs of controller-recovered lazy refs.
+
+    None marks a ref that more than one output advertised.
+    """
+
+    if not isinstance(runtime_metadata, dict):
+        return {}
+    value = runtime_metadata.get("lazy_artifact_ref_conversations")
+    if value is None:
+        shared = runtime_metadata.get("shared_runtime_metadata")
+        if isinstance(shared, dict):
+            value = shared.get("lazy_artifact_ref_conversations")
+    if not isinstance(value, dict):
+        return {}
+    return {ref: conv for ref, conv in value.items() if conv is None or isinstance(conv, str)}
 
 
 def _runtime_authorized_lazy_artifact_refs(
@@ -3588,6 +4240,7 @@ async def _handle_artifact_get_content(
                 resolved_ref_id=target_id,
             )
         await record_deliverable_access(session_factory, ref)
+        note_content_access("deliverable", ref.artifact_id, "agent")
         from cognis.core.content_refs import deliverable_authoring_source
 
         ref = deliverable_authoring_source(ref)
@@ -3655,6 +4308,7 @@ async def _handle_artifact_get_content(
             output=f"Artifact content failed its integrity check: {row.artifact_id}",
             is_error=True,
         )
+    note_content_access("artifact", row.artifact_id, "agent")
     value, error = _document_content_value(content, str(row.mime_type))
     if error is not None:
         return ToolResult(output=error, is_error=True)
@@ -3689,6 +4343,22 @@ async def _handle_artifact_write(
     accessor_conversation_id, accessor_agent_id = _deliverable_accessor(runtime_metadata)
     if owner_email is None or not accessor_agent_id:
         return ToolResult(output="Artifact access context is unavailable.", is_error=True)
+    if "labels" in arguments:
+        try:
+            labels = validate_labels(arguments["labels"])
+        except LabelError as exc:
+            return _label_error(exc)
+        if arguments.get("draft") or (
+            str(arguments.get("supersedes") or "").startswith("drf_")
+            and not arguments.get("publish")
+        ):
+            return ToolResult(
+                output="labels apply to published documents; pass them with publish=true.",
+                is_error=True,
+            )
+        write_participant = labels_write_participant(
+            labels, user_email=owner_email, agent_id=accessor_agent_id, inner=write_participant
+        )
     if arguments.get("draft") or str(arguments.get("supersedes") or "").startswith("drf_"):
         from cognis.core.document_drafts import edit_draft
 

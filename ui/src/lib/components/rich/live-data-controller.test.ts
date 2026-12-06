@@ -334,3 +334,111 @@ it('never shows a followed head superseded while the view got ready for it', asy
   await vi.waitFor(() => expect(get(live.state).result!.deliverable_id).toBe(third));
   expect(definition.mock.calls).toEqual([[payload, third]]);
 });
+
+it('reads every document request of a managed output in the conversation that wrote it', async () => {
+  const conversation = 'conv_' + 'd'.repeat(32);
+  stubHeads();
+  let watchedIn: string | undefined;
+  const live = context();
+  live.watchDocument = (_view, _id, _mode, onChange, accessor) => { changed = onChange; watchedIn = accessor; return () => {}; };
+  stop = startLiveData({
+    id: first, payload, context: live, endpoint: `/api/v1/deliverables/${first}`,
+    embedded: true, mode: 'follow', definition: vi.fn(), page: () => shown, accessorConversationId: conversation,
+  });
+  await settled(live);
+  changed({ head_id: second, heads: { s: 'art_new' } });
+  await vi.waitFor(() => expect(get(live.state).result?.deliverable_id).toBe(second));
+  await live.customSource!('art_' + 'e'.repeat(32));
+
+  expect(watchedIn).toBe(conversation);
+  const scopes = vi.mocked(fetch).mock.calls.map(([input]) => {
+    const url = new URL(String(input), location.origin);
+    return [url.pathname.split('/').slice(4).join('/'), url.searchParams.get('accessor_conversation_id')];
+  });
+  expect(scopes).toEqual([
+    [`${first}/data`, conversation],
+    [`${second}/definition`, conversation],
+    [`${second}/data`, conversation],
+    [`${second}/custom-sources/art_${'e'.repeat(32)}`, conversation],
+  ]);
+});
+
+it('scopes the standalone stream, details and defaults, and never a share link', async () => {
+  const conversation = 'conv_' + 'd'.repeat(32);
+  const streams: string[] = [];
+  vi.stubGlobal('EventSource', class {
+    constructor(url: string) { streams.push(url); }
+    addEventListener() {}
+    close() {}
+  });
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), location.origin);
+    return url.pathname.endsWith('/data') ? Response.json(response(first, url.searchParams.get('page')!)) : Response.json({});
+  }));
+  for (const [endpoint, accessorConversationId] of [
+    [`/api/v1/deliverables/${first}`, conversation],
+    ['/api/v1/deliverables/share/token-1', ''],
+  ]) {
+    const live = context();
+    stop = startLiveData({
+      id: first, payload, context: live, endpoint, embedded: false, mode: 'follow',
+      definition: vi.fn(), page: () => shown, accessorConversationId,
+    });
+    await settled(live);
+    await live.sourceArtifacts!();
+    await live.saveDefaults([]);
+    stop();
+  }
+
+  const scope = (input: string) => new URL(input, location.origin).searchParams.get('accessor_conversation_id');
+  expect(streams.map(scope)).toEqual([conversation, null]);
+  expect(vi.mocked(fetch).mock.calls.map(([input]) => {
+    const url = new URL(String(input), location.origin);
+    return [url.pathname.split('/').at(-1), scope(String(input))];
+  })).toEqual([
+    ['data', conversation], ['details', conversation], ['defaults', conversation],
+    ['data', null], ['details', null], ['defaults', null],
+  ]);
+});
+
+it('navigating a transient param keeps the shown data, stays out of remembered filters and ends on the latest choice', async () => {
+  const tree = {
+    data_sources: payload.data_sources,
+    params: {
+      focus: { type: 'text', max_length: 32, default: '', transient: true },
+      person: { type: 'text', max_length: 32, default: '', transient: true },
+      year: { type: 'number', default: 2000 },
+    },
+    blocks: [{ type: 'metric', label: 'Shown', value: { query: 'SELECT 1 AS value FROM s' } }],
+  };
+  const answer = (person: string): RichDataResponse => ({
+    ...response(first, 'one'), params: { focus: '', person, year: 2000 },
+    blocks: { '$.blocks[0]': { status: 'fresh', fields: { value: person }, error: null, source_time: null } },
+  });
+  const pending = new Map<string, (value: Response) => void>();
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const person = JSON.parse(new URL(String(input), location.origin).searchParams.get('params') ?? '{}').person ?? '';
+    return person ? new Promise<Response>(resolve => pending.set(person, resolve)) : Promise.resolve(Response.json(answer('')));
+  }));
+  const live = context();
+  stop = startLiveData({
+    id: first, payload: tree, context: live, endpoint: `/api/v1/deliverables/${first}`,
+    embedded: true, mode: 'follow', definition: vi.fn(), page: () => '',
+  });
+  await settled(live);
+
+  live.change('year', 2001);
+  await settled(live);
+  live.change('person', 'I1');
+  expect(get(live.state).result?.blocks['$.blocks[0]'].fields.value).toBe('');
+  live.change('person', 'I2');
+  await vi.waitFor(() => expect(pending.size).toBe(2));
+  pending.get('I2')!(Response.json(answer('I2')));
+  await vi.waitFor(() => expect(get(live.state).result?.blocks['$.blocks[0]'].fields.value).toBe('I2'));
+  pending.get('I1')!(Response.json(answer('I1')));
+  await settled(live);
+
+  expect(get(live.state).result?.blocks['$.blocks[0]'].fields.value).toBe('I2');
+  expect(JSON.parse(new URL(location.href).searchParams.get('params')!)).toEqual({ focus: '', person: 'I2', year: 2001 });
+  expect(JSON.parse(localStorage.getItem(`cognis-rich-params:${first}`)!)).toEqual({ year: 2001 });
+});

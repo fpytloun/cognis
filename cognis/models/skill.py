@@ -11,7 +11,12 @@ import posixpath
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+
+from cognis.models.program import ProgramLimits
+
+PROGRAM_RECIPE_MODE = "program"
+SKILL_TOOL_FILE_SUFFIX = ".cognis.py"
 
 
 def _validate_skill_relative_path(value: str, *, field_name: str) -> str:
@@ -33,6 +38,70 @@ def _validate_skill_relative_path(value: str, *, field_name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+class SkillProgramToolSelector(BaseModel):
+    """An MCP tool named by its raw tool name and a server-name glob.
+
+    It binds at call time to the calling user's matching MCP tool.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mcp_tool: str = Field(min_length=1, max_length=256)
+    server: str = Field(default="*", min_length=1, max_length=256)
+
+
+class SkillProgramCredential(BaseModel):
+    """A credential a program tool reads from one environment variable."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    env: str = Field(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    field: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class SkillProgramModule(BaseModel):
+    """A plain ``.py`` skill asset that a program tool imports."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=256)
+    filename: str
+    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class SkillProgramSpec(BaseModel):
+    """Contract of a program tool, derived from its ``<name>.cognis.py`` header.
+
+    Never authored directly: the skill parser rebuilds it from the file on
+    every version write.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    file_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    side_effects: StrictBool = False
+    tools: list[str | SkillProgramToolSelector] = Field(default_factory=list)
+    assets: list[str] = Field(default_factory=list)
+    output_schema: dict[str, Any] | None = None
+    limits: ProgramLimits = Field(default_factory=ProgramLimits)
+    modules: list[SkillProgramModule] = Field(default_factory=list)
+    dependencies: list[str] = Field(default_factory=list)
+    requires_python: str | None = None
+    environment_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    credentials: list[SkillProgramCredential] = Field(default_factory=list)
+    network: list[str] = Field(default_factory=list)
+
+    @property
+    def needs_program_environments(self) -> bool:
+        """Whether only an executor with ``program-environments-v1`` can run the tool.
+
+        Older executors ignore dependencies, helper modules, credentials and
+        ``requires-python`` instead of refusing them.
+        """
+        return bool(self.dependencies or self.modules or self.credentials or self.requires_python)
+
+
 class SkillToolRecipe(BaseModel):
     """Execution recipe for a skill-defined tool.
 
@@ -43,20 +112,39 @@ class SkillToolRecipe(BaseModel):
     Supported modes:
     - ``script``: execute a staged asset script with arguments
     - ``command``: run a declared command with templated args
+    - ``program``: run a ``<name>.cognis.py`` skill asset in the governed
+      program runtime; derived from the file, never authored
     """
 
-    mode: str  # "script" | "command"
-    entry: str  # asset filename (script mode) or argv[0] (command mode)
+    mode: str  # "script" | "command" | "program"
+    entry: str  # asset filename (script/program mode) or argv[0] (command mode)
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: int = 60
     required_assets: list[str] = Field(default_factory=list)
     secret_placeholders: list[str] = Field(default_factory=list)
     working_dir: str | None = None  # relative to staged asset dir
+    program: SkillProgramSpec | None = None
 
     @model_validator(mode="after")
     def _validate_paths(self) -> SkillToolRecipe:
-        if self.mode == "script":
+        if self.mode == PROGRAM_RECIPE_MODE:
+            if self.program is None or not self.entry.endswith(SKILL_TOOL_FILE_SUFFIX):
+                raise ValueError(
+                    "Program tools are declared by a <name>.cognis.py skill asset, "
+                    "not by a tool recipe"
+                )
+            if (
+                self.args
+                or self.env
+                or self.required_assets
+                or self.secret_placeholders
+                or self.working_dir
+            ):
+                raise ValueError("Program recipes take no args, env, assets, or working_dir")
+        elif self.program is not None:
+            raise ValueError("Only program recipes carry a program contract")
+        if self.mode in {"script", PROGRAM_RECIPE_MODE}:
             self.entry = _validate_skill_relative_path(self.entry, field_name="entry")
         if self.working_dir is not None:
             self.working_dir = _validate_skill_relative_path(

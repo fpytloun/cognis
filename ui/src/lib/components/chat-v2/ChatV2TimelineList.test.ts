@@ -192,6 +192,95 @@ describe('windowed timeline disclosure continuity', () => {
     await waitFor(() => expect(reloaded.container.querySelector('[data-testid="python-execution-output"]')).toHaveTextContent('first second last'));
   });
 
+  it.each([
+    ['grouped', DEFAULT_USER_PREFERENCES],
+    ['ungrouped', ungrouped],
+  ])('opens a running Python execution and closes it shortly after success (%s)', async (_name, preferences) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const running: ToolCallTimelineItem = {
+        ...tool(50), tool_name: 'python_execute', status: 'running',
+        arguments: { description: 'Collect mail.', code: 'print("tick", flush=True)' },
+        streamed_output: 'tick\n',
+      };
+      const view = render(ChatV2TimelineList, { items: [running], preferences });
+      const disclosure = () => view.container.querySelector<HTMLButtonElement>(
+        preferences === ungrouped
+          ? '[data-kind="python_execution"] button[aria-expanded]'
+          : '[data-kind="tool_group"] > button[aria-expanded]',
+      )!;
+      await waitFor(() => expect(disclosure()).toHaveAttribute('aria-expanded', 'true'));
+      await waitFor(() => expect(view.container.querySelector('[data-testid="python-execution-output"]')).toHaveTextContent('tick'));
+
+      const envelope = JSON.stringify({
+        protocol_version: 'cognis.program.v1', status: 'completed', stdout_preview: 'tick\n', result: { ok: true },
+      });
+      await view.rerender({ items: [{ ...running, status: 'complete', result_preview: envelope, streamed_output: null }], preferences });
+      expect(disclosure()).toHaveAttribute('aria-expanded', 'true');
+      await vi.advanceTimersByTimeAsync(4100);
+      await waitFor(() => expect(disclosure()).toHaveAttribute('aria-expanded', 'false'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a code group open while a run that joined it is still running', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const envelope = JSON.stringify({
+        protocol_version: 'cognis.program.v1', status: 'completed', stdout_preview: '', result: { ok: true },
+      });
+      const first: ToolCallTimelineItem = {
+        ...tool(70), tool_name: 'python_execute', status: 'running',
+        arguments: { description: 'Collect calendar.', code: 'print(1)' },
+      };
+      const second: ToolCallTimelineItem = {
+        ...tool(71), tool_name: 'python_execute', status: 'running',
+        arguments: { description: 'Collect mail.', code: 'print(2)' },
+      };
+      const finished = (item: ToolCallTimelineItem): ToolCallTimelineItem => ({ ...item, status: 'complete', result_preview: envelope });
+      const preferences = DEFAULT_USER_PREFERENCES;
+      const view = render(ChatV2TimelineList, { items: [first], preferences });
+      const group = () => view.container.querySelector<HTMLButtonElement>('[data-kind="tool_group"] > button[aria-expanded]')!;
+      await waitFor(() => expect(group()).toHaveAttribute('aria-expanded', 'true'));
+
+      await view.rerender({ items: [finished(first)], preferences });
+      await vi.advanceTimersByTimeAsync(2000);
+      await view.rerender({ items: [finished(first), second], preferences });
+      await vi.advanceTimersByTimeAsync(4100);
+      expect(view.container.querySelectorAll('[data-kind="tool_group"]')).toHaveLength(1);
+      expect(group()).toHaveAttribute('aria-expanded', 'true');
+
+      await view.rerender({ items: [finished(first), finished(second)], preferences });
+      await vi.advanceTimersByTimeAsync(4100);
+      await waitFor(() => expect(group()).toHaveAttribute('aria-expanded', 'false'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a failed Python execution open after it finishes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const running: ToolCallTimelineItem = {
+        ...tool(60), tool_name: 'python_execute', status: 'running',
+        arguments: { description: 'Collect mail.', code: '{}["missing"]' },
+      };
+      const view = render(ChatV2TimelineList, { items: [running], preferences: ungrouped });
+      const disclosure = () => view.container.querySelector<HTMLButtonElement>('[data-kind="python_execution"] button[aria-expanded]')!;
+      await waitFor(() => expect(disclosure()).toHaveAttribute('aria-expanded', 'true'));
+
+      await view.rerender({
+        items: [{ ...running, status: 'failed', is_error: true, result_preview: "KeyError: 'missing'" }],
+        preferences: ungrouped,
+      });
+      await vi.advanceTimersByTimeAsync(4100);
+      expect(disclosure()).toHaveAttribute('aria-expanded', 'true');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('supports callers without an optional conversation scope', () => {
     const view = render(ChatV2TimelineList, { items: [tool(1), tool(2)] });
     expect(view.container.querySelector('[data-timeline-row-key]')).toBeTruthy();

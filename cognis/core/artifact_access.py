@@ -23,8 +23,16 @@ from cognis.core.content_projects import (
     person_content_project_ids,
     work_project,
 )
+from cognis.store.content_liveness import (
+    artifact_live_clause,
+    artifact_mirror_readable_clause,
+    artifact_row_is_live,
+    deliverable_readable_clause,
+    deliverable_row_is_readable,
+)
 from cognis.store.managed_lineage import managed_lineage
 from cognis.store.models import (
+    CONTENT_TRASHED_STATUS,
     RECORDING_CHILD_PURPOSES,
     Agent,
     ArtifactGrantRow,
@@ -342,8 +350,14 @@ async def readable_artifact_ids(
     agent_id: str | None = None,
     conversation_id: str | None = None,
     session_id: str | None = None,
+    include_tombstones: bool = False,
 ) -> set[str]:
-    """Authorize exact artifact references, including their expiration fence."""
+    """Authorize exact artifact references, including their expiration fence.
+
+    Only readable revisions qualify. ``include_tombstones`` also authorizes
+    revisions that are no longer readable, for a caller that renders a
+    placeholder from their metadata and never serves their content.
+    """
     return await _readable_content_ids(
         session,
         artifact_ids,
@@ -352,6 +366,7 @@ async def readable_artifact_ids(
         agent_id=agent_id,
         conversation_id=conversation_id,
         session_id=session_id,
+        include_tombstones=include_tombstones,
     )
 
 
@@ -385,6 +400,7 @@ async def _readable_content_ids(
     agent_id: str | None,
     conversation_id: str | None,
     session_id: str | None,
+    include_tombstones: bool = False,
 ) -> set[str]:
     """Authorize exact references without computing lineage for direct grants.
 
@@ -398,8 +414,14 @@ async def _readable_content_ids(
         if model is ArtifactRecordRow
         else DeliverableRow.deliverable_id
     )
-    unexpired = (
+    readable = (
+        sa.true()
+        if include_tombstones
+        else sa.and_(artifact_live_clause(), artifact_mirror_readable_clause())
+    )
+    available = (
         sa.and_(
+            readable,
             sa.or_(
                 ArtifactRecordRow.expires_at.is_(None),
                 ArtifactRecordRow.expires_at > sa.func.now(),
@@ -411,7 +433,7 @@ async def _readable_content_ids(
             ),
         )
         if model is ArtifactRecordRow
-        else sa.true()
+        else deliverable_readable_clause()
     )
     allowed: set[str] = set()
     for include_work_provenance in (False, True):
@@ -434,7 +456,7 @@ async def _readable_content_ids(
                     sa.select(ref_id).where(
                         ref_id.in_(sorted(remaining)),
                         predicate,
-                        unexpired,
+                        available,
                     )
                 )
             ).all()
@@ -711,7 +733,7 @@ async def artifact_authorized_for_conversation(
     session_id: str | None = None,
 ) -> bool:
     """Authorize persisted artifact bytes without loading them."""
-    if artifact is None or artifact.status == "deleted" or artifact.deleted_at is not None:
+    if artifact is None or not artifact_row_is_live(artifact):
         return False
     expires = artifact.expires_at
     if expires is not None and expires.replace(tzinfo=expires.tzinfo or UTC) <= datetime.now(UTC):
@@ -730,13 +752,12 @@ async def artifact_authorized_for_conversation(
 def artifact_row_unavailable(row: Any) -> bool:
     """Return whether no agent may read or revise this artifact row at all.
 
-    Deleted and expired artifacts and recording children are outside every
+    Non-live and expired artifacts and recording children are outside every
     agent access rule, whoever owns them.
     """
     expires = row.expires_at
     return bool(
-        row.status == "deleted"
-        or row.deleted_at is not None
+        not artifact_row_is_live(row)
         or row.purpose in RECORDING_CHILD_PURPOSES
         or (
             expires is not None
@@ -778,7 +799,15 @@ async def content_access_denial(
         )
     ):
         return None
+    if row.status == CONTENT_TRASHED_STATUS and access == "read":
+        # Revisions onto a trashed document stay supersedes_not_found.
+        from cognis.core.content_lifecycle import trashed_content_notice
+
+        notice = await trashed_content_notice(session, ref_id, user_email)
+        return f"Access denied: {notice} Its owner can restore it." if notice else None
     if model is ArtifactRecordRow and artifact_row_unavailable(row):
+        return None
+    if model is DeliverableRow and not deliverable_row_is_readable(row):
         return None
     verb = "read" if access == "read" else "revise"
     if access == "read" and model is ArtifactRecordRow:

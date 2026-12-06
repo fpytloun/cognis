@@ -127,7 +127,14 @@ READ_CONVERSATION_MESSAGES_TOOL = _tool(
                     "type": "string",
                     "enum": ["latest", "from_start", "around", "after", "before"],
                 },
-                "session_id": {"type": "string"},
+                "session_id": {
+                    "type": "string",
+                    "description": (
+                        "Anchor session. Without it, reads follow the conversation's own "
+                        "session lineage. With latest or from_start, or for a session outside "
+                        "that lineage such as a delegated child, only this session is read."
+                    ),
+                },
                 "seq": {"type": "integer"},
                 "before": {"type": "integer", "default": 5},
                 "after": {"type": "integer", "default": 5},
@@ -384,6 +391,30 @@ def _session_index(session_rows: list[Any], session_id: str) -> int | None:
         if row.session_id == session_id or row.intaris_session_id == session_id:
             return index
     return None
+
+
+def _conversation_lineage(active_session_id: str | None, conversation_rows: list[Any]) -> list[Any]:
+    """Return the root-session lineage ending at the active session, oldest first.
+
+    Mirrors ``get_root_session_chain`` (the chain Chat v2 renders) over rows that
+    are already loaded: delegated children and sessions dropped by a history
+    rebase are not part of it.
+    """
+
+    roots = {row.session_id: row for row in conversation_rows if row.parent_session_id is None}
+    if not active_session_id:
+        ordered_roots = [row for row in conversation_rows if row.parent_session_id is None]
+        if not ordered_roots:
+            return []
+        active_session_id = ordered_roots[-1].session_id
+    chain: list[Any] = []
+    current_id: str | None = active_session_id
+    while current_id in roots and roots[current_id] not in chain:
+        row = roots[current_id]
+        chain.append(row)
+        current_id = row.previous_session_id
+    chain.reverse()
+    return chain
 
 
 def _validate_anchor(anchor: dict[str, Any], session_rows: list[Any]) -> tuple[str, int | None]:
@@ -736,14 +767,8 @@ def build_conversation_tool_handlers(
                     raise ValueError(
                         "Shared project conversations expose messages only, not tool history"
                     )
-            session_rows = await list_conversation_sessions(session, conversation_id)
-        if not session_rows:
-            return {
-                "conversation_id": conversation_id,
-                "events": [],
-                "ordering": "chronological",
-                "page": {"next_cursor": None, "prev_cursor": None, "anchor_used": anchor or None},
-            }
+            conversation_rows = await list_conversation_sessions(session, conversation_id)
+        lineage_rows = _conversation_lineage(conversation.active_session_id, conversation_rows)
 
         cursor_payload: dict[str, Any] | None = None
         if arguments.get("cursor"):
@@ -759,6 +784,59 @@ def build_conversation_tool_handlers(
                     raise ValueError("Cursor scope does not match this read")
             elif tool_history:
                 raise ValueError("Legacy cursors support message kinds only")
+
+        # The conversation's own history is its root-session lineage (the same
+        # chain Chat v2 renders). A session outside it, such as a delegated
+        # child, or an explicit session on latest/from_start, is read alone.
+        scope_session_id: str | None = None
+        if cursor_payload is not None:
+            raw_scope = cursor_payload.get("scope")
+            if raw_scope is not None and (not isinstance(raw_scope, str) or not raw_scope):
+                raise ValueError("Invalid cursor")
+            cursor_sid = cursor_payload.get("sid")
+            # Cursors without a scope (including ones issued before reads
+            # followed the lineage) continue in their session alone when it is
+            # outside the lineage.
+            if (
+                raw_scope is None
+                and isinstance(cursor_sid, str)
+                and _session_index(lineage_rows, cursor_sid) is None
+            ):
+                raw_scope = cursor_sid
+            scope_session_id = raw_scope
+        else:
+            anchor_session_id = anchor.get("session_id")
+            if (
+                isinstance(anchor_session_id, str)
+                and anchor_session_id
+                and (
+                    str(anchor.get("kind") or "latest") in {"latest", "from_start"}
+                    or _session_index(lineage_rows, anchor_session_id) is None
+                )
+            ):
+                scope_session_id = anchor_session_id
+        if scope_session_id is not None:
+            scope_index = _session_index(conversation_rows, scope_session_id)
+            if scope_index is None:
+                raise ValueError(
+                    "Invalid cursor"
+                    if cursor_payload is not None
+                    else "anchor.session_id does not belong to this conversation"
+                )
+            scope_row = conversation_rows[scope_index]
+            scope_session_id = scope_row.session_id
+            session_rows = [scope_row]
+        else:
+            session_rows = lineage_rows
+        if not session_rows:
+            return {
+                "conversation_id": conversation_id,
+                "events": [],
+                "ordering": "chronological",
+                "page": {"next_cursor": None, "prev_cursor": None, "anchor_used": anchor or None},
+            }
+
+        if cursor_payload is not None:
             cursor_session_id = cursor_payload.get("sid")
             cursor_seq = cursor_payload.get("seq")
             cursor_dir = cursor_payload.get("dir")
@@ -1013,6 +1091,7 @@ def build_conversation_tool_handlers(
                             "sid": last_event["session_id"],
                             "seq": last_event["seq"],
                             "dir": "f",
+                            **({"scope": scope_session_id} if scope_session_id else {}),
                         }
                     )
                     if has_more_forward and last_event is not None
@@ -1028,6 +1107,7 @@ def build_conversation_tool_handlers(
                             "sid": first_event["session_id"],
                             "seq": first_event["seq"],
                             "dir": "b",
+                            **({"scope": scope_session_id} if scope_session_id else {}),
                         }
                     )
                     if has_more_backward and first_event is not None

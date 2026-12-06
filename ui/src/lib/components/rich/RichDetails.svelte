@@ -10,8 +10,10 @@
   import { request } from '$lib/feedback/transport';
   import { formatAbsoluteTime } from '$lib/time';
 
-  let { id, endpoint, live, actions, client, payload, onOpenRun, openLive = false }: {
+  let { id, endpoint, live, actions, client, payload, onOpenRun, openLive = false, accessorConversationId = '' }: {
     id: string; endpoint: string; live: LiveContext;
+    /** The reader's conversation, which a managed child's unpublished output needs. */
+    accessorConversationId?: string;
     actions: ReturnType<typeof createActionsContext>; client?: DocumentDataClient;
     payload: unknown;
     onOpenRun?: () => void;
@@ -51,6 +53,7 @@
     // Never every page: without a shown page (the viewer failed to start) the first one.
     const page = $liveState.page ?? firstPage;
     if (page) params.set('page', page);
+    if (accessorConversationId) params.set('accessor_conversation_id', accessorConversationId);
     (client ? client.details?.() : request<RichDetails>(`${endpoint}/details?${params}`))?.then(value => {
       if (active) {
         if (!value.can_view_source) sourceOpen = false;

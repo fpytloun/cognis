@@ -15,6 +15,7 @@ import logging
 import os
 import secrets
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
@@ -22,11 +23,26 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from jupyter_client.kernelspec import KernelSpecManager
 from jupyter_client.manager import AsyncKernelManager
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from cognis import json_codec
+from cognis.executor.skill_python import (
+    PROGRAM_KERNEL_NAME,
+    ProgramEnvironmentError,
+    invalidate_program_environment,
+    prepare_program_environment,
+)
+from cognis.guardrails_redaction import (
+    SecretStreamRedactor,
+    contains_secret_value,
+    redact_secret_text,
+    redact_secret_values,
+)
 from cognis.json_schema import offline_draft202012_validator
 from cognis.models.program import (
+    PROGRAM_ENVIRONMENT_PREPARE_SECONDS,
     PROGRAM_INPUT_BUDGET_BYTES,
     ProgramExecutionRequest,
     ProgramResult,
@@ -63,6 +79,12 @@ _MAX_CHILD_REFERENCES = 128
 _TERMINAL_SCOPE_REASONS = frozenset(
     {"conversation_terminal", "task_terminal", "workflow_terminal", "scope_terminal"}
 )
+# Never overridden by a program tool's secret environment.
+_RESERVED_KERNEL_ENV = frozenset(
+    {"PATH", "HOME", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "LD_PRELOAD", "LD_LIBRARY_PATH"}
+)
+# A dependency environment's kernel must not see the executor's own packages.
+_ENVIRONMENT_KERNEL_UNSET = frozenset({"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"})
 
 ToolCallHandler = Callable[[ProgramToolCall | ProgramToolLookup], Awaitable[ProgramToolValue]]
 OutputCallback = Callable[[str, str], Awaitable[None]]
@@ -111,12 +133,17 @@ class _ExecutionState:
     active_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     failed_error: ProgramRuntimeError | None = None
     uncertain: bool = False
+    # (tool_id, schema_hash) of read-only tools, from the controller's own
+    # descriptor answers in this execution; the kernel cannot add to it.
+    read_only_tools: set[tuple[str, str]] = field(default_factory=set)
     awaiting_approvals: set[int] = field(default_factory=set)
     pause_started: float | None = None
     paused_seconds: float = 0.0
     status_changed: asyncio.Event = field(default_factory=asyncio.Event)
     wall_started_at: float | None = None
     wall_paused_before: float = 0.0
+    # Values of the program tool's secret environment; never leave the executor.
+    secrets: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.semaphore = asyncio.Semaphore(self.max_concurrency)
@@ -246,6 +273,14 @@ class _ToolStub:
         self.__doc__ = descriptor.get("description", "")
         self.__signature__ = _ptc_signature(descriptor.get("input_schema") or {{}})
     async def __call__(self, **arguments):
+        # The lookup (once per execution) only lets the runtime classify a
+        # wrapper kept from an earlier cell; a failed lookup leaves it
+        # unclassified. The call keeps its bound contract, which the controller
+        # rejects if the tool changed or left the plan.
+        try:
+            await cognis.tools.describe(self.descriptor["tool_id"])
+        except Exception:
+            pass
         return await _ptc_request({{
             "kind": "tool_call",
             "sequence": _ptc_next_sequence(),
@@ -365,6 +400,39 @@ class _Cognis:
         _ptc_managed_tasks.add(task)
         return task
 
+import importlib.abc as _ptc_importlib_abc
+import importlib.util as _ptc_importlib_util
+import linecache as _ptc_linecache
+import sys as _ptc_sys
+
+class _PtcSkillModules(_ptc_importlib_abc.MetaPathFinder, _ptc_importlib_abc.Loader):
+    # Serves a program tool's helper modules from memory; nothing is staged on disk.
+    def __init__(self, modules):
+        self.modules = modules
+    def find_spec(self, fullname, path=None, target=None):
+        entry = self.modules.get(fullname)
+        if entry is not None:
+            return _ptc_importlib_util.spec_from_loader(
+                fullname, self, origin="cognis-skill/" + entry[0],
+                is_package=entry[0].endswith("__init__.py"),
+            )
+        if any(name.startswith(fullname + ".") for name in self.modules):
+            return _ptc_importlib_util.spec_from_loader(fullname, self, is_package=True)
+        return None
+    def create_module(self, spec):
+        return None
+    def exec_module(self, module):
+        entry = self.modules.get(module.__name__)
+        if entry is None:
+            return
+        filename = "cognis-skill/" + entry[0]
+        module.__file__ = filename
+        _ptc_linecache.cache[filename] = (len(entry[1]), None, entry[1].splitlines(True), filename)
+        exec(compile(entry[1], filename, "exec"), module.__dict__)
+
+def _ptc_install_modules(modules):
+    _ptc_sys.meta_path.insert(0, _PtcSkillModules(modules))
+
 cognis = _Cognis()
 inputs = {{}}
 """
@@ -444,8 +512,12 @@ class ProgramRuntime:
         *,
         tool_call_handler: ToolCallHandler,
         output_callback: OutputCallback | None = None,
+        owner: str | None = None,
     ) -> ProgramResult:
-        """Execute one cell without replay; persist state only for its scope."""
+        """Execute one cell without replay; persist state only for its scope.
+
+        ``owner`` keys the dependency environment of a skill program tool.
+        """
         if self._closed:
             return self._failure(request, "runtime_closed", "Program runtime is closed.")
         if not self._ledger_healthy:
@@ -498,6 +570,67 @@ class ProgramRuntime:
                     "input_schema_invalid",
                     f"Program inputs do not match input_schema at {failures[0].json_path}.",
                 )
+        if (
+            request.environment is not None or request.modules or request.secret_env
+        ) and request.mode != "workflow":
+            # Secrets and environments only ever enter a fresh, discarded kernel.
+            return self._failure(
+                request,
+                "program_runtime_context_invalid",
+                "Environments, helper modules and secrets require a workflow-mode program.",
+            )
+        if any(
+            key.startswith("COGNIS_") or key in _RESERVED_KERNEL_ENV for key in request.secret_env
+        ):
+            return self._failure(
+                request,
+                "program_runtime_context_invalid",
+                "A secret environment variable name is reserved.",
+            )
+        python_version = ".".join(map(str, sys.version_info[:3]))
+        try:
+            python_supported = not request.requires_python or python_version in SpecifierSet(
+                request.requires_python
+            )
+        except InvalidSpecifier:
+            python_supported = False
+        if not python_supported:
+            return self._failure(
+                request,
+                "program_environment_unavailable",
+                f"Executor Python {python_version} does not satisfy requires-python "
+                f"{request.requires_python}.",
+            )
+        kernel_dir: Path | None = None
+        if request.environment is not None:
+            if not owner:
+                return self._failure(
+                    request,
+                    "program_runtime_context_invalid",
+                    "A program environment requires the calling user's identity.",
+                )
+            try:
+                kernel_dir = await prepare_program_environment(
+                    owner=owner,
+                    key=request.environment.key,
+                    requirements=request.environment.requirements,
+                    requires_python=request.environment.requires_python,
+                    timeout_seconds=PROGRAM_ENVIRONMENT_PREPARE_SECONDS,
+                )
+            except (ProgramEnvironmentError, ValueError) as exc:
+                return self._failure(request, "program_environment_unavailable", str(exc))
+        secrets = [value for value in request.secret_env.values() if value]
+        stream_output = output_callback
+        redactors: dict[str, SecretStreamRedactor] = {}
+        if secrets and stream_output is not None:
+            # A secret can be split across stream messages; redact per stream.
+            async def redacted_output(text: str, stream: str) -> None:
+                redactor = redactors.setdefault(stream, SecretStreamRedactor(secrets))
+                released = redactor.feed(text)
+                if released:
+                    await stream_output(released, stream)
+
+            output_callback = redacted_output
         started = time.monotonic()
         limits = request.limits
         wall_seconds = _bounded_limit(limits.wall_seconds, _DEFAULT_WALL_SECONDS, _MAX_WALL_SECONDS)
@@ -521,7 +654,9 @@ class ProgramRuntime:
         state_lost_reason: str | None = self._state_lost_reasons.get(request.scope_id)
         program_started = False
         try:
-            session, reused, state_lost_reason = await self._get_or_start_session(request)
+            session, reused, state_lost_reason = await self._get_or_start_session(
+                request, kernel_dir=kernel_dir
+            )
             async with session.lock:
                 if not session.alive:
                     raise ProgramRuntimeError("kernel_state_lost", "Kernel state was lost.")
@@ -532,6 +667,7 @@ class ProgramRuntime:
                     max_calls=max_calls,
                     max_concurrency=concurrency,
                     output_budget=output_budget,
+                    secrets=secrets,
                 )
                 session.current = state
                 await self._serve_ipc(session, state)
@@ -570,6 +706,15 @@ class ProgramRuntime:
                     + "; "
                     + "_ptc_managed_tasks = set()"
                 )
+                if request.modules:
+                    modules = {
+                        module.name: [module.filename, module.source] for module in request.modules
+                    }
+                    bind += (
+                        "; _ptc_install_modules(_ptc_json.loads("
+                        + repr(json.dumps(modules, ensure_ascii=False))
+                        + "))"
+                    )
                 binding_result = await self._execute_cell(session, bind, wall_seconds=10)
                 if binding_result.get("error"):
                     raise ProgramRuntimeError(
@@ -617,11 +762,8 @@ class ProgramRuntime:
                 if output.get("error"):
                     error_message = str(output["error"])[:512]
                     raise ProgramRuntimeError("execution_error", error_message)
-                if request.mode == "workflow" and state.failed:
-                    raise ProgramRuntimeError(
-                        "workflow_child_failed",
-                        "A workflow program child call failed or was denied.",
-                    )
+                # A failed child raised ToolExecutionError in the program; one the
+                # code caught is handled there, and nested_failed reports it.
                 if state.emit_count > 1:
                     raise ProgramRuntimeError("invalid_emit", "cognis.emit() may be called once.")
                 if request.mode == "workflow" and state.emit_count != 1:
@@ -666,7 +808,6 @@ class ProgramRuntime:
             if program_started and exc.code in {
                 "execution_error",
                 "output_schema_invalid",
-                "workflow_child_failed",
                 "missing_emit",
                 "invalid_emit",
                 "program_timeout",
@@ -679,7 +820,9 @@ class ProgramRuntime:
                 status = "uncertain"
             else:
                 status = "failed"
-            if session is not None and exc.code in {"budget_exceeded", "execution_error"}:
+            # An exception in the program's own code ends its cell normally and
+            # keeps the kernel and its variables; a budget overrun may still run.
+            if session is not None and exc.code == "budget_exceeded":
                 state_lost_reason = exc.code
                 await self._interrupt_and_discard(session, reason=exc.code)
         except Exception as exc:
@@ -712,6 +855,16 @@ class ProgramRuntime:
                     state_lost_reason = "workflow_terminal"
                     await self._discard_session(session, reason="workflow_terminal")
 
+        if status != "completed" and state is not None and state.uncertain:
+            # A child still in flight at the failure settles only during teardown.
+            error_certainty = "unknown"
+        if stream_output is not None:
+            for stream, redactor in redactors.items():
+                # A failed run may have stopped streaming in the middle of a secret.
+                tail = redactor.flush(truncated=status != "completed")
+                if tail:
+                    with contextlib.suppress(Exception):
+                        await stream_output(tail, stream)
         generation = (
             session.generation
             if session is not None and session.alive
@@ -719,6 +872,11 @@ class ProgramRuntime:
         )
         result_value = state.emitted if state is not None and state.emit_count == 1 else None
         combined = "".join(stdout)
+        if secrets:
+            # Nothing a program tool prints, emits or raises leaves with its secrets.
+            combined = redact_secret_text(combined, secrets, truncated=status != "completed")
+            result_value = redact_secret_values(result_value, secrets)
+            error_message = redact_secret_values(error_message, secrets)
         preview = combined.encode("utf-8")[:_INLINE_PREVIEW_BYTES].decode("utf-8", errors="ignore")
         return ProgramResult(
             program_id=request.program_id,
@@ -887,7 +1045,7 @@ class ProgramRuntime:
         )
 
     async def _get_or_start_session(
-        self, request: ProgramExecutionRequest
+        self, request: ProgramExecutionRequest, *, kernel_dir: Path | None = None
     ) -> tuple[_KernelSession, bool, str | None]:
         """Reuse the live scope kernel or start one, returning why earlier state is gone."""
         async with self._lock:
@@ -895,13 +1053,22 @@ class ProgramRuntime:
             # never observe a half-discarded kernel or have their record overwritten.
             await self._reap_idle()
             current = self._sessions.get(request.scope_id)
+            if (
+                current is not None
+                and not current.busy
+                and current.current is None
+                and not await current.manager.is_alive()
+            ):
+                # A kernel process that exited holds no variables to protect.
+                await _settle_under_lock(self._discard_session(current, reason="kernel_exited"))
+                current = None
             if current is not None:
-                if request.expected_generation is None:
-                    raise ProgramRuntimeError(
-                        "expected_generation_required",
-                        "Existing kernel calls require the current expected_generation.",
-                    )
-                if current.generation != request.expected_generation:
+                # Only a live kernel holds variables. A caller that names another
+                # generation would see or overwrite state it does not know about.
+                if (
+                    request.expected_generation is not None
+                    and current.generation != request.expected_generation
+                ):
                     raise ProgramRuntimeError("stale_generation", "Kernel generation is stale.")
                 if not current.alive:
                     raise ProgramRuntimeError("kernel_state_lost", "Kernel state was lost.")
@@ -910,11 +1077,6 @@ class ProgramRuntime:
                 current.busy = True
                 return current, True, None
             scope_record = self._ledger.get(self._scope_key(request.scope_id))
-            if request.expected_generation is not None and scope_record is None:
-                raise ProgramRuntimeError(
-                    "kernel_state_lost",
-                    "Program state metadata is missing; reset is required before reuse.",
-                )
             generation = self._known_generation(request.scope_id)
             if (
                 scope_record is not None
@@ -924,16 +1086,14 @@ class ProgramRuntime:
                     "scope_terminal",
                     "A terminal program scope cannot be executed.",
                 )
-            # Without a live kernel there is no state a caller could clobber, so a
-            # call without expected_generation starts fresh and reports the loss.
-            if (
-                request.expected_generation is not None
-                and request.expected_generation != generation
-            ):
-                raise ProgramRuntimeError(
-                    "stale_generation",
-                    f"Kernel generation mismatch; expected {generation}.",
-                )
+            # Without a live kernel there is no state to protect: run in a fresh
+            # kernel and report why any earlier state is gone.
+            state_lost_reason = self._state_lost_reasons.get(request.scope_id)
+            if request.expected_generation is not None:
+                state_lost_reason = state_lost_reason or "kernel_state_lost"
+                # A lost ledger can derive the caller's generation again; the fresh
+                # kernel must not look like the one whose state the caller expects.
+                generation = max(generation, request.expected_generation + 1)
             if len(self._sessions) >= self._max_kernels:
                 idle = [
                     session
@@ -950,22 +1110,53 @@ class ProgramRuntime:
                 await _settle_under_lock(
                     self._discard_session(least_recent, reason="capacity_evicted")
                 )
-            state_lost_reason = self._state_lost_reasons.get(request.scope_id)
             self._persist_scope(request.scope_id, generation, active=True, reason=None)
             try:
-                session = await self._start_session(request.scope_id, generation)
+                session = await self._start_session(
+                    request.scope_id,
+                    generation,
+                    kernel_dir=kernel_dir,
+                    secret_env=request.secret_env,
+                )
             except Exception:
                 self._persist_scope(
                     request.scope_id, generation + 1, active=False, reason="kernel_start_failed"
                 )
+                if kernel_dir is not None:
+                    invalidate_program_environment(kernel_dir)
                 raise
             session.busy = True
             self._sessions[request.scope_id] = session
             self._generations[request.scope_id] = generation
             return session, False, state_lost_reason
 
-    async def _start_session(self, scope_id: str, generation: int) -> _KernelSession:
-        manager = AsyncKernelManager(kernel_name="python3")
+    async def _start_session(
+        self,
+        scope_id: str,
+        generation: int,
+        *,
+        kernel_dir: Path | None = None,
+        secret_env: dict[str, str] | None = None,
+    ) -> _KernelSession:
+        if kernel_dir is None:
+            manager = AsyncKernelManager(kernel_name="python3")
+            environment = dict(os.environ)
+        else:
+            # The kernel runs on the dependency environment's interpreter.
+            manager = AsyncKernelManager(
+                kernel_name=PROGRAM_KERNEL_NAME,
+                kernel_spec_manager=KernelSpecManager(kernel_dirs=[str(kernel_dir)]),
+            )
+            environment = {
+                key: value
+                for key, value in os.environ.items()
+                if key not in _ENVIRONMENT_KERNEL_UNSET
+            }
+            # Subprocesses of the program find the environment's tools first.
+            bin_dir = str(kernel_dir.parent / "python-env" / "bin")
+            environment["PATH"] = os.pathsep.join(
+                item for item in (bin_dir, environment.get("PATH", "")) if item
+            )
         temporary_directory = tempfile.mkdtemp(prefix="cognis-ptc-")
         socket_path = os.path.join(temporary_directory, "rpc.sock")
         token = secrets.token_urlsafe(32)
@@ -973,7 +1164,9 @@ class ProgramRuntime:
             await manager.start_kernel(
                 cwd=temporary_directory,
                 env={
-                    **os.environ,
+                    **environment,
+                    # Only this fresh kernel's process sees a program tool's secrets.
+                    **(secret_env or {}),
                     "COGNIS_PTC_SOCKET": socket_path,
                     "COGNIS_PTC_TOKEN": token,
                 },
@@ -1081,7 +1274,11 @@ class ProgramRuntime:
                     error = (
                         f"{content.get('ename') or 'PythonError'}: "
                         f"{content.get('evalue') or 'program failed'}"
-                    )[:512]
+                    )
+                    if state is not None and state.secrets:
+                        # Redact before truncating, or a cut secret no longer matches.
+                        error = redact_secret_values(error, state.secrets)
+                    error = error[:512]
                 elif kind == "execute_result":
                     data = content.get("data")
                     text = data.get("text/plain") if isinstance(data, dict) else None
@@ -1239,6 +1436,11 @@ class ProgramRuntime:
                 )
             return _ipc_line({"kind": "cell_tasks_ack"})
         if kind == "tool_lookup":
+            if contains_secret_value(message.get("query"), state.secrets):
+                raise ProgramRuntimeError(
+                    "secret_in_arguments",
+                    "A tool lookup contains a credential value; it was refused.",
+                )
             try:
                 lookup = ProgramToolLookup(
                     program_id=request.program_id,
@@ -1252,6 +1454,12 @@ class ProgramRuntime:
             except ValueError as exc:
                 raise ProgramRuntimeError("invalid_ipc", "Invalid tool lookup request.") from exc
             value = await state.handler(lookup)
+            found = value.data if isinstance(value.data, list) else [value.data]
+            for item in found:
+                if isinstance(item, dict) and item.get("read_only") is True:
+                    state.read_only_tools.add(
+                        (str(item.get("tool_id")), str(item.get("schema_hash")))
+                    )
             return _ipc_line(value.model_dump(mode="json"))
         if kind != "tool_call":
             raise ProgramRuntimeError("invalid_ipc", "Unsupported program IPC operation.")
@@ -1271,6 +1479,13 @@ class ProgramRuntime:
         arguments = message.get("arguments")
         if not isinstance(arguments, dict):
             raise ProgramRuntimeError("invalid_arguments", "Tool arguments must be an object.")
+        if contains_secret_value(arguments, state.secrets):
+            # Nested arguments reach Intaris and the session log; a secret never does.
+            state.failed += 1
+            raise ProgramRuntimeError(
+                "secret_in_arguments",
+                "A nested tool call's arguments contain a credential value; it was refused.",
+            )
         fingerprint = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
         async with state.lock:
             previous = state.sequence_ids.get(sequence)
@@ -1358,7 +1573,11 @@ class ProgramRuntime:
                     raise
                 except Exception as exc:
                     state.failed += 1
-                    if getattr(exc, "outcome_certainty", "unknown") == "unknown":
+                    # A read that failed in transit (an RPC deadline) changed
+                    # nothing; the program may catch it and continue.
+                    if (tool_id, schema_hash) not in state.read_only_tools and getattr(
+                        exc, "outcome_certainty", "unknown"
+                    ) == "unknown":
                         state.uncertain = True
                         state.failed_error = ProgramRuntimeError(
                             "nested_outcome_uncertain",

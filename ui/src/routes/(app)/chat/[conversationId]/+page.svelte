@@ -12211,6 +12211,7 @@ import X from 'lucide-svelte/icons/x';
     <section
       class={`app-keyboard-avoiding-chat relative min-h-0 min-w-0 flex-1 bg-transparent ${inspectorPinned && !appContactBindingId(currentConversation) ? 'grid grid-cols-[minmax(32rem,1fr)_auto] grid-rows-[auto_auto_minmax(0,1fr)]' : 'flex flex-col'}`}
       data-testid="chat-main" data-find-container
+      inert={(mobileListOpen && !isWindowMode && isMobileViewport()) || undefined}
       use:keyboardAvoidance
       ondragenter={handleDragEnter}
       ondragleave={handleDragLeave}
@@ -13133,6 +13134,7 @@ import X from 'lucide-svelte/icons/x';
                   newChatProjectId = currentConversation.project_id || '';
                 }}
                 items={displayedTimeline}
+                loadedItems={renderableVisibleItems}
                 scope={currentConversation ? { key: `conversation:${currentConversation.conversation_id}`, kind: 'conversation', conversation_id: currentConversation.conversation_id } : undefined}
                 cycleStates={chatV2Store.cycleStates}
                  runtime={chatV2Store.snapshot.runtime}

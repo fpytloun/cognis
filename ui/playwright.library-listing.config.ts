@@ -3,7 +3,7 @@ import base from './playwright.config';
 
 export default defineConfig({
   ...base,
-  testMatch: ['library-listing.spec.ts', 'library-task-runs.spec.ts'],
+  testMatch: ['library-listing.spec.ts', 'library-task-runs.spec.ts', 'library-storage.spec.ts', 'library-trash.spec.ts', 'library-rules.spec.ts'],
   testIgnore: [],
   grepInvert: undefined,
   retries: 0,

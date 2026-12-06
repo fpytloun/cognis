@@ -36,7 +36,7 @@ from cognis.models.executor_resources import (
     ExecutorResourceSnapshot,
     normalize_executor_resource_snapshot,
 )
-from cognis.models.program import PROGRAM_FULL_RESULTS_PROTOCOL
+from cognis.models.program import PROGRAM_ENVIRONMENTS_PROTOCOL, PROGRAM_FULL_RESULTS_PROTOCOL
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
 from cognis.models.tool import (
     BACKGROUND_SHELL_STOP_PROTOCOL,
@@ -298,6 +298,9 @@ async def handle_executor_websocket(
         )
         conn.capabilities.program_full_results = (
             params.get("program_result_protocol") == PROGRAM_FULL_RESULTS_PROTOCOL
+        )
+        conn.capabilities.program_environments = (
+            params.get("program_environment_protocol") == PROGRAM_ENVIRONMENTS_PROTOCOL
         )
         conn.capabilities.background_shell_stop = (
             params.get("background_shell_stop_protocol") == BACKGROUND_SHELL_STOP_PROTOCOL

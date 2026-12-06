@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cognis.core.content_access import note_content_access
 from cognis.core.content_refs import (
     continuation_scope_task_id,
     get_accessible_deliverable_ref,
@@ -169,6 +170,7 @@ def build_task_continuation_tool_handlers(
                     }
                 )
         await record_deliverable_access(session_factory, ref)
+        note_content_access("deliverable", deliverable.deliverable_id, "agent")
         return result
 
     async def list_task_step_runs_handler(

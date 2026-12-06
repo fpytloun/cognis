@@ -12,9 +12,16 @@ import sqlalchemy as sa
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.content_labels import (
+    EMPTY_LABELS_VERSION,
+    document_labels,
+    labels_version,
+    last_accessed,
+)
 from cognis.core.deliverable_icon import DeliverableIcon, deliverable_icon
 from cognis.core.image_variants import avatar_image_url
 from cognis.core.project_identity import project_color
+from cognis.core.storage_stats import document_totals
 from cognis.models.recordings import RecordingSummary
 from cognis.store.document_favorites import favorite_expression
 from cognis.store.library_queries import library_items
@@ -67,12 +74,23 @@ class LibraryItem(BaseModel):
     run_at: datetime | None = None
     lineage_id: str | None = None
     revision: int = 1
+    # Live revisions of the document the reader can read and their original bytes; null
+    # when the item is not such a revision (a temporary upload, a replaced draft).
+    revision_count: int | None = None
+    lineage_original_bytes: int | None = None
+    # Labels of the whole document and the version a label change must name.
+    labels: dict[str, str] = Field(default_factory=dict)
+    labels_version: str = EMPTY_LABELS_VERSION
+    # When any revision was last opened; null when not opened since tracking began.
+    last_accessed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     size_bytes: int = 0
     status: str
     origin: Literal["user", "agent", "other"]
     is_readonly: bool = False
+    # May move the item to Trash: its owner, or an owner or manager of its project.
+    can_trash: bool = False
     is_favorite: bool = False
     # Open, visible comments on any revision of the document; owner-only.
     open_comments: int = 0
@@ -238,6 +256,50 @@ async def _attach_open_comments(
             item.open_comments = counts.get(item.lineage_id or item.id, 0)
 
 
+async def _attach_lineage_totals(
+    session: AsyncSession, user_email: str, items: list[LibraryItem]
+) -> None:
+    """Revision count and original bytes of every listed document, two queries per kind."""
+    kinds: tuple[Literal["deliverable", "artifact"], ...] = ("deliverable", "artifact")
+    for kind in kinds:
+        listed = [item for item in items if item.kind == kind]
+        totals = await document_totals(
+            session, user_email, kind, {item.id: item.lineage_id or item.id for item in listed}
+        )
+        for item in listed:
+            if found := totals.get(item.id):
+                item.revision_count, item.lineage_original_bytes = found
+
+
+async def _attach_labels_and_access(session: AsyncSession, items: list[LibraryItem]) -> None:
+    """Document labels and last access, one query per kind and table."""
+    kinds: tuple[Literal["deliverable", "artifact"], ...] = ("deliverable", "artifact")
+    for kind in kinds:
+        listed = [item for item in items if item.kind == kind]
+        if not listed:
+            continue
+        lineages = {item.lineage_id or item.id for item in listed}
+        labels = await document_labels(session, kind, lineages)
+        accessed = await last_accessed(session, kind, lineages)
+        for item in listed:
+            lineage = item.lineage_id or item.id
+            item.labels = labels.get(lineage, {})
+            item.labels_version = labels_version(item.labels)
+            item.last_accessed_at = accessed.get(lineage)
+
+
+async def _attach_trash_rights(
+    session: AsyncSession, user_email: str, items: list[LibraryItem]
+) -> None:
+    """Mark what the person may move to Trash, with the rule Trash itself enforces."""
+    from cognis.core.content_lifecycle import managed_projects
+
+    foreign = {item.project_id for item in items if item.is_readonly}
+    managed = await managed_projects(session, user_email, foreign)
+    for item in items:
+        item.can_trash = not item.is_readonly or item.project_id in managed
+
+
 async def _attach_sharing(session: AsyncSession, user_email: str, items: list[LibraryItem]) -> None:
     """Describe the owner's sharing for a page in three batched queries."""
     from cognis.store.feedback_models import FeedbackShareRow, FeedbackSubjectRow
@@ -398,6 +460,9 @@ async def browse(
     items = [_to_item(row, user_email) for row in records[:limit]]
     await _attach_open_comments(session, user_email, items)
     await _attach_sharing(session, user_email, items)
+    await _attach_trash_rights(session, user_email, items)
+    await _attach_lineage_totals(session, user_email, items)
+    await _attach_labels_and_access(session, items)
     next_cursor = None
     if len(records) > limit and items:
         last = items[-1]
@@ -496,6 +561,9 @@ async def item(
         return None
     result = _to_item(row, user_email)
     await _attach_sharing(session, user_email, [result])
+    await _attach_trash_rights(session, user_email, [result])
+    await _attach_lineage_totals(session, user_email, [result])
+    await _attach_labels_and_access(session, [result])
     disabled = await disabled_user_emails(session, [result.owner_email, result.author_email])
     result.owner_disabled = result.owner_email in disabled
     result.author_disabled = result.author_email in disabled

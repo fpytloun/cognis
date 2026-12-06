@@ -11,6 +11,7 @@ from cognis.core.content_projects import human_may_access_project_content
 from cognis.core.rich_sources import resolve_sources
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.models.rich_details import RichArtifactDetail, RichDetailsResponse
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.document_people import person_may_read_document
 from cognis.store.models import DeliverableRow
 from cognis.store.queries import get_artifact_record
@@ -35,7 +36,7 @@ async def rich_details(
         )
         if (
             record is not None
-            and record.status != "deleted"
+            and artifact_row_is_live(record)
             and viewer_email is not None
             and await person_may_read_document(session, record, viewer_email)
         ):

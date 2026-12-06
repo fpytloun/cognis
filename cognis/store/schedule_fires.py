@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -21,6 +21,7 @@ from cognis.store.models import (
     StepRun,
     Task,
 )
+from cognis.store.queries import schedule_recheck_ready
 
 
 def _utc_datetime(value: datetime) -> datetime:
@@ -61,12 +62,24 @@ async def get_task_schedule_trigger_context(
             f"Schedule fire '{fire.fire_id}' has no timezone snapshot; "
             "migration 146 insertion trigger is missing or failed"
         )
+    return schedule_trigger_context(
+        fire_id=str(fire.fire_id),
+        schedule_id=str(fire.schedule_id),
+        scheduled_fire_at=fire.scheduled_fire_at,
+        timezone=fire.schedule_timezone,
+    )
+
+
+def schedule_trigger_context(
+    *, fire_id: str, schedule_id: str, scheduled_fire_at: datetime, timezone: str
+) -> dict[str, str]:
+    """The ``task.trigger`` workflow context of one schedule fire."""
     return {
         "type": "schedule",
-        "fire_id": str(fire.fire_id),
-        "schedule_id": str(fire.schedule_id),
-        "scheduled_fire_at": _utc_iso(fire.scheduled_fire_at),
-        "timezone": fire.schedule_timezone,
+        "fire_id": fire_id,
+        "schedule_id": schedule_id,
+        "scheduled_fire_at": _utc_iso(scheduled_fire_at),
+        "timezone": timezone,
     }
 
 
@@ -86,6 +99,77 @@ def manual_schedule_task_id(schedule_id: str, scheduled_fire_at: datetime) -> st
     normalized = _utc_iso(scheduled_fire_at)
     digest = hashlib.sha256(f"manual-task\0{schedule_id}\0{normalized}".encode()).hexdigest()[:32]
     return f"task_sched_{digest}"
+
+
+async def _active_task_count(session: AsyncSession, schedule_id: str) -> int:
+    """Tasks of the schedule that count against ``max_concurrent_runs``."""
+    return int(
+        await session.scalar(
+            select(func.count(Task.task_id)).where(
+                Task.source_type == "scheduler",
+                Task.source_ref == schedule_id,
+                Task.status.in_(["queued", "ready", "running", "paused"]),
+            )
+        )
+        or 0
+    )
+
+
+async def _written_by_schedule(session: AsyncSession, revision: str) -> str | None:
+    """The schedule whose own precheck or task wrote ``revision``, if any.
+
+    Only agent-authored revisions count; a person's edit inherits the edited
+    revision's conversation but is never the schedule's own. A precheck writes
+    in the schedule's hidden conversation (context ref = the schedule ID); a
+    task step writes in its task's conversation (context ref = the task ID) or,
+    for a step deliverable, under its step run.
+    """
+    from cognis.store.models import ArtifactRecordRow, Conversation, DeliverableRow
+
+    step_run_id: str | None = None
+    if revision.startswith("dlv_"):
+        deliverable = (
+            await session.execute(
+                select(
+                    DeliverableRow.author_agent_id,
+                    DeliverableRow.conversation_id,
+                    DeliverableRow.step_run_id,
+                ).where(DeliverableRow.deliverable_id == revision)
+            )
+        ).one_or_none()
+        if deliverable is None:
+            return None
+        author_agent_id, conversation_id, step_run_id = deliverable
+    else:
+        artifact = (
+            await session.execute(
+                select(ArtifactRecordRow.author_agent_id, ArtifactRecordRow.conversation_id).where(
+                    ArtifactRecordRow.artifact_id == revision
+                )
+            )
+        ).one_or_none()
+        if artifact is None:
+            return None
+        author_agent_id, conversation_id = artifact
+    if author_agent_id is None:
+        return None
+    task_id = None
+    if step_run_id is not None:
+        task_id = await session.scalar(
+            select(StepRun.task_id).where(StepRun.step_run_id == step_run_id)
+        )
+    elif conversation_id is not None:
+        conversation = await session.get(Conversation, conversation_id)
+        if conversation is None or conversation.context_type != "task":
+            return None
+        task_id = conversation.context_ref
+    if not task_id:
+        return None
+    task = await session.get(Task, task_id)
+    if task is None:
+        # A precheck conversation: its context ref is the schedule itself.
+        return task_id
+    return task.source_ref if task.source_type == "scheduler" else None
 
 
 @dataclass(frozen=True)
@@ -175,7 +259,7 @@ class ScheduleFireStore:
             if fire is None:
                 await session.rollback()
                 return None
-            if fire.status in {"dispatched", "skipped"}:
+            if fire.status in {"dispatched", "skipped", "idle"}:
                 await session.commit()
                 return ScheduleFireClaim(
                     fire.fire_id,
@@ -263,19 +347,13 @@ class ScheduleFireStore:
                         schedule.disabled_reason = f"auto_consecutive_failures:{errors}"
                     replaced_paused_task_ids = tuple(paused_ids)
 
-            active = int(
-                await session.scalar(
-                    select(func.count(Task.task_id)).where(
-                        Task.source_type == "scheduler",
-                        Task.source_ref == schedule_id,
-                        Task.status.in_(["queued", "ready", "running", "paused"]),
-                    )
-                )
-                or 0
-            )
+            active = await _active_task_count(session, schedule_id)
             if active >= schedule.max_concurrent_runs:
                 fire.status = "skipped"
                 fire.updated_at = datetime.now(UTC)
+                if schedule.precheck and schedule.recheck_requested_at is None:
+                    # A precheck schedule checks again once its running task ends.
+                    schedule.recheck_requested_at = datetime.now(UTC)
                 await session.commit()
                 return ScheduleFireClaim(
                     fire.fire_id,
@@ -678,27 +756,334 @@ class ScheduleFireStore:
         *,
         claim: ScheduleFireClaim,
         lease: Lease,
+        record_check: bool = False,
     ) -> bool:
+        """Link the fire to its task; ``record_check`` also records its precheck outcome.
+
+        The outcome stored on the fire before the task was created (``work`` or
+        ``bypassed``) becomes the schedule's last check, and the stored start
+        state is dropped now that the task exists.
+        """
         async with self._session_factory() as session:
             if not await self._lock_lease(session, lease):
                 await session.rollback()
                 return False
             now = database_now_expression(session)
+            fire_values: dict[str, Any] = {
+                "status": "dispatched",
+                "task_id": claim.task_id,
+                "dispatched_at": now,
+                "updated_at": now,
+            }
+            stored: dict[str, Any] = {}
+            if record_check:
+                fire = await session.get(ScheduleFireRow, claim.fire_id)
+                stored = dict(fire.precheck or {}) if fire is not None else {}
+                if "workflow_state" in stored:
+                    fire_values["precheck"] = {
+                        key: value for key, value in stored.items() if key != "workflow_state"
+                    }
             result = await session.execute(
                 update(ScheduleFireRow)
                 .where(
                     ScheduleFireRow.fire_id == claim.fire_id,
                     ScheduleFireRow.status == "claimed",
                 )
+                .values(**fire_values)
+            )
+            if record_check and bool(getattr(result, "rowcount", 0)):
+                outcome = "bypassed" if stored.get("outcome") == "bypassed" else "dispatched"
+                summary = str(stored.get("summary") or "Started a task.")
+                await session.execute(
+                    update(Schedule)
+                    .where(Schedule.schedule_id == claim.schedule_id)
+                    .values(
+                        last_checked_at=now,
+                        last_check_outcome=outcome,
+                        last_check_summary=summary[:240],
+                        consecutive_check_errors=0,
+                        idle_checks_since_run=0,
+                        updated_at=now,
+                    )
+                )
+            await session.commit()
+            return bool(getattr(result, "rowcount", 0))
+
+    async def begin_precheck(
+        self,
+        *,
+        claim: ScheduleFireClaim,
+        lease: Lease,
+    ) -> dict[str, Any] | None:
+        """Return the claimed fire's precheck state, starting a new attempt when one may run.
+
+        A precheck runs again only while nothing it ran may have written. A
+        stored work outcome is returned as is, so its task is created without
+        running the precheck again. None means the lease or the claim is gone.
+        """
+        async with self._session_factory() as session:
+            fire = await self._locked_claimed_fire(session, claim, lease)
+            if fire is None:
+                await session.rollback()
+                return None
+            state = dict(fire.precheck or {})
+            if not state.get("outcome") and not state.get("writes_started"):
+                state = {"attempt": int(state.get("attempt") or 0) + 1, "writes_started": False}
+                fire.precheck = state
+                fire.updated_at = datetime.now(UTC)
+                # This check reads every change committed before it starts; a
+                # later change requests one more. A reclaim that reuses a saved
+                # outcome keeps newer requests.
+                await session.execute(
+                    update(Schedule)
+                    .where(Schedule.schedule_id == claim.schedule_id)
+                    .values(recheck_requested_at=None)
+                )
+            await session.commit()
+            return state
+
+    async def request_recheck_for_lineage(self, lineage_id: str, revision: str) -> int:
+        """Request one precheck from each schedule triggered by a new head of ``lineage_id``.
+
+        A schedule's own precheck or task writing the revision requests
+        nothing. Requests coalesce: a schedule has at most one pending check,
+        and the fire that claims it covers every change committed before it.
+        Returns how many schedules got a new request.
+        """
+        async with self._session_factory() as session:
+            candidates = [
+                (schedule_id, lineages)
+                for schedule_id, lineages in (
+                    await session.execute(
+                        select(Schedule.schedule_id, Schedule.trigger_lineages).where(
+                            Schedule.enabled.is_(True),
+                            Schedule.precheck.is_(True),
+                            Schedule.trigger_lineages.is_not(None),
+                        )
+                    )
+                ).all()
+                if isinstance(lineages, list) and lineage_id in lineages
+            ]
+            if not candidates:
+                return 0
+            writer = await _written_by_schedule(session, revision)
+            targets = [schedule_id for schedule_id, _ in candidates if schedule_id != writer]
+            if not targets:
+                return 0
+            result = await session.execute(
+                update(Schedule)
+                .where(
+                    Schedule.schedule_id.in_(targets),
+                    Schedule.recheck_requested_at.is_(None),
+                )
+                .values(recheck_requested_at=database_now_expression(session))
+            )
+            await session.commit()
+            return int(getattr(result, "rowcount", 0) or 0)
+
+    async def begin_recheck(self, *, schedule_id: str, lease: Lease) -> bool:
+        """Make a requested check of a schedule without a running task due now.
+
+        False while it must wait: a check requested while the schedule's task
+        runs waits for the task to end (its terminal event wakes the
+        scheduler), then runs once.
+        """
+        async with self._session_factory() as session:
+            if not await self._lock_lease(session, lease):
+                await session.rollback()
+                return False
+            ready = (
+                Schedule.schedule_id == schedule_id,
+                Schedule.enabled.is_(True),
+                schedule_recheck_ready(),
+            )
+            observed = (
+                await session.execute(select(Schedule.next_fire_at).where(*ready))
+            ).one_or_none()
+            if observed is None or await _active_task_count(session, schedule_id):
+                await session.rollback()
+                return False
+            now = datetime.now(UTC)
+            (next_fire_at,) = observed
+            if next_fire_at is None or _utc_datetime(next_fire_at) > now:
+                # Conditional on what was read: an edit committed meanwhile (to a
+                # one-shot, say) keeps its own next fire.
+                moved = await session.execute(
+                    update(Schedule)
+                    .where(
+                        *ready,
+                        Schedule.next_fire_at.is_(None)
+                        if next_fire_at is None
+                        else Schedule.next_fire_at == next_fire_at,
+                    )
+                    .values(next_fire_at=now)
+                )
+                if not getattr(moved, "rowcount", 0):
+                    await session.rollback()
+                    return False
+            await session.commit()
+            return True
+
+    async def mark_precheck_writes(self, *, claim: ScheduleFireClaim, lease: Lease) -> bool:
+        """Record, before the call is sent, that this precheck may write."""
+        return await self._update_precheck(claim, lease, writes_started=True)
+
+    async def store_precheck_outcome(
+        self,
+        *,
+        claim: ScheduleFireClaim,
+        lease: Lease,
+        outcome: str,
+        summary: str,
+        workflow_state: dict[str, Any] | None = None,
+        next_wake_at: datetime | None = None,
+    ) -> bool:
+        """Record, before the task is created, why it is created and the state it starts from."""
+        values: dict[str, Any] = {"outcome": outcome, "summary": summary}
+        if workflow_state is not None:
+            values["workflow_state"] = workflow_state
+        if next_wake_at is not None:
+            values["next_wake_at"] = _utc_iso(next_wake_at)
+        return await self._update_precheck(claim, lease, **values)
+
+    async def stored_precheck_wake(self, fire_id: str) -> datetime | None:
+        """The wake time a fire's precheck stored with its outcome, if any."""
+        async with self._session_factory() as session:
+            fire = await session.get(ScheduleFireRow, fire_id)
+        wake = (fire.precheck or {}).get("next_wake_at") if fire is not None else None
+        return datetime.fromisoformat(wake) if isinstance(wake, str) else None
+
+    async def settle_precheck_idle(
+        self,
+        *,
+        claim: ScheduleFireClaim,
+        lease: Lease,
+        summary: str,
+        next_fire_at: datetime | None,
+    ) -> bool:
+        """Settle a fire that found nothing to do and advance its schedule.
+
+        False means the lease, the claim or the occurrence is gone.
+        """
+        async with self._session_factory() as session:
+            fire = await self._locked_claimed_fire(session, claim, lease)
+            if fire is None:
+                await session.rollback()
+                return False
+            now = database_now_expression(session)
+            fire.status = "idle"
+            fire.precheck = {
+                **dict(fire.precheck or {}),
+                "outcome": "idle",
+                "summary": summary,
+            }
+            fire.updated_at = datetime.now(UTC)
+            result = await session.execute(
+                update(Schedule)
+                .where(
+                    Schedule.schedule_id == claim.schedule_id,
+                    Schedule.next_fire_at == claim.scheduled_fire_at,
+                    Schedule.enabled.is_(True),
+                )
                 .values(
-                    status="dispatched",
-                    task_id=claim.task_id,
-                    dispatched_at=now,
+                    last_fired_at=claim.scheduled_fire_at,
+                    next_fire_at=next_fire_at,
+                    last_checked_at=now,
+                    last_check_outcome="idle",
+                    last_check_summary=summary[:240],
+                    consecutive_check_errors=0,
+                    idle_checks_since_run=Schedule.idle_checks_since_run + 1,
                     updated_at=now,
                 )
             )
+            if not getattr(result, "rowcount", 0):
+                await session.rollback()
+                return False
             await session.commit()
-            return bool(getattr(result, "rowcount", 0))
+            return True
+
+    async def settle_precheck_failed(
+        self,
+        *,
+        claim: ScheduleFireClaim,
+        lease: Lease,
+        error: str,
+        next_fire_at: datetime | None,
+        check_errors: int,
+        disabled_reason: str | None,
+    ) -> bool:
+        """Settle a fire whose precheck failed; the task failure counter is not touched."""
+        async with self._session_factory() as session:
+            fire = await self._locked_claimed_fire(session, claim, lease)
+            if fire is None:
+                await session.rollback()
+                return False
+            now = database_now_expression(session)
+            fire.status = "failed"
+            fire.last_error = error
+            fire.updated_at = datetime.now(UTC)
+            values: dict[str, Any] = {
+                "last_fired_at": claim.scheduled_fire_at,
+                "next_fire_at": next_fire_at,
+                "last_checked_at": now,
+                "last_check_outcome": "failed",
+                "last_check_summary": error[:240],
+                "consecutive_check_errors": check_errors,
+                "updated_at": now,
+            }
+            if disabled_reason is not None:
+                values.update(enabled=False, disabled_reason=disabled_reason)
+            result = await session.execute(
+                update(Schedule)
+                .where(
+                    Schedule.schedule_id == claim.schedule_id,
+                    Schedule.next_fire_at == claim.scheduled_fire_at,
+                    Schedule.enabled.is_(True),
+                )
+                .values(**values)
+            )
+            if not getattr(result, "rowcount", 0):
+                await session.rollback()
+                return False
+            await session.commit()
+            return True
+
+    async def prune_unlinked(self, *, older_than: datetime) -> int:
+        """Delete settled fires that never created a task; fires with tasks stay."""
+        async with self._session_factory() as session:
+            result = await session.execute(
+                delete(ScheduleFireRow).where(
+                    ScheduleFireRow.task_id.is_(None),
+                    ScheduleFireRow.status.in_(["idle", "skipped", "failed"]),
+                    ScheduleFireRow.updated_at < older_than,
+                )
+            )
+            await session.commit()
+            return int(getattr(result, "rowcount", 0) or 0)
+
+    async def _update_precheck(self, claim: ScheduleFireClaim, lease: Lease, **values: Any) -> bool:
+        async with self._session_factory() as session:
+            fire = await self._locked_claimed_fire(session, claim, lease)
+            if fire is None:
+                await session.rollback()
+                return False
+            fire.precheck = {**dict(fire.precheck or {}), **values}
+            fire.updated_at = datetime.now(UTC)
+            await session.commit()
+            return True
+
+    async def _locked_claimed_fire(
+        self, session: AsyncSession, claim: ScheduleFireClaim, lease: Lease
+    ) -> ScheduleFireRow | None:
+        if not await self._lock_lease(session, lease):
+            return None
+        statement = select(ScheduleFireRow).where(
+            ScheduleFireRow.fire_id == claim.fire_id,
+            ScheduleFireRow.status == "claimed",
+        )
+        if session.bind is not None and session.bind.dialect.name == "postgresql":
+            statement = statement.with_for_update()
+        return (await session.execute(statement)).scalar_one_or_none()
 
     async def settle_manual_dispatched(
         self,

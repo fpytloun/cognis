@@ -7,6 +7,26 @@ from typing import Any
 
 # Block types the viewer can show as the document header of a `pages` document.
 _HEADER_BLOCK_TYPES = frozenset({"hero", "section_header", "markdown"})
+# What exports say instead of an interactive block without a fallback.
+# A person_profile is the viewer's side panel and never appears in exports.
+LIVE_BLOCK_STATIC_NOTES = {
+    "map": "The interactive map is available in the live document.",
+    "calendar": "The interactive calendar is available in the live document.",
+    "family_tree": "Interactive family tree. Open the live document to use it.",
+    "person_grid": "People of the family tree. Open the live document to browse them.",
+    "photo_grid": "Family photos. Open the live document to view them.",
+}
+_CZECH_NOTES = {
+    "map": "Interaktivní mapa je k dispozici v živém dokumentu.",
+    "calendar": "Interaktivní kalendář je k dispozici v živém dokumentu.",
+}
+
+
+def live_block_static_note(block_type: str, language: str | None) -> str:
+    """Return the export note for a live-only block."""
+    if language == "cs" and block_type in _CZECH_NOTES:
+        return _CZECH_NOTES[block_type]
+    return LIVE_BLOCK_STATIC_NOTES[block_type]
 
 
 def rich_block_roots(payload: dict[str, Any]) -> Iterator[tuple[list[Any], str]]:

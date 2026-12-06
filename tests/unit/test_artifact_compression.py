@@ -204,9 +204,12 @@ async def test_compressible_write_is_stored_encoded_and_reads_back_original(
         (NOISE, "text/plain"),
         (JSON[:2048], "application/json"),
         (JSON, "image/png"),
-        (JSON, "application/octet-stream"),
+        (JSON, "application/zip"),
+        (JSON, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        (b"PK\x03\x04" + JSON, "application/octet-stream"),
+        (b"\x1f\x8b\x08\x00" + JSON, "text/plain"),
     ],
-    ids=["low-ratio", "too-small", "media", "unknown-type"],
+    ids=["low-ratio", "too-small", "media", "archive", "office", "zip-bytes", "gzip-bytes"],
 )
 async def test_other_writes_stay_raw(location: Location, content: bytes, content_type: str) -> None:
     store = location.make("zstd")
@@ -518,7 +521,7 @@ async def test_http_downloads_and_ranges_serve_original_bytes(http_app) -> None:
             kind="file",
             mime_type="application/json",
             size_bytes=len(JSON),
-            status="active",
+            status="attached",
         )
         await session.commit()
     url = store.get_public_url("attachments", "art_http", "data.json")

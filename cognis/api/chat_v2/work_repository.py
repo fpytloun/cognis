@@ -44,6 +44,7 @@ from cognis.core.agent_registry import SYSTEM_AGENTS
 from cognis.core.managed_conversations import project_managed_conversation_state
 from cognis.models.tool import ToolDefinition
 from cognis.providers.llm.reasoning import normalize_reasoning_effort
+from cognis.store.content_liveness import artifact_live_clause
 from cognis.store.models import (
     Agent,
     ArtifactRecordRow,
@@ -1251,7 +1252,7 @@ async def read_work_page(
                     select(ArtifactRecordRow).where(
                         ArtifactRecordRow.artifact_id.in_(artifact_ids),
                         ArtifactRecordRow.owner_email == owner_email,
-                        ArtifactRecordRow.deleted_at.is_(None),
+                        artifact_live_clause(),
                     )
                 )
             ).all()
@@ -1456,7 +1457,7 @@ async def _read_category_page(
             and_(
                 ArtifactRecordRow.artifact_id == WorkRecordRow.entity_id,
                 ArtifactRecordRow.owner_email == owner_email,
-                ArtifactRecordRow.deleted_at.is_(None),
+                artifact_live_clause(),
             ),
         )
     if category == "files":
@@ -1497,7 +1498,7 @@ async def _read_category_page(
                     select(ArtifactRecordRow).where(
                         ArtifactRecordRow.artifact_id.in_(artifact_ids or [""]),
                         ArtifactRecordRow.owner_email == owner_email,
-                        ArtifactRecordRow.deleted_at.is_(None),
+                        artifact_live_clause(),
                     )
                 )
             ).all()
@@ -1899,7 +1900,7 @@ async def _category_summary(
             base.c.category == "artifacts",
             ArtifactRecordRow.artifact_id == base.c.entity_id,
             ArtifactRecordRow.owner_email == owner_email,
-            ArtifactRecordRow.deleted_at.is_(None),
+            artifact_live_clause(),
         ),
     )
     totals = (
@@ -2284,7 +2285,7 @@ def _logical_summary_statements(
                 WorkRecordRow.category == "deliverables",
                 and_(
                     ArtifactRecordRow.artifact_id.is_not(None),
-                    ArtifactRecordRow.deleted_at.is_(None),
+                    artifact_live_clause(),
                 ),
             ),
         )
@@ -2376,7 +2377,7 @@ async def _session_summaries(
                     and_(
                         ArtifactRecordRow.artifact_id == base.c.entity_id,
                         ArtifactRecordRow.owner_email == owner_email,
-                        ArtifactRecordRow.deleted_at.is_(None),
+                        artifact_live_clause(),
                     ),
                 )
             )
@@ -2485,7 +2486,7 @@ async def _recent_activity(
                     and_(
                         ArtifactRecordRow.artifact_id == WorkRecordRow.entity_id,
                         ArtifactRecordRow.owner_email == owner_email,
-                        ArtifactRecordRow.deleted_at.is_(None),
+                        artifact_live_clause(),
                     ),
                 ).add_columns(
                     ArtifactRecordRow.filename.label("artifact_filename"),

@@ -13,6 +13,7 @@ from cognis.core.artifact_revisions import ContentActor
 from cognis.core.content_refs import authorize_deliverable_access
 from cognis.core.project_access import can_project_read_artifact
 from cognis.core.speech import SpeechBinding, SpeechService, narration_text
+from cognis.store.content_liveness import artifact_row_is_live, deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.models import Agent, ArtifactRecordRow
 from cognis.store.queries import get_deliverable
@@ -52,7 +53,7 @@ async def load_audio_source(
             row = await get_deliverable(session, ref)
             if (
                 row is None
-                or row.status == "deleted"
+                or not deliverable_row_is_readable(row)
                 or not await authorize_deliverable_access(session, row, owner)
             ):
                 raise PermissionError("Document not found")
@@ -77,8 +78,7 @@ async def load_audio_source(
             raise PermissionError("Document not found")
     if (
         artifact is None
-        or artifact.status == "deleted"
-        or artifact.deleted_at
+        or not artifact_row_is_live(artifact)
         or (artifact.expires_at and artifact.expires_at.replace(tzinfo=UTC) <= datetime.now(UTC))
     ):
         raise PermissionError("Document not found")

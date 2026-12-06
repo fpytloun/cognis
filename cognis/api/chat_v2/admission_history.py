@@ -60,7 +60,7 @@ async def confirm_admitted_input(
             pages_left = HISTORY_MAX_PAGES
             for row in candidates:
                 authority = await source_session_authority(
-                    app.state.registry, row, user_email=principal_id
+                    app.state.agent_registry, row, user_email=principal_id
                 )
                 storage_id = row.intaris_session_id or row.session_id
                 after_seq = 0

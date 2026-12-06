@@ -23,7 +23,7 @@ def image_bytes() -> bytes:
     return stream.getvalue()
 
 
-async def file_document(h, *, max_bytes=20 * 1024 * 1024, max_files=1):
+async def file_document(h, *, max_bytes=20 * 1024 * 1024, max_files=1, accept=("image/*",)):
     return await publish(
         h,
         body={
@@ -35,7 +35,7 @@ async def file_document(h, *, max_bytes=20 * 1024 * 1024, max_files=1):
                     "inputs": {
                         "photo": {
                             "type": "file",
-                            "accept": ["image/*"],
+                            "accept": list(accept),
                             "max_bytes": max_bytes,
                             "max_files": max_files,
                         }
@@ -366,6 +366,70 @@ async def test_server_rejects_type_size_count_and_cross_submission_binding(actio
     async with h.factory() as db:
         assert await db.scalar(select(func.count()).select_from(DeliverableActionRun)) == 0
         assert (await db.get(ArtifactRecordRow, ref)).status == "temporary"
+
+
+def iphone_jpeg() -> bytes:
+    """A JPEG shaped like an iPhone photo with an HDR gain map: MPF with two images."""
+    stream = io.BytesIO()
+    Image.new("RGB", (40, 30), "blue").save(
+        stream, format="MPO", save_all=True, append_images=[Image.new("L", (20, 15), 128)]
+    )
+    return stream.getvalue()
+
+
+def heic_photo() -> bytes:
+    import pillow_heif
+
+    stream = io.BytesIO()
+    pillow_heif.from_pillow(Image.new("RGB", (64, 48), "red")).save(stream, quality=80)
+    return stream.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accept", [["image/jpeg", "image/png"], ["image/*"]])
+async def test_iphone_photos_are_accepted_and_heic_is_stored_as_jpeg(actions, accept):  # noqa: F811
+    h, _, client = actions
+    document = await file_document(h, accept=accept)
+    headers = {"x-test-user": OWNER}
+    heic = heic_photo()
+    gain_map_jpeg = iphone_jpeg()
+    for key, content, mime, stored in [
+        ("mpf", gain_map_jpeg, "image/jpeg", ("label.png", (40, 30))),
+        ("heic", heic, "image/heic", ("label.jpg", (64, 48))),
+        # Bytes decide, not the declared type.
+        ("heic-as-jpeg", heic, "image/jpeg", ("label.jpg", (64, 48))),
+        ("heic-untyped", heic, "application/octet-stream", ("label.jpg", (64, 48))),
+    ]:
+        response = await upload(
+            client, upload_url(document), headers, key, content=content, mime=mime
+        )
+        assert response.status_code == 200, response.text
+        ref = response.json()
+        assert (ref["mime_type"], ref["filename"]) == ("image/jpeg", stored[0])
+        async with h.factory() as db:
+            row = await db.get(ArtifactRecordRow, ref["artifact_id"])
+        content, _ = await h.store.async_load(row.namespace, row.object_id, row.filename)
+        assert ref["size_bytes"] == len(content)
+        with Image.open(io.BytesIO(content)) as image:
+            assert (image.format in {"JPEG", "MPO"}, image.size) == (True, stored[1])
+    broken = await upload(
+        client, upload_url(document), headers, "broken", content=heic[:40], mime="image/heic"
+    )
+    assert (broken.status_code, broken.json()["detail"]["code"]) == (422, "invalid_image")
+    untyped = await upload(
+        client,
+        upload_url(document),
+        headers,
+        "untyped",
+        content=b"%PDF-1.7\n" * 4,
+        mime="application/octet-stream",
+    )
+    assert (untyped.status_code, untyped.json()["detail"]["code"]) == (422, "invalid_mime")
+    documents_only = await file_document(h, accept=["application/pdf"])
+    refused = await upload(
+        client, upload_url(documents_only), headers, "pdf-only", content=heic, mime="image/heic"
+    )
+    assert refused.status_code == 422, refused.text
 
 
 @pytest.mark.asyncio

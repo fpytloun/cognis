@@ -30,7 +30,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await expect(fixture.locator('.rich-actions button')).toHaveCount(2);
     await expect(fixture.locator('.rich-card-visual.has-media')).toBeVisible();
     await expect(fixture.locator('.rich-card-visual img')).toHaveJSProperty('complete', true);
-    await expect(fixture.locator('.rich-dashboard-card')).toHaveCount(4);
+    await expect(fixture.locator('[data-rich-block-type="dashboard"] .rich-metric')).toHaveCount(4);
     await expect(fixture.locator('[data-rich-block-type="day_agenda"]')).toBeVisible();
     await expect(fixture.locator('.rich-card-action')).toHaveCount(1);
     await expect(fixture.locator('[data-rich-block-type="accordion"] details')).toHaveCount(3);

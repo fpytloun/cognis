@@ -115,7 +115,7 @@ export class CognisWebSocketClient {
   private listeners = new Set<EventListener>();
   private subscriptions = new Map<string, ConversationSubscription>();
   private chatV2Subscriptions = new Map<string, ChatV2Subscription>();
-  private documentWatches = new Map<string, { deliverable_id: string; mode: 'follow' | 'pinned' }>();
+  private documentWatches = new Map<string, { deliverable_id: string; mode: 'follow' | 'pinned'; accessor_conversation_id?: string }>();
   private queuedMessages: string[] = [];
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
@@ -158,8 +158,11 @@ export class CognisWebSocketClient {
     };
   }
 
-  watchDocument(viewId: string, deliverableId: string, mode: 'follow' | 'pinned'): () => void {
-    const definition = { deliverable_id: deliverableId, mode };
+  watchDocument(viewId: string, deliverableId: string, mode: 'follow' | 'pinned', accessorConversationId?: string): () => void {
+    const definition = {
+      deliverable_id: deliverableId, mode,
+      ...(accessorConversationId ? { accessor_conversation_id: accessorConversationId } : {}),
+    };
     this.documentWatches.set(viewId, definition);
     if (this.authenticated) this.sendRaw({ type: 'watch_document', view_id: viewId, ...definition });
     return () => {

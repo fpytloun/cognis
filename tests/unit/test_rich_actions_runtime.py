@@ -401,9 +401,18 @@ async def test_action_only_share_binds_guest_or_explicit_access_identity(actions
         CAPABILITY_HEADER: exchange["capability"],
         GUEST_HEADER: guest["guest_capability"],
     }
-    projection = await client.get("/api/v1/public/feedback/data", headers=headers)
+    projection = await client.get(
+        "/api/v1/public/feedback/data", params={"choices": "shared"}, headers=headers
+    )
     assert projection.status_code == 200, projection.text
-    assert projection.json()["action_options"] == {"record": {"product": ["A", "B"]}}
+    assert projection.json()["action_choices"] == {"record": {"product": 0}}
+    assert projection.json()["action_choice_sets"] == [["A", "B"]]
+    assert projection.json()["action_options"] == {}
+    # A viewer loaded before shared lists gets one list per input.
+    legacy = await client.get("/api/v1/public/feedback/data", headers=headers)
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()["action_options"] == {"record": {"product": ["A", "B"]}}
+    assert legacy.json()["action_choices"] == {}
     definition = await client.get("/api/v1/public/feedback/definition", headers=headers)
     assert definition.status_code == 200, definition.text
     assert definition.json()["deliverable_id"] == row.deliverable_id

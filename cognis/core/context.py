@@ -35,6 +35,7 @@ from cognis.core.attachment_utils import (
 from cognis.core.attachment_utils import (
     attachment_placeholder_text as _attachment_placeholder_text,
 )
+from cognis.core.compaction.projection import carried_event_sequence_map
 from cognis.core.context_budget import (
     prompt_serialization_margin_ratio_for_model,
     resolve_context_budget,
@@ -3274,6 +3275,7 @@ class ContextAssembler:
         """Replay updates at their durable placement, including early user admission."""
         before: dict[int, list[CachedEvent]] = {}
         inline: dict[int, CachedEvent] = {}
+        carried_maps: dict[Any, dict[int, int]] = {}
         for event in snapshot.preamble_events():
             content = event.data.get("content")
             if not isinstance(content, str):
@@ -3304,6 +3306,19 @@ class ContextAssembler:
             if hashes:
                 notice.data["project_reference_hashes"] = hashes
             anchor = event.data.get("before_user_seq")
+            if isinstance(anchor, int) and event.data.get("compaction_tail") is True:
+                # Rotation copies the anchor unchanged: it names a sequence in
+                # the rotated-from session, so resolve it through the carried
+                # copies. An anchor whose user message was not carried is dropped.
+                source_session_id = event.data.get("source_session_id")
+                if source_session_id not in carried_maps:
+                    carried_maps[source_session_id] = carried_event_sequence_map(
+                        snapshot.events, source_session_id
+                    )
+                resolved = carried_maps[source_session_id].get(anchor)
+                if resolved is None:
+                    continue
+                anchor = resolved
             if isinstance(anchor, int):
                 before.setdefault(anchor, []).append(notice)
             else:
@@ -3709,6 +3724,7 @@ class ContextAssembler:
         if not artifact_ids:
             return events
 
+        from cognis.store.content_liveness import artifact_row_is_live
         from cognis.store.queries import get_artifact_records
 
         hydrated_by_id: dict[str, dict[str, Any] | None] = {}
@@ -3724,13 +3740,13 @@ class ContextAssembler:
                     "filename": row.filename,
                     "size_bytes": row.size_bytes,
                     "owner_email": row.owner_email,
-                    "status": row.status,
+                    "live": artifact_row_is_live(row),
                 }
                 for row in rows
             }
         for artifact_id in sorted(artifact_ids):
             row = rows_by_id.get(artifact_id)
-            if row is None or row["status"] == "deleted":
+            if row is None or not row["live"]:
                 hydrated_by_id[artifact_id] = None
                 HISTORY_ATTACHMENT_REPLAY_TOTAL.labels(outcome="text_fallback_missing").inc()
                 continue
@@ -4843,6 +4859,9 @@ def _events_to_messages_base(
                     event_data.get("name") == "get_task_step_logs"
                     and presentation.get("controller_recovered_lazy_refs") is True
                     and isinstance(recovered_lazy_refs, list)
+                    # Older logs did not record the step's conversation, so
+                    # their refs could resolve this chat's output instead.
+                    and isinstance(presentation.get("recovered_lazy_artifact_conversation_id"), str)
                 ):
                     lazy_artifact_refs.extend(
                         ref

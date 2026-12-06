@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from cognis.models.artifact import ARTIFACT_PURPOSE_PATTERN
+from cognis.models.rich_live import LIVE_BLOCKS
 from cognis.rendering.rich_pages import rich_block_roots
 
 NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_]{0,47}$"
@@ -22,7 +23,12 @@ BINDABLE_FIELDS: dict[str, dict[str, bool]] = {
     "key_value": {"items": True},
     "status_grid": {"items": False},
     "markdown": {"content": False},
+    **{kind: dict.fromkeys(spec.data_fields, True) for kind, spec in LIVE_BLOCKS.items()},
 }
+# The signed-in reader's email, bound only in a family tree's `home` query; empty for
+# link readers. It reaches the query and nothing else in the document or its results.
+VIEWER_EMAIL_PARAM = "viewer_email"
+# Live block param references must name a declared text param.
 FILTER_TYPES = {
     "select": "enum",
     "segmented": "enum",
@@ -135,6 +141,14 @@ class TextDefinition(Definition):
 
 class TextParameter(TextDefinition):
     default: str = ""
+    transient: bool = Field(
+        default=False,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Navigation state such as the selected person: kept in the URL but not among the "
+            "reader's remembered filters; a change keeps the current data shown while it loads."
+        ),
+    )
 
     @model_validator(mode="after")
     def check_length(self) -> TextParameter:
@@ -270,6 +284,48 @@ def validate_data_contract(payload: dict[str, Any]) -> None:
                         f"{block_path}.detail_columns",
                         "1–64 unique keys of declared columns, in display order",
                     )
+            if kind == "data_table" and isinstance(block.get("columns"), list):
+                for column_index, column in enumerate(block["columns"]):
+                    link = column.get("link") if isinstance(column, dict) else None
+                    if link is None:
+                        continue
+                    parameter = (
+                        payload.get("params", {}).get(link.get("param"))
+                        if isinstance(link, dict) and isinstance(link.get("param"), str)
+                        else None
+                    )
+                    if not (
+                        isinstance(link, dict)
+                        and set(link) == {"param", "value"}
+                        and parameter is not None
+                        and parameter.get("type") == "text"
+                        and isinstance(link["value"], str)
+                        and 0 < len(link["value"]) <= 128
+                    ):
+                        fail(
+                            f"{block_path}.columns[{column_index}].link",
+                            "{param, value}: a declared text param and the row column whose "
+                            "value a click sets it to",
+                        )
+            if kind in LIVE_BLOCKS:
+                if not payload.get("data_sources"):
+                    fail(block_path, f"declared data_sources for {kind}")
+                for field in LIVE_BLOCKS[kind].param_fields:
+                    name = block.get(field)
+                    if name is None:
+                        continue
+                    parameter = payload.get("params", {}).get(name)
+                    if not parameter or parameter["type"] != "text":
+                        fail(f"{block_path}.{field}", "declared text parameter")
+                if kind in {"map", "calendar"} and block.get("link"):
+                    parameter = payload.get("params", {}).get(block["link"]["param"])
+                    if not parameter or parameter["type"] != "text":
+                        fail(f"{block_path}.link.param", "declared text parameter")
+                page = block.get("tree_page")
+                if page is not None and page not in {
+                    item.get("id") for item in payload.get("pages", [])
+                }:
+                    fail(f"{block_path}.tree_page", "id of a page of this document")
             if kind == "custom":
                 # The live data controller owns data and params; it runs only with sources.
                 for field in ("data", "params"):
@@ -351,6 +407,10 @@ class DeliverableDataResponse(Definition):
     params: dict[str, Any]
     default_params: dict[str, Any] = Field(default_factory=dict)
     options: dict[str, list[Any]] = Field(default_factory=dict)
+    # Enum choices per action input, as an index into action_choice_sets.
+    action_choices: dict[str, dict[str, int]] = Field(default_factory=dict)
+    action_choice_sets: list[list[Any]] = Field(default_factory=list)
+    # The same choices as one list per input, for viewers that do not ask for shared lists.
     action_options: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
     action_defaults: dict[str, dict[str, Any]] = Field(default_factory=dict)
     inputs: dict[str, Any] | None = None
@@ -368,6 +428,8 @@ class WatchDocument(Definition):
     view_id: str = Field(min_length=1, max_length=96)
     deliverable_id: str = Field(pattern=r"^dlv_[0-9a-f]{32}$")
     mode: Literal["follow", "pinned"]
+    # The reader's conversation; a managed child's output is readable only there.
+    accessor_conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class DocumentChanged(Definition):

@@ -132,6 +132,7 @@ from cognis.models.retry import RetryReason
 from cognis.models.session import SessionModel
 from cognis.providers.circuit_breaker import CircuitBreakerError
 from cognis.store.chat_admissions import read_message_admission
+from cognis.store.content_liveness import deliverable_live_clause
 from cognis.store.database import read_snapshot
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.direct_turns import AdmissionResult
@@ -346,7 +347,10 @@ async def _scoped_tool_output_page(
     tool_output_store = getattr(request.app.state, "tool_output_store", None)
     if tool_output_store is not None and bool(event_data.get("has_full_output")):
         stored = await tool_output_store.read(
-            storage_call_id, offset=max(1, offset or 1), limit=limit
+            storage_call_id,
+            conversation_id=conversation_id,
+            offset=max(1, offset or 1),
+            limit=limit,
         )
         if stored is not None:
             return ToolOutputPageResponse(
@@ -2381,7 +2385,7 @@ async def _persist_generated_text_artifacts(
             raise api_exception(400, "validation_error", "Generated message artifact is too large")
         digest = hashlib.sha256(f"{transaction_id}:{index}".encode()).hexdigest()
         artifact_id = f"att_message_{digest[:24]}"
-        await artifact_store.async_save(
+        stored_bytes = await artifact_store.async_save(
             "attachments",
             artifact_id,
             artifact.filename,
@@ -2403,6 +2407,7 @@ async def _persist_generated_text_artifacts(
                         kind=ArtifactKind.FILE.value,
                         mime_type="text/plain; charset=utf-8",
                         size_bytes=len(content),
+                        stored_bytes=stored_bytes,
                         expires_at=datetime.now(UTC) + timedelta(hours=24),
                         content_hash=hashlib.sha256(content).hexdigest(),
                     )
@@ -2903,7 +2908,7 @@ async def _build_work_graph_projection_with_stages(
                         select(DeliverableRow)
                         .where(
                             DeliverableRow.session_id.in_(root_session_ids),
-                            DeliverableRow.status.in_(["buffered", "approved", "delivered"]),
+                            deliverable_live_clause(),
                         )
                         .order_by(
                             DeliverableRow.created_at.desc(),
@@ -2920,7 +2925,7 @@ async def _build_work_graph_projection_with_stages(
                         select(DeliverableRow)
                         .where(
                             DeliverableRow.step_run_id.in_(root_step_ids),
-                            DeliverableRow.status.in_(["buffered", "approved", "delivered"]),
+                            deliverable_live_clause(),
                         )
                         .order_by(
                             DeliverableRow.created_at.desc(),

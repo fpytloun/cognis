@@ -15,16 +15,20 @@ from duckdb import OutOfMemoryException
 from cognis.core.workflow_rendering import AnalyticsRenderer, WorkflowRenderError
 from cognis.data_sql import (
     SQL_ERRORS,
+    UserErrors,
+    copy_database,
     export_source,
     export_table,
     run_statements,
+    saves_result,
     select_cursor,
     stage_sources,
 )
 from cognis.models.deliverable import _normalize_block, _validate_canonical_chart
 from cognis.models.rich_actions import action_datetime
 from cognis.models.rich_custom import CUSTOM_DATA_MAX_BYTES
-from cognis.models.rich_data import LAST_DAYS_PRESET, block_definitions
+from cognis.models.rich_data import LAST_DAYS_PRESET, VIEWER_EMAIL_PARAM, block_definitions
+from cognis.models.rich_live import LIVE_BLOCKS, check_photo_crops, crop_region
 
 MAX_ROWS = 20_000
 
@@ -68,7 +72,14 @@ def _literal(value: str) -> str:
 def _connection_config(directory: str) -> dict[str, str | bool | int | float | list[str]]:
     return {
         "threads": "1",
-        "memory_limit": "256MB",
+        # A buffer budget, not a process cap. DuckDB 1.4.3 charges whole 256 KiB
+        # blocks and keeps each hash-join build input's blocks pinned until the
+        # statement ends: about 8 MiB per input (in measured plans, one per
+        # UNION ALL branch of an IN/NOT IN subquery), however few rows it has. A
+        # guard view of 56 integrity checks over a 4 MB file reserved ~385 MiB
+        # (~120 MiB resident). 512 MB fits that; spilling joins and sorts then
+        # peaked at ~1.7 GiB of address space, under the worker's 2 GiB ceiling.
+        "memory_limit": "512MB",
         "max_temp_directory_size": "64MB",
         "temp_directory": str(Path(directory) / "spill"),
         "autoinstall_known_extensions": "false",
@@ -157,6 +168,33 @@ def describe_source(job: dict[str, Any]) -> dict[str, Any]:
         connection.close()
 
 
+def find_strings(job: dict[str, Any]) -> dict[str, Any]:
+    """Which needles occur in any value of any table of the staged sources."""
+    connection = _sql_connection(job["sources"], job["directory"])
+    try:
+        tables = connection.execute(
+            "SELECT table_schema, table_name FROM information_schema.tables "
+            "WHERE table_catalog = current_database()"
+        ).fetchall()
+        found: set[str] = set()
+        for schema, table in tables:
+            target = _quote(table) if schema == "main" else f"{_quote(schema)}.{_quote(table)}"
+            for needle in job["needles"]:
+                # A row cast to text renders every column, nested values included.
+                if (
+                    needle not in found
+                    and connection.execute(
+                        f"SELECT 1 FROM {target} AS row_value "
+                        "WHERE contains(CAST(row_value AS VARCHAR), ?) LIMIT 1",
+                        [needle],
+                    ).fetchone()
+                ):
+                    found.add(needle)
+        return {"found": sorted(found)}
+    finally:
+        connection.close()
+
+
 def execute_query(connection: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
     """Gate with DuckDB's parser, bind parameters, and bound serialized results."""
     cursor = select_cursor(connection, sql, params)
@@ -197,6 +235,8 @@ def data_sql(job: dict[str, Any]) -> dict[str, Any]:
     outputs = {name: directory / f"output-{index}" for index, name in enumerate(sources)}
     published = directory / "dataset"
     try:
+        user_errors = UserErrors(connection)
+        query = save is not None and saves_result(connection, save, job["sql"])
         if any(source["format"] == "sqlite" for source in sources.values()):
             connection.execute("LOAD sqlite")
         try:
@@ -209,7 +249,8 @@ def data_sql(job: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("sql_invalid_source") from exc
         if save and save["format"] == "duckdb":
             connection.execute(f"ATTACH {_literal(str(published))} AS __cognis_export")
-        paths = [str(path) for path in outputs.values()]
+        # A changed DuckDB source is written into a newly attached output and its WAL.
+        paths = [str(path) + suffix for path in outputs.values() for suffix in ("", ".wal")]
         if save and save["format"] == "parquet":
             paths.append(str(published))
         if paths:
@@ -221,8 +262,10 @@ def data_sql(job: dict[str, Any]) -> dict[str, Any]:
             job["sql"],
             job.get("params", {}),
             state,
+            user_errors=user_errors,
+            actor=job["actor"],
             read_only=job.get("read_only", False),
-            result_table="__cognis_result" if save else None,
+            result_table="__cognis_result" if query else None,
         )
         written = {}
         if job.get("commit"):
@@ -232,9 +275,12 @@ def data_sql(job: dict[str, Any]) -> dict[str, Any]:
                     written[name] = path.name
         if save:
             if save["format"] == "duckdb":
-                connection.execute(
-                    "CREATE TABLE __cognis_export.data AS SELECT * FROM __cognis_result"
-                )
+                if query:
+                    connection.execute(
+                        "CREATE TABLE __cognis_export.data AS SELECT * FROM __cognis_result"
+                    )
+                else:
+                    copy_database(connection, "__cognis_export")
                 connection.execute("DETACH __cognis_export")
             else:
                 export_table(connection, "__cognis_result", "parquet", published)
@@ -418,6 +464,9 @@ def _parameters(
                 raise ValueError("required text is empty")
         elif kind == "datetime":
             value = action_datetime(value)
+        elif kind == "image_crop":
+            if value is not None or definition.get("required", True):
+                value = crop_region(value)
         elif kind == "file":
             optional = definition.get("required", True) is False
             if value is None and optional:
@@ -475,6 +524,8 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
         return describe_source(job)
     if job.get("operation") == "data_sql":
         return data_sql(job)
+    if job.get("operation") == "find_strings":
+        return find_strings(job)
     renderer = AnalyticsRenderer(now=job["now"])
     data = {}
     for name, source in job["sources"].items():
@@ -518,13 +569,33 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                 )
         except (TypeError, ValueError, KeyError) as exc:
             raise ValueError("invalid_parameters") from exc
-        action_options = {
+        # A run needs only its own action; other actions' bound options must not
+        # make it fail or count toward its result limit.
+        actions = {
+            name: action
+            for name, action in payload.get("actions", {}).items()
+            if job.get("action") is None or name == job["action"]
+        }
+        # Many actions often bind the same list (people, products): each distinct
+        # list is returned once and inputs refer to it by index. New field names,
+        # so a viewer that expects choice lists in `action_options` never gets an index.
+        action_choice_sets: list[list[Any]] = []
+        set_indexes: dict[str, int] = {}
+
+        def option_set(choices: list[Any]) -> int:
+            key = json.dumps(choices, separators=(",", ":"))
+            if key not in set_indexes:
+                set_indexes[key] = len(action_choice_sets)
+                action_choice_sets.append(choices)
+            return set_indexes[key]
+
+        action_choices = {
             name: {
-                key: _enum_options(definition, data, params, renderer)
+                key: option_set(_enum_options(definition, data, params, renderer))
                 for key, definition in action.get("inputs", {}).items()
                 if definition["type"] == "enum"
             }
-            for name, action in payload.get("actions", {}).items()
+            for name, action in actions.items()
         }
         action_defaults = {
             name: {
@@ -533,7 +604,7 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(definition.get("default"), dict)
                 and (value := bound_default(definition, data, params, renderer)) is not None
             }
-            for name, action in payload.get("actions", {}).items()
+            for name, action in actions.items()
         }
         if job.get("action") is not None:
             try:
@@ -553,7 +624,8 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
             return {
                 "params": params,
                 "inputs": inputs,
-                "action_options": action_options,
+                "action_choices": action_choices,
+                "action_choice_sets": action_choice_sets,
                 "action_defaults": action_defaults,
                 "options": options,
                 "invalid_params": [],
@@ -563,7 +635,8 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                 "params": params,
                 "default_params": defaults,
                 "options": options,
-                "action_options": action_options,
+                "action_choices": action_choices,
+                "action_choice_sets": action_choice_sets,
                 "action_defaults": action_defaults,
                 "invalid_params": invalid,
             }
@@ -581,6 +654,11 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                             blocks[address] = _custom_data(
                                 block, data, params, renderer, connection
                             )
+                        continue
+                    if block.get("type") in LIVE_BLOCKS:
+                        blocks[address] = _live_data(
+                            block, data, params, renderer, connection, job.get("viewer_email", "")
+                        )
                         continue
                     for key, definition in block_definitions(block):
                         if "bind" in definition:
@@ -701,6 +779,33 @@ def _custom_data(
     if len(json.dumps(values, separators=(",", ":")).encode()) > CUSTOM_DATA_MAX_BYTES:
         raise ValueError(f"custom block data exceeds {CUSTOM_DATA_MAX_BYTES} bytes")
     return {"status": "fresh", "fields": {"data": values}, "error": None}
+
+
+def _live_data(
+    block: dict[str, Any],
+    data: dict[str, Any],
+    params: dict[str, Any],
+    renderer: AnalyticsRenderer,
+    connection: Any,
+    viewer_email: str,
+) -> dict[str, Any]:
+    """Evaluate a live-only block's rows; an empty result is still fresh."""
+    fields: dict[str, Any] = {}
+    for key, definition in block_definitions(block):
+        if "bind" in definition:
+            fields[key] = renderer.render_native(
+                definition["bind"], {"data": data, "params": params}
+            )
+        elif key == "home":
+            # The reader's email reaches only this query; the result is the reader's own row.
+            fields[key] = execute_query(
+                connection, definition["query"], {**params, VIEWER_EMAIL_PARAM: viewer_email}
+            )
+        else:
+            fields[key] = execute_query(connection, definition["query"], params)
+    LIVE_BLOCKS[block["type"]].validate_rows(block["type"], fields)
+    check_photo_crops(block["type"], fields)
+    return {"status": "fresh", "fields": fields, "error": None}
 
 
 def _has_query(value: Any) -> bool:

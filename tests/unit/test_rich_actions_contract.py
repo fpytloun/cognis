@@ -77,6 +77,26 @@ def test_invalid_action_definitions_fail_authoring(action):
         normalize_required_rich_payload({"actions": {"record": action}, "blocks": []})
 
 
+def test_document_declares_up_to_128_actions_all_available_to_chat():
+    def payload(count):
+        names = [f"action_{index}" for index in range(count)]
+        return {
+            "actions": {name: {"label": name, "chat": f"Run {name}"} for name in names},
+            "chat": {"actions": names},
+            # An actions panel shows at most 12 buttons.
+            "blocks": [
+                {"type": "actions", "items": [{"run": name} for name in names[start : start + 12]]}
+                for start in range(0, count, 12)
+            ],
+        }
+
+    actual, _ = normalize_required_rich_payload(payload(128))
+    assert len(actual["actions"]) == 128
+    assert actual["chat"]["actions"][-1] == "action_127"
+    with pytest.raises(RichPayloadValidationError):
+        normalize_required_rich_payload(payload(129))
+
+
 def test_undeclared_run_reference_fails_authoring():
     with pytest.raises(RichPayloadValidationError):
         normalize_required_rich_payload({"blocks": [{"type": "action", "run": "missing"}]})
@@ -288,7 +308,7 @@ def test_row_actions_map_columns_and_coexist_with_row_action():
         *(
             (
                 {"row_actions": [{"run": "edit_purchase", "inputs": {name: "bag"}}]},
-                f"input {name!r} must be a declared number, text, boolean or enum input",
+                f"input {name!r} must be a declared number, text, boolean, enum or image_crop input",
             )
             for name in ("nope", "foto", "datum", "obdobi")
         ),

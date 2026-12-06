@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.skill import (
+    PROGRAM_RECIPE_MODE,
     AgentSkillRef,
     ResolvedSkill,
     ResolvedSkillSet,
@@ -533,6 +534,18 @@ def skill_tools_to_definitions(
             )
             definitions.append(definition)
     return definitions
+
+
+def executor_recipe_tools(tools: list[SkillToolSpec]) -> list[SkillToolSpec]:
+    """Return the skill tools an executor runs from its own recipe handler.
+
+    Program tools run in the controller-governed program runtime instead, so
+    they stay out of executor manifests.
+    """
+
+    return [
+        tool for tool in tools if tool.recipe is None or tool.recipe.mode != PROGRAM_RECIPE_MODE
+    ]
 
 
 def discoverable_skill_tools_to_definitions(resolved: ResolvedSkillSet) -> list[ToolDefinition]:

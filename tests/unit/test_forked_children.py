@@ -259,6 +259,75 @@ async def test_cloned_history_replays_exactly_like_its_source() -> None:
     assert streams.streams["sess_hook_child"][-1]["seq"] == boundary
 
 
+def _carried(event: dict[str, Any], source_seq: int) -> dict[str, Any]:
+    data = {
+        **event["data"],
+        "compaction_tail": True,
+        "source_session_id": "sess_rotated_from",
+        "source_seq": source_seq,
+    }
+    return {"type": event["type"], "data": data}
+
+
+def _rotated_source_history() -> list[dict[str, Any]]:
+    """A rotated session whose carried preamble updates keep old-session anchors."""
+
+    def update(content: str, turn_id: str, anchor: int) -> dict[str, Any]:
+        return {
+            "type": "lifecycle",
+            "data": {
+                "event": "context_preamble",
+                "version": 1,
+                "blocks": [{"role": "system", "content": content}],
+                "content": f"Context update: {content}",
+                "turn_id": turn_id,
+                "before_user_seq": anchor,
+            },
+        }
+
+    return [
+        {"type": "lifecycle", "data": {"event": "session_opened"}},
+        {
+            "type": "system_message",
+            "data": {"role": "system", "source": "identity", "content": "Source identity."},
+        },
+        {"type": "context_snapshot", "data": {"entries": [{"seq": 2}], "source": "bootstrap"}},
+        {"type": "compaction_summary", "data": {"content": "Earlier work summary."}},
+        # Its user message (old seq 40) was compacted away, not carried.
+        _carried(update("Environment: dropped.", "turn-old", 40), 41),
+        _carried(
+            {"type": "user_message", "data": {"content": "Carried request.", "turn_id": "t-1"}},
+            50,
+        ),
+        _carried(update("Environment: carried.", "t-1", 50), 51),
+        _carried({"type": "assistant_message", "data": {"content": "Carried answer."}}, 52),
+        {"type": "user_message", "data": {"content": "New request.", "turn_id": "t-2"}},
+        {"type": "assistant_message", "data": {"content": "New answer."}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fork_of_rotated_session_keeps_carried_preamble_placement() -> None:
+    streams = _Streams()
+    streams.seed("source", _rotated_source_history())
+    source, child = _session("source"), _session("sess_side_child")
+    expected = await _render(streams, source)
+
+    await clone_session_history(
+        providers=SimpleNamespace(guardrails=streams),
+        source_events=list(streams.streams["source"]),
+        target_session=child,
+        through_seq=len(streams.streams["source"]),
+    )
+    rendered = await _render(streams, child)
+
+    assert rendered == expected
+    contents = [str(message.get("content")) for message in expected]
+    update = next(i for i, text in enumerate(contents) if "Environment: carried." in text)
+    assert "Carried request." in contents[update + 1]
+    assert not any("Context update: Environment: dropped." in text for text in contents)
+
+
 def test_compacted_fork_no_longer_shares_its_source_prefix() -> None:
     origin = {
         "source_session_id": "source",

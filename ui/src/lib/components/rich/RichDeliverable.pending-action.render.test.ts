@@ -159,6 +159,20 @@ describe('pending Rich row action', () => {
     expect(await screen.findByRole('region', { name: 'Action run' })).toBeVisible();
   });
 
+  it('shows a document check refusal exactly as the document wrote it', async () => {
+    const dialog = await openRatingForm();
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Rate purchase' }));
+    await within(dialog).findByRole('button', { name: 'In progress · View run' });
+    const reason = 'Osoba už má vlastního otce. <b>Nic</b> nebylo uloženo.';
+    runs = [{ ...runWith('failed', reason), error_source: 'document' }];
+    Events.current!.runsChanged('r1');
+    await waitFor(() => expect(marker()).toHaveTextContent(`Not saved · ${reason}`));
+    const alert = within(dialog).getByRole('alert');
+    expect(alert.textContent).toBe(reason);
+    expect(alert.querySelector('b')).toBeNull();
+    expect(starsCell()).toHaveTextContent('3');
+  });
+
   it('lands an action card on Done when its workflow publishes a revision before completing', async () => {
     const card = {
       ...payload(bothColumns),

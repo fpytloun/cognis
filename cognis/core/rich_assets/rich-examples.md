@@ -33,7 +33,9 @@ The examples connect their next step to the producing chat. Replace these
 illustrative requests with a real bounded action; publishing authorizes execution
 in the owner's context under normal Intaris admission. Declare top-level `actions`
 and set `run` on the action card. Use an owner-accessible workflow ID or inline
-steps for repeatable work; use a `chat` message template for a follow-up.
+steps for repeatable work; use a `chat` message template for a follow-up. A
+document declares at most 128 actions with at most 24 inputs each; an `actions`
+panel shows at most 12 buttons, so split larger sets into several panels.
 
 Owner and project members may act. Email grants need **Can act** and share links
 need **Allow actions**. Signed-in link users retain their identity, not broader

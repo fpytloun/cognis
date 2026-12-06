@@ -12,6 +12,11 @@ from cognis.core.session_fork import fork_session_events
 from cognis.models.session import EventReadResult, SessionEvent
 
 
+def _no_database() -> None:
+    """Copies without attachments record nothing in the database."""
+    raise AssertionError("this fork copies no attachments")
+
+
 class _SessionCache:
     def __init__(self) -> None:
         self.events: list[CachedEvent] = [
@@ -136,6 +141,7 @@ async def test_bounded_fork_uses_prefix_snapshot_at_boundary_not_latest() -> Non
     assert await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source",
         source_intaris_session_id="source",
         target_session=SimpleNamespace(
@@ -195,6 +201,7 @@ async def test_fork_inherits_only_complete_latest_prefix_snapshot(
         return await fork_session_events(
             providers=SimpleNamespace(guardrails=guardrails),
             session_cache=cache,
+            session_factory=_no_database,
             source_cognis_session_id="source-session",
             source_intaris_session_id="source-intaris",
             target_session=SimpleNamespace(session_id="target", intaris_session_id="target"),
@@ -225,6 +232,7 @@ async def test_cancelled_fork_does_not_publish_or_complete_partial_history() -> 
         await fork_session_events(
             providers=SimpleNamespace(guardrails=guardrails),
             session_cache=cache,
+            session_factory=_no_database,
             source_cognis_session_id="source-session",
             source_intaris_session_id="source-intaris",
             target_session=SimpleNamespace(session_id="target", intaris_session_id="target"),
@@ -264,6 +272,7 @@ async def test_failed_source_read_leaves_durable_incomplete_fork_boundary() -> N
         await fork_session_events(
             providers=SimpleNamespace(guardrails=guardrails),
             session_cache=cache,
+            session_factory=_no_database,
             source_cognis_session_id="source-session",
             source_intaris_session_id="source-intaris",
             target_session=SimpleNamespace(session_id="target", intaris_session_id="target"),
@@ -292,6 +301,7 @@ async def test_fork_never_publishes_partial_copy(failure_stage: int) -> None:
         await fork_session_events(
             providers=SimpleNamespace(guardrails=guardrails),
             session_cache=cache,
+            session_factory=_no_database,
             source_cognis_session_id="source-session",
             source_intaris_session_id="source-intaris",
             target_session=SimpleNamespace(session_id="target", intaris_session_id="target"),
@@ -329,6 +339,7 @@ async def test_fork_verifies_durable_history_even_with_nonempty_cache(
     assert await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source-session",
         source_intaris_session_id="source-intaris",
         target_session=SimpleNamespace(session_id="target", intaris_session_id="target"),
@@ -352,6 +363,7 @@ async def test_fork_session_events_can_skip_source_prefix() -> None:
     copied = await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source-session",
         source_intaris_session_id="source-intaris",
         target_session=SimpleNamespace(
@@ -387,6 +399,7 @@ async def test_fork_session_events_preserves_copied_event_payloads() -> None:
     copied = await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source-session",
         source_intaris_session_id="source-intaris",
         target_session=SimpleNamespace(
@@ -426,6 +439,7 @@ async def test_fork_session_events_can_require_durable_source_history() -> None:
     copied = await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source-session",
         source_intaris_session_id="source-intaris",
         target_session=SimpleNamespace(
@@ -458,6 +472,7 @@ async def test_fork_session_events_copies_source_events_in_intaris_sized_batches
     copied = await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source-session",
         source_intaris_session_id="source-intaris",
         target_session=SimpleNamespace(
@@ -489,6 +504,7 @@ async def test_fork_session_events_skips_non_appendable_source_events() -> None:
     copied = await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source-session",
         source_intaris_session_id="source-intaris",
         target_session=SimpleNamespace(
@@ -520,6 +536,7 @@ async def test_fork_session_events_preserves_prefix_by_default() -> None:
     copied = await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source-session",
         source_intaris_session_id="source-intaris",
         target_session=SimpleNamespace(
@@ -553,6 +570,7 @@ async def test_fork_session_events_allows_confirmed_empty_source_stream() -> Non
     copied = await fork_session_events(
         providers=SimpleNamespace(guardrails=guardrails),
         session_cache=cache,
+        session_factory=_no_database,
         source_cognis_session_id="source-session",
         source_intaris_session_id="source-intaris",
         target_session=SimpleNamespace(

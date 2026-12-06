@@ -3,7 +3,10 @@
   import Pencil from 'lucide-svelte/icons/pencil';
   import Trash2 from 'lucide-svelte/icons/trash-2';
   import { api } from '$lib/api/client';
-  import { defaultRecovery, type InferenceRoute, type InferenceRouteConfig } from '$lib/inference-routes';
+  import {
+    defaultRecovery, routeTargetAccess, routeTargetAccessLabel,
+    type InferenceRoute, type InferenceRouteConfig, type InferenceRouteScope
+  } from '$lib/inference-routes';
   import type { LLMProvider } from '$lib/types/api';
   import { confirmAction } from '$lib/stores/confirm';
   import Badge from '$lib/components/ui/Badge.svelte';
@@ -11,16 +14,24 @@
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
+  import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
   import RouteTargetPicker from './RouteTargetPicker.svelte';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
 
-  let { providers, onchange = () => {} }: {
+  let { providers, canManageGlobal = false, readOnly = false, onchange = () => {} }: {
     providers: LLMProvider[];
+    /** Administrators manage global routes; everyone manages their private ones. */
+    canManageGlobal?: boolean;
+    /** Viewer accounts only read routes. */
+    readOnly?: boolean;
     onchange?: (routes: InferenceRoute[]) => void;
   } = $props();
+  const manageable = (route: InferenceRoute) =>
+    !readOnly && (canManageGlobal || route.owner_scope === 'user');
   let routes = $state<InferenceRoute[]>([]);
   let editing = $state<InferenceRoute | null>(null);
   let draft = $state<InferenceRouteConfig | null>(null);
+  let draftScope = $state<InferenceRouteScope>('user');
   let draftBaseline = $state('');
   let busy = $state(false);
   let error = $state('');
@@ -35,9 +46,18 @@
       ...(typeof provider.config?.default_model === 'string' ? [provider.config.default_model] : [])
     ])].map(modelId => ({
       value: `${provider.provider_id}/${modelId}`, modelId,
-      providerId: provider.provider_id, label: `${provider.display_name} · ${modelId}`
+      providerId: provider.provider_id, label: `${provider.display_name} · ${modelId}`,
+      access: routeTargetAccessLabel[routeTargetAccess(provider.provider_id, providers)]
     }))
   ));
+  const scopeOptions: { value: InferenceRouteScope; label: string }[] = [
+    { value: 'user', label: 'Private' },
+    { value: 'global', label: 'Global' }
+  ];
+  const draftAccess = $derived(draft?.targets.map(target =>
+    target.provider_id ? routeTargetAccess(target.provider_id, providers) : null
+  ) ?? []);
+  function draftState() { return JSON.stringify({ draft, draftScope }); }
 
   // Only the latest list request may replace the routes.
   let loadRequest = 0;
@@ -64,7 +84,8 @@
     };
     next.recovery ??= {...defaultRecovery};
     draft = next;
-    draftBaseline = JSON.stringify(next);
+    draftScope = route?.owner_scope ?? 'user';
+    draftBaseline = draftState();
     formError = '';
   }
   function close() {
@@ -77,10 +98,14 @@
       formError = 'Choose a model for every target.';
       return;
     }
+    if (draftScope === 'global' && !draftAccess.includes('shared')) {
+      formError = 'A global route needs at least one shared provider target.';
+      return;
+    }
     busy = true; formError = '';
     try {
-      if (editing) await api.inferenceRoutes.update(editing, draft);
-      else await api.inferenceRoutes.create(draft);
+      if (editing) await api.inferenceRoutes.update(editing, draft, draftScope);
+      else await api.inferenceRoutes.create(draft, draftScope);
     } catch (e) {
       formError = e instanceof Error ? e.message : 'Unable to save route';
       return;
@@ -101,7 +126,11 @@
   function targetSummary(route: InferenceRoute): string {
     return [...route.config.targets]
       .sort((a, b) => a.priority - b.priority)
-      .map(target => `${target.provider_id}/${target.model}`)
+      .map(target => {
+        const access = routeTargetAccess(target.provider_id, providers);
+        const suffix = access === 'shared' ? '' : ` (${routeTargetAccessLabel[access].toLowerCase()})`;
+        return `${target.provider_id}/${target.model}${suffix}`;
+      })
       .join(' → ');
   }
 </script>
@@ -111,7 +140,7 @@
     <div><h2 class="text-lg font-semibold text-strong">Named inference routes</h2>
       <p class="text-sm text-muted">Sticky LLM sessions with provider fallback. Use <code>cognis/name</code> in agents, system roles, or proxy clients.</p>
     </div>
-    <Button size="sm" onclick={() => edit(null)} disabled={busy}>Add route</Button>
+    {#if !readOnly}<Button size="sm" onclick={() => edit(null)} disabled={busy}>Add route</Button>{/if}
   </div>
   {#if error && !(loadFailed && net.hideErrors)}<p role="alert" class="text-sm text-danger">{error}</p>{/if}
   {#if routes.length === 0 && !loadFailed}
@@ -127,6 +156,7 @@
             </div>
             <p class="mt-1 truncate text-xs text-muted" title={targetSummary(route)}>{targetSummary(route)}</p>
           </div>
+          {#if manageable(route)}
           <div class="flex shrink-0 gap-2">
             <Button size="icon" variant="secondary" title="Edit route" aria-label={`Edit ${route.reference}`} onclick={() => edit(route)}>
               <Pencil class="h-4 w-4" aria-hidden="true" />
@@ -135,6 +165,7 @@
               <Trash2 class="h-4 w-4" aria-hidden="true" />
             </Button>
           </div>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -154,16 +185,25 @@
     </div>
   {/snippet}
   <BlockingDialog label={title} panelClass="max-w-2xl" onClose={close} dismissible={!busy}
-    backdropDismissible={JSON.stringify(draft) === draftBaseline} {header} {footer}>
+    backdropDismissible={draftState() === draftBaseline} {header} {footer}>
     <form id="inference-route-form" onsubmit={(e) => {e.preventDefault(); void save();}} class="space-y-4">
       <label class="block space-y-1 text-sm text-foreground"><span>Route name</span>
         <Input required pattern={'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}'} bind:value={draft.name} />
       </label>
-      <div class="space-y-1 text-xs text-muted">
-        <p>Lower priority runs first. Equal priorities balance new sessions; established sessions keep their target.</p>
-        <p>Routes with personal providers are private. Global routes and system roles require shared providers.</p>
+      <div class="space-y-2">
+        {#if canManageGlobal}
+          <SegmentedControl label="Route visibility" options={scopeOptions} value={draftScope} disabled={busy}
+            onchange={(value) => { draftScope = value; }} />
+        {/if}
+        <p class="text-xs text-muted">
+          {draftScope === 'global'
+            ? 'Every user can use this route. Each user is served only by the targets they may use: shared targets for everyone, private targets for their owner only.'
+            : 'Only you can use this route.'}
+        </p>
       </div>
+      <p class="text-xs text-muted">Lower priority runs first. Equal priorities balance new sessions; established sessions keep their target.</p>
       {#each draft.targets as target, index}
+        {@const access = draftAccess[index]}
         <div class="grid grid-cols-[1fr_6rem_auto] items-end gap-2">
           <RouteTargetPicker {options} value={`${target.provider_id}/${target.model}`} label={`Target ${index + 1}`} disabled={busy}
               onchange={(value) => {
@@ -179,6 +219,14 @@
           <label class="text-sm">Priority<Input type="number" min="0" max="1000" required bind:value={target.priority} class="mt-1" /></label>
           <Button type="button" variant="secondary" disabled={draft.targets.length === 1} onclick={() => {if (draft) draft.targets.splice(index, 1);}}>Remove</Button>
         </div>
+        {#if access}
+          <p class="-mt-2 text-xs text-muted" data-testid="route-target-access">
+            <Badge>{routeTargetAccessLabel[access]}</Badge>
+            {access === 'shared' ? 'Available to every user.'
+              : access === 'private' ? (draftScope === 'global' ? 'Used only for you; other users skip it.' : 'Your personal provider.')
+              : 'Used only for its owner; you and other users skip it.'}
+          </p>
+        {/if}
       {/each}
       <Button type="button" variant="secondary" size="sm" disabled={draft.targets.length >= 16} onclick={() => draft?.targets.push({provider_id:'', model:'', priority:1})}>Add target</Button>
       {#if draft.recovery}

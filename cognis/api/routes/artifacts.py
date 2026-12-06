@@ -16,7 +16,12 @@ from pydantic import BaseModel
 
 from cognis.api.artifact_responses import private_artifact_response
 from cognis.api.chat_v2.schemas import MAX_MESSAGE_ATTACHMENTS
-from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
+from cognis.api.common import (
+    api_exception,
+    forbid_mutation_for_viewer,
+    require_current_user,
+    unavailable_content_exception,
+)
 from cognis.api.models import (
     ArtifactRevisionsResponse,
     ArtifactRevisionSummary,
@@ -24,6 +29,7 @@ from cognis.api.models import (
 )
 from cognis.artifacts import preview as artifact_preview
 from cognis.artifacts.store import sanitize_artifact_filename
+from cognis.core.content_access import note_content_access
 from cognis.core.content_refs import (
     build_deliverable_public_url,
     get_accessible_deliverable_ref,
@@ -36,6 +42,7 @@ from cognis.core.deliverable_links import (
 )
 from cognis.models.artifact import ArtifactKind
 from cognis.rendering.deliverables import DeliverableRenderError, render_standalone_shell
+from cognis.store.content_liveness import artifact_mirror_is_readable, artifact_row_is_live
 from cognis.store.document_people import person_may_read_document
 from cognis.store.models import RECORDING_CHILD_PURPOSES, RECORDING_FAMILY_PURPOSES
 from cognis.store.queries import (
@@ -319,7 +326,7 @@ async def artifact_revisions(request: Request, artifact_id: str) -> ArtifactRevi
         row = await get_artifact_record(session, artifact_id)
         if (
             row is None
-            or row.status == "deleted"
+            or not artifact_row_is_live(row)
             or _is_expired(row)
             or not await _person_may_read_artifact(session, row, user.email)
         ):
@@ -367,11 +374,16 @@ async def private_artifact_bytes(
         row = await get_artifact_record(session, artifact_id)
         if (
             row is None
-            or row.status == "deleted"
+            or not artifact_row_is_live(row)
             or _is_expired(row)
             or not await _person_may_read_artifact(session, row, user.email)
         ):
-            raise api_exception(404, "not_found", "Artifact not found")
+            raise await unavailable_content_exception(
+                request.app.state.session_factory,
+                artifact_id,
+                user.email,
+                message="Artifact not found",
+            )
     if mode == "view":
         _assert_view_allowed(row.filename, row.mime_type)
     try:
@@ -380,6 +392,7 @@ async def private_artifact_bytes(
         )
     except FileNotFoundError as exc:
         raise api_exception(404, "not_found", "Artifact not found") from exc
+    note_content_access("artifact", row.artifact_id, "person")
     return private_artifact_response(content, mime, row.filename, inline=mode == "view")
 
 
@@ -410,6 +423,7 @@ async def get_signed_url(
             ttl_seconds=ttl_seconds,
             mode=mode,
         )
+        note_content_access("deliverable", artifact_id, "person")
         return {
             "artifact_id": artifact_id,
             "deliverable_id": artifact_id,
@@ -426,7 +440,7 @@ async def get_signed_url(
         row = await get_artifact_record(session, artifact_id)
     if (
         row is None
-        or row.status == "deleted"
+        or not artifact_row_is_live(row)
         or _is_expired(row)
         # A signed URL is a bearer link; recordings mint their own short-lived
         # playback URLs after a parent read check (D2, D21).
@@ -443,6 +457,7 @@ async def get_signed_url(
         _assert_view_allowed(row.filename, row.mime_type)
     ttl_seconds = _clamp_ttl_to_artifact_expiry(row, ttl_seconds)
     if row.owner_email and row.owner_email != user.email:
+        # The /bytes URL handed out here records the read when it is opened.
         return {
             "artifact_id": artifact_id,
             "url": f"/api/v1/artifacts/{quote(artifact_id)}/bytes?mode={mode}",
@@ -456,6 +471,7 @@ async def get_signed_url(
         ttl_seconds=ttl_seconds,
         mode=mode,
     )
+    note_content_access("artifact", row.artifact_id, "person")
     return {
         "artifact_id": artifact_id,
         "url": url,
@@ -475,6 +491,7 @@ async def get_text_preview(request: Request, artifact_id: str) -> dict[str, obje
             )
         if ref is None:
             raise api_exception(404, "not_found", "Artifact not found")
+        note_content_access("deliverable", artifact_id, "person")
         return {
             "artifact_id": artifact_id,
             **_text_preview_payload(
@@ -488,7 +505,7 @@ async def get_text_preview(request: Request, artifact_id: str) -> dict[str, obje
         row = await get_artifact_record(session, artifact_id)
     if (
         row is None
-        or row.status == "deleted"
+        or not artifact_row_is_live(row)
         or _is_expired(row)
         # Derived recording content is resolved only through its recording (D21).
         or row.purpose in RECORDING_CHILD_PURPOSES
@@ -503,6 +520,7 @@ async def get_text_preview(request: Request, artifact_id: str) -> dict[str, obje
     content, content_type = await artifact_store.async_load(
         row.namespace, row.object_id, row.filename
     )
+    note_content_access("artifact", row.artifact_id, "person")
     return {
         "artifact_id": artifact_id,
         **_text_preview_payload(
@@ -681,10 +699,12 @@ async def serve_document_link(
         if linked is None:
             raise api_exception(404, "not_found", "Artifact not found")
         head = await get_artifact_lineage_head(session, linked.lineage_id or linked.artifact_id)
-    # A revision chain never crosses owners; without a live head the document is gone.
-    row = head if head is not None and head.owner_email == linked.owner_email else None
-    if row is None or getattr(row, "status", None) == "deleted" or _is_expired(row):
+        # A revision chain never crosses owners; without a live head the document is gone.
+        row = head if head is not None and head.owner_email == linked.owner_email else None
+        readable = row is not None and await artifact_mirror_is_readable(session, row)
+    if row is None or not readable or not artifact_row_is_live(row) or _is_expired(row):
         raise api_exception(404, "not_found", "Artifact not found")
+    note_content_access("artifact", row.artifact_id, "public")
     return await _artifact_body_response(
         request,
         namespace=row.namespace,
@@ -715,6 +735,11 @@ async def _serve_signed_artifact(
         raise api_exception(403, "forbidden", "Invalid or expired artifact signature")
     async with request.app.state.session_factory() as session:
         artifact_row = await get_artifact_record(session, object_id)
+        # A signature outlives the readability of what it names; recheck it.
+        artifact_readable = artifact_row is not None and (
+            artifact_row_is_live(artifact_row)
+            and await artifact_mirror_is_readable(session, artifact_row)
+        )
         skill_asset_row = None
         if artifact_row is None and namespace == "skills":
             skill_asset_row = await get_skill_asset_by_artifact_object(
@@ -732,7 +757,8 @@ async def _serve_signed_artifact(
             row = await get_current_avatar_reference(session, artifact_store, object_id)
     if row is None:
         raise api_exception(404, "not_found", "Artifact not found")
-    if getattr(row, "status", None) == "deleted" or _is_expired(row):
+    # Skill assets and avatar references have no artifact lifecycle status.
+    if (artifact_row is not None and not artifact_readable) or _is_expired(row):
         raise api_exception(404, "not_found", "Artifact not found")
     if (
         getattr(row, "namespace", None) != namespace

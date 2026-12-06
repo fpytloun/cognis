@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
+from cognis.core.evaluation_runtime import EvaluationError
+from cognis.core.rich_data import for_viewer
 from cognis.core.rich_evaluation import evaluate_job
 from cognis.models.rich_actions import ACTION_ADAPTER
+from cognis.models.rich_data import DeliverableDataResponse
 from cognis.tools.builtin.workflow import _GENERIC_RICH_PAYLOAD_SCHEMA
 from tests.unit.test_feedback_runtime import OWNER, harness  # noqa: F401
 from tests.unit.test_rich_actions_runtime import actions, publish  # noqa: F401
@@ -51,6 +56,80 @@ def test_integer_evaluation_at_action_boundary(tmp_path) -> None:
     source.write_text('{"value": 4.5}')
     with pytest.raises(ValueError, match="invalid_parameters"):
         evaluate_job(job)
+
+
+def test_action_run_evaluates_only_its_own_action(tmp_path) -> None:
+    source = tmp_path / "source.json"
+    source.write_text('{"tags": ["red", "green"], "broken": "not a list"}')
+    declared = {
+        "tag": {"inputs": {"tag": {"type": "enum", "options": {"bind": "{{ data.source.tags }}"}}}},
+        "other": {
+            "inputs": {"pick": {"type": "enum", "options": {"bind": "{{ data.source.broken }}"}}}
+        },
+    }
+    job = {
+        "payload": {"actions": declared, "params": {}},
+        "sources": {"source": {"format": "json", "path": str(source)}},
+        "directory": str(tmp_path),
+        "now": "2026-11-16T06:00:00+00:00",
+        "action": "tag",
+        "inputs": {"tag": "green"},
+    }
+    result = evaluate_job(job)
+    assert result["inputs"] == {"tag": "green"}
+    assert result["action_choices"] == {"tag": {"tag": 0}}
+    assert result["action_choice_sets"] == [["red", "green"]]
+    # The reader's form data still covers every action, so the broken one fails there.
+    with pytest.raises(RuntimeError, match="invalid enum options"):
+        evaluate_job({**job, "action": None, "operation": "parameters"})
+
+
+def test_many_actions_binding_one_list_send_it_once(tmp_path) -> None:
+    people = [f"Person {index:04d} " + "x" * 66 for index in range(1000)]
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps({"people": people}))
+    picker = {"type": "enum", "options": {"bind": "{{ data.source.people }}"}}
+    declared = {f"edit_{index}": {"inputs": {"person": picker}} for index in range(128)}
+    declared["rate"] = {"inputs": {"stars": {"type": "enum", "options": ["1", "2", "3"]}}}
+    result = evaluate_job(
+        {
+            "payload": {"actions": declared, "params": {}},
+            "sources": {"source": {"format": "json", "path": str(source)}},
+            "directory": str(tmp_path),
+            "now": "2026-11-16T06:00:00+00:00",
+            "operation": "parameters",
+        }
+    )
+    assert result["action_choice_sets"] == [people, ["1", "2", "3"]]
+    assert result["action_choices"]["edit_127"] == {"person": 0}
+    assert result["action_choices"]["rate"] == {"stars": 1}
+    # 128 copies of an 80 KB list would be about 10 MB; one copy stays far below 2 MB.
+    assert len(json.dumps(result)) < 200_000
+
+    response = DeliverableDataResponse(
+        deliverable_id="dlv_a",
+        source_vector={},
+        blocks={},
+        evaluated_at="2026-11-16T06:00:00+00:00",
+        evaluator_version="rich-data-2",
+        params=result["params"],
+        action_choices=result["action_choices"],
+        action_choice_sets=result["action_choice_sets"],
+    )
+    assert for_viewer(response, shared_choices=True) is response
+    # A viewer that cannot read shared lists would need all 10 MB, like before.
+    with pytest.raises(EvaluationError, match="evaluation_output_limit"):
+        for_viewer(response, shared_choices=False)
+    few = response.model_copy(
+        update={"action_choices": {"edit_0": {"person": 0}, "rate": {"stars": 1}}}
+    )
+    legacy = for_viewer(few, shared_choices=False)
+    assert legacy.action_options == {
+        "edit_0": {"person": people},
+        "rate": {"stars": ["1", "2", "3"]},
+    }
+    assert legacy.action_choices == {}
+    assert legacy.action_choice_sets == []
 
 
 @pytest.mark.parametrize("field", ["min", "max", "default"])

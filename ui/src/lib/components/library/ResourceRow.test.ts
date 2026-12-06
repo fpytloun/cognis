@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import ResourceRow from './ResourceRow.svelte';
 import { fileKind, sharingLabel, thumbnailPath, type LibraryItem } from '$lib/library';
@@ -51,6 +51,17 @@ describe('ResourceRow', () => {
     render(ResourceRow, { item: base });
     expect(screen.queryByTestId('sharing-by-me')).toBeNull();
     expect(screen.queryByTestId('sharing-with-me')).toBeNull();
+  });
+
+  it('offers Delete where the person may move the item to Trash', async () => {
+    const onDelete = vi.fn();
+    const managed = { ...base, owner_email: 'colleague@cognis.test', is_readonly: true, can_trash: true };
+    render(ResourceRow, { item: managed, onDelete });
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete Quarterly report' }));
+    expect(onDelete).toHaveBeenCalledWith(managed);
+    cleanup();
+    render(ResourceRow, { item: { ...managed, can_trash: false }, onDelete });
+    expect(screen.queryByRole('button', { name: 'Delete Quarterly report' })).toBeNull();
   });
 
   it('marks items shared with me and names the owner', () => {

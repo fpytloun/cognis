@@ -134,6 +134,15 @@ _PROVIDER = {"provider_id": _ID}
 _EXECUTOR = {"executor_id": _ID}
 _NAMED = {"route_id": _ID}
 _REVISION = {"expected_revision": {"type": "integer", "minimum": 1}}
+_ROUTE_SCOPE = {
+    "owner_scope": {
+        "type": "string",
+        "enum": ["global", "user"],
+        "description": "global serves every user with the targets they may use and "
+        "needs a shared provider target; user keeps the route private. Omit to "
+        "keep the current scope (create: private when any target is personal).",
+    }
+}
 _READ = ToolMutationKind.READ
 _UPDATE = ToolMutationKind.UPDATE
 _CREATE = ToolMutationKind.CREATE
@@ -297,14 +306,19 @@ def _system_management_tools() -> tuple[ToolDefinition, ...]:
                     "named_create",
                     _CREATE,
                     "Create a custom route with concrete provider/model targets.",
-                    {"config": _model_schema(NamedRouteConfig)},
+                    {"config": _model_schema(NamedRouteConfig), **_ROUTE_SCOPE},
                     ("config",),
                 ),
                 _operation(
                     "named_update",
                     _UPDATE,
                     "Replace a custom route using its revision.",
-                    {**_NAMED, **_REVISION, "config": _model_schema(NamedRouteConfig)},
+                    {
+                        **_NAMED,
+                        **_REVISION,
+                        "config": _model_schema(NamedRouteConfig),
+                        **_ROUTE_SCOPE,
+                    },
                     ("route_id", "expected_revision", "config"),
                 ),
                 _operation(

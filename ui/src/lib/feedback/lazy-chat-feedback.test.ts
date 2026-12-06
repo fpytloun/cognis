@@ -27,6 +27,15 @@ function setup() {
   return { root, options, mounted, action };
 }
 
+it('hands a selection that kept changing during the import to the mounted intent', async () => {
+  const { root, mounted, action } = setup();
+  // A mouse drag extends the selection while the feedback code is still loading.
+  document.getSelection()!.getRangeAt(0).setEnd(root.firstChild!, 15);
+  document.dispatchEvent(new Event('selectionchange'));
+  await waitFor(() => expect(mounted.resume).toHaveBeenCalledOnce());
+  action.destroy();
+});
+
 describe('initial lazy import replacement', () => {
   it.each(['source', 'context', 'account', 'unmount'] as const)('discards an in-flight selection after %s changes', async change => {
     const { root, options, action } = setup();

@@ -61,6 +61,16 @@ def validate_task_delivery(delivery: TaskDelivery, policy: CompletionDeliveryPol
         raise ValueError("in_app_notifications requires direct completion delivery")
 
 
+def task_input_result_data(result_data: dict[str, Any] | None) -> dict[str, Any]:
+    """The task inputs kept in ``result_data`` that every result rewrite must keep.
+
+    ``vars`` (from the task's schedule) are inputs, not results: retries, reruns
+    and the final result keep them so templates render the same ``vars.*``.
+    """
+    task_vars = result_data.get("vars") if isinstance(result_data, dict) else None
+    return {"vars": task_vars} if isinstance(task_vars, dict) else {}
+
+
 class TaskModel(BaseModel):
     """Durable work item visible in the kanban board."""
 
@@ -75,6 +85,7 @@ class TaskModel(BaseModel):
     agent_profile_id: str | None = None
     created_by_agent_id: str | None = None
     creation_origin: str | None = None
+    configured_by_agent_id: str | None = None
     source_type: str = "api"  # "chat" | "api" | "scheduler" | "webhook"
     source_ref: str | None = None
     source_session_id: str | None = None

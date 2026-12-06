@@ -11,14 +11,18 @@ from cognis.store.models import Schedule
 from cognis.store.queries import (
     attach_project_workflow,
     create_agent,
+    create_artifact_record,
     create_project,
     create_schedule,
     create_task,
     create_user,
     create_workflow,
     get_task,
+    update_schedule,
     update_schedule_fire_state,
 )
+
+JOURNAL = "art_" + "f" * 32
 
 
 def _create_test_client(monkeypatch: object, tmp_path: Path) -> TestClient:
@@ -59,6 +63,9 @@ def _schedule_row(**overrides: object) -> Schedule:
         "last_run_status": None,
         "consecutive_errors": 0,
         "disabled_reason": None,
+        "precheck": False,
+        "consecutive_check_errors": 0,
+        "idle_checks_since_run": 0,
         "created_by": "user@example.com",
         "created_at": datetime(2025, 1, 1, tzinfo=UTC),
         "updated_at": datetime(2025, 1, 1, tzinfo=UTC),
@@ -461,6 +468,161 @@ def test_schedule_agent_profile_round_trip(monkeypatch: object, tmp_path: Path) 
         )
         assert clear_response.status_code == 200
         assert clear_response.json()["agent_profile_id"] is None
+
+
+def test_schedule_precheck_round_trip(monkeypatch: object, tmp_path: Path) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+
+        async def _seed() -> None:
+            async with app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="owner@example.com",
+                    name="Owner",
+                    password_hash=app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
+                await create_agent(
+                    session,
+                    agent_id="agent-1",
+                    owner_email="owner@example.com",
+                    name="Agent",
+                    status="active",
+                )
+                await create_artifact_record(
+                    session,
+                    artifact_id=JOURNAL,
+                    namespace="artifacts",
+                    object_id=JOURNAL,
+                    filename="journal.duckdb",
+                    owner_email="owner@example.com",
+                    owner_agent_id="agent-1",
+                    purpose="artifact_write",
+                    kind="file",
+                    mime_type="application/x-duckdb",
+                    size_bytes=1,
+                    status="attached",
+                    lineage_id=JOURNAL,
+                )
+                await session.commit()
+
+        client.portal.call(_seed)
+        headers = _auth_headers(app, email="owner@example.com")
+        triggered = client.post(
+            "/api/v1/schedules",
+            headers=headers,
+            json={
+                "name": "Journal handler",
+                "schedule_type": "trigger",
+                "agent_id": "agent-1",
+                "workflow_id": "system:general-task",
+                "precheck": True,
+                "trigger_lineages": [JOURNAL],
+            },
+        )
+        assert triggered.status_code == 201
+        assert {
+            key: triggered.json()[key]
+            for key in ("schedule_type", "next_fire_at", "trigger_lineages", "human_schedule")
+        } == {
+            "schedule_type": "trigger",
+            "next_fire_at": None,
+            "trigger_lineages": [JOURNAL],
+            "human_schedule": "When its documents change",
+        }
+        # Triggers only request a precheck.
+        without_precheck = client.put(
+            f"/api/v1/schedules/{triggered.json()['schedule_id']}",
+            headers=headers,
+            json={"precheck": False},
+        )
+        assert without_precheck.status_code == 400
+        # A rename from the edit form, which resends every timing field, keeps
+        # the wake time a precheck set.
+        wake = (datetime.now(UTC) + timedelta(minutes=25)).replace(microsecond=0)
+
+        async def _wake_at() -> None:
+            async with app.state.session_factory() as session:
+                await update_schedule(session, triggered.json()["schedule_id"], next_fire_at=wake)
+                await session.commit()
+
+        client.portal.call(_wake_at)
+        renamed = client.put(
+            f"/api/v1/schedules/{triggered.json()['schedule_id']}",
+            headers=headers,
+            json={
+                "name": "Journal handler (Lumi)",
+                "description": None,
+                "schedule_type": "trigger",
+                "cron_expr": None,
+                "interval_seconds": None,
+                "one_shot_at": None,
+                "timezone": triggered.json()["timezone"],
+                "agent_id": "agent-1",
+                "workflow_id": "system:general-task",
+            },
+        )
+        assert renamed.status_code == 200
+        # SQLite returns the stored UTC time without a zone.
+        assert datetime.fromisoformat(renamed.json()["next_fire_at"]).replace(tzinfo=UTC) == wake
+        # A conversion to a one-shot commits its own next fire with it, so a
+        # check already moved to now cannot fire the one-shot early.
+        one_shot_at = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0)
+        wake = datetime.now(UTC) - timedelta(seconds=1)
+        client.portal.call(_wake_at)
+        converted = client.put(
+            f"/api/v1/schedules/{triggered.json()['schedule_id']}",
+            headers=headers,
+            json={
+                "schedule_type": "one_shot",
+                "one_shot_at": one_shot_at.isoformat(),
+                "trigger_lineages": [],
+            },
+        )
+        assert converted.status_code == 200
+        assert (
+            datetime.fromisoformat(converted.json()["next_fire_at"]).replace(tzinfo=UTC)
+            == one_shot_at
+        )
+        base = {
+            "name": "Checked schedule",
+            "schedule_type": "cron",
+            "cron_expr": "0 9 * * *",
+            "agent_id": "agent-1",
+            "task_template": {"title": "Checked run"},
+        }
+
+        without_workflow = client.post(
+            "/api/v1/schedules", headers=headers, json={**base, "precheck": True}
+        )
+        assert without_workflow.status_code == 400
+
+        created = client.post(
+            "/api/v1/schedules",
+            headers=headers,
+            json={**base, "workflow_id": "system:general-task", "precheck": True},
+        )
+        assert created.status_code == 201
+        schedule = created.json()
+        assert (schedule["precheck"], schedule["last_check_outcome"]) == (True, None)
+
+        # null leaves the setting unchanged.
+        unchanged = client.put(
+            f"/api/v1/schedules/{schedule['schedule_id']}",
+            headers=headers,
+            json={"precheck": None},
+        )
+        assert unchanged.status_code == 200
+        assert unchanged.json()["precheck"] is True
+
+        disabled = client.put(
+            f"/api/v1/schedules/{schedule['schedule_id']}",
+            headers=headers,
+            json={"precheck": False},
+        )
+        assert disabled.status_code == 200
+        assert disabled.json()["precheck"] is False
 
 
 def test_schedule_update_rejects_clearing_project_for_bound_workflow(

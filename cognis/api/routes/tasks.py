@@ -99,6 +99,7 @@ from cognis.models.session import ConversationContext, ConversationLineage, Sess
 from cognis.models.task import TaskDelivery, TaskModel, validate_task_delivery
 from cognis.models.workflow import CompletionDeliveryPolicy, SessionPolicy, WorkflowState
 from cognis.runtime_context import RuntimeAccessContext, scoped_runtime_context
+from cognis.store.content_liveness import deliverable_readable_clause, deliverable_row_is_readable
 from cognis.store.deliverable_storage import (
     DeliverablePayloadIntegrityError,
     hydrate_deliverable_payload,
@@ -1490,7 +1491,10 @@ async def task_detail(request: Request, task_id: str) -> TaskDetailResponse:
                 (
                     await session.execute(
                         select(DeliverableRow)
-                        .where(DeliverableRow.step_run_id.in_(step_run_ids))
+                        .where(
+                            DeliverableRow.step_run_id.in_(step_run_ids),
+                            deliverable_readable_clause(),
+                        )
                         .order_by(
                             DeliverableRow.step_run_id.asc(),
                             DeliverableRow.version.desc(),
@@ -2709,7 +2713,7 @@ async def step_run_deliverable_detail(
         if task_row is None or task_row.created_by != user.email:
             raise api_exception(404, "not_found", "Step run not found")
         row = await get_deliverable(session, deliverable_id)
-        if row is None or row.step_run_id != step_run_id:
+        if row is None or row.step_run_id != step_run_id or not deliverable_row_is_readable(row):
             raise api_exception(404, "not_found", "Deliverable not found")
         try:
             await hydrate_deliverable_payload(row, request.app.state.artifact_store)
@@ -2875,6 +2879,7 @@ async def _task_final_deliverable_content(
         )
         if (
             row is not None
+            and deliverable_row_is_readable(row)
             and step_run is not None
             and step_run.task_id == task.task_id
             and step_run.attempt_number == task.attempt_number
@@ -2884,8 +2889,12 @@ async def _task_final_deliverable_content(
             if not isinstance(summary, str):
                 summary = result_data.get("final_channel_content")
             return _recoverable_snippet(summary or "", limit=2000), row.deliverable_id
+        # final_content summarizes the same document, so it goes when the document does.
+        final_document_unavailable = row is not None and not deliverable_row_is_readable(row)
+    else:
+        final_document_unavailable = False
     final_content = result_data.get("final_content")
-    if isinstance(final_content, str) and final_content:
+    if isinstance(final_content, str) and final_content and not final_document_unavailable:
         return _recoverable_snippet(final_content, limit=2000), None
     for deliverables in reversed(list(deliverables_by_step_run.values())):
         for row in deliverables:

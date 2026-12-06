@@ -18,7 +18,7 @@ def main() -> None:
 
     from cognis.core.evaluation_runtime import PASSED_ERRORS
     from cognis.core.rich_evaluation import evaluate_job, result_limit
-    from cognis.data_sql import SQL_ERRORS
+    from cognis.data_sql import SQL_ERRORS, SQLError, SQLUserError
 
     while line := sys.stdin.buffer.readline(32_000_001):
         if len(line) > 32_000_000 or not line.endswith(b"\n"):
@@ -33,6 +33,10 @@ def main() -> None:
             sys.stdout.write('{"error":"evaluation_memory_limit"}\n')
             sys.stdout.flush()
             return
+        except SQLUserError as exc:
+            output = json.dumps({"error": str(exc), "message": exc.message})
+        except SQLError as exc:
+            output = json.dumps({"error": str(exc), "details": exc.details})
         except ValueError as exc:
             output = json.dumps(
                 {

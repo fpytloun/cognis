@@ -624,8 +624,11 @@ shaping profile only (a hard task-level boundary does not carry over), so keep
 
 ### API and lifecycle contracts
 
-Task lifecycle tools accept the owner's non-delegated primary chat as well as
-the task's bound control chat. `core/task_control.py` revalidates current metadata
+Task lifecycle tools accept the owner's non-delegated primary chat, the task's
+bound control chat, and a non-delegated task step of the owner's own primary
+agent (never over its own task). Tasks created from task steps record the parent
+as `source_type="task"` and are bounded by `core/task_lineage.py` (depth and
+per-task count). `core/task_control.py` revalidates current metadata
 authority per call; a UI context marker or a prior inspection is not a grant.
 DB reads finish before queue dispatch. The existing queue mutation transactions,
 attempt CAS, execution leases, cancellation and retry owners remain unchanged;

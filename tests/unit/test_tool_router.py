@@ -973,9 +973,10 @@ def _session_factory() -> object:
 async def _execute_controller_auth_failure(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    status_code: int,
+    status_code: int | None,
     auth_error: str | None,
     read_only: bool,
+    timed_out: bool = False,
 ) -> tuple[ToolResult, SimpleNamespace, list[str]]:
     mcp_row = _FakeMCPRow(
         server_id="mcp_1",
@@ -1018,8 +1019,9 @@ async def _execute_controller_auth_failure(
             raise MCPClientError(
                 "mfg-portal",
                 "call_tool",
-                "authorization rejected",
-                error_class="http_status",
+                "timed out" if timed_out else "authorization rejected",
+                error_class="timeout" if timed_out else "http_status",
+                timed_out=timed_out,
                 status_code=status_code,
                 auth_error=auth_error,
                 authorization_challenge=(
@@ -1080,9 +1082,27 @@ async def test_controller_generic_403_does_not_refresh_or_reauthorize(
 
     assert result.metadata["code"] == "mcp_tool_call_failed"
     assert result.metadata["authorization_required"] is False
+    assert "outcome_certainty" not in result.metadata
     assert tool_calls == ["tool"]
     oauth_service.refresh_token_for_server_id.assert_not_awaited()
-    oauth_service.require_reauthorization_for_server.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_controller_mcp_call_timeout_reports_an_unknown_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, _oauth_service, tool_calls = await _execute_controller_auth_failure(
+        monkeypatch,
+        status_code=None,
+        auth_error=None,
+        read_only=False,
+        timed_out=True,
+    )
+
+    # The server may have applied the call after the client stopped waiting.
+    assert result.is_error is True
+    assert result.metadata["outcome_certainty"] == "unknown"
+    assert tool_calls == ["tool"]
 
 
 @pytest.mark.asyncio
@@ -2468,6 +2488,35 @@ async def test_tool_router_caches_read_only_approval_across_arguments() -> None:
 
 
 @pytest.mark.asyncio
+async def test_tool_router_does_not_reuse_an_approval_from_another_step_run() -> None:
+    """Workflow steps sharing one session (schedule prechecks) are each evaluated."""
+
+    guardrails = _Guardrails()
+    router = ToolRouter(guardrails=guardrails, non_bypassable_patterns=[])
+
+    async def evaluate(call_id: str, step_run_id: str) -> object:
+        return await router.evaluate_tool_call(
+            ToolCall(
+                call_id=call_id,
+                name="memory_search",
+                arguments={"query": call_id},
+                runtime_metadata={"step_run_id": step_run_id},
+            ),
+            _agent({"*": Permission.EVALUATE}),
+            _session(),
+            _readonly_registry(),
+        )
+
+    await evaluate("r1", "pck_collect")
+    same_step = await evaluate("r2", "pck_collect")
+    other_step = await evaluate("r3", "pck_due")
+
+    assert same_step.source == "guardrails_cache"
+    assert other_step.source == "guardrails"
+    assert guardrails.evaluate_calls == 2
+
+
+@pytest.mark.asyncio
 async def test_tool_router_passes_executor_runtime_to_guardrails() -> None:
     guardrails = _Guardrails()
     router = ToolRouter(guardrails=guardrails, non_bypassable_patterns=[])
@@ -3638,6 +3687,7 @@ async def test_tool_router_prepares_document_artifact_assets(
                 "ArtifactRow",
                 (),
                 {
+                    "artifact_id": "art_1",
                     "status": "attached",
                     "owner_email": "user@example.com",
                     "namespace": "attachments",
@@ -3971,7 +4021,7 @@ async def test_artifact_read_materializes_tool_artifact_ref(
         }
 
     class _ToolOutputStore:
-        async def list_anchors(self, call_id: str) -> list[_Anchor]:
+        async def list_anchors(self, call_id: str, *, conversation_id: str) -> list[_Anchor]:
             assert call_id == "call-web"
             return [_Anchor()]
 
@@ -4016,7 +4066,7 @@ async def test_artifact_read_materializes_tool_artifact_ref(
         AsyncMock(return_value=row),
     )
     monkeypatch.setattr(
-        "cognis.tools.builtin.artifact_tools.find_tool_output_artifact_record",
+        "cognis.tools.builtin.artifact_tools.find_saved_tool_output",
         AsyncMock(
             return_value=SimpleNamespace(
                 conversation_id="conv-a", owner_email="user@example.com", status="attached"
@@ -4064,7 +4114,7 @@ async def test_artifact_read_materializes_tool_artifact_ref(
     assert result.metadata["asset_url"] == "https://cdn.example.com/product.svg"
     create_kwargs = create_record.await_args.kwargs
     assert create_kwargs["source_tool_call_id"] == "call-web"
-    assert create_kwargs["source_anchor"] == "media:1"
+    assert create_kwargs["source_anchor"] == "media:1@conv-a"
     assert create_kwargs["content_hash"] == hashlib.sha256(b"<svg></svg>").hexdigest()
     assert create_kwargs["conversation_id"] == "conv-a"
     assert create_kwargs["session_id"] == "session-a"
@@ -4075,7 +4125,7 @@ async def test_artifact_read_blocks_unpromoted_lazy_ref_before_store_lookup() ->
     from cognis.tools.builtin.artifact_tools import handle_artifact_tool
 
     class _ToolOutputStore:
-        async def list_anchors(self, call_id: str) -> list[object]:
+        async def list_anchors(self, call_id: str, *, conversation_id: str) -> list[object]:
             raise AssertionError(f"unauthorized store lookup for {call_id}")
 
     result = await handle_artifact_tool(
@@ -4141,7 +4191,7 @@ async def test_artifact_read_resolves_binary_tool_artifact_to_persisted_attachme
         }
 
     class _ToolOutputStore:
-        async def list_anchors(self, call_id: str) -> list[_Anchor]:
+        async def list_anchors(self, call_id: str, *, conversation_id: str) -> list[_Anchor]:
             assert call_id == "call-web"
             return [_Anchor()]
 
@@ -4199,7 +4249,7 @@ async def test_artifact_read_resolves_binary_tool_artifact_to_persisted_attachme
         AsyncMock(return_value=row),
     )
     monkeypatch.setattr(
-        "cognis.tools.builtin.artifact_tools.find_tool_output_artifact_record",
+        "cognis.tools.builtin.artifact_tools.find_saved_tool_output",
         AsyncMock(
             return_value=SimpleNamespace(
                 conversation_id="conv-a", owner_email="user@example.com", status="attached"
@@ -5177,6 +5227,9 @@ async def test_tool_router_handles_artifact_get_metadata(
                 deleted_at=None,
             )
         ),
+    )
+    monkeypatch.setattr(
+        "cognis.tools.builtin.artifact_tools.document_labels", AsyncMock(return_value={})
     )
     router = ToolRouter(
         guardrails=_Guardrails(),

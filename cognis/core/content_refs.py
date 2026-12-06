@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis.artifacts.store import sanitize_artifact_filename
 from cognis.core.content_projects import ContentAccess, content_project_ids
 from cognis.models.deliverable import DeliverableRevisionError
+from cognis.store.content_liveness import deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.models import AuditLog, DeliverableRow, DocumentDraftRow, StepRun, Task
 from cognis.store.queries import (
@@ -179,7 +180,7 @@ async def authorize_deliverable_access(
 
     from cognis.core.artifact_access import readable_deliverable_ids
 
-    if not user_email:
+    if not user_email or not deliverable_row_is_readable(deliverable):
         return None
     if deliverable.owner_email != user_email:
         # Explicit document sharing is authoritative. Task/chat publication can
@@ -431,7 +432,7 @@ async def get_deliverable_ref_unscoped(
     """Resolve a deliverable ref for HMAC-protected virtual downloads."""
 
     deliverable = await get_deliverable(session, deliverable_id)
-    if deliverable is None:
+    if deliverable is None or not deliverable_row_is_readable(deliverable):
         return None
     task: Task | None = None
     owner_email = deliverable.owner_email

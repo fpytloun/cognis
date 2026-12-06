@@ -67,6 +67,14 @@ OWNER_COLUMNS_WITHOUT_FK: frozenset[tuple[str, str]] = frozenset(
         ("artifacts", "owner_email"),
         ("audio_jobs", "owner_email"),
         ("binary_transfer_scopes", "owner_email"),
+        # A person's lifecycle rules and their runs; items of instance runs that
+        # name the person's content go with that content.
+        ("content_lifecycle_rules", "owner_email"),
+        ("content_lifecycle_runs", "owner_email"),
+        ("content_lifecycle_run_items", "owner_email"),
+        # A purpose reference names the owner of its referrer, whose rows go too.
+        ("content_references", "target_owner"),
+        ("content_trash", "owner_email"),
         ("conversation_drivers", "owner_email"),
         ("deliverables", "owner_email"),
         ("document_drafts", "owner_email"),
@@ -92,6 +100,8 @@ OWNER_COLUMNS_WITHOUT_FK: frozenset[tuple[str, str]] = frozenset(
         ("secrets", "user_email"),
         ("sessions", "user_email"),
         ("signal_destination_policies", "user_email"),
+        # Owner-scope snapshots name the owner; project and instance scope IDs never match.
+        ("storage_usage_daily", "scope_id"),
         ("tts_cache", "owner_email"),
         ("video_budgets", "owner_email"),
         ("video_jobs", "owner_email"),
@@ -104,6 +114,13 @@ KEPT_ATTRIBUTION_COLUMNS: frozenset[tuple[str, str]] = frozenset(
     {
         ("artifacts", "author_email"),
         ("audit_log", "user_email"),
+        ("content_labels", "set_by_email"),
+        # The admin who wrote an instance lifecycle rule.
+        ("content_lifecycle_rules", "created_by"),
+        ("content_lifecycle_rules", "updated_by"),
+        # Who trashed or restored another person's project document.
+        ("content_trash", "actor_email"),
+        ("content_trash", "restored_by"),
         ("deliverable_action_runs", "triggered_by"),
         ("deliverables", "author_email"),
         ("feedback_anchors", "created_by"),
@@ -320,6 +337,8 @@ async def shared_dependents(session: AsyncSession, email: str) -> dict[str, int]
             or "project_id" not in table.c
             or table.name in ACCESS_TABLES
             or table.name == "projects"  # counted as owned_projects
+            # Trash entries are audit records; trashed rows count in their own tables.
+            or table.name == "content_trash"
         ):
             continue
         scoped = [owner, table.c.project_id.is_not(None)]
@@ -447,7 +466,7 @@ async def delete_user_data(
             sa.select(FeedbackSubjectRow.subject_id).where(plan.conditions["feedback_subjects"])
         )
     )
-    for table, column in _subject_references():
+    for table, column in feedback_subject_references():
         if subject_ids:
             result = await session.execute(
                 sa.delete(table)
@@ -480,7 +499,8 @@ async def delete_user_data(
     return deleted
 
 
-def _subject_references() -> list[tuple[sa.Table, sa.Column[Any]]]:
+def feedback_subject_references() -> list[tuple[sa.Table, sa.Column[Any]]]:
+    """Feedback columns that name a comment subject by value, without a foreign key."""
     return [
         (table, column)
         for table in Base.metadata.sorted_tables

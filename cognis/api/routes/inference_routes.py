@@ -4,11 +4,10 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 
-from cognis.api.common import require_admin, require_session_user
+from cognis.api.common import require_current_user, require_session_user
 from cognis.core import route_management as service
 from cognis.core.management_access import ManagementActor
-from cognis.core.route_management import RouteUpdate
-from cognis.providers.llm.recovery_policy import NamedRouteConfig
+from cognis.core.route_management import RouteCreate, RouteUpdate
 
 router = APIRouter()
 
@@ -22,19 +21,20 @@ async def list_routes(request: Request) -> dict[str, Any]:
 
 
 @router.post("/api/v1/inference-routes")
-async def create_route(request: Request, config: NamedRouteConfig) -> dict[str, Any]:
-    user = require_admin(request)
+async def create_route(request: Request, payload: RouteCreate) -> dict[str, Any]:
+    user = require_current_user(request)
     return await service.create_route(
         request.app.state.session_factory,
         request.app.state.providers.llm,
         ManagementActor(user.email, user.role),
-        config,
+        payload.route_config(),
+        owner_scope=payload.owner_scope,
     )
 
 
 @router.put("/api/v1/inference-routes/{route_id}")
 async def update_route(request: Request, route_id: str, payload: RouteUpdate) -> dict[str, Any]:
-    user = require_admin(request)
+    user = require_current_user(request)
     return await service.update_route(
         request.app.state.session_factory,
         request.app.state.providers.llm,
@@ -46,7 +46,7 @@ async def update_route(request: Request, route_id: str, payload: RouteUpdate) ->
 
 @router.delete("/api/v1/inference-routes/{route_id}")
 async def delete_route(request: Request, route_id: str, expected_revision: int) -> dict[str, Any]:
-    user = require_admin(request)
+    user = require_current_user(request)
     return await service.delete_route(
         request.app.state.session_factory,
         ManagementActor(user.email, user.role),

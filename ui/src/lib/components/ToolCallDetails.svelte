@@ -85,6 +85,10 @@
   let bashExpandTimer: number | null = null;
   let bashCollapseTimer: number | null = null;
   let bashAutoExpanded = false;
+  // A running Python execution opens on its own; once it succeeds it closes
+  // like a finished shell command, unless the user has toggled it.
+  let pythonAutoExpanded = false;
+  let pythonCollapseTimer: number | null = null;
   let copyResetTimer: number | null = null;
   let timingNowMs = $state(Date.now());
   let nowDate = $state(new Date());
@@ -123,7 +127,27 @@
       if (isDelegateTool() && isDelegationActive()) {
         delegateAutoExpanded = true;
       }
+      if (isPythonExecution() && isActiveToolStatus(item.status)) {
+        pythonAutoExpanded = true;
+      }
     }
+  });
+
+  $effect(() => {
+    if (
+      !isPythonExecution()
+      || !pythonAutoExpanded
+      || isActiveToolStatus(item.status)
+      || item.isError
+      || pythonCollapseTimer !== null
+    ) return;
+    pythonCollapseTimer = window.setTimeout(() => {
+      pythonCollapseTimer = null;
+      if (pythonAutoExpanded && !isActiveToolStatus(item.status) && !item.isError) {
+        expanded = false;
+        pythonAutoExpanded = false;
+      }
+    }, BASH_AUTO_COLLAPSE_DELAY_MS);
   });
 
   $effect(() => {
@@ -216,6 +240,7 @@
       }
       clearBashExpandTimer();
       clearBashCollapseTimer();
+      clearPythonCollapseTimer();
     };
   });
 
@@ -223,6 +248,10 @@
     if (isBashTool()) {
       terminalPinned = true;
       clearBashCollapseTimer();
+    }
+    if (isPythonExecution()) {
+      pythonAutoExpanded = false;
+      clearPythonCollapseTimer();
     }
     if (isDelegateTool()) {
       delegateAutoExpanded = false;
@@ -248,6 +277,13 @@
     }
   }
 
+  function clearPythonCollapseTimer(): void {
+    if (pythonCollapseTimer !== null) {
+      window.clearTimeout(pythonCollapseTimer);
+      pythonCollapseTimer = null;
+    }
+  }
+
   function pinTerminal(): void {
     terminalPinned = true;
     clearBashCollapseTimer();
@@ -264,6 +300,10 @@
   function isBashTool(target: ToolCallTimelineItem = item): boolean {
     const name = normalizedToolName(target);
     return name.includes('bash') || name.includes('shell');
+  }
+
+  function isPythonExecution(target: ToolCallTimelineItem = item): boolean {
+    return normalizedToolName(target) === 'pythonexecute';
   }
 
   function conversationId(): string | null {

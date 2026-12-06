@@ -11,7 +11,11 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cognis.core.deliverable_links import DeliverableViewLink
-from cognis.rendering.rich_pages import rich_export_blocks
+from cognis.rendering.rich_pages import (
+    LIVE_BLOCK_STATIC_NOTES,
+    live_block_static_note,
+    rich_export_blocks,
+)
 from cognis.rendering.rich_visuals import (
     chart_trend_text,
     icon_symbol,
@@ -58,6 +62,7 @@ class ProjectionContext:
     primary_urls: set[str] = field(default_factory=set)
     number_format: dict[str, Any] = field(default_factory=dict)
     timezone: str | None = None
+    language: str | None = None
 
 
 class PresentationProjector(Protocol):
@@ -193,6 +198,7 @@ def render_rich_markdown(
             payload["number_format"] if isinstance(payload.get("number_format"), dict) else {}
         ),
         timezone=payload["timezone"] if isinstance(payload.get("timezone"), str) else None,
+        language=payload["language"] if isinstance(payload.get("language"), str) else None,
     )
     metadata = payload.get("metadata")
     presentation = (
@@ -582,6 +588,17 @@ def _render_block(
         reference = media_reference(block, context.assets or [])
         if reference:
             parts.append(_media_marker(reference.ref_id, reference.alt or reference.ref_id))
+    elif block_type == "person_profile":
+        pass  # The viewer's side panel for a selected person, not document content.
+    elif block_type in LIVE_BLOCK_STATIC_NOTES:
+        if heading:
+            parts.append(heading)
+        fallback = _text(block.get("fallback"))
+        parts.append(
+            _markdown_or_plain(fallback, context)
+            if fallback
+            else live_block_static_note(block_type, context.language)
+        )
     else:
         if heading:
             parts.append(heading)

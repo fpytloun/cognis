@@ -1567,7 +1567,7 @@
       settings = await api.settings.list();
     }
 
-    if (activeTab === 'routing') {
+    if (activeTab === 'routing' && isAdmin) {
     modelRouting = await api.modelRouting.get();
     routingForm = {
       default: {
@@ -3696,7 +3696,8 @@
         </div>
       </div>
     {:else if activeTab === 'routing'}
-      <InferenceRoutes {providers} onchange={(routes) => inferenceRoutes = routes} />
+      <InferenceRoutes {providers} canManageGlobal={isAdmin} readOnly={auth.getSnapshot().user?.role === 'viewer'} onchange={(routes) => inferenceRoutes = routes} />
+      {#if isAdmin}
       <Card class="p-5">
         <div class="flex items-center justify-between gap-3">
           <div>
@@ -3762,6 +3763,7 @@
           <Button onclick={saveRouting} disabled={!isAdmin || busy}>Save routing</Button>
         </div>
         </Card>
+      {/if}
     {:else if activeTab === 'secrets'}
       {#snippet storedFormFooter(label: string, onSave: () => void, onCancel: () => void)}
         <div class="flex justify-end gap-2">

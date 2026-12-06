@@ -466,6 +466,16 @@ class ProgramStepConfig(BaseModel):
     output_schema: dict[str, Any]
     tools: list[str]
     limits: ProgramLimits | None = None
+    # Opt-in for write-capable tools in ``tools``; read-only is the default.
+    allow_side_effects: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_default_side_effects(self, handler: Any) -> dict[str, Any]:
+        # Omitted when false so stored programs and their pinned digests keep their bytes.
+        data: dict[str, Any] = handler(self)
+        if data.get("allow_side_effects") is False:
+            data.pop("allow_side_effects")
+        return data
 
     @field_validator("description", "code")
     @classmethod
@@ -917,6 +927,9 @@ class WorkflowState(BaseModel):
     loop_iterations: dict[str, int] = Field(default_factory=dict)  # "step_a->step_b" -> count
     version: int = 0  # Optimistic concurrency — incremented on each persist
     last_consumed_gate_id: str | None = None
+    # Task attempt whose gate was resolved (by a person or its timeout) as "fail".
+    # Such a failure is a decision, not a transient error, so schedules never retry it.
+    gate_failed_attempt: int | None = None
     status: Literal["running", "paused", "completed", "failed", "cancelled"] = "running"
     skipped_steps: list[str] = Field(default_factory=list)  # Steps skipped due to exhaustion
     routing_skips: dict[str, str] = Field(default_factory=dict)

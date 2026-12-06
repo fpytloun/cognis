@@ -125,6 +125,13 @@ import Zap from 'lucide-svelte/icons/zap';
     return status === 'success' ? 'completed' : status;
   }
 
+  function checkOutcomeLabel(outcome: Schedule['last_check_outcome']): string {
+    if (outcome === 'idle') return 'Nothing to do';
+    if (outcome === 'dispatched') return 'Started a task';
+    if (outcome === 'bypassed') return 'Started a task without a precheck';
+    return '—';
+  }
+
   function cancelEditing(): void {
     if (schedule) populateForm(schedule);
     editing = false;
@@ -496,6 +503,32 @@ import Zap from 'lucide-svelte/icons/zap';
         <p class="mt-1 text-sm text-strong">{agentName(schedule.agent_id)}</p>
       </Card>
     </div>
+
+    {#if schedule.precheck}
+      <Card class="p-4">
+        <p class="text-xs font-medium uppercase tracking-widest text-quiet">Last check</p>
+        {#if schedule.last_checked_at}
+          <p class="mt-1 flex flex-wrap items-center gap-2 text-sm text-strong">
+            <span>{formatDate(schedule.last_checked_at)}</span>
+            {#if schedule.last_check_outcome === 'failed'}
+              <StatusBadge status="failed" />
+            {:else}
+              <span>{checkOutcomeLabel(schedule.last_check_outcome)}</span>
+            {/if}
+          </p>
+          {#if schedule.last_check_summary}
+            <p class="mt-1 text-sm text-secondary">{schedule.last_check_summary}</p>
+          {/if}
+          {#if schedule.idle_checks_since_run > 0}
+            <p class="mt-1 text-xs text-quiet">
+              {schedule.idle_checks_since_run} idle {schedule.idle_checks_since_run === 1 ? 'check' : 'checks'} since the last run
+            </p>
+          {/if}
+        {:else}
+          <p class="mt-1 text-sm text-quiet">Not checked yet</p>
+        {/if}
+      </Card>
+    {/if}
 
     <!-- Edit form -->
     {#if !editing}

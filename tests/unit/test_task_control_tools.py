@@ -58,6 +58,7 @@ from cognis.tools.builtin.orchestration import (
     PAUSE_TASK_TOOL,
     REQUEST_TASK_REVISION_TOOL,
     RESUME_TASK_TOOL,
+    OrchestrationMode,
 )
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 
@@ -478,8 +479,69 @@ async def test_task_control_rejects_non_root_execution_even_for_owner(control, k
         control.ctx.task_id = control.task_id
     result = await control.call("request_task_revision", expected_attempt=1, instruction="Revise")
     assert result.is_error
-    assert json.loads(result.output)["reason"] == "task_control_owner_primary_chat_required"
+    assert json.loads(result.output)["reason"] == (
+        "task_control_owner_primary_chat_required"
+        if kind == "delegate"
+        # A task id without a running step is not a task step either.
+        else "task_control_owner_task_step_required"
+    )
     assert control.launched == []
+
+
+@pytest.mark.asyncio
+async def test_owner_task_step_controls_other_tasks_but_not_its_own(control):
+    async with control.factory() as db:
+        running = await create_task(
+            db,
+            created_by="owner@example.com",
+            agent_id="primary",
+            title="Journal handler",
+            status="running",
+        )
+        step = await create_step_run(
+            db,
+            task_id=running.task_id,
+            step_name="handle",
+            step_type="run",
+            status="running",
+            agent_id="primary",
+            attempt_number=1,
+        )
+        await db.commit()
+    control.ctx.task_id = running.task_id
+    control.ctx.step_run_id = step.step_run_id
+    control.ctx.orchestration_mode = OrchestrationMode.TASK_PRIMARY
+
+    noted = await control.call("add_task_note", expected_attempt=1, body="Supplier replied")
+    assert not noted.is_error, noted.output
+    async with control.factory() as db:
+        comments = await list_task_comments(db, control.task_id)
+    assert [(c.body, (c.metadata_json or {}).get("source")) for c in comments] == [
+        ("Supplier replied", "task_step")
+    ]
+
+    own = await control.loop._handle_orchestration_tool(
+        ToolCall(
+            call_id=uuid4().hex,
+            name="cancel_task",
+            arguments={"task_id": running.task_id},
+        ),
+        ctx=control.ctx,
+        events_to_record=[],
+    )
+    assert own.is_error
+    assert json.loads(own.output)["reason"] == "own_task_not_controllable"
+
+    # Another user's agent running a step has no authority over the owner's tasks.
+    async with control.factory() as db:
+        db.add(Agent(agent_id="foreign", owner_email="other@example.com", name="Foreign"))
+        await db.commit()
+    control.ctx.agent = AgentDefinition(
+        agent_id="foreign", owner_email="other@example.com", name="Foreign"
+    )
+    foreign = await control.call("add_task_note", expected_attempt=1, body="Hijack")
+    assert foreign.is_error
+    assert "not available" in json.loads(foreign.output)["message"]
 
 
 async def _fail_control_task(control) -> None:

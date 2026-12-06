@@ -16,10 +16,10 @@ import pytest
 
 from cognis.core.anchored_output import markdown_heading_anchors
 from cognis.core.output_anchor_registry import build_anchor_manifest
-from cognis.core.tool_output_store import FilesystemToolOutputBackend, ToolOutputStore
 from cognis.models.tool import ExecutorHandle
 from cognis.tools.executor.web.handlers import handle_web_fetch
 from cognis.tools.registry import ToolExecutionContext
+from tests.unit.conftest import make_tool_output_store
 
 pytestmark = pytest.mark.skipif(
     os.getenv("COGNIS_RUN_WEB_LIVE_SMOKE") != "1",
@@ -80,7 +80,7 @@ async def test_live_fetch_quality_and_tail_recovery(url: str, tmp_path: Path) ->
     manifest, private = build_anchor_manifest(call_id, "web_fetch", raw_drafts)
     payload = manifest.to_dict()
     payload["anchors"] = private
-    store = ToolOutputStore(FilesystemToolOutputBackend(tmp_path))
+    store = await make_tool_output_store(tmp_path)
     await store.save(call_id, stored_output, anchors=private, anchor_manifest=payload)
 
     anchors = await store.list_anchors(call_id)

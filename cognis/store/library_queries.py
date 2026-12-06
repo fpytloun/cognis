@@ -10,6 +10,11 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import InstrumentedAttribute, aliased
 from sqlalchemy.sql.functions import FunctionElement
 
+from cognis.store.content_liveness import (
+    artifact_live_clause,
+    deliverable_has_newer_live_revision,
+    deliverable_readable_clause,
+)
 from cognis.store.document_people import user_grant_clause
 from cognis.store.document_visibility import unmanaged_deliverable_clause
 from cognis.store.models import (
@@ -91,24 +96,19 @@ def human_content_clause(model: Any, user_email: str) -> Any:
 def discoverable_content_clause(model: Any, *, exact: bool = False) -> Any:
     """Current Library revisions, shared by browsing and lightweight name search."""
     if model is DeliverableRow:
-        successor_d = aliased(DeliverableRow)
         return (
-            sa.true()
+            deliverable_readable_clause(model)
             if exact
             else sa.and_(
                 model.status.in_(DELIVERABLE_LIVE_STATUSES),
-                ~sa.exists().where(
-                    successor_d.supersedes_deliverable_id == model.deliverable_id,
-                    successor_d.status.in_(DELIVERABLE_LIVE_STATUSES),
-                ),
+                ~deliverable_has_newer_live_revision(model),
             )
         )
     successor_a = aliased(ArtifactRecordRow)
 
     def live(row: Any) -> Any:
         return sa.and_(
-            row.status != "deleted",
-            row.deleted_at.is_(None),
+            artifact_live_clause(row),
             sa.or_(row.expires_at.is_(None), row.expires_at > datetime.now(UTC)),
             row.purpose != "conversation_deliverable",
             # Derived recording content is reachable only through its recording.

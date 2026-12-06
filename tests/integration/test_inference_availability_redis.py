@@ -63,6 +63,24 @@ async def test_reset_cannot_be_repopulated_by_old_report(replicas):
 
 
 @pytest.mark.asyncio
+async def test_account_clear_lifts_limits_recorded_by_other_replicas(replicas):
+    services, (a, b), key = replicas
+    account = f"{key}:account"
+    target = f"{key}:target"
+    try:
+        await a.limit(target, block_seconds=600, account=account)
+        await b.limit(account, block_seconds=600)
+        assert await b.limit(target) > 500
+        assert await b.clear_account_limits(account) == 2
+        assert await a.limit(target) == 0
+        assert await a.limit(account) == 0
+    finally:
+        for name in (target, account):
+            await services[0].delete(f"cognis:inference:limit:{name}")
+        await services[0].delete(f"cognis:inference:limit-index:{account}")
+
+
+@pytest.mark.asyncio
 async def test_configured_client_loss_denies_new_admission(replicas):
     services, (a, _), key = replicas
     policy = RecoveryPolicy()

@@ -157,7 +157,7 @@ class Harness:
                     session_id=session_id,
                     mime_type=mime,
                     size_bytes=len(data),
-                    status="permanent",
+                    status="attached",
                     lineage_id=artifact_id,
                 )
             )
@@ -2393,7 +2393,7 @@ async def test_document_listing_counts_are_live_owner_only_and_cross_revision(
                 owner_agent_id=h.agent_id,
                 mime_type="text/plain",
                 size_bytes=0,
-                status="permanent",
+                status="attached",
                 lineage_id=old_ref,
                 revision=2,
             )

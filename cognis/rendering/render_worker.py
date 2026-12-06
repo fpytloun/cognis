@@ -1,4 +1,4 @@
-"""Killable child processes for PDF rendering and preview rasterization.
+"""Killable child processes for PDF rendering, preview rasterization and HEIF decoding.
 
 WeasyPrint and PDFium run native code that a thread cannot interrupt. Each job
 runs in its own child process with an address-space ceiling, so a deadline
@@ -139,6 +139,25 @@ def _raster_pages(pdf: bytes, header: dict[str, Any]) -> tuple[dict[str, Any], l
     return {"total": total}, images
 
 
+def _heif_jpeg(data: bytes, header: dict[str, Any]) -> tuple[dict[str, Any], list[bytes]]:
+    import pillow_heif
+
+    if not pillow_heif.is_supported(data):
+        raise _JobError("unsupported_image")
+    # The primary image with its rotation and mirroring applied, as cameras show it.
+    heif = pillow_heif.open_heif(data, convert_hdr_to_8bit=True)
+    width, height = heif.size
+    if width * height > header["max_pixels"]:
+        raise _JobError("image_too_large")
+    image = heif.to_pillow()
+    output = BytesIO()
+    # EXIF (location included) is not carried over; the colour profile is.
+    image.convert("RGB").save(
+        output, format="JPEG", quality=90, icc_profile=image.info.get("icc_profile")
+    )
+    return {}, [output.getvalue()]
+
+
 class _JobError(Exception):
     pass
 
@@ -146,6 +165,7 @@ class _JobError(Exception):
 _OPERATIONS = {
     "pdf": (_render_pdf, PDF_WORKER_MAX_ADDRESS_BYTES),
     "raster": (_raster_pages, RASTER_WORKER_MAX_ADDRESS_BYTES),
+    "heif_jpeg": (_heif_jpeg, RASTER_WORKER_MAX_ADDRESS_BYTES),
 }
 
 

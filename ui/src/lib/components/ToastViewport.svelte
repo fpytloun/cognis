@@ -53,8 +53,11 @@ import X from 'lucide-svelte/icons/x';
           {#if toast.message}
             <p class={`line-clamp-3 break-words text-sm leading-6 ${toast.title ? 'mt-1 opacity-90' : ''}`}>{toast.message}</p>
           {/if}
-          {#if toast.action}
+          {#if toast.action && 'href' in toast.action}
             <a class="mt-1 inline-block text-sm font-medium underline underline-offset-2" href={toast.action.href} onclick={() => removeToast(toast.id)}>{toast.action.label}</a>
+          {:else if toast.action}
+            {@const action = toast.action}
+            <Button variant="link" size="inline" class="mt-1 text-sm font-medium text-current underline underline-offset-2" onclick={() => { removeToast(toast.id); action.run(); }}>{action.label}</Button>
           {/if}
         </div>
         <Button class="-mr-2 -mt-1 shrink-0" size="icon" variant="ghost" aria-label="Dismiss notification" onclick={() => removeToast(toast.id)}>

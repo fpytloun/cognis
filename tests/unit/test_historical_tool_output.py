@@ -56,8 +56,12 @@ def event(seq, kind="tool_call", **data):
 
 @pytest.fixture
 def setup_history(monkeypatch):
+    # sess-2 is the compaction successor of sess-1, so both form the
+    # conversation's root-session lineage that history reads follow.
     conversation = _conversation()
     rows = [_session("sess-1", "int-1"), _session("sess-2", "int-2")]
+    rows[1].previous_session_id = "sess-1"
+    conversation.active_session_id = "sess-2"
     for module in (ct, ht):
         monkeypatch.setattr(module, "get_conversation", lambda *args: _async_value(conversation))
     monkeypatch.setattr(ct, "list_conversation_sessions", lambda *args: _async_value(rows))
@@ -88,6 +92,7 @@ async def detail(history, store, reference, part="result", **kwargs):
         session_factory=lambda: _SessionContext(),
         intaris=history,
         user_email="alice@example.com",
+        conversation_id="conv-caller",
     )
 
 
@@ -244,7 +249,9 @@ async def test_verified_recovery_and_preview_fallback(setup_history):
     result = await detail(history, store, ref(), offset=2, limit=1)
     assert result.metadata["source"] == "stored_output"
     assert result.output == "2: complete\n[Continue with offset=3.]"
-    store.read.assert_awaited_once_with("synthetic-recovery-429", offset=2, limit=1)
+    store.read.assert_awaited_once_with(
+        "synthetic-recovery-429", conversation_id="conv-1", offset=2, limit=1
+    )
     store.read.return_value = None
     result = await detail(history, store, ref(), offset=2, limit=1)
     assert result.metadata["source"] == "event_preview"
@@ -291,7 +298,9 @@ async def test_pressure_pagination_never_skips_lines(setup_history, part):
         }
     )
 
-    async def read_store(call_id, *, offset, limit):
+    async def read_store(call_id, *, conversation_id, offset, limit):
+        # The output is read in the referenced conversation, not the caller's.
+        assert conversation_id == "conv-1"
         selected = lines[offset - 1 : offset - 1 + limit]
         return SimpleNamespace(
             content="\n".join(f"{offset + i}: {line}" for i, line in enumerate(selected)),
@@ -317,6 +326,7 @@ async def test_pressure_pagination_never_skips_lines(setup_history, part):
             session_factory=lambda: _SessionContext(),
             intaris=history,
             user_email="alice@example.com",
+            conversation_id="conv-caller",
         )
         # 200 rows of about 310 characters exceed the 50,000-character cap.
         assert len(result.output) <= 50_000
@@ -344,6 +354,7 @@ async def test_absent_store_and_oversize_line_continue_within_the_line(setup_his
             session_factory=lambda: _SessionContext(),
             intaris=history,
             user_email="alice@example.com",
+            conversation_id="conv-caller",
         )
         assert result.metadata["store_status"] == "unavailable"
         assert len(result.output) <= 8_000

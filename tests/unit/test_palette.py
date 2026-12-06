@@ -617,7 +617,7 @@ async def test_revision_lookup_preserves_legacy_lineage_and_expired_successors(p
         async with app.state.session_factory() as session:
             connection = await session.connection()
             for model, ref, expected_index in (
-                (DeliverableRow, DeliverableRow.deliverable_id, "ix_deliverables_successor_status"),
+                (DeliverableRow, DeliverableRow.deliverable_id, "ix_deliverables_lineage"),
                 (ArtifactRecordRow, ArtifactRecordRow.artifact_id, "ix_artifacts_lineage"),
             ):
                 statement = sa.select(ref).where(discoverable_content_clause(model))

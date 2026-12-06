@@ -25,6 +25,7 @@ from cognis.core.voice_resolution import provider_default_voice_from_config, res
 from cognis.models.artifact import ArtifactKind
 from cognis.models.speech import SpeechStreamingCapabilities, speech_streaming_capabilities
 from cognis.providers.llm.stt_segments import AudioTooLarge
+from cognis.store.content_liveness import artifact_live_clause, artifact_row_is_live
 from cognis.store.models import ArtifactRecordRow
 from cognis.store.models import LLMProvider as ProviderRow
 from cognis.store.queries import (
@@ -427,7 +428,7 @@ class SpeechService:
                         ArtifactRecordRow.owner_email == actor.user_email,
                         ArtifactRecordRow.purpose == "speech_script",
                         ArtifactRecordRow.filename == filename,
-                        ArtifactRecordRow.status != "deleted",
+                        artifact_live_clause(),
                     )
                     .order_by(ArtifactRecordRow.created_at.desc())
                     .limit(1)
@@ -706,7 +707,7 @@ class SpeechService:
         if (
             cached
             and row
-            and row.status != "deleted"
+            and artifact_row_is_live(row)
             and (durable or created > valid_after)
             and cached.owner_email == actor.user_email
             and allowed
@@ -737,7 +738,7 @@ class SpeechService:
         """Transcribe an authorized stored audio object; admins have no owner bypass."""
         async with self.sessions() as session:
             row = await get_artifact_record(session, artifact_id)
-            if row is None or row.status == "deleted":
+            if row is None or not artifact_row_is_live(row):
                 raise PermissionError("Audio artifact not found")
             if actor.human:
                 allowed = row.owner_email == actor.user_email

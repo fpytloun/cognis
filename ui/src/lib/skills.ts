@@ -277,9 +277,11 @@ export function skillToFormState(skill: Skill): SkillFormState {
     secretPlaceholders: Array.isArray(current?.secret_placeholders)
       ? current.secret_placeholders.filter((item): item is string => typeof item === 'string')
       : [],
+    // Program tools are derived from <name>.cognis.py assets; edit the file instead.
     tools: Array.isArray(current?.tools)
       ? current.tools
           .filter((item): item is Record<string, unknown> => isRecord(item))
+          .filter((tool) => !(isRecord(tool.recipe) && tool.recipe.mode === 'program'))
           .map((tool) => parseTool(tool))
       : [],
     assets: Array.isArray(current?.asset_manifest)

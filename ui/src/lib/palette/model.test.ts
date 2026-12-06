@@ -36,7 +36,8 @@ describe('local discovery and safe highlighting', () => {
     expect(localItems('usage', true, true, false).some((row) => row.href === '/usage')).toBe(false);
     expect(localItems('usage', true, true, true).some((row) => row.href === '/usage')).toBe(true);
     expect(localItems('routes', true).some((row) => row.href === '/settings?tab=routing')).toBe(true);
-    expect(localItems('routes', false)).toHaveLength(0);
+    expect(localItems('routes', false).some((row) => row.href === '/settings?tab=routing')).toBe(true);
+    expect(localItems('users', false)).toHaveLength(0);
     expect(localItems('models', false).some((row) => row.id === 'providers')).toBe(true);
     expect(localItems('new chat', false)[0]?.kind).toBe('action');
     expect(localItems('new chat', false, false)).toHaveLength(0);

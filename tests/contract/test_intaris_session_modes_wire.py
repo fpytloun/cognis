@@ -7,6 +7,7 @@ No production credentials, session/API mocks, or outbound inference are used.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -14,6 +15,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +26,13 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
+from cognis.core.artifact_revisions import ContentActor, write_artifact_document
+from cognis.core.evaluation_runtime import EvaluationRuntime
 from cognis.core.managed_conversations import inherited_managed_session_policy
+from cognis.core.rich_data import RichDataService
+from cognis.core.runtime import ResolvedStepRuntime
+from cognis.core.schedule_precheck import PrecheckIdle
 from cognis.core.session import SessionManager
 from cognis.core.tool_router import ToolRouter
 from cognis.core.workflow_step_scope import WorkflowStepDeclarationError, WorkflowStepScope
@@ -45,8 +53,17 @@ from cognis.providers.guardrails.intaris import IntarisProvider
 from cognis.runtime_context import RuntimeAccessContext, scoped_runtime_context
 from cognis.store.models import Agent
 from cognis.store.queries import get_agent
+from cognis.tools.builtin.workflow import DATA_SQL_TOOL
 from cognis.tools.registry import RegisteredTool, ToolRegistry
+from tests.unit.test_schedule_precheck_engine import (
+    _TRIGGER,
+    _fire_task,
+    _journal_workflow,
+    _persist_schedule,
+    _RoutedLoop,
+)
 from tests.unit.test_session_manager import _Cache, _session_factory
+from tests.unit.test_workflow_deterministic_execution import _engine_runtime
 
 USER = "user@example.com"
 
@@ -625,3 +642,88 @@ async def test_real_delegate_managed_and_workflow_order(
     finally:
         await client.client.aclose()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_schedule_precheck_runs_as_the_schedule_owner(peer, tmp_path):
+    """The scheduler runs a precheck outside any task run, as production does.
+
+    Intaris must see the schedule owner on every call: the precheck session, the
+    declared data_sql step and the step input's reasoning report, on the first
+    fire and on a fire that continues the day's session.
+    """
+    loop = _RoutedLoop()
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path, agent_loop=loop)
+    # The controller's own identity, which is never the schedule owner.
+    client = IntarisProvider(peer.url, peer.auth, user_email="controller@example.com")
+    store = ArtifactStore(ArtifactStoreConfig(path=str(tmp_path / "journal")))
+    pool = EvaluationRuntime()
+    service = RichDataService(factory, store, pool)
+    factory.configure(info={"rich_data_service": service})
+    providers = SimpleNamespace(guardrails=client, memory=object(), _session_factory=factory)
+    engine._providers = providers
+    engine._session_manager = SessionManager(factory, providers, _Cache())
+    loop.router = ToolRouter(guardrails=client, artifact_store=store, session_factory=factory)
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    engine._resolve_step_runtime = AsyncMock(
+        return_value=ResolvedStepRuntime(
+            tool_registry=registry,
+            executor_connection=None,
+            cleanup=AsyncMock(),
+            executor_environment=None,
+        )
+    )
+    async with factory() as db:
+        # An operator approve bound skips inference; Intaris still checks the
+        # session owner on every request.
+        (await get_agent(db, task.agent_id)).capabilities = {"maximum_outcome": "approve"}
+        await db.commit()
+    try:
+        document, _ = await write_artifact_document(
+            session_factory=factory,
+            artifact_store=store,
+            actor=ContentActor(task.created_by, task.agent_id, None, None),
+            content=b"id,agent_id,state\nrem:1,lumi,open\n",
+            filename="journal.csv",
+            mime_type="text/csv",
+            kind="file",
+            purpose="artifact_write",
+        )
+        workflow = _journal_workflow(document.artifact_id)
+        await _persist_schedule(factory, task, workflow)
+        fire = _fire_task(task, workflow_id=workflow.workflow_id)
+        # Both fires must fall on one UTC day, or the second rightly rotates the session.
+        now = datetime.now(UTC)
+        midnight = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), UTC)
+        if (midnight - now).total_seconds() < 120:
+            await asyncio.sleep((midnight - now).total_seconds() + 1)
+        for fire_id in ("sfire_wire_first", "sfire_wire_continued"):
+            outcome = await engine.run_schedule_precheck(
+                task=fire,
+                workflow=workflow,
+                trigger_context=_TRIGGER,
+                fire_id=fire_id,
+                attempt=1,
+                before_write=AsyncMock(),
+            )
+            assert outcome == PrecheckIdle("Nothing due in the journal.")
+
+        (precheck_call, continued_call) = loop.contexts
+        session_id = precheck_call.session.intaris_session_id
+        assert continued_call.session.intaris_session_id == session_id
+        response = await client.client.get(
+            "/api/v1/audit",
+            params={"session_id": session_id, "limit": 200},
+            headers=client._headers(task.agent_id, USER),
+        )
+        response.raise_for_status()
+        records = [(row["record_type"], row.get("tool")) for row in response.json()["items"]]
+        assert sorted(records) == sorted([("reasoning", None), ("tool_call", "data_sql")] * 2), (
+            records
+        )
+    finally:
+        await client.client.aclose()
+        await pool.close()
+        await service.close()
+        await db_engine.dispose()

@@ -18,7 +18,15 @@ from cognis.models.video import (
     VideoMutation,
     VideoRemoteResult,
 )
-from cognis.store.models import VideoAttemptRow, VideoBudgetRow, VideoJobRow, VideoMutationRow
+from cognis.store.content_liveness import artifact_live_clause
+from cognis.store.document_locks import lock_content_rows
+from cognis.store.models import (
+    ArtifactRecordRow,
+    VideoAttemptRow,
+    VideoBudgetRow,
+    VideoJobRow,
+    VideoMutationRow,
+)
 
 
 def microusd(value: Decimal) -> int:
@@ -183,6 +191,19 @@ class VideoJobStore:
                 if existing.request_hash != values["request_hash"]:
                     raise ValueError("Idempotency key already used with different video input")
                 return existing
+            # A Trash that committed since the inputs were authorized wins; one that
+            # starts now waits and then sees this job.
+            inputs = sorted(set(values.get("input_artifact_ids") or ()))
+            await lock_content_rows(session, ArtifactRecordRow, inputs, shared=True)
+            available = set(
+                await session.scalars(
+                    select(ArtifactRecordRow.artifact_id).where(
+                        ArtifactRecordRow.artifact_id.in_(inputs), artifact_live_clause()
+                    )
+                )
+            )
+            if set(inputs) - available:
+                raise ValueError("Video input was deleted or moved to Trash")
             active = await session.scalar(
                 select(func.count())
                 .select_from(VideoJobRow)

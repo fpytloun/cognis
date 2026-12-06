@@ -123,6 +123,41 @@ async def test_preblocked_limits_propagate_rate_limit_without_transport(recovery
 
 
 @pytest.mark.asyncio
+async def test_lifted_account_limit_admits_the_next_request(recovery_clock):
+    now, _ = recovery_clock
+    availability = InferenceAvailability()
+    account_plan = replace(
+        plan(targets=1, retries=0),
+        candidates=(
+            InferenceCandidate(
+                RouteTarget(provider_id="provider-0", model="chat"), "fingerprint-0", "account-0"
+            ),
+        ),
+    )
+    calls = []
+
+    async def attempt(candidate, budget):
+        calls.append(candidate.target.provider_id)
+        if len(calls) == 1:
+            raise LLMStreamProviderError(
+                "usage limit", payload={"category": "rate_limit", "retry_after_seconds": 4000}
+            )
+        yield {"choices": [{"delta": {"content": "served"}}]}
+
+    recovery = InferenceRecovery(availability)
+    with pytest.raises(LLMStreamProviderError):
+        await collect(recovery.stream(account_plan, attempt, deadline=now[0] + 60))
+    with pytest.raises(LLMStreamProviderError) as blocked:
+        await collect(recovery.stream(account_plan, attempt, deadline=now[0] + 60))
+    assert classify_llm_exception(blocked.value)["retry_after_seconds"] == 4000
+    assert calls == ["provider-0"]
+
+    await availability.clear_account_limits("account-0")
+    chunks = await collect(recovery.stream(account_plan, attempt, deadline=now[0] + 60))
+    assert chunks[-1]["choices"][0]["delta"]["content"] == "served"
+
+
+@pytest.mark.asyncio
 async def test_preblocked_waits_for_earliest_target_not_highest_priority(recovery_clock):
     now, sleeps = recovery_clock
     availability = InferenceAvailability()

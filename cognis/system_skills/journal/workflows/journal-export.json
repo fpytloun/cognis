@@ -1,0 +1,45 @@
+{
+  "workflow_id": "journal-export",
+  "name": "Journal export",
+  "description": "Writes the open journal as Markdown to a document that only this export owns. Deterministic, no LLM; an unchanged journal writes no revision. Stored by the cognis-journal skill; vars: journal (lineage ID), export (art_ ID of the export document). journal_setup fills the program code.",
+  "tags": ["journal", "cognis-journal", "deterministic"],
+  "interaction": {"mode": "none"},
+  "steps": [
+    {
+      "name": "export",
+      "type": "program",
+      "program": {
+        "language": "python",
+        "description": "Write the journal's Markdown export to the export document when it changed.",
+        "code": "",
+        "inputs": {"journal": "{{ vars.journal }}", "target": "{{ vars.export }}"},
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "journal": {"type": "string", "pattern": "^art_[0-9a-f]{32}$"},
+            "target": {"type": "string", "pattern": "^art_[0-9a-f]{32}$"}
+          },
+          "required": ["journal", "target"]
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {"changed": {"type": "boolean"}, "artifact_id": {"type": "string"}},
+          "required": ["changed", "artifact_id"]
+        },
+        "tools": ["builtin:data_sql", "builtin:artifact_get_content", "builtin:artifact_write"],
+        "allow_side_effects": true,
+        "limits": {"wall_seconds": 120, "max_calls": 60, "concurrency": 1}
+      }
+    },
+    {
+      "name": "done",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "Journal exported.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "export only"}
+      }
+    }
+  ]
+}

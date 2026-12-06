@@ -34,10 +34,15 @@ async def embedded_media_resolver(
     artifact_store: Any,
     session_factory: Any,
     require_all: bool,
+    embedded: list[str] | None = None,
 ) -> MediaResolver:
-    """Share current authorized media between exported and inspected output."""
+    """Share current authorized media between exported and inspected output.
+
+    ``embedded`` collects the artifact revisions of the media the renderer embeds.
+    """
     payload = row.rich_payload
     resolved_media: dict[str, ResolvedMedia] = {}
+    artifact_refs: dict[str, str] = {}
     if isinstance(payload, dict):
         for key in payload.get("media_manifest", {}):
             async with session_factory() as db:
@@ -47,6 +52,8 @@ async def embedded_media_resolver(
                     raise ValueError(f"Deliverable media is unavailable: {key}")
                 continue
             content, entry, _ = resolved
+            if entry.get("artifact_ref"):
+                artifact_refs[key] = str(entry["artifact_ref"])
             mime = str(entry["mime_type"])
             resolved_media[key] = ResolvedMedia(
                 src=f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}",
@@ -55,11 +62,14 @@ async def embedded_media_resolver(
             )
 
     def resolve(reference: MediaReference, target: str) -> ResolvedMedia | None:
-        return (
+        media = (
             resolved_media.get(reference.ref_id)
             if target == "pdf" or (require_all and target == "html")
             else None
         )
+        if media is not None and embedded is not None and reference.ref_id in artifact_refs:
+            embedded.append(artifact_refs[reference.ref_id])
+        return media
 
     return resolve
 
@@ -72,11 +82,14 @@ async def prepare_deliverable_html(
     require_all: bool = True,
     params: dict[str, Any] | None = None,
     page_media_resolver: MediaResolver | None = None,
+    embedded: list[str] | None = None,
 ) -> str:
     """Prepare canonical PDF HTML outside the event loop.
 
     A hosted page passes `page_media_resolver` so its favicon and link preview
-    point at the media route instead of embedded bytes.
+    point at the media route instead of embedded bytes. ``embedded`` collects the
+    artifact revisions (data sources and media) the output embeds, so a caller
+    serving it to a reader can count them once the export succeeded.
     """
     if (row.rich_payload or {}).get("data_sources"):
         from cognis.core.rich_data import (
@@ -88,6 +101,8 @@ async def prepare_deliverable_html(
         evaluation = await data_service(session_factory).evaluate(
             row, params or {}, timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS
         )
+        if embedded is not None:
+            embedded.extend(source.artifact_id for source in evaluation.source_vector.values())
         row = copy.copy(row)
         row.rich_payload = evaluated_payload(row.rich_payload, evaluation)
     resolver = await embedded_media_resolver(
@@ -95,6 +110,7 @@ async def prepare_deliverable_html(
         artifact_store=artifact_store,
         session_factory=session_factory,
         require_all=require_all,
+        embedded=embedded,
     )
     return await asyncio.to_thread(
         render_standalone_html,

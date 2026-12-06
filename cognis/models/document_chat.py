@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
+from cognis.models.rich_actions import MAX_DOCUMENT_ACTIONS
 from cognis.models.rich_data import NAME_PATTERN, Definition
 
 DOCUMENT_CHAT_DEFAULT_PROFILE = "system:document-chat"
@@ -31,7 +32,7 @@ class ChatDeclaration(Definition):
     suggestions: list[str] = Field(default_factory=list, max_length=4)
     instructions: str | None = Field(default=None, min_length=1, max_length=4000)
     allow_revisions: bool = False
-    actions: list[str] | None = Field(default=None, max_length=24)
+    actions: list[str] | None = Field(default=None, max_length=MAX_DOCUMENT_ACTIONS)
     guests: Literal["read_only", "hidden"] = "read_only"
 
     @model_validator(mode="after")

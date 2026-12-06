@@ -182,6 +182,15 @@ Authenticated human readers can browse metadata independently of conversations:
   `is_favorite`. Any authenticated reader with current document access can
   bookmark it; inaccessible references return 404. Writes are idempotent and do
   not modify document timestamps, revisions, or grants.
+- `PUT /api/v1/library/items/{kind}/{ref}/labels`: replace the document's whole
+  label set with `{"labels": {...}, "expected_version": "..."}` and return
+  metadata. Requires the owner, with write access to the document's project, and
+  a non-viewer account (403 `labels_forbidden`;
+  404 when unreadable); 400 `invalid_labels` for more than 32 labels, keys not
+  matching `^[a-z][a-z0-9_.-]{0,63}$` or values over 256 characters; 409
+  `labels_version_conflict` with the current `labels` and `labels_version` in
+  `details`. Library items carry `labels`, `labels_version` and
+  `last_accessed_at` (per document, recorded at most once per tracking window).
 - `GET /api/v1/library/deliverables/{ref}/content`: exact chat, task, or
   source-detached deliverable payload.
 
@@ -196,6 +205,30 @@ filters, and grouping; they never grant access.
 Existing ownership, project membership, and revision metadata remain canonical.
 Existing artifact preview/download and deliverable revision/export/share routes
 serve the corresponding operations.
+
+### Lifecycle rules
+
+`/api/v1/content-lifecycle` adapts `ContentLifecycleRuleService`, which owns
+access, the monitor gates, compare-and-set and previews. Errors use the shared
+error envelope with the service's code (`revision_conflict`,
+`monitor_required` with `activation_allowed_at`, `forbidden`, `not_found`,
+`order_conflict`, `too_many_rules`); invalid rules return 422.
+
+- `GET /rules?level=user|applicable|instance`: the caller's rules, the instance
+  rules that can match the caller's content (read-only; conditions naming
+  owners are withheld), or every instance rule (admins).
+- `POST /rules`: a `LifecycleRuleInput`; instance rules need an admin.
+- `GET|PUT|DELETE /rules/{rule_id}`: `PUT` takes `{rule, expected_revision}`,
+  `DELETE` takes `?expected_revision=`; both are compare-and-set.
+- `PUT /rules/order`: `{level, rule_ids}` naming every rule of the scope once.
+- `POST /rules/preview`: `{rule?, rule_id?, scope=mine|instance}`; writes nothing.
+- `GET /rules/{rule_id}/runs` and `GET /runs/{run_id}/items`: run history and
+  item outcomes, for the rule's owner or an admin; keyset cursors.
+
+Mutations reject viewer-role callers. The agent tool `artifact_lifecycle_rule`
+uses the same service with an agent viewer whose admin flag is the acting
+person's current account role, read on every call; such a viewer manages
+instance rules only for an admin and never creates an active rule.
 
 ## Usage resource rankings
 

@@ -241,7 +241,7 @@ async def handle_image_tool(
             try:
                 image_bytes = await _image_bytes(img)
                 display_filename = _image_filename(image_id, img.content_type)
-                await artifact_store.async_save(
+                stored_bytes = await artifact_store.async_save(
                     "images",
                     image_id,
                     "image",
@@ -265,6 +265,7 @@ async def handle_image_tool(
                                 kind="image",
                                 mime_type=img.content_type,
                                 size_bytes=len(image_bytes),
+                                stored_bytes=stored_bytes,
                                 status="attached",
                             )
                             await session.commit()

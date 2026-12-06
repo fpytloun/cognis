@@ -8,7 +8,7 @@
   import { browserTimeRangeLocale } from '$lib/time-range';
   import type { ActionInput } from './actions';
 
-  export let input: Exclude<ActionInput, { type: 'file' }>;
+  export let input: Exclude<ActionInput, { type: 'file' | 'image_crop' }>;
   export let label: string;
   export let description = '';
   export let value: unknown;

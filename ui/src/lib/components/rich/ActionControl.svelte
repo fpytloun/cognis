@@ -21,7 +21,10 @@
   } from './actions';
   import { getLiveContext } from './live-data';
   import ActionFilePicker from './ActionFilePicker.svelte';
-  import type { ActionFileRef, ActionInput } from './actions';
+  import type { ActionFileRef, ActionInput, ImageCropPrefill } from './actions';
+  import { getRichViewerContext } from './viewer-context';
+  import { richMediaDisplayUrl } from '$lib/rich-deliverable';
+  import { cropRegion, type Crop } from './image-crop';
 
   export let name: string;
   export let fixedInputs: Record<string, unknown> = {};
@@ -34,11 +37,16 @@
   export let triggerLabel = '';
   /** A launcher button opens the form in a dialog (desktop) or sheet (phone). */
   export let launcher = false;
+  /** A launcher whose form opens on mount without a trigger button (map add and move). */
+  export let autoOpen = false;
+  /** Called once an auto-opened form closes, with the admitted run's ID or '' when nothing ran. */
+  export let onclose: ((runId: string) => void) | undefined = undefined;
   const actions = getActionsContext();
   const overlayTarget = getContext<(() => HTMLElement | null) | undefined>(ACTION_OVERLAY_TARGET);
   const state = actions?.state;
   const liveContext = getLiveContext();
   const live = liveContext?.state;
+  const viewer = getRichViewerContext();
   let values: Record<string, unknown> = {};
   let form: HTMLFormElement;
   let declaration = '', requestKey = '', error = '', resultId = '', pendingId = '';
@@ -46,7 +54,7 @@
   let files: Record<string, File[]> = {};
   let uploaded: Record<string, ActionFileRef[]> = {};
   let progress: number | null = null;
-  let expanded = false;
+  let expanded = autoOpen;
   let launcherWrap: HTMLElement | undefined;
   let menu: HTMLDetailsElement;
   let advancedOpen = false;
@@ -59,6 +67,21 @@
   $: triggerIcon = icon ?? (isChat ? MessageSquare
     : Object.values(definition?.inputs ?? {}).some(input => input.type === 'number' && input.display === 'stars') ? Star : Play);
   $: hasFileInput = Object.values(definition?.inputs ?? {}).some(input => input.type === 'file');
+  // An image_crop input edits the photo its row action mapped it to; without one there is nothing to crop.
+  $: cropImages = Object.fromEntries(Object.entries(definition?.inputs ?? {}).flatMap(([key, input]) => {
+    const prefill = input.type === 'image_crop' ? rowValues[key] as ImageCropPrefill | undefined : undefined;
+    const src = prefill?.image ? viewer?.mediaUrl(`media_${prefill.image.slice(4)}`) ?? '' : '';
+    return src ? [[key, richMediaDisplayUrl(src, 1280)]] : [];
+  })) as Record<string, string>;
+  // The photo each crop was chosen on: a crop is dropped once its photo is no longer the one shown.
+  let cropShown: Record<string, string> = {};
+  $: clearStaleCrops(cropImages);
+  function clearStaleCrops(images: Record<string, string>) {
+    const stale = Object.keys(cropShown).filter(key => cropShown[key] !== images[key]);
+    if (!stale.length) return;
+    cropShown = Object.fromEntries(Object.entries(cropShown).filter(([key]) => !stale.includes(key)));
+    values = { ...values, ...Object.fromEntries(stale.map(key => [key, null])) };
+  }
   $: hasExtraInputs = Object.keys(definition?.inputs ?? {}).some(key => !Object.hasOwn(fixedInputs, key));
   $: triggerText = triggerLabel || definition?.label || '';
   $: formLabel = rowLabel ? `${triggerText} · ${rowLabel}` : triggerText;
@@ -79,6 +102,7 @@
     : runActive ? statusPresentation('running') : { ...statusPresentation('completed'), label: 'Done' };
   $: statusText = runStatus?.label ?? (busy ? 'Starting…' : '');
   $: failure = error || (mine?.phase === 'failed' ? mine.error : '');
+  $: if (autoOpen && !expanded) onclose?.(resultId);
   $: {
     const next = JSON.stringify([name, definition, fixedInputs]);
     if (next !== declaration) {
@@ -103,7 +127,9 @@
   function initialValues() {
     return {
       ...Object.fromEntries(Object.entries(definition?.inputs ?? {}).map(([key, input]) => [
-        key, input.type !== 'file' && Object.hasOwn(rowValues, key) ? rowValues[key]
+        // A crop exists only once the editor showed it on a loaded photo; the row's crop only seeds it.
+        key, input.type === 'image_crop' ? null
+          : input.type !== 'file' && Object.hasOwn(rowValues, key) ? rowValues[key]
           : initialDefault(key, input)
             ?? (input.type === 'boolean' ? false : input.type === 'number' ? null : ''),
       ])),
@@ -153,6 +179,12 @@
       // Reveal a collapsed field before the browser points at it.
       if (advancedSection?.querySelector(':invalid')) { advancedOpen = true; await tick(); }
       form.reportValidity();
+      return false;
+    }
+    const uncropped = Object.entries(definition!.inputs ?? {}).find(([key, input]) =>
+      input.type === 'image_crop' && input.required !== false && !cropRegion(values[key]));
+    if (uncropped) {
+      error = `${actionInputLabel(uncropped[0], uncropped[1])} needs a photo to crop.`;
       return false;
     }
     const missing = unmetRequireAny(definition!, currentValues());
@@ -247,7 +279,22 @@
   {/snippet}
   {#snippet actionInput(key: string, input: ActionInput)}
     {@const label = actionInputLabel(key, input)}
-    {#if input.type === 'file'}
+    {#if input.type === 'image_crop'}
+      {#if cropImages[key]}
+        <!-- A new photo gets a new editor, which hands over a crop only once that photo loaded. -->
+        {#key cropImages[key]}
+        {#await import('./ImageCropEditor.svelte') then editor}
+          <editor.default {label} description={input.description ?? ''} src={cropImages[key]} value={cropRegion(values[key])}
+            seed={(rowValues[key] as ImageCropPrefill | undefined)?.crop ?? null}
+            disabled={busy || !$state?.canAct} onchange={(crop: Crop) => change(key, crop)}
+            oninit={(crop: Crop) => { cropShown = { ...cropShown, [key]: cropImages[key] }; values = { ...values, [key]: crop }; }}
+            onerror={() => { cropShown = Object.fromEntries(Object.entries(cropShown).filter(([shown]) => shown !== key)); values = { ...values, [key]: null }; }} />
+        {/await}
+        {/key}
+      {:else}
+        <p class="text-sm text-muted">{label}: there is no photo to crop.</p>
+      {/if}
+    {:else if input.type === 'file'}
       <ActionFilePicker {label} description={input.description ?? ''} {input} disabled={busy || !$state?.canAct}
         onchange={selected => { change(key, []); files = { ...files, [key]: selected }; }} />
     {:else}
@@ -287,6 +334,7 @@
     </div>
   {/snippet}
   {#if launcher}
+    {#if !autoOpen}
     <span class="action-launcher" bind:this={launcherWrap}>
       <Button class="gap-1.5" variant="secondary" size="sm" aria-haspopup="dialog" disabled={runActive}
         title={subtitle || undefined} onclick={() => { prepareOpen(); expanded = true; }}>
@@ -294,6 +342,7 @@
       </Button>
       {@render runBadge()}
     </span>
+    {/if}
     {#if expanded && $isCompactViewport}
       <Sheet open label={definition.label} portalTarget={overlayTarget?.() ?? undefined} onClose={() => expanded = false}>
         {#snippet header()}{@render formHeader()}{/snippet}

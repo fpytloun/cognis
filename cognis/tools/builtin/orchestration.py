@@ -74,7 +74,8 @@ class OrchestrationMode(StrEnum):
     """Controls which orchestration tools are available in a given context.
 
     FULL: Main interactive session — all tools available.
-    TASK_PRIMARY: Primary task step — sync delegate plus restricted managed conversations.
+    TASK_PRIMARY: Primary task step — sync delegate, restricted managed conversations,
+        and owner-scoped task and workflow management.
     DELEGATE_SYNC_ONLY: Restricted task step — only sync delegate allowed.
     NONE: Sub-session — no orchestration tools.
     """
@@ -113,6 +114,9 @@ TASK_TOOL_NAMES = {
     "resume_task",
     "request_task_revision",
 }
+# Owner-scoped status reads that every orchestration mode admits, so task steps,
+# workflow programs and schedule prechecks can check task health unattended.
+TASK_STATUS_READ_TOOL_NAMES = frozenset({"list_tasks", "get_task"})
 WORKFLOW_TOOL_NAMES = {
     "list_workflows",
     "get_workflow",
@@ -412,7 +416,14 @@ TASK_OUTCOME_PROPERTIES: dict[str, Any] = {
             "in_app_notifications",
             "silent",
         ],
-        "description": "Destination for terminal outcomes. App main chat is a channel. in_app_notifications targets the inbox and requires direct mode.",
+        "description": (
+            "Destination for terminal outcomes. Omit it on create: the default is this "
+            "conversation (preferred_channel from a task step), so failures reach an agent; "
+            "omitting it on update keeps the current value. App main chat is a channel. "
+            "in_app_notifications (requires direct) sends every outcome only to the "
+            "inbox, where no agent sees or repairs failures; use it only when the user "
+            "explicitly asks for inbox-only results."
+        ),
     },
     "delivery_target": {
         "type": ["string", "null"],
@@ -424,7 +435,9 @@ TASK_OUTCOME_PROPERTIES: dict[str, Any] = {
         "description": (
             "auto (Default) delivers successful results directly and uses an agent for other outcomes; "
             "default (Agent, legacy wire value) always uses agent handling; "
-            "direct delivers every outcome without an agent turn."
+            "direct delivers every outcome without an agent turn, so no agent handles failures; "
+            "use direct only when the user explicitly asks for notification-only results. "
+            "Omit on create for auto; omitting it on update keeps the current value."
         ),
     },
     "allow_silent_completion": {"type": "boolean"},
@@ -543,9 +556,12 @@ CREATE_TASK_TOOL = ToolDefinition(
 LIST_TASKS_TOOL = ToolDefinition(
     name="list_tasks",
     description=(
-        "List tasks for the current agent. Shows task ID, title, status, "
+        "List your tasks for the current agent. Shows task ID, title, status, "
         "priority, and workflow progress. Action tasks are hidden unless filtering "
-        "by deliverable_id or action; use get_task to debug a run."
+        "by deliverable_id or action; use get_task to debug a run. With schedule_id, "
+        "lists the runs that schedule created, newest first, for health checks such as "
+        "repeated failures. Read-only, so it is also available in task steps and "
+        "workflow programs."
     ),
     parameters={
         "type": "object",
@@ -577,6 +593,16 @@ LIST_TASKS_TOOL = ToolDefinition(
             "action": {
                 "type": "string",
                 "description": "List action tasks with this declared action name.",
+            },
+            "schedule_id": {
+                "type": "string",
+                "description": "List the tasks one of your schedules created.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200,
+                "description": "Maximum tasks to return. Default: 50.",
             },
         },
     },
@@ -991,6 +1017,8 @@ _ALL_SUBSESSION_TOOLS = [
     GET_SUBSESSION_TOOL,
     CANCEL_SUBSESSION_TOOL,
 ]
+
+_TASK_STATUS_READ_TOOLS = [LIST_TASKS_TOOL, GET_TASK_TOOL]
 
 _ALL_TASK_TOOLS = [
     CREATE_TASK_TOOL,
@@ -1694,7 +1722,9 @@ _WORKFLOW_STEPS_DESCRIPTION = (
     "Workflow step definitions. Existing run/gate definitions remain supported. Deterministic "
     "steps use type tool_call, program, condition, or complete and exactly one same-named config. "
     "Program source is literal and never rendered; pass workflow data through typed inputs. "
-    "Program code remains a versioned candidate until an owner reviews and accepts it. Deterministic "
+    "A program runs only in a task or schedule the owner, or the owner's own primary agent in "
+    "the owner's chat, configured; its tools are read-only unless allow_side_effects is true. "
+    "Deterministic "
     "steps may use when, on_skip, on_error, and next, but cannot use agent, input, completion, review, "
     "question, or outcome-route fields. Expressions are constrained Jinja and must produce strict "
     "booleans. Named targets must exist and deterministic jump cycles are rejected. Run steps "
@@ -1748,7 +1778,7 @@ _WORKFLOW_STEP_AUTHORING_SCHEMA = {
         "on_skip": {
             "type": "object",
             "properties": {
-                "summary": {"type": "string", "minLength": 1},
+                "summary": {"type": "string"},
                 "content": {"type": "string"},
                 "outputs": {"type": "object"},
                 "metadata": {"type": "object"},
@@ -1810,6 +1840,13 @@ _WORKFLOW_STEP_AUTHORING_SCHEMA = {
                         "output_bytes": {"type": "integer", "minimum": 1},
                     },
                     "additionalProperties": False,
+                },
+                "allow_side_effects": {
+                    "type": "boolean",
+                    "description": (
+                        "Allow write-capable tools from the allowlist. Default false keeps "
+                        "the program read-only. An interrupted program is never replayed."
+                    ),
                 },
             },
             "required": [
@@ -1926,7 +1963,12 @@ CREATE_WORKFLOW_TOOL = ToolDefinition(
 
 UPDATE_WORKFLOW_TOOL = ToolDefinition(
     name="update_workflow",
-    description="Update a user-owned workflow definition. Active workflow references are protected.",
+    description=(
+        "Update a user-owned workflow definition. Active workflow references are protected. "
+        "Omitted fields keep their current values. get_workflow output can be sent back "
+        "unchanged: null means unset. To change one or a few steps, send step_patches "
+        "instead of steps."
+    ),
     parameters={
         "type": "object",
         "properties": {
@@ -1942,7 +1984,27 @@ UPDATE_WORKFLOW_TOOL = ToolDefinition(
             "steps": {
                 "type": "array",
                 "items": _WORKFLOW_STEP_AUTHORING_SCHEMA,
-                "description": _WORKFLOW_STEPS_DESCRIPTION,
+                "description": _WORKFLOW_STEPS_DESCRIPTION + " Replaces all steps.",
+            },
+            "step_patches": {
+                "type": "array",
+                "minItems": 1,
+                "description": (
+                    "Change named steps in place without resending the workflow. Each "
+                    "patch sets top-level step fields; a null value removes the field. "
+                    "A config such as tool_call is replaced as a whole. Cannot be "
+                    "combined with steps. Example: "
+                    '[{"name":"act","set":{"prompt":"New instructions."}}].'
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "minLength": 1},
+                        "set": {"type": "object", "minProperties": 1},
+                    },
+                    "required": ["name", "set"],
+                    "additionalProperties": False,
+                },
             },
         },
         "required": ["workflow_id"],
@@ -2073,7 +2135,11 @@ COMPOSE_AND_RUN_WORKFLOW_TOOL = ToolDefinition(
                         ],
                         "description": (
                             "Use same_conversation for work tied to this chat, "
-                            "or preferred_channel for out-of-band task results."
+                            "or preferred_channel for out-of-band task results. Omitted: "
+                            "same_conversation for an immediate run, latest_active_for_agent "
+                            "for a scheduled one, both with auto. in_app_notifications "
+                            "(inbox only, requires direct) is for an "
+                            "explicit user request; no agent handles its failures."
                         ),
                     },
                     "target": {"type": "string"},
@@ -2237,16 +2303,22 @@ def orchestration_tools(
 
     FULL: Sub-session tools plus optional managed-conversation, task, and
     workflow tools according to the conversation-surface policy.
-    TASK_PRIMARY: Sync delegate plus task-owned managed-conversation controls.
+    TASK_PRIMARY: Sync delegate, task-owned managed-conversation controls, and
+    task and workflow management.
     DELEGATE_SYNC_ONLY: Only sync delegate.
     NONE: No orchestration tools (sub-sessions).
     """
     if mode == OrchestrationMode.NONE:
         return []
     if mode == OrchestrationMode.TASK_PRIMARY:
-        return [_DELEGATE_SYNC_TOOL, *_TASK_PRIMARY_MANAGED_CONVERSATION_TOOLS]
+        return [
+            _DELEGATE_SYNC_TOOL,
+            *_TASK_PRIMARY_MANAGED_CONVERSATION_TOOLS,
+            *_ALL_TASK_TOOLS,
+            *_ALL_WORKFLOW_TOOLS,
+        ]
     if mode == OrchestrationMode.DELEGATE_SYNC_ONLY:
-        return [_DELEGATE_SYNC_TOOL]
+        return [_DELEGATE_SYNC_TOOL, *_TASK_STATUS_READ_TOOLS]
     # FULL mode. The delegate schema and managed-conversation tools can be
     # narrowed by conversation-surface policy while preserving the same
     # OrchestrationMode for runtime authorization.

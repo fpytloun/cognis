@@ -16,8 +16,6 @@ export function lazyChatFeedback(root: HTMLElement, initial: Options) {
     try {
       const currentLease = lease ??= documentCoordination().capture();
       currentLease.assertCurrent();
-      const selection = root.ownerDocument.getSelection();
-      const range = selection?.rangeCount === 1 ? selection.getRangeAt(0).cloneRange() : null;
       const target = event?.target instanceof Element ? event.target : null;
       const tableIntent = options.text === undefined && target?.closest('[data-feedback-rich-block]')?.querySelector('table')
         && ['pointerover', 'focusin', 'pointerdown'].includes(event?.type ?? '');
@@ -27,11 +25,10 @@ export function lazyChatFeedback(root: HTMLElement, initial: Options) {
       if (!alive || options.key !== key || !options.enabled) return;
       currentLease.assertCurrent();
       action = create(root, { ...options, text: options.text ?? '' });
-      const current = root.ownerDocument.getSelection();
-      const unchanged = range && current?.rangeCount === 1
-        && current.getRangeAt(0).startContainer === range.startContainer && current.getRangeAt(0).startOffset === range.startOffset
-        && current.getRangeAt(0).endContainer === range.endContainer && current.getRangeAt(0).endOffset === range.endOffset;
-      if (unchanged && event || tableIntent && target?.isConnected && ownsChatSelection(root, target)) action.resume(tableIntent ? event : undefined);
+      // Selection changes during the import reached no listener (a mouse drag keeps changing the
+      // selection until it ends), so hand the intent this root's current selection.
+      if (tableIntent && target?.isConnected && ownsChatSelection(root, target)) action.resume(event);
+      else if (event) action.resume();
     } catch {
       if (alive && options.key === key) options.error?.('Feedback could not load. Select the text again to retry.');
     } finally {

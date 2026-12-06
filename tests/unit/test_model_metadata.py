@@ -45,6 +45,17 @@ def test_gpt_image_26_documented_catalog_metadata(model_id):
     assert "supports_image_generation" not in compatible
 
 
+def test_gpt_56_sol_documented_pricing_metadata():
+    metadata = resolve_model_metadata("gpt-5.6-sol", preset="openai")
+
+    assert metadata["input_cost_per_mtok"] == 5
+    assert metadata["cache_read_cost_per_mtok"] == 0.5
+    assert metadata["output_cost_per_mtok"] == 30
+    assert metadata["pricing"]["input_cost_per_token_above_272k_tokens"] == 0.00001
+    assert metadata["pricing"]["output_cost_per_token_above_272k_tokens"] == 0.000045
+    assert metadata["provider_metadata"]["field_sources"]["input_cost_per_mtok"] == "catalog:openai"
+
+
 @pytest.mark.parametrize(
     ("preset", "url", "explicit", "expected"),
     [

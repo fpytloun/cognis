@@ -152,8 +152,8 @@
     "gpt-6.2-astra": "listed",
     "gpt-6.2-sol": "listed",
     "gpt-image-1": "shutdown",
-    "gpt-image-1-mini": "deprecated",
-    "gpt-image-1.5": "deprecated",
+    "gpt-image-1-mini": "shutdown",
+    "gpt-image-1.5": "shutdown",
     "gpt-image-2": "deprecated",
     "gpt-image-2.5-flare": "listed",
     "gpt-image-2.5-sunburst": "listed",
@@ -236,9 +236,9 @@
       "input_modalities": "text, image",
       "responses_api": true,
       "pricing": {
-        "input": "$4",
-        "cached_input": "$0.4",
-        "output": "$20"
+        "input": "$5",
+        "cached_input": "$0.5",
+        "output": "$30"
       },
       "reasoning_efforts": [],
       "features": [

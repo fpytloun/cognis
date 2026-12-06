@@ -9,10 +9,21 @@ from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 
+from cognis.core.content_dependencies import TrashSet, content_uses
+from cognis.core.content_references import references_ready
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.logging import get_logger
+from cognis.store.content_liveness import artifact_live_clause
 from cognis.store.coordination import DatabaseLeaseStore
-from cognis.store.models import RECORDING_FAMILY_PURPOSES, ArtifactRecordRow, TtsCacheRow
+from cognis.store.document_locks import lock_content_rows
+from cognis.store.models import (
+    CONTENT_DELETED_STATUS,
+    RECORDING_FAMILY_PURPOSES,
+    ArtifactRecordRow,
+    ContentReferenceRow,
+    DeliverableRow,
+    TtsCacheRow,
+)
 from cognis.store.queries import (
     claim_artifact_cleanup,
     delete_artifact_record,
@@ -27,12 +38,105 @@ logger = get_logger(__name__)
 
 
 _DEFAULT_TTS_TTL_DAYS = 30
+_REAP_BATCH = 600
+
+
+async def release_content_storage(artifact_store: Any, row: Any) -> None:
+    """Delete the bytes of one tombstoned artifact or deliverable: its object prefix.
+
+    The one physical release point, so reference-counted storage can replace it.
+    A deliverable and its mirror artifact row share one prefix; deleting it twice
+    is harmless.
+    """
+    if isinstance(row, DeliverableRow):
+        namespace = row.storage_namespace or "deliverables"
+        object_id = row.storage_object_id or row.deliverable_id
+    else:
+        namespace, object_id = row.namespace, row.object_id
+    await artifact_store.async_delete_object(namespace, object_id)
+
+
+async def expire_unused_uploads(
+    session: Any, rows: list[ArtifactRecordRow], *, now: datetime
+) -> list[str]:
+    """Tombstone expired temporary uploads nothing uses; keep the used ones.
+
+    Rows are locked in ID order, the order every writer of a reference locks the
+    files it names, and then checked with the Trash in-use check: a reference that
+    committed first is seen, and one that commits later finds the upload gone. A
+    used upload (documents that link to it included) becomes an attachment, like a
+    file a new reference names. Returns the IDs kept.
+    """
+    ids = sorted(row.artifact_id for row in rows)
+    await lock_content_rows(session, ArtifactRecordRow, ids)
+    current = list(
+        await session.scalars(
+            sa.select(ArtifactRecordRow)
+            .where(
+                ArtifactRecordRow.artifact_id.in_(ids),
+                ArtifactRecordRow.status == "temporary",
+                ArtifactRecordRow.expires_at <= now,
+            )
+            .order_by(ArtifactRecordRow.artifact_id)
+            .execution_options(populate_existing=True)
+        )
+    )
+    if not current:
+        return []
+    expiring = {row.artifact_id for row in current}
+    lineage = sa.func.coalesce(ArtifactRecordRow.lineage_id, ArtifactRecordRow.artifact_id)
+    lineages = {row.lineage_id or row.artifact_id for row in current}
+    # A document leaves as a whole only when no other live revision stays.
+    staying = set(
+        await session.scalars(
+            sa.select(lineage).where(
+                lineage.in_(lineages),
+                artifact_live_clause(),
+                ArtifactRecordRow.artifact_id.not_in(expiring),
+            )
+        )
+    )
+    uses = await content_uses(
+        session,
+        TrashSet(artifact_ids=frozenset(expiring), artifact_lineages=frozenset(lineages - staying)),
+        # Chat attachments are never temporary; tool outputs carry a chat role
+        # and are meant to expire.
+        chat_attachments=False,
+    )
+    used = {use.target_id for use in uses}
+    kept = [
+        row.artifact_id
+        for row in current
+        if row.artifact_id in used or (row.lineage_id or row.artifact_id) in used
+    ]
+    if kept:
+        await session.execute(
+            sa.update(ArtifactRecordRow)
+            .where(ArtifactRecordRow.artifact_id.in_(kept))
+            .values(status="attached", expires_at=None, updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        logger.info(
+            "expired uploads kept because they are in use",
+            extra={"extra_data": {"kept": len(kept)}},
+        )
+    for row in current:
+        if row.artifact_id not in kept:
+            await claim_artifact_cleanup(session, row, now=now)
+    return kept
+
+
 # Longer than any recording writer's storage call (part PUT, chunk or transcript write).
 RECORDING_WRITE_SETTLE = timedelta(minutes=30)
 
 
 class ArtifactMaintenanceService:
-    """Background cleanup for expired temporary artifacts and deleted tombstones."""
+    """Background cleanup for expired temporary artifacts and deleted tombstones.
+
+    Artifact and deliverable tombstones (``status='deleted'``) are reaped here:
+    bytes first, then the row, so a storage failure leaves the tombstone for a
+    later pass.
+    """
 
     def __init__(
         self,
@@ -76,8 +180,14 @@ class ArtifactMaintenanceService:
                 sa.delete(DocumentDraftRow).where(DocumentDraftRow.expires_at <= now)
             )
             expired = await list_expired_temporary_artifacts(session, now=now)
-            for row in expired:
-                await claim_artifact_cleanup(session, row, now=now)
+            if expired and await references_ready(session):
+                await expire_unused_uploads(session, expired, now=now)
+            elif expired:
+                # Until every document is indexed, a use could go unseen.
+                logger.info(
+                    "upload expiry waits for the reference index",
+                    extra={"extra_data": {"expired": len(expired)}},
+                )
 
             # Tombstone physical generations; cache entries remain readable only
             # while their artifact is live. New syntheses use new object IDs.
@@ -136,7 +246,17 @@ class ArtifactMaintenanceService:
                             ),
                         )
                         .order_by(ArtifactRecordRow.updated_at)
-                        .limit(600)
+                        .limit(_REAP_BATCH)
+                    )
+                ).all()
+            )
+            deliverable_tombstones = list(
+                (
+                    await session.scalars(
+                        sa.select(DeliverableRow)
+                        .where(DeliverableRow.status == CONTENT_DELETED_STATUS)
+                        .order_by(DeliverableRow.updated_at)
+                        .limit(_REAP_BATCH)
                     )
                 ).all()
             )
@@ -159,7 +279,7 @@ class ArtifactMaintenanceService:
         deleted = 0
         for row in pending:
             try:
-                await self._artifact_store.async_delete_object(row.namespace, row.object_id)
+                await release_content_storage(self._artifact_store, row)
             except Exception:
                 logger.warning(
                     "Artifact storage cleanup failed",
@@ -172,6 +292,30 @@ class ArtifactMaintenanceService:
                     sa.delete(TtsCacheRow).where(TtsCacheRow.artifact_id == row.artifact_id)
                 )
                 await delete_artifact_record(session, row.artifact_id)
+                await session.commit()
+            deleted += 1
+        for document in deliverable_tombstones:
+            try:
+                await release_content_storage(self._artifact_store, document)
+            except Exception:
+                logger.warning(
+                    "Deliverable storage cleanup failed",
+                    extra={"deliverable_id": document.deliverable_id},
+                    exc_info=True,
+                )
+                continue
+            async with self._session_factory() as session:
+                await session.execute(
+                    sa.delete(ContentReferenceRow).where(
+                        ContentReferenceRow.source_id == document.deliverable_id
+                    )
+                )
+                await session.execute(
+                    sa.delete(DeliverableRow).where(
+                        DeliverableRow.deliverable_id == document.deliverable_id,
+                        DeliverableRow.status == CONTENT_DELETED_STATUS,
+                    )
+                )
                 await session.commit()
             deleted += 1
         if deleted:

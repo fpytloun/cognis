@@ -24,6 +24,7 @@ from cognis.tools.skill_service import (
     apply_mapping_patch,
     apply_named_list_patch,
     asset_refs_to_inputs,
+    authored_skill_tools,
     cleanup_unpublished_skill_assets,
     compute_decomposition_source_hash,
     create_skill_version_with_assets,
@@ -34,8 +35,8 @@ from cognis.tools.skill_service import (
     normalize_prompt_templates,
     normalize_secret_placeholders,
     normalize_skill_steps,
-    normalize_skill_tools,
     resolve_current_skill_version,
+    validate_authored_skill_tools,
 )
 from cognis.tools.skills import skill_tools_to_definitions
 
@@ -964,7 +965,7 @@ def _decomposition_inputs_changed(
     return any(
         [
             instructions != current_instructions,
-            (tools or []) != (current_tools or []),
+            (authored_skill_tools(tools) or []) != (authored_skill_tools(current_tools) or []),
             (linked_tool_ids or []) != (current_linked_tool_ids or []),
             (prompt_templates or {}) != (current_templates or {}),
             (secret_placeholders or []) != (current_placeholders or []),
@@ -1373,7 +1374,7 @@ async def _handle_skill_write(
         return ToolResult(output="instructions is required", is_error=True)
 
     try:
-        tools = normalize_skill_tools(arguments.get("tools"))
+        tools = validate_authored_skill_tools(arguments.get("tools"))
         linked_tool_ids = normalize_linked_tool_ids(arguments.get("linked_tool_ids"))
         templates = normalize_prompt_templates(arguments.get("prompt_templates"))
         secret_placeholders = normalize_secret_placeholders(arguments.get("secret_placeholders"))
@@ -1641,9 +1642,9 @@ async def _handle_skill_patch(
                 if "instructions" in arguments
                 else current.instructions
             )
-            tools = current.tools
+            tools = authored_skill_tools(current.tools)
             if "tools" in arguments:
-                tools = normalize_skill_tools(
+                tools = validate_authored_skill_tools(
                     apply_named_list_patch(tools, arguments["tools"] or {}, key="name")
                 )
             templates = current.prompt_templates or {}
@@ -1688,7 +1689,7 @@ async def _handle_skill_patch(
         content_changed = any(
             [
                 instructions != current.instructions,
-                (tools or []) != (current.tools or []),
+                (tools or []) != (authored_skill_tools(current.tools) or []),
                 (templates or {}) != (current.prompt_templates or {}),
                 (steps or []) != (current.steps or []),
                 (linked_tool_ids or []) != (current.linked_tool_ids or []),
@@ -2116,7 +2117,7 @@ async def _handle_skill_import_url(
         raw_description = skill_data.get("description")
         description = raw_description if isinstance(raw_description, str) else None
         instructions = str(skill_data.get("instructions") or "")
-        tools = normalize_skill_tools(skill_data.get("tools"))
+        tools = validate_authored_skill_tools(skill_data.get("tools"))
         linked_tool_ids = (
             normalize_linked_tool_ids(
                 arguments.get("linked_tool_ids")
@@ -2264,7 +2265,8 @@ async def _handle_skill_export(
         linked_tool_ids=row.linked_tool_ids or [],
         auto_load=row.auto_load,
         instructions=version_row.instructions if version_row else row.instructions,
-        tools=version_row.tools or [] if version_row else row.tools or [],
+        # Program tools are rebuilt from their .cognis.py assets on import.
+        tools=authored_skill_tools(version_row.tools or [] if version_row else row.tools or []),
         prompt_templates=version_row.prompt_templates or {}
         if version_row
         else row.prompt_templates or {},

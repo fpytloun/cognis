@@ -8,7 +8,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from cognis.core.artifact_access import artifact_authorized_for_conversation
-from cognis.models.artifact import ArtifactStatus, AttachmentRef
+from cognis.models.artifact import AttachmentRef
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.queries import (
     get_artifact_record,
     get_conversation,
@@ -85,8 +86,7 @@ async def resolve_owned_artifact_refs(
                 record is None
                 or record.artifact_id != artifact_id
                 or not authorized
-                or record.status == ArtifactStatus.DELETED
-                or getattr(record, "deleted_at", None) is not None
+                or not artifact_row_is_live(record)
                 or (
                     expires_at is not None
                     and (
@@ -424,7 +424,7 @@ async def outbound_artifact_grant_is_valid(
         return False
     if grant.get("owner_email") != owner_email or artifact.owner_email != owner_email:
         return False
-    if artifact.status == ArtifactStatus.DELETED or artifact.deleted_at is not None:
+    if not artifact_row_is_live(artifact):
         return False
     expires_at = getattr(artifact, "expires_at", None)
     if expires_at is not None:

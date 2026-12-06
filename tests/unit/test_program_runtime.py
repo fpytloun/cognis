@@ -31,6 +31,7 @@ from cognis.models.program import (
     ProgramToolLookup,
     ProgramToolValue,
 )
+from cognis.models.tool import ToolDefinition, ToolSource
 from cognis.tools.builtin.memory import MEMORY_FIND_TOOL, MEMORY_SEARCH_TOOL
 from cognis.tools.executor.definitions import (
     PYTHON_EXECUTE_ACTIVE_TIMEOUT_SECONDS,
@@ -517,7 +518,7 @@ async def test_unknown_nested_outcome_cannot_be_caught_and_emitted_as_success(
         return ProgramToolValue(
             data={"accepted": None},
             text="The operation outcome is unknown.",
-            format="json",
+            format="structured",
             is_error=True,
             outcome_certainty="unknown",
         )
@@ -605,6 +606,51 @@ async def test_unknown_nested_outcome_survives_caught_error_and_output_budget_ex
     assert result.nested_failed == 1
     assert len(calls) == 1
     await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_budget_overrun_with_a_child_in_flight_is_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    descriptor = _program_tool_descriptor()
+    dispatched = asyncio.Event()
+
+    async def tool_call(_request: Any) -> ProgramToolValue:
+        # The child is delivered, and only after the program already failed its
+        # budget does its delivery end with an unknown outcome (an RPC deadline).
+        dispatched.set()
+        await asyncio.sleep(2)
+        return ProgramToolValue(
+            text="The operation outcome is unknown.",
+            format="text",
+            is_error=True,
+            outcome_certainty="unknown",
+        )
+
+    result = await runtime.execute(
+        _request(
+            _scope(),
+            generation=None,
+            output_bytes=64,
+            code=(
+                "import asyncio\n"
+                f"child = asyncio.ensure_future(cognis.tools.{descriptor['alias']}(query='w'))\n"
+                "await asyncio.sleep(0.3)\n"
+                "print('x' * 200, flush=True)\n"
+            ),
+        ),
+        tool_call_handler=_answering_lookups(tool_call),
+    )
+    await runtime.close()
+
+    assert dispatched.is_set()
+    assert result.status == "budget_exceeded"
+    assert result.error is not None
+    assert result.error.code == "budget_exceeded"
+    # The child's outcome was never reconciled, so the program's outcome is unknown.
+    assert result.error.outcome_certainty == "unknown"
 
 
 @pytest.mark.asyncio
@@ -1254,31 +1300,12 @@ async def test_lost_state_ledger_does_not_reuse_an_old_kernel_generation(
             call_id=uuid.uuid4().hex,
         )
 
-    stale_request = _request(
-        scope_id,
-        generation=old_generation,
-        code=code,
-        output_schema={"type": "string"},
-    )
-    for _ in range(2):
-        stale = await recovered_runtime.execute(
-            stale_request, tool_call_handler=_answering_lookups(tool_call)
-        )
-        assert stale.status == "failed"
-        assert stale.error is not None
-        assert stale.error.code == "kernel_state_lost"
-        assert stale.kernel_generation == recovered_generation
-        assert not execution_marker.exists()
-        assert nested_calls == []
-
-    reset = await recovered_runtime.reset(scope_id, expected_generation=recovered_generation)
-    assert reset["state"] == "reset"
-    assert reset["kernel_generation"] == recovered_generation + 1
-
+    # No kernel is live, so the call runs in a fresh one; it must not carry the
+    # generation whose state the caller expects, and it reports the loss.
     resumed = await recovered_runtime.execute(
         _request(
             scope_id,
-            generation=reset["kernel_generation"],
+            generation=old_generation,
             code=code,
             output_schema={"type": "string"},
         ),
@@ -1286,6 +1313,9 @@ async def test_lost_state_ledger_does_not_reuse_an_old_kernel_generation(
     )
     assert resumed.status == "completed", resumed.error
     assert resumed.result == "recovered"
+    assert resumed.kernel_reused is False
+    assert resumed.state_lost_reason == "kernel_state_lost"
+    assert resumed.kernel_generation == old_generation + 1
     assert execution_marker.read_text(encoding="utf-8") == "executed"
     assert len(nested_calls) == 1
 
@@ -1324,8 +1354,9 @@ async def test_input_schema_rejection_happens_before_kernel_start(
 
 
 @pytest.mark.asyncio
-async def test_first_call_after_idle_expiry_runs_without_expected_generation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("pass_generation", [True, False])
+async def test_first_call_after_idle_expiry_runs_in_a_fresh_kernel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pass_generation: bool
 ) -> None:
     monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
     monkeypatch.setenv("COGNIS_PTC_IDLE_TTL_SECONDS", "1")
@@ -1337,24 +1368,13 @@ async def test_first_call_after_idle_expiry_runs_without_expected_generation(
     )
     assert first.status == "completed"
     await asyncio.sleep(1.2)
-    marker = tmp_path / "stale-cell-ran"
 
-    stale = await runtime.execute(
-        _request(
-            scope_id,
-            generation=first.kernel_generation,
-            code=f"from pathlib import Path\nPath({str(marker)!r}).touch()\nawait cognis.emit(1)",
-        ),
-        tool_call_handler=lambda _request: _no_tool_call(),
-    )
-    assert stale.error is not None and stale.error.code == "stale_generation"
-    assert stale.state_lost_reason == "idle_expired"
-    assert not marker.exists()
-
+    # The expired kernel took its variables with it; the stale generation the
+    # caller still holds protects nothing, so the cell runs and says why.
     resumed = await runtime.execute(
         _request(
             scope_id,
-            generation=None,
+            generation=first.kernel_generation if pass_generation else None,
             code="await cognis.emit('counter' in globals())",
             output_schema={"type": "boolean"},
         ),
@@ -1404,7 +1424,7 @@ async def test_first_call_after_executor_restart_runs_without_expected_generatio
 
 
 @pytest.mark.asyncio
-async def test_live_kernel_rejects_missing_or_stale_generation_and_keeps_state(
+async def test_live_kernel_rejects_a_stale_generation_and_keeps_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
@@ -1415,31 +1435,318 @@ async def test_live_kernel_rejects_missing_or_stale_generation_and_keeps_state(
         tool_call_handler=lambda _request: _no_tool_call(),
     )
     assert first.status == "completed"
-    clobber = "counter = 0\nawait cognis.emit(counter)"
 
-    missing = await runtime.execute(
-        _request(scope_id, generation=None, code=clobber),
-        tool_call_handler=lambda _request: _no_tool_call(),
-    )
     stale = await runtime.execute(
-        _request(scope_id, generation=first.kernel_generation - 1, code=clobber),
-        tool_call_handler=lambda _request: _no_tool_call(),
-    )
-    current = await runtime.execute(
         _request(
             scope_id,
-            generation=first.kernel_generation,
+            generation=first.kernel_generation - 1,
+            code="counter = 0\nawait cognis.emit(0)",
+        ),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    unnamed = await runtime.execute(
+        _request(
+            scope_id,
+            generation=None,
             code="await cognis.emit(counter)",
             output_schema={"type": "integer"},
         ),
         tool_call_handler=lambda _request: _no_tool_call(),
     )
 
-    assert missing.error is not None and missing.error.code == "expected_generation_required"
     assert stale.error is not None and stale.error.code == "stale_generation"
-    assert current.status == "completed", current.error
-    assert current.kernel_reused is True
-    assert current.result == 11
+    # A call that names no generation continues in the live kernel.
+    assert unnamed.status == "completed", unnamed.error
+    assert unnamed.kernel_reused is True
+    assert unnamed.kernel_generation == first.kernel_generation
+    assert unnamed.result == 11
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_wrapper_runs_its_bound_call_when_its_lookup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    scope_id = _scope()
+    descriptor = _program_tool_descriptor()
+    loaded = await runtime.execute(
+        _request(
+            scope_id,
+            generation=None,
+            code=f"tool = cognis.tools.load({descriptor!r})\nawait cognis.emit(None)",
+        ),
+        tool_call_handler=_unexpected_tool_call,
+    )
+    assert loaded.status == "completed", loaded.error
+    calls: list[Any] = []
+
+    async def lookups_fail(request: Any) -> ProgramToolValue:
+        if isinstance(request, ProgramToolLookup):
+            return ProgramToolValue(text="The descriptor is too large to return.", is_error=True)
+        calls.append(request)
+        return ProgramToolValue(data={"hits": 1}, text='{"hits": 1}', format="structured")
+
+    result = await runtime.execute(
+        _request(
+            scope_id,
+            generation=loaded.kernel_generation,
+            code="value = await tool(query='weather')\nawait cognis.emit(value.data)",
+        ),
+        tool_call_handler=lookups_fail,
+    )
+
+    assert result.status == "completed", result.error
+    assert result.result == {"hits": 1}
+    assert [call.schema_hash for call in calls] == [descriptor["schema_hash"]]
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["schema", "removed"])
+async def test_wrapper_kept_from_an_earlier_cell_keeps_its_bound_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    scope_id = _scope()
+
+    def forecast_registry(properties: dict[str, Any]) -> ToolRegistry:
+        registry = ToolRegistry()
+        registry.register(
+            RegisteredTool(
+                definition=ToolDefinition(
+                    name="mcp_weather__forecast",
+                    description="Read the forecast.",
+                    parameters={"type": "object", "properties": properties},
+                    source=ToolSource(
+                        type="local_mcp",
+                        server_id="mcp_weather",
+                        server_name="weather",
+                        raw_tool_name="forecast",
+                    ),
+                    read_only=True,
+                )
+            )
+        )
+        return registry
+
+    first_plan = forecast_registry({"query": {"type": "string"}})
+    original = describe_program_tool(
+        first_plan, build_effective_program_plan(first_plan), "mcp_weather__forecast"
+    )
+    assert original is not None
+    loaded = await runtime.execute(
+        _request(
+            scope_id,
+            generation=None,
+            code=(
+                f"tool = cognis.tools.load(await cognis.tools.describe({original.tool_id!r}))\n"
+                "await cognis.emit(None)"
+            ),
+        ),
+        tool_call_handler=_answering_lookups(_unexpected_tool_call, first_plan),
+    )
+    assert loaded.status == "completed", loaded.error
+    # Before the next cell the tool's contract changes, or the tool leaves the plan.
+    registry = (
+        forecast_registry({"query": {"type": "string"}, "region": {"type": "string"}})
+        if change == "schema"
+        else ToolRegistry()
+    )
+    if change == "schema":
+        changed = describe_program_tool(
+            registry, build_effective_program_plan(registry), "mcp_weather__forecast"
+        )
+        assert changed is not None
+        assert (changed.tool_id, changed.schema_hash) != (original.tool_id, original.schema_hash)
+        assert changed.tool_id == original.tool_id
+    calls: list[Any] = []
+
+    async def controller_rejects(request: Any) -> ProgramToolValue:
+        calls.append(request)
+        return ProgramToolValue(text="Tool is not in this execution plan.", is_error=True)
+
+    result = await runtime.execute(
+        _request(
+            scope_id,
+            generation=loaded.kernel_generation,
+            code=(
+                "try:\n"
+                "    await tool(query='weather')\n"
+                "except ToolExecutionError as exc:\n"
+                "    await cognis.emit(str(exc))"
+            ),
+        ),
+        tool_call_handler=_answering_lookups(controller_rejects, registry),
+    )
+
+    assert result.status == "completed", result.error
+    assert result.result == "Tool is not in this execution plan."
+    # The call carries the contract the wrapper was loaded with, never the new one.
+    assert [call.schema_hash for call in calls] == [original.schema_hash]
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_call_after_the_kernel_process_died_runs_in_a_fresh_kernel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    scope_id = _scope()
+    first = await runtime.execute(
+        _request(scope_id, generation=None, code="counter = 9\nawait cognis.emit(counter)"),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    assert first.status == "completed"
+    # The kernel process dies between cells, for example killed by the OOM killer.
+    manager = runtime._sessions[scope_id].manager
+    os.kill(manager.provisioner.pid, 9)
+    async with asyncio.timeout(10):
+        while await manager.is_alive():
+            await asyncio.sleep(0.05)
+
+    resumed = await runtime.execute(
+        _request(
+            scope_id,
+            generation=first.kernel_generation,
+            code="await cognis.emit('counter' in globals())",
+            output_schema={"type": "boolean"},
+        ),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+
+    assert resumed.status == "completed", resumed.error
+    assert resumed.result is False
+    assert resumed.kernel_reused is False
+    assert resumed.state_lost_reason == "kernel_exited"
+    assert resumed.kernel_generation > first.kernel_generation
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_exception_in_program_code_keeps_the_kernel_and_its_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    scope_id = _scope()
+
+    failed = await runtime.execute(
+        _request(scope_id, generation=None, code="keeper = 'kept'\n{}['missing']"),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    after = await runtime.execute(
+        _request(
+            scope_id,
+            generation=failed.kernel_generation,
+            code="await cognis.emit(keeper)",
+            output_schema={"type": "string"},
+        ),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+
+    assert failed.status == "failed"
+    assert failed.error is not None and failed.error.code == "execution_error"
+    assert "KeyError" in failed.error.bounded_message
+    assert failed.state_lost_reason is None
+    assert after.status == "completed", after.error
+    assert after.result == "kept"
+    assert after.kernel_reused is True
+    assert after.kernel_generation == failed.kernel_generation
+    await runtime.close()
+
+
+def _failing_then_answering() -> tuple[list[Any], Callable[[Any], Awaitable[ProgramToolValue]]]:
+    calls: list[Any] = []
+
+    async def tool_call(request: Any) -> ProgramToolValue:
+        calls.append(request)
+        if len(calls) == 1:
+            return ProgramToolValue(
+                text="Calendar is unavailable.",
+                call_id=uuid.uuid4().hex,
+                is_error=True,
+                outcome_certainty="known",
+            )
+        return ProgramToolValue(data={"messages": 2}, text='{"messages": 2}', format="structured")
+
+    return calls, tool_call
+
+
+def _workflow_request(scope_id: str, code: str) -> ProgramExecutionRequest:
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    return _request(
+        scope_id,
+        generation=None,
+        code=code,
+        output_schema={"type": "object"},
+        mode="workflow",
+        program_digest=digest,
+        code_digest=digest,
+        tool_manifest_digest=hashlib.sha256(b"[]").hexdigest(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_workflow_program_continues_after_catching_a_failed_nested_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    descriptor = _program_tool_descriptor()
+    calls, tool_call = _failing_then_answering()
+    code = (
+        "errors = {}\n"
+        "try:\n"
+        f"    await cognis.tools.{descriptor['alias']}(query='calendar')\n"
+        "except ToolExecutionError as exc:\n"
+        "    errors['calendar'] = str(exc)\n"
+        f"mail = await cognis.tools.{descriptor['alias']}(query='gmail')\n"
+        "await cognis.emit({'mail': mail.data, 'errors': errors})"
+    )
+
+    result = await runtime.execute(
+        _workflow_request(_scope(), code), tool_call_handler=_answering_lookups(tool_call)
+    )
+
+    assert result.status == "completed", result.error
+    assert result.result == {
+        "mail": {"messages": 2},
+        "errors": {"calendar": "Calendar is unavailable."},
+    }
+    assert result.nested_admitted == 2
+    assert result.nested_failed == 1
+    assert len(calls) == 2
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_uncaught_failed_nested_call_still_fails_the_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    descriptor = _program_tool_descriptor()
+    calls, tool_call = _failing_then_answering()
+    code = (
+        f"await cognis.tools.{descriptor['alias']}(query='calendar')\n"
+        f"await cognis.tools.{descriptor['alias']}(query='gmail')\n"
+        "await cognis.emit({'done': True})"
+    )
+
+    result = await runtime.execute(
+        _workflow_request(_scope(), code), tool_call_handler=_answering_lookups(tool_call)
+    )
+
+    assert result.status == "failed"
+    assert result.result is None
+    assert result.error is not None and result.error.code == "execution_error"
+    assert "Calendar is unavailable." in result.error.bounded_message
+    assert result.nested_failed == 1
+    assert len(calls) == 1
     await runtime.close()
 
 

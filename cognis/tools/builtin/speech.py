@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from cognis.core.artifact_revisions import ContentActor
+from cognis.core.content_access import note_content_access
 from cognis.core.speech import SpeechService
 from cognis.core.speech_models import SpeechRequest
 from cognis.models.tool import NativeToolDefinition, ToolResult, ToolSource
@@ -85,6 +86,7 @@ async def handle_speech_tool(
         else:
             transcription = TranscribeArguments.model_validate(arguments)
             output = await service.transcribe(actor, **transcription.model_dump())
+            note_content_access("artifact", transcription.artifact_id, "agent")
         data = output.model_dump(mode="json") if isinstance(output, BaseModel) else output
         return ToolResult(output=json.dumps(data, ensure_ascii=False, default=str))
     except PermissionError:

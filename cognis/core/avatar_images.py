@@ -8,6 +8,7 @@ from typing import Any
 
 from cognis.core.artifact_access import artifact_authorized_for_conversation
 from cognis.core.deliverable_media import _image_dimensions
+from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.queries import get_artifact_record
 
 AVATAR_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
@@ -52,8 +53,7 @@ async def snapshot_avatar_image(
             allowed = (
                 row is not None
                 and row.owner_email == actor
-                and row.status != "deleted"
-                and row.deleted_at is None
+                and artifact_row_is_live(row)
                 and (
                     row.expires_at is None
                     or row.expires_at.replace(tzinfo=row.expires_at.tzinfo or UTC)

@@ -1,0 +1,51 @@
+{
+  "workflow_id": "journal-handler",
+  "name": "Journal handler",
+  "description": "An agent handles the journal items it handles (agent_id = the schedule's agent) when they are due. Silent and LLM-free when nothing is due, in quiet hours and on inactive days. Stored by the cognis-journal skill; vars: journal (lineage ID), active_days (ISO weekdays).",
+  "tags": ["journal", "cognis-journal", "llm-gated"],
+  "interaction": {"mode": "none"},
+  "steps": [
+    {
+      "name": "due",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "args": {
+          "sources": {"j": "{{ vars.journal }}"},
+          "params": {"agent": "{{ task.agent_id }}", "active_days": "{{ vars.active_days }}"},
+          "sql": "WITH m AS (SELECT coalesce(max(value) FILTER (WHERE key = 'timezone'), 'UTC') AS tz, TRY_CAST(split_part(max(value) FILTER (WHERE key = 'quiet_hours'), '-', 1) AS INTEGER) AS qs, TRY_CAST(split_part(max(value) FILTER (WHERE key = 'quiet_hours'), '-', 2) AS INTEGER) AS qe FROM j.meta), mine AS (SELECT * FROM j.items WHERE agent_id = $agent AND state NOT IN ('done', 'dropped')), due AS (SELECT id FROM mine WHERE next_at <= now() OR updated_at < now() - INTERVAL 30 DAY), candidates AS (SELECT min(next_at) AS t FROM mine WHERE next_at > now() UNION ALL SELECT now() WHERE EXISTS (SELECT 1 FROM due)), slots AS (SELECT unnest([c.t] || list_transform(range(1, 193), k -> date_trunc('hour', c.t) + k * INTERVAL 1 HOUR)) AS slot_at FROM candidates c WHERE c.t IS NOT NULL), open_slots AS (SELECT s.slot_at FROM slots s, m WHERE list_contains($active_days, isodow(timezone(m.tz, s.slot_at))) AND NOT coalesce(CASE WHEN m.qs > m.qe THEN hour(timezone(m.tz, s.slot_at)) >= m.qs OR hour(timezone(m.tz, s.slot_at)) < m.qe ELSE hour(timezone(m.tz, s.slot_at)) >= m.qs AND hour(timezone(m.tz, s.slot_at)) < m.qe END, false)) SELECT CASE WHEN EXISTS (SELECT 1 FROM open_slots WHERE slot_at = now()) THEN (SELECT count(*) FROM due) ELSE 0 END AS due, coalesce(strftime((SELECT min(slot_at) FROM open_slots WHERE slot_at > now()) AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%S'), '') AS next_wake_at, coalesce((SELECT max(value) FROM j.meta WHERE key = 'triage_rules'), '') AS triage_rules"
+        },
+        "outputs": {
+          "due": "{{ result.value.rows[0].due }}",
+          "next_wake_at": "{{ result.value.rows[0].next_wake_at }}",
+          "triage_rules": "{{ result.value.rows[0].triage_rules }}"
+        },
+        "fail_on_error": true,
+        "allow_side_effects": true
+      }
+    },
+    {
+      "name": "has_due",
+      "type": "condition",
+      "condition": {"if": "{{ steps.due.outputs.due > 0 }}", "then": "act", "else": "idle"}
+    },
+    {
+      "name": "idle",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "Nothing due in the journal.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "nothing due"}
+      }
+    },
+    {
+      "name": "act",
+      "type": "run",
+      "objective": "Handle the journal items you handle that are due now.",
+      "prompt": "Load the cognis-journal skill first and follow its rules for handling due items. You are handler `{{ task.agent_id }}`. The journal is alias `j` = `{{ vars.journal }}`. Read your due items:\n\n`SELECT id, kind, title, owner, state, urgency, source, source_ref, due_at, next_at, updated_at, dlv_id, data, notes FROM j.items WHERE agent_id = '{{ task.agent_id }}' AND state NOT IN ('done', 'dropped') AND (next_at <= now() OR updated_at < now() - INTERVAL 30 DAY) ORDER BY coalesce(next_at, updated_at) LIMIT 25`\n\nHandle only these items. Every item that is not done or dropped must leave this step with `next_at` in the future, or NULL when nothing needs to happen later; a new state alone is not enough, because a due `next_at` brings the item back. Write all journal changes and their `events` rows in one `data_sql` batch with `commit`. When the user must act or decide, finish with one short message that says what and why; otherwise complete silently.{% if steps.due.outputs.triage_rules %}\n\nThe user's triage rules (journal setting `triage_rules`), for `triage` items:\n\n{{ steps.due.outputs.triage_rules }}{% endif %}",
+      "completion": {"evaluate": false, "max_attempts": 1, "on_exhausted": "fail"},
+      "require_deliverable": false
+    }
+  ]
+}

@@ -341,6 +341,11 @@ class ForwardedExecutorConnection:
             and self.capabilities.program_full_results is True
         )
 
+    @property
+    def program_environments(self) -> bool:
+        """Whether the owner's executor runs program tools with environments and secrets."""
+        return self.capabilities.program_environments is True
+
     def register_program_tool_call_handler(
         self,
         binding: ProgramRuntimeBinding,

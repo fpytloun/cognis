@@ -13,6 +13,7 @@ from cognis.core.workflow_output_contract import step_is_task_output
 from cognis.models.deliverable import TaskDeliverableFreshness, TaskOutputPresentation
 from cognis.models.task import TaskModel
 from cognis.models.workflow import Workflow, WorkflowState
+from cognis.store.content_liveness import deliverable_readable_clause
 from cognis.store.models import DeliverableRow, StepRun, Task
 
 
@@ -189,7 +190,10 @@ async def load_task_outputs(session: AsyncSession, task: Task | TaskModel) -> Ta
     documents = list(
         await session.scalars(
             select(DeliverableRow)
-            .where(DeliverableRow.step_run_id.in_([run.step_run_id for run in runs]))
+            .where(
+                DeliverableRow.step_run_id.in_([run.step_run_id for run in runs]),
+                deliverable_readable_clause(),
+            )
             .options(
                 load_only(
                     DeliverableRow.deliverable_id,

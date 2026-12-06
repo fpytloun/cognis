@@ -37,6 +37,8 @@ from cognis.core.chat_modes import (
     is_plan_mutating_tool_call,
     violates_read_only_restriction,
 )
+from cognis.core.content_access import note_content_access
+from cognis.core.content_labels import LabelError, validate_labels
 from cognis.core.content_refs import (
     build_deliverable_public_url,
     continuation_scope_task_id,
@@ -58,6 +60,15 @@ from cognis.core.mcp_oauth import MCPOAuthError
 from cognis.core.memory_aliases import MemoryAliasState
 from cognis.core.program_config import PROGRAM_RUNTIME_TOOL_NAMES
 from cognis.core.session import executor_home_from_workspace_root
+from cognis.core.skill_program_tools import (
+    SKILL_PROGRAM_DISPATCH_KEY,
+    SkillProgramUnavailable,
+    is_skill_program_tool,
+    skill_program_dispatch_call,
+    skill_program_recipe,
+    skill_program_tool_result,
+)
+from cognis.core.skill_tool_credentials import resolve_skill_tool_credentials
 from cognis.core.step_profiles import (
     ResolvedStepProfile,
     step_profile_is_hard,
@@ -84,7 +95,10 @@ from cognis.models.agent import AgentDefinition
 from cognis.models.artifact import ArtifactKind, AttachmentRef, published_artifact_purpose
 from cognis.models.credential import CredentialAccessError, CredentialResolution
 from cognis.models.deliverable import DeliverableRevisionError
-from cognis.models.program import PROGRAM_APPROVAL_RESULT_GRACE_SECONDS
+from cognis.models.program import (
+    PROGRAM_APPROVAL_RESULT_GRACE_SECONDS,
+    PROGRAM_ENVIRONMENT_PREPARE_SECONDS,
+)
 from cognis.models.session import SIDE_THREAD_DELEGATION_MODE, SessionModel
 from cognis.models.tool import (
     EvaluationResult,
@@ -123,7 +137,9 @@ from cognis.tools.builtin.agent_management import (
     is_agent_management_tool,
 )
 from cognis.tools.builtin.artifact_tools import (
+    ContentTools,
     analyze_attachment_ref,
+    artifact_call_evaluated,
     attachment_supports_model,
     handle_artifact_tool,
     is_artifact_tool,
@@ -372,6 +388,17 @@ _GUARDRAILS_EXECUTOR_ENVIRONMENT_KEYS = (
 )
 _GUARDRAILS_CONTEXT_STRING_LIMIT = 1200
 
+
+def _decision_cache_scope(session_id: str, tool_call: ToolCall) -> str:
+    """Scope cached approvals to one workflow step run, even when steps share a session.
+
+    Task steps have their own sessions; a schedule precheck runs every step of
+    every fire in one daily session, and must not reuse another step's approval.
+    """
+    step_run_id = (tool_call.runtime_metadata or {}).get("step_run_id")
+    return f"{session_id}\0{step_run_id}" if step_run_id else session_id
+
+
 _AUTH_STATE_KIND_HINT = (
     "Use browser_fill value_ref for raw credential fields; use auth_state_ref only "
     "for browser_storage_state credentials."
@@ -558,6 +585,23 @@ class PermissionDecision:
     status_reason: str | None = None
     conflict_code: str | None = None
     process_scope_digest: str | None = None
+
+
+def _evaluation_metadata(decision: PermissionDecision) -> dict[str, Any]:
+    """The ``evaluation`` block of a denied or escalated result; the agent loop reads
+    ``session_status`` from it to end a session Intaris terminated."""
+    return {
+        "decision": decision.decision,
+        "conflict_code": decision.conflict_code,
+        "reasoning": decision.reasoning,
+        "source": decision.source,
+        "risk": decision.risk,
+        "path": decision.path,
+        "latency_ms": decision.latency_ms,
+        "call_id": decision.call_id,
+        "session_status": decision.session_status,
+        "status_reason": decision.status_reason,
+    }
 
 
 def caller_assignable_tools(
@@ -1117,7 +1161,7 @@ class ToolRouter:
             return PermissionDecision(decision="approve", source="agent")
 
         cached = self._get_cached_decision(
-            session.session_id,
+            _decision_cache_scope(session.session_id, tool_call),
             tool_call.name,
             tool_call.arguments,
             registered_tool.definition.read_only,
@@ -1145,7 +1189,7 @@ class ToolRouter:
             status_reason=getattr(evaluation, "status_reason", None),
         )
         self._cache_decision(
-            session.session_id,
+            _decision_cache_scope(session.session_id, tool_call),
             tool_call.name,
             tool_call.arguments,
             registered_tool.definition.read_only,
@@ -1218,6 +1262,20 @@ class ToolRouter:
                 if source is not None
                 else None,
             }
+            program_recipe = skill_program_recipe(tool_definition)
+            if program_recipe is not None and program_recipe.program is not None:
+                # A program tool's own declarations: what its code may reach.
+                program = program_recipe.program
+                tool_context["program"] = {
+                    "side_effects": program.side_effects,
+                    "nested_tools": [
+                        item if isinstance(item, str) else f"mcp:{item.server}:{item.mcp_tool}"
+                        for item in program.tools
+                    ],
+                    "network": program.network,
+                    "credentials": [item.id for item in program.credentials],
+                    "dependencies": program.dependencies,
+                }
             context["tool"] = {
                 k: _guardrails_context_value(v) for k, v in tool_context.items() if v is not None
             }
@@ -1387,6 +1445,13 @@ class ToolRouter:
 
     _feedback_agents: FeedbackAgents | None = None
     _comment_sharing: PublicFeedback | None = None
+    _content_tools: ContentTools | None = None
+
+    def configure_content_tools(self, tools: ContentTools) -> None:
+        """Bind the Trash and storage services behind the content lifecycle tools."""
+        if self._content_tools is not None:
+            raise RuntimeError("Content tools already configured")
+        self._content_tools = tools
 
     def configure_feedback_tools(
         self, agents: FeedbackAgents, *, sharing: PublicFeedback | None = None
@@ -1764,7 +1829,12 @@ class ToolRouter:
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
-        if isinstance(program_caller, dict):
+        # Program children, and controller orchestration reads the caller runs
+        # directly (deterministic steps, prechecks), are evaluated here; an
+        # approved step declaration already counts.
+        if isinstance(program_caller, dict) or (
+            route is ToolRoute.ORCHESTRATION and orchestration_handler is not None
+        ):
             program_decision = workflow_decision or await self.evaluate_tool_call(
                 guardrails_tool_call, agent, session, registry
             )
@@ -1902,6 +1972,7 @@ class ToolRouter:
                     intaris=self.guardrails,
                     user_email=current_user_email.get() or session.user_email,
                     current_session=current_session,
+                    conversation_id=session.conversation_id,
                 )
             outcome = "success" if not result.is_error else "failure"
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome=outcome).inc()
@@ -1912,11 +1983,62 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
+        intaris_decided = False
+        if route is ToolRoute.ARTIFACT and artifact_call_evaluated(
+            tool_call.name, tool_call.arguments
+        ):
+            # Trash, restore and lifecycle rule writes change what people keep:
+            # Intaris decides first.
+            registered_tool = registry.get(tool_call.name)
+            validation_error = validate_tool_arguments(
+                tool_call.name,
+                tool_call.arguments,
+                schema=tool_input_schema(registered_tool.definition) if registered_tool else None,
+            )
+            if validation_error is not None:
+                TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="denied").inc()
+                return self._sanitize_result(
+                    tool_call.name,
+                    ToolResult(
+                        output=json.dumps(validation_error.as_tool_result()),
+                        is_error=True,
+                        metadata={"code": "invalid_tool_arguments"},
+                    ),
+                    50_000,
+                    call_id=cid,
+                    runtime_metadata=tool_call.runtime_metadata,
+                )
+            decision = (
+                workflow_decision
+                or program_decision
+                or await self.evaluate_tool_call(tool_call, agent, session, registry)
+            )
+            if decision.decision in {"deny", "escalate"}:
+                outcome = "denied" if decision.decision == "deny" else "escalated"
+                TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome=outcome).inc()
+                return self._sanitize_result(
+                    tool_call.name,
+                    ToolResult(
+                        output=decision.reasoning or "This change to Trash requires approval.",
+                        is_error=True,
+                        metadata={"evaluation": _evaluation_metadata(decision)},
+                    ),
+                    50_000,
+                    call_id=cid,
+                    runtime_metadata=tool_call.runtime_metadata,
+                )
+            # An agent without guardrails is approved without Intaris
+            # (capability-disabled); instance-wide rule writes refuse that
+            # (lifecycle_rule_tool). The flag is set here, never from the call.
+            intaris_decided = decision.source == "guardrails"
         if route is ToolRoute.ARTIFACT:
             artifact_runtime_metadata = dict(tool_call.runtime_metadata)
             artifact_runtime_metadata["conversation_id"] = session.conversation_id
             artifact_runtime_metadata["agent_id"] = session.agent_id
             artifact_runtime_metadata["session_id"] = session.session_id
+            # Lifecycle rule writes need a preview of the same draft in this turn.
+            artifact_runtime_metadata["turn_id"] = turn_id
+            artifact_runtime_metadata["intaris_decided"] = intaris_decided
             if self.tool_output_store is not None:
                 artifact_runtime_metadata["tool_output_store"] = self.tool_output_store
             result = await handle_artifact_tool(
@@ -1924,6 +2046,7 @@ class ToolRouter:
                 arguments=dict(tool_call.arguments),
                 comment_sharing=self._comment_sharing,
                 comment_actor_email=current_user_email.get() or session.user_email,
+                content_tools=self._content_tools,
                 write_participant=feedback_write,
                 source_tool_call_id=cid,
                 llm=self.llm,
@@ -2400,6 +2523,7 @@ class ToolRouter:
                         scheduler=self._scheduler,
                         user_email=current_user_email.get() or session.user_email,
                         agent_id=agent.agent_id if agent else None,
+                        creation_origin=tool_call.runtime_metadata.get("agent_creation_origin"),
                     )
             outcome = "success" if not result.is_error else "failure"
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome=outcome).inc()
@@ -2486,18 +2610,7 @@ class ToolRouter:
             or program_decision
             or await self.evaluate_tool_call(guardrails_tool_call, agent, session, registry)
         )
-        eval_meta = {
-            "decision": decision.decision,
-            "conflict_code": decision.conflict_code,
-            "reasoning": decision.reasoning,
-            "source": decision.source,
-            "risk": decision.risk,
-            "path": decision.path,
-            "latency_ms": decision.latency_ms,
-            "call_id": decision.call_id,
-            "session_status": decision.session_status,
-            "status_reason": decision.status_reason,
-        }
+        eval_meta = _evaluation_metadata(decision)
         if decision.decision == "deny":
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="denied").inc()
             denied_result = ToolResult(
@@ -2622,12 +2735,63 @@ class ToolRouter:
                 },
             }
         )
+        program_tool = is_skill_program_tool(registered_tool.definition)
+        program_secrets: list[str] = []
+        if program_tool:
+            # The approved skill tool call runs as a governed program: the
+            # executor receives python_execute with the pinned code.
+            dispatch = tool_call.runtime_metadata.get(SKILL_PROGRAM_DISPATCH_KEY)
+            if not isinstance(dispatch, dict) or not isinstance(
+                tool_call.runtime_metadata.get("program_runtime"), dict
+            ):
+                return self._sanitize_result(
+                    tool_call.name,
+                    SkillProgramUnavailable(
+                        "program_runtime_unavailable",
+                        "This program tool runs only from a chat or task turn that binds "
+                        "the program runtime.",
+                    ).result(),
+                    registered_tool.definition.max_result_size,
+                    call_id=cid,
+                    runtime_metadata=tool_call.runtime_metadata,
+                )
+            try:
+                secret_env = await resolve_skill_tool_credentials(
+                    session_factory=self._session_factory,
+                    credentials=self.credentials_provider,
+                    user_email=session.user_email,
+                    agent_id=agent.agent_id,
+                    declarations=dispatch["credentials"],
+                )
+            except CredentialAccessError as exc:
+                failure = self._credential_error_result(exc)
+                return self._sanitize_result(
+                    tool_call.name,
+                    failure.model_copy(
+                        update={
+                            "metadata": {
+                                **(failure.metadata or {}),
+                                "outcome_certainty": "known",
+                                "execution_state": "not_dispatched",
+                                "evaluation": eval_meta,
+                            }
+                        }
+                    ),
+                    registered_tool.definition.max_result_size,
+                    call_id=cid,
+                    runtime_metadata=tool_call.runtime_metadata,
+                )
+            program_secrets = list(secret_env.values())
+            scoped_tool_call = skill_program_dispatch_call(scoped_tool_call, dispatch, secret_env)
         if route is ToolRoute.DATA_SQL:
             from cognis.core.artifact_revisions import ContentActor
             from cognis.core.data_sql import controller_sql, sql_error
             from cognis.data_sql import executor_sql_required
 
             sql_args = dict(tool_call.arguments)
+            sql_initiated_by = (
+                workflow_step_scope.initiated_by if workflow_step_scope is not None else None
+            )
             packet_write = False
             if self._feedback_agents is not None and (
                 sql_args.get("commit") or sql_args.get("save_as")
@@ -2646,6 +2810,7 @@ class ToolRouter:
                     scoped_tool_call,
                     session,
                     executor,
+                    initiated_by=sql_initiated_by,
                     transaction_fence=transaction_fence,
                     before_send=before_executor_send,
                     on_sent=after_executor_send,
@@ -2663,6 +2828,7 @@ class ToolRouter:
                     ),
                     call_id=cid,
                     fence=transaction_fence,
+                    initiated_by=sql_initiated_by,
                 )
             return self._sanitize_result(
                 tool_call.name,
@@ -2673,7 +2839,7 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
-        provider_owned_program_tool = tool_call.name in PROGRAM_RUNTIME_TOOL_NAMES
+        provider_owned_program_tool = scoped_tool_call.name in PROGRAM_RUNTIME_TOOL_NAMES
         if registered_tool.handler is not None and not provider_owned_program_tool:
             try:
                 result = await self._execute_binary_capable_tool(
@@ -2726,7 +2892,7 @@ class ToolRouter:
                 result = controller_result
             else:
                 inner_timeout = registered_tool.definition.timeout_seconds
-                if tool_call.name == "python_execute":
+                if scoped_tool_call.name == "python_execute":
                     # ProgramRuntime and the approval-aware outer deadline own
                     # PTC timing; transport-level fixed timeouts must be disabled.
                     inner_timeout = 0
@@ -2740,10 +2906,13 @@ class ToolRouter:
                     before_send=before_executor_send,
                     on_sent=after_executor_send,
                 )
-                if tool_call.name == "python_execute":
+                if scoped_tool_call.name == "python_execute":
                     # PTC's active runtime budget is 330 seconds; a normal
                     # approval suspends that clock and has its own deadline.
+                    # A program tool may first wait for its dependency environment.
                     outer_timeout = PYTHON_EXECUTE_ACTIVE_TIMEOUT_SECONDS + 20
+                    if program_tool:
+                        outer_timeout += PROGRAM_ENVIRONMENT_PREPARE_SECONDS
                     deadline = _ProgramExecutionDeadline(float(outer_timeout))
                     self._program_execution_deadlines[cid] = deadline
                     try:
@@ -2775,6 +2944,8 @@ class ToolRouter:
                 write_participant=feedback_write,
             )
             result = await self._postprocess_tool_result(result, scoped_tool_call, session)
+            if program_tool:
+                result = skill_program_tool_result(result, program_secrets)
         except CredentialAccessError as exc:
             result = self._credential_error_result(exc)
         except ExecutorDeliveryError as exc:
@@ -2919,6 +3090,9 @@ class ToolRouter:
                     write_participant=feedback_write,
                 )
                 result = await self._postprocess_tool_result(result, tool_call, session)
+                if is_skill_program_tool(registered_tool.definition):
+                    # The executor reports the program runtime's result.
+                    result = skill_program_tool_result(result)
         except CredentialAccessError as exc:
             # Match ordinary execution: the credential error still flows through
             # sanitization so bounds and trust wrapping are applied uniformly.
@@ -3441,6 +3615,12 @@ class ToolRouter:
                     "www_authenticate": exc.www_authenticate,
                     "authorization_challenge": exc.authorization_challenge,
                     "retryable": exc.timed_out,
+                    # A call that timed out may still have run on the server.
+                    **(
+                        {"outcome_certainty": "unknown"}
+                        if exc.timed_out and exc.phase == "call_tool"
+                        else {}
+                    ),
                 },
             )
         finally:
@@ -3634,6 +3814,7 @@ class ToolRouter:
         session: SessionModel,
         executor: Any,
         *,
+        initiated_by: str | None,
         transaction_fence: DocumentWriteFence | None,
         before_send: Any,
         on_sent: Any,
@@ -3689,6 +3870,7 @@ class ToolRouter:
             fence=transaction_fence,
             execute=execute,
             executor_id=executor.executor_id,
+            initiated_by=initiated_by,
         )
 
     async def _execute_binary_capable_tool(
@@ -3947,6 +4129,15 @@ class ToolRouter:
         if tool_call.name == "artifact_publish":
             # Reject before the executor reads or uploads the file.
             published_artifact_purpose(arguments.get("purpose"))
+            if "labels" in arguments:
+                try:
+                    validate_labels(arguments["labels"])
+                except LabelError as exc:
+                    raise ValueError(exc.message) from exc
+                if arguments.get("draft") or str(arguments.get("supersedes") or "").startswith(
+                    "drf_"
+                ):
+                    raise ValueError("labels apply to published documents, not drafts.")
         if tool_call.name == "artifact_publish" and str(
             arguments.get("supersedes") or ""
         ).startswith("art_"):
@@ -4694,6 +4885,7 @@ class ToolRouter:
                     accessor_session_id=accessor_session_id,
                 )
             await record_deliverable_access(self._session_factory, ref)
+            note_content_access("deliverable", ref.artifact_id, "agent")
             from cognis.core.content_refs import deliverable_authoring_source
 
             return deliverable_authoring_source(ref).content_bytes.decode("utf-8")
@@ -4709,6 +4901,7 @@ class ToolRouter:
         content, _ = await self.artifact_store.async_load(
             row.namespace, row.object_id, row.filename
         )
+        note_content_access("artifact", row.artifact_id, "agent")
         return str(content.decode("utf-8", errors="replace"))
 
     async def _binary_download_descriptor(
@@ -4736,6 +4929,7 @@ class ToolRouter:
                     artifact_id, session.user_email, **scope
                 )
             await record_deliverable_access(self._session_factory, ref)
+            note_content_access("deliverable", ref.artifact_id, "agent")
             source = deliverable_authoring_source(ref)
             return DownloadDescriptor(
                 url=build_deliverable_public_url(self.artifact_store, source, ttl_seconds=1800),
@@ -4817,6 +5011,7 @@ class ToolRouter:
                     accessor_session_id=accessor_session_id,
                 )
             await record_deliverable_access(self._session_factory, ref)
+            note_content_access("deliverable", ref.artifact_id, "agent")
             return ref.content_bytes, ref.mime_type, ref.filename
         row = await self._get_accessible_artifact_record(
             artifact_id,
@@ -4830,6 +5025,7 @@ class ToolRouter:
         content, mime_type = await self.artifact_store.async_load(
             row.namespace, row.object_id, row.filename
         )
+        note_content_access("artifact", row.artifact_id, "agent")
         return content, mime_type, row.filename
 
     async def _get_accessible_content_ref_metadata(
@@ -4938,6 +5134,7 @@ class ToolRouter:
                     accessor_session_id=accessor_session_id,
                 )
             await record_deliverable_access(self._session_factory, ref)
+            note_content_access("deliverable", ref.artifact_id, "agent")
             return build_deliverable_public_url(
                 self.artifact_store,
                 ref,
@@ -4956,6 +5153,7 @@ class ToolRouter:
             row.filename,
             ttl_seconds=ttl_seconds,
         )
+        note_content_access("artifact", row.artifact_id, "agent")
         return str(url)
 
     async def _load_text_artifact(self, artifact_id: str, user_email: str) -> str:
@@ -4988,6 +5186,7 @@ class ToolRouter:
         content, content_type = await self.artifact_store.async_load(
             row.namespace, row.object_id, row.filename
         )
+        note_content_access("artifact", row.artifact_id, "agent")
         return content, content_type, row.filename
 
     async def _get_accessible_artifact_record(
@@ -5263,6 +5462,16 @@ class ToolRouter:
             value = arguments.get(name)
             return value.strip() if isinstance(value, str) and value.strip() else None
 
+        if "labels" in arguments:
+            from cognis.tools.builtin.artifact_tools import labels_write_participant
+
+            # Validated before the executor read the file (_prepare_local_tool_call).
+            write_participant = labels_write_participant(
+                validate_labels(arguments["labels"]),
+                user_email=session.user_email,
+                agent_id=session.agent_id,
+                inner=write_participant,
+            )
         row, view = await write_artifact_document(
             session_factory=self._session_factory,
             artifact_store=self.artifact_store,
@@ -5352,8 +5561,9 @@ class ToolRouter:
             artifact_id, namespace, filename = staged.artifact_id, staged.namespace, staged.filename
             mime_type, size_bytes, content_hash = staged.mime_type, staged.size_bytes, staged.sha256
             kind = _kind_for_mime_type(mime_type)
+            stored_bytes: int | None = None
         else:
-            await self.artifact_store.async_save(
+            stored_bytes = await self.artifact_store.async_save(
                 namespace, artifact_id, filename, content, mime_type, owner_email=session.user_email
             )
         async with self._session_factory() as db_session:
@@ -5384,6 +5594,7 @@ class ToolRouter:
                     kind=kind.value,
                     mime_type=mime_type,
                     size_bytes=size_bytes,
+                    stored_bytes=stored_bytes,
                     status="attached",
                     expires_at=None,
                     content_hash=content_hash,

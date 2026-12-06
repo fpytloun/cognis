@@ -7,6 +7,11 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.core.gate_conditions import validate_gate_conditions
+from cognis.core.workflow_rendering import (
+    WorkflowRenderer,
+    WorkflowRenderError,
+    has_template_syntax,
+)
 from cognis.logging import get_logger
 from cognis.models.workflow import (
     CompletionConfig,
@@ -1125,6 +1130,16 @@ def _validate_workflow(workflow: Workflow) -> None:
         if step.name in seen_names:
             raise ValueError(f"Duplicate step name: {step.name!r}")
         seen_names.add(step.name)
+        if step.type == "run" and has_template_syntax(step.prompt or ""):
+            try:
+                WorkflowRenderer().validate_template(step.prompt)
+            except WorkflowRenderError as exc:
+                cause = f": {exc.__cause__}" if exc.__cause__ is not None else ""
+                raise ValueError(
+                    f"Step {step.name!r} prompt is rendered as a workflow template and is "
+                    f"not valid ({exc}{cause}). Wrap literal braces in "
+                    "{% raw %}...{% endraw %}."
+                ) from exc
 
         # Validate input source references point to earlier steps
         resolved_sources = resolve_source_names(step, i, workflow.steps)

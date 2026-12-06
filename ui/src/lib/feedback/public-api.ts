@@ -94,7 +94,7 @@ export class PublicFeedbackClient {
   content(): Promise<PublicFeedbackContent> { return this.request('source'); }
   data(): DocumentDataClient {
     return {
-      evaluate: (params, page) => this.request(`data?${new URLSearchParams({ params: JSON.stringify(params), ...(page ? { page } : {}) })}`),
+      evaluate: (params, page) => this.request(`data?${new URLSearchParams({ params: JSON.stringify(params), ...(page ? { page } : {}), choices: 'shared' })}`),
       details: () => this.request('details'),
       definition: () => this.request('definition'),
       customSource: artifactId => this.request(`custom-sources/${encodeURIComponent(artifactId)}`),
