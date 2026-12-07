@@ -1,0 +1,146 @@
+site_name: Cognis
+site_description: Cloud-native Agent OS for self-hosted AI agents.
+site_url: https://fpytloun.github.io/cognis/
+repo_url: https://github.com/fpytloun/cognis
+repo_name: fpytloun/cognis
+edit_uri: edit/main/docs/
+copyright: Business Source License 1.1
+
+docs_dir: docs
+site_dir: site
+strict: true
+
+# The site publishes user guides only. Specifications, implementation and
+# development notes, wireframes, working captures and contributor-only guides
+# stay in the repository; links to them are rewritten to GitHub by the hook.
+exclude_docs: |
+  /*.md
+  !/index.md
+  /specs/
+  /implementation/
+  /development/
+  /migrations/
+  /wireframes/
+  /screenshots/
+  /assets/README.md
+  /assets/diagrams/
+  /showcase/apps.yml
+  /guide/brand-assets.md
+  /guide/evaluation-retries.md
+  /guide/ha-e2e.md
+  /guide/historical-tool-output.md
+  /guide/macos-companion.md
+  /guide/model-support-preflight.md
+  /guide/shell-target-evidence.md
+  /guide/signal-delivery-failures.md
+  /guide/task-queue-wakeups.md
+
+hooks:
+  - scripts/docs_site_hooks.py
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+    absolute_links: warn
+  links:
+    not_found: warn
+    absolute_links: info
+    unrecognized_links: warn
+    anchors: warn
+
+theme:
+  name: material
+  logo: brand/cognis-mark-color.svg
+  favicon: brand/cognis-mark-color.svg
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue grey
+      accent: light blue
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue grey
+      accent: light blue
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+extra_css:
+  - assets/site/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - guide/getting-started.md
+      - guide/local-compose.md
+      - guide/architecture.md
+      - guide/configuring-providers.md
+      - guide/creating-agents.md
+      - guide/agent-hooks.md
+      - guide/customizing-your-harness.md
+      - guide/security-and-privacy.md
+  - Guides:
+      - Workspace:
+          - guide/using-chat.md
+          - guide/chat-modes.md
+          - guide/actionable-approvals.md
+          - guide/context-management.md
+          - guide/search-shortcuts.md
+          - guide/projects.md
+          - guide/appearance.md
+      - Work:
+          - guide/managing-tasks.md
+          - guide/schedules.md
+          - guide/journal.md
+          - guide/workflows.md
+          - guide/tools-and-skills.md
+          - guide/content-and-sharing.md
+          - guide/work-feedback.md
+      - Rich deliverables:
+          - guide/rich-deliverables.md
+          - guide/rich-deliverable-composition.md
+          - guide/rich-deliverable-blocks-layout.md
+          - guide/rich-deliverable-blocks-data.md
+      - Media:
+          - guide/recordings.md
+          - guide/speech.md
+          - guide/video.md
+      - Usage:
+          - guide/usage-accounting.md
+          - guide/chat-usage.md
+  - Operations:
+      - guide/settings.md
+      - guide/inference-api.md
+      - guide/executors.md
+      - guide/macos-executor.md
+      - guide/channels.md
+      - guide/deployment.md
+      - guide/high-availability.md
+      - guide/troubleshooting.md
+  - Showcase:
+      - showcase/index.md
+      - Product tour: guide/showcase.md
+  - Changelog: https://github.com/fpytloun/cognis/blob/main/CHANGELOG.md

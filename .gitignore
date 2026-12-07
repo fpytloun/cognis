@@ -31,3 +31,4 @@ cognis/ui_dist/
 ui/build-apple/
 ui/.svelte-kit-apple/
 ui/build-apple-manifest.json
+/site/

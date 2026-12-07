@@ -1,0 +1,29 @@
+# Showcase gallery entries, rendered on docs/showcase/index.md.
+#
+# To add a demo:
+#   1. Export the Rich document as offline HTML (document menu Download -> Single HTML, or
+#      GET /api/v1/deliverables/{id}/download.html) and save it as
+#      docs/showcase/apps/<name>.html. The file is published unchanged.
+#   2. Optionally add a screenshot, e.g. docs/showcase/screenshots/<name>.webp.
+#   3. Add an entry below. Paths are relative to docs/showcase/.
+#
+# Example:
+#   - file: car-service-book.html
+#     title: Car service book
+#     description: Service history, upcoming maintenance and costs for a family garage.
+#     screenshot: screenshots/car-service-book.webp
+#
+# Demos must contain synthetic data only.
+apps:
+  - file: car-service-book.html
+    title: Car service book
+    description: Costs, service history, inspection and oil-change status for two family cars, with a page per car.
+    screenshot: screenshots/car-service-book.webp
+  - file: home-coffee.html
+    title: Home coffee
+    description: Coffee stock and how long it lasts, consumption from weighings, spending and ratings of every bag.
+    screenshot: screenshots/home-coffee.webp
+  - file: family-finance.html
+    title: Family finance
+    description: Balances and obligations, cash flow, spending by category, debts, a house-build budget and assets.
+    screenshot: screenshots/family-finance.webp

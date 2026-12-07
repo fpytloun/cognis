@@ -1,0 +1,6 @@
+.showcase-gallery img {
+  border-radius: 0.3rem;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  width: 100%;
+}

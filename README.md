@@ -117,7 +117,8 @@ installable mobile app.
   <img src="docs/assets/screenshots/pwa-chat.webp" alt="Mobile chat with file edits and command activity" width="32%" />
 </p>
 
-[See the complete product showcase](docs/guide/showcase.md). Compare the
+[See the complete product showcase](docs/guide/showcase.md) and the
+[documentation site](https://fpytloun.github.io/cognis/). Compare the
 [appearance families in Light and Dark](docs/guide/appearance.md#appearance-gallery).
 
 ## Features
@@ -391,6 +392,11 @@ Still ahead:
 - Broader multi-replica and multi-user production hardening
 
 ## Documentation
+
+Read the documentation online at
+[fpytloun.github.io/cognis](https://fpytloun.github.io/cognis/), including
+[live demos](https://fpytloun.github.io/cognis/showcase/) of documents built
+in Cognis. The same guides live in this repository:
 
 - [Documentation Index](docs/README.md)
 - [Getting Started](docs/guide/getting-started.md)
