@@ -33,6 +33,26 @@ jobs:
       - name: Install MkDocs
         run: pip install -r requirements-docs.txt
       - uses: actions/configure-pages@v6
+      # The live apps are 20 to 25 MB each, so they live in a release, not in git. Any failure
+      # (no showcase release, a missing asset, a checksum mismatch) fails the build; the gallery
+      # hook fails it too when an entry's live file is absent.
+      - name: Download live apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName,createdAt,isDraft \
+            --jq '[.[] | select((.isDraft | not) and (.tagName | startswith("showcase-")))] | sort_by(.createdAt) | last | .tagName // empty')"
+          if [ -z "$tag" ]; then
+            echo "::error::No showcase-* release found"
+            exit 1
+          fi
+          echo "Live apps from release $tag"
+          mkdir -p docs/showcase/live
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir docs/showcase/live \
+            --pattern '*.html' --pattern SHA256SUMS
+          (cd docs/showcase/live && sha256sum --check --strict SHA256SUMS && rm SHA256SUMS)
       - name: Build site
         env:
           NO_MKDOCS_2_WARNING: "1"

@@ -1,14 +1,21 @@
 # Showcase gallery entries, rendered on docs/showcase/index.md.
 #
-# To add a demo:
-#   1. Export the Rich document as offline HTML (document menu Download -> Single HTML, or
-#      GET /api/v1/deliverables/{id}/download.html) and save it as
-#      docs/showcase/apps/<name>.html. The file is published unchanged.
-#   2. Optionally add a screenshot, e.g. docs/showcase/screenshots/<name>.webp.
-#   3. Add an entry below. Paths are relative to docs/showcase/.
+# Each entry has a static snapshot (`file`), a live app (`live`), or both:
+#   - `file` is a small offline HTML export (document menu Download -> Single HTML, or
+#     GET /api/v1/deliverables/{id}/download.html), saved as docs/showcase/apps/<name>.html and
+#     published unchanged. It shows the default view and works as the quick preview.
+#   - `live` is a full live-app export (Download -> Live app, or
+#     GET /api/v1/deliverables/{id}/download-live.html). It is 20 to 25 MB, so it is not committed:
+#     publish it as an asset of a new `showcase-YYYY-MM-DD` GitHub release (a prerelease with
+#     latest=false, together with a SHA256SUMS file). The docs workflow downloads the assets of the
+#     newest `showcase-*` release into docs/showcase/live/ before the build, and the build fails
+#     when an entry's file is missing. Never reuse or move a showcase tag; refresh with a new one.
+#   - `screenshot` (optional) is a card image such as docs/showcase/screenshots/<name>.webp.
+# Paths are relative to docs/showcase/.
 #
 # Example:
 #   - file: car-service-book.html
+#     live: car-service-book.html
 #     title: Car service book
 #     description: Service history, upcoming maintenance and costs for a family garage.
 #     screenshot: screenshots/car-service-book.webp
@@ -16,14 +23,21 @@
 # Demos must contain synthetic data only.
 apps:
   - file: car-service-book.html
+    live: car-service-book.html
     title: Car service book
-    description: Costs, service history, inspection and oil-change status for two family cars, with a page per car.
+    description: Costs, service history, inspection and oil-change status for two family cars, with a page per car. In the live app you can search the service book.
     screenshot: screenshots/car-service-book.webp
   - file: home-coffee.html
+    live: coffee.html
     title: Home coffee
-    description: Coffee stock and how long it lasts, consumption from weighings, spending and ratings of every bag.
+    description: Coffee stock and how long it lasts, consumption from weighings, spending and ratings of every bag. In the live app you can search and filter the coffees.
     screenshot: screenshots/home-coffee.webp
   - file: family-finance.html
+    live: family-finance.html
     title: Family finance
-    description: Balances and obligations, cash flow, spending by category, debts, a house-build budget and assets.
+    description: Balances and obligations, cash flow, spending by category, debts, a house-build budget and assets. In the live app you can search the transactions.
     screenshot: screenshots/family-finance.webp
+  - live: family-tree.html
+    title: Family tree
+    description: An invented family over six generations, with the tree, people, families, places, a map and anniversaries. Search for a person, follow the tree and open profiles. The map loads its tiles from OpenStreetMap when you are online.
+    screenshot: screenshots/family-tree.webp

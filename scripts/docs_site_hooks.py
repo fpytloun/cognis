@@ -3,7 +3,8 @@
 - Relative links to repository content that the site does not publish
   (specifications, deployment files, contributor guides) point to GitHub,
   the same rule the in-app docs apply.
-- The showcase gallery is rendered from docs/showcase/apps.yml.
+- The showcase gallery is rendered from docs/showcase/apps.yml. Live-app exports are release
+  assets that the docs workflow downloads into docs/showcase/live/ before the build.
 - The brand mark is served from ui/static/brand without a copy in docs/.
 """
 
@@ -109,9 +110,18 @@ def _render_gallery(docs_dir: Path, files: Files) -> str:
     for index, app in enumerate(apps):
         title = _required_text(app, "title", index)
         description = _required_text(app, "description", index)
-        file = _required_text(app, "file", index)
-        href = f"apps/{file}"
-        _require_file(files, f"showcase/{href}", index)
+        # `file` is the small static snapshot, `live` the full live-app export. At least one is
+        # required; the live files are downloaded into docs/showcase/live/ before the build.
+        file = app.get("file")
+        live = app.get("live")
+        if not file and not live:
+            raise PluginError(f"{GALLERY_DATA} entry {index + 1} needs a 'file' or a 'live' entry")
+        live_href = f"live/{live}" if live else None
+        if live_href:
+            _require_file(files, f"showcase/{live_href}", index)
+        href = f"apps/{file}" if file else live_href
+        if file:
+            _require_file(files, f"showcase/{href}", index)
         screenshot = app.get("screenshot")
         if screenshot:
             _require_file(files, f"showcase/{screenshot}", index)
@@ -121,6 +131,12 @@ def _render_gallery(docs_dir: Path, files: Files) -> str:
         else:
             cards.append(f"-   **[{title}]({href})**")
         cards.extend(["", f"    {description}", ""])
+        if live_href:
+            megabytes = round((docs_dir / "showcase" / live_href).stat().st_size / 1_000_000)
+            links = f"    **[Live app]({live_href})**, about {megabytes} MB, runs entirely in your browser"
+            if file:
+                links += f" · [Quick preview]({href})"
+            cards.extend([links, ""])
     cards.append("</div>")
     return "\n".join(cards) + "\n"
 
