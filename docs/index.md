@@ -5,7 +5,7 @@ hide:
 ---
 
 <p align="center">
-  <img src="brand/cognis-mark-color.svg" alt="" width="96" height="96" />
+  <img class="off-glb" src="brand/cognis-mark-color.svg" alt="" width="96" height="96" />
 </p>
 
 # Cognis
@@ -18,13 +18,13 @@ expose real work. Use it at your desk, at home, or from your phone.
 [See live demos](showcase/index.md){ .md-button }
 [GitHub](https://github.com/fpytloun/cognis){ .md-button }
 
-<p align="center">
-  <a href="https://youtu.be/fjPwNEow7h4">
-    <img src="assets/images/cognis-video-poster.webp" alt="Watch the Cognis overview video (2 minutes)" width="960" />
+<div class="promo-video">
+  <a class="promo-video__play" href="https://youtu.be/fjPwNEow7h4" aria-label="Play the Cognis overview (2 minutes)">
+    <img class="off-glb" src="assets/images/cognis-video-poster.webp" alt="" width="1280" height="720" />
+    <span aria-hidden="true">▶</span>
   </a>
-  <br />
-  <sub><a href="https://youtu.be/fjPwNEow7h4">Watch the 2-minute overview on YouTube</a></sub>
-</p>
+</div>
+<p align="center"><sub><a href="https://youtu.be/fjPwNEow7h4">Watch the 2-minute overview on YouTube</a></sub></p>
 
 Cognis separates the **controller** from **executors**. The controller is the
 brain: it owns users, agents, conversations, workflows, memory context,
@@ -61,9 +61,8 @@ Cognis works with companion services for memory and guardrails:
 ## A look inside
 
 The screenshots use Lumen, a fictional lighting company with a crew of four
-agents. The [product tour](guide/showcase.md) walks through the whole
-workspace, and the [live demos](showcase/index.md) are real Cognis documents
-you can open in your browser.
+agents. Explore the workspace in the [product tour](showcase/index.md#product-tour),
+or open real Cognis exports in the [live demos](showcase/index.md).
 
 ![Cognis dashboard with agents, upcoming schedules, finished tasks and conversations waiting for review](assets/screenshots/dashboard.webp)
 

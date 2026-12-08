@@ -9,6 +9,7 @@ on:
       - requirements-docs.txt
       - scripts/docs_site_hooks.py
       - ui/static/brand/**
+      - ui/src/lib/components/rich/fonts/**
       - .github/workflows/docs-pages.yml
   workflow_dispatch:
 

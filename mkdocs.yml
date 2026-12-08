@@ -51,6 +51,7 @@ validation:
 
 theme:
   name: material
+  font: false
   logo: brand/cognis-mark-color.svg
   favicon: brand/cognis-mark-color.svg
   features:
@@ -62,23 +63,37 @@ theme:
     - search.highlight
     - content.code.copy
   palette:
+    - media: "(prefers-color-scheme)"
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: blue grey
-      accent: light blue
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-night
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: blue grey
-      accent: light blue
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-sunny
-        name: Switch to light mode
+        name: Switch to system preference
+
+plugins:
+  - search
+  - glightbox:
+      background: var(--md-default-bg-color)
 
 extra_css:
   - assets/site/extra.css
+
+extra_javascript:
+  - assets/site/promo-video.js
 
 markdown_extensions:
   - admonition
@@ -140,7 +155,5 @@ nav:
       - guide/deployment.md
       - guide/high-availability.md
       - guide/troubleshooting.md
-  - Showcase:
-      - showcase/index.md
-      - Product tour: guide/showcase.md
+  - Showcase: showcase/index.md
   - Changelog: https://github.com/fpytloun/cognis/blob/main/CHANGELOG.md

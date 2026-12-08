@@ -5,7 +5,7 @@
   the same rule the in-app docs apply.
 - The showcase gallery is rendered from docs/showcase/apps.yml. Live-app exports are release
   assets that the docs workflow downloads into docs/showcase/live/ before the build.
-- The brand mark is served from ui/static/brand without a copy in docs/.
+- The brand mark and licensed reader fonts are served from ui/ without copies in docs/.
 """
 
 from __future__ import annotations
@@ -13,17 +13,23 @@ from __future__ import annotations
 import html
 import posixpath
 import re
+from importlib.resources import files as package_files
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import yaml
 from mkdocs.config.defaults import MkDocsConfig
 from mkdocs.exceptions import PluginError
 from mkdocs.structure.files import File, Files
 from mkdocs.structure.pages import Page
+from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 GITHUB_URL = "https://github.com/fpytloun/cognis"
 BRAND_MARK = "brand/cognis-mark-color.svg"
+READER_FONTS = "lib/components/rich/fonts"
+FONT_ASSETS = ("archivo.woff2", "jetbrains-mono.woff2", "Archivo-OFL.txt", "JetBrainsMono-OFL.txt")
+CHANGELOG_URL = f"{GITHUB_URL}/blob/main/CHANGELOG.md"
 GALLERY_PAGE = "showcase/index.md"
 GALLERY_MARKER = "<!-- showcase-gallery -->"
 GALLERY_DATA = "showcase/apps.yml"
@@ -45,7 +51,7 @@ def on_config(config: MkDocsConfig) -> MkDocsConfig:
 
 
 def on_files(files: Files, config: MkDocsConfig) -> Files:
-    """Publish the brand mark used as logo and favicon."""
+    """Publish the brand mark and the exact fonts and licences shipped by the reader."""
 
     files.append(
         File.generated(
@@ -53,6 +59,18 @@ def on_files(files: Files, config: MkDocsConfig) -> Files:
             BRAND_MARK,
             abs_src_path=str(_repo_root / "ui" / "static" / BRAND_MARK),
         )
+    )
+    for name in FONT_ASSETS:
+        files.append(
+            File.generated(
+                config,
+                f"assets/site/fonts/{name}",
+                abs_src_path=str(_repo_root / "ui" / "src" / READER_FONTS / name),
+            )
+        )
+    notice = package_files("mkdocs_glightbox").joinpath("glightbox/LICENSE.md")
+    files.append(
+        File.generated(config, "assets/site/GLightbox-LICENSE.txt", content=notice.read_bytes())
     )
     return files
 
@@ -74,6 +92,57 @@ def on_page_markdown(markdown: str, page: Page, config: MkDocsConfig, files: Fil
             raise PluginError(f"{GALLERY_PAGE} lacks the {GALLERY_MARKER} marker")
         markdown = markdown.replace(GALLERY_MARKER, _render_gallery(Path(config.docs_dir), files))
     return markdown
+
+
+def on_page_content(content: str, page: Page, config: MkDocsConfig, files: Files) -> str:
+    """Set new-tab attributes on content links leaving the docs reader."""
+    site = urlsplit(config.site_url)
+    prefix = site.path.rstrip("/") + "/"
+    base = urljoin(config.site_url, page.url)
+    body = LexborHTMLParser(content).body
+    for anchor in body.css("a[href]"):
+        href = anchor.attrs["href"].strip()
+        if not href or href.startswith("#"):
+            continue
+        url = urlsplit(urljoin(base, href))
+        demo = url.path.endswith(".html") and url.path.startswith(
+            (prefix + "showcase/apps/", prefix + "showcase/live/")
+        )
+        within_site = url.netloc == site.netloc and (
+            url.path == prefix.rstrip("/") or url.path.startswith(prefix)
+        )
+        if url.scheme in ("http", "https") and (not within_site or demo):
+            _new_tab(anchor)
+    return body.inner_html
+
+
+def _new_tab(anchor: LexborNode) -> None:
+    rel = dict.fromkeys(anchor.attrs.get("rel", "").split())
+    rel.pop("opener", None)
+    anchor.attrs["target"] = "_blank"
+    rel["noopener"] = None
+    anchor.attrs["rel"] = " ".join(rel)
+
+
+def _chrome_links(output: str, repo_url: str | None, edit_url: str | None = None) -> str:
+    tree = LexborHTMLParser(output)
+    for anchor in tree.css(
+        "a.md-source[href], a.md-tabs__link[href], a.md-nav__link[href], a.md-content__button[href]"
+    ):
+        href = anchor.attrs["href"]
+        if href in (repo_url, CHANGELOG_URL, edit_url):
+            _new_tab(anchor)
+    return tree.html
+
+
+def on_post_page(output: str, page: Page, config: MkDocsConfig) -> str:
+    """Handle only project-owned links emitted by Material's page template."""
+    return _chrome_links(output, config.repo_url, page.edit_url)
+
+
+def on_post_template(output: str, template_name: str, config: MkDocsConfig) -> str:
+    """Apply the same chrome pass to the standalone error page."""
+    return _chrome_links(output, config.repo_url) if template_name == "404.html" else output
 
 
 def _site_or_github_target(source: str, target: str, files: Files) -> str:
@@ -107,7 +176,6 @@ def _render_gallery(docs_dir: Path, files: Files) -> str:
             "    The first interactive demos will appear here shortly.\n"
         )
     cards = ['<div class="grid cards showcase-gallery" markdown>', ""]
-    new_tab = '{ target="_blank" rel="noopener" }'
     for index, app in enumerate(apps):
         title = _required_text(app, "title", index)
         description = _required_text(app, "description", index)
@@ -127,18 +195,18 @@ def _render_gallery(docs_dir: Path, files: Files) -> str:
         if screenshot:
             _require_file(files, f"showcase/{screenshot}", index)
             cards.append(
-                f"-   [![{html.escape(title)}]({screenshot}){{ loading=lazy }}]({href}){new_tab}"
+                f"-   [![{html.escape(title)}]({screenshot}){{ .off-glb loading=lazy }}]({href})"
             )
             cards.append("")
-            cards.append(f"    **[{title}]({href}){new_tab}**")
+            cards.append(f"    **[{title}]({href})**")
         else:
-            cards.append(f"-   **[{title}]({href}){new_tab}**")
+            cards.append(f"-   **[{title}]({href})**")
         cards.extend(["", f"    {description}", ""])
         if live_href:
             megabytes = round((docs_dir / "showcase" / live_href).stat().st_size / 1_000_000)
-            links = f"    **[Live app]({live_href}){new_tab}**, about {megabytes} MB, runs entirely in your browser"
+            links = f"    **[Live app]({live_href})**, about {megabytes} MB, runs entirely in your browser"
             if file:
-                links += f" · [Snapshot]({href}){new_tab}"
+                links += f" · [Snapshot]({href})"
             cards.extend([links, ""])
     cards.append("</div>")
     return "\n".join(cards) + "\n"
