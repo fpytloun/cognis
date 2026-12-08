@@ -12,6 +12,19 @@
 }
 
 /* Porcelain palettes: ui/src/lib/theme/porcelain.css. */
+html {
+  --cognis-page-bg: #f9f9fa;
+  background-color: var(--cognis-page-bg);
+  color-scheme: light;
+}
+html:has(> body[data-md-color-scheme="slate"]) {
+  --cognis-page-bg: #111213;
+  color-scheme: dark;
+}
+body {
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
 body[data-md-color-scheme] {
   --cognis-surface: #fff;
   --cognis-control-border: #d4d4d5;
@@ -19,7 +32,7 @@ body[data-md-color-scheme] {
   --cognis-action-hover: #10513f;
   --cognis-accent-subtle: #e2e6e4;
   --cognis-on-action: #fff;
-  --md-default-bg-color: #f9f9fa;
+  --md-default-bg-color: var(--cognis-page-bg);
   --md-default-fg-color: #18191a;
   --md-default-fg-color--light: #424344;
   --md-default-fg-color--lighter: #606162;
@@ -34,7 +47,6 @@ body[data-md-color-scheme="slate"] {
   --cognis-action-hover: #93d1b5;
   --cognis-accent-subtle: #2b302d;
   --cognis-on-action: #111814;
-  --md-default-bg-color: #111213;
   --md-default-fg-color: #eeeff0;
   --md-default-fg-color--light: #c1c2c3;
   --md-default-fg-color--lighter: #a2a3a4;
@@ -64,7 +76,11 @@ body[data-md-color-primary="custom"] {
 }
 body ::selection { background-color: var(--cognis-accent-subtle); color: var(--md-default-fg-color); }
 .md-progress { background-color: var(--cognis-action); }
-.md-footer { border-block-start: 1px solid var(--md-default-fg-color--lightest); }
+.md-footer {
+  border-block-start: 1px solid var(--md-default-fg-color--lightest);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.md-header { padding-top: env(safe-area-inset-top); }
 .md-header .md-header__title { margin-inline-start: .35rem; }
 
 @media screen and (max-width: 76.234375em) {

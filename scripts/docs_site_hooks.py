@@ -124,8 +124,16 @@ def _new_tab(anchor: LexborNode) -> None:
     anchor.attrs["rel"] = " ".join(rel)
 
 
-def _chrome_links(output: str, repo_url: str | None, edit_url: str | None = None) -> str:
+def _site_chrome(output: str, repo_url: str | None, edit_url: str | None = None) -> str:
     tree = LexborHTMLParser(output)
+    if viewport := tree.css_first('head meta[name="viewport"]'):
+        viewport.attrs["content"] += ",viewport-fit=cover"
+        # Material initially renders its light palette; its script takes over on load.
+        tag = tree.create_node("meta")
+        tag.attrs["name"] = "theme-color"
+        tag.attrs["content"] = "#f9f9fa"
+        tag.attrs["id"] = "docs-theme-color"
+        viewport.insert_after(tag)
     for anchor in tree.css(
         "a.md-source[href], a.md-tabs__link[href], a.md-nav__link[href], a.md-content__button[href]"
     ):
@@ -136,13 +144,13 @@ def _chrome_links(output: str, repo_url: str | None, edit_url: str | None = None
 
 
 def on_post_page(output: str, page: Page, config: MkDocsConfig) -> str:
-    """Handle only project-owned links emitted by Material's page template."""
-    return _chrome_links(output, config.repo_url, page.edit_url)
+    """Set browser chrome metadata and mark project-owned links from the template."""
+    return _site_chrome(output, config.repo_url, page.edit_url)
 
 
 def on_post_template(output: str, template_name: str, config: MkDocsConfig) -> str:
-    """Apply the same chrome pass to the standalone error page."""
-    return _chrome_links(output, config.repo_url) if template_name == "404.html" else output
+    """Apply the same chrome pass to Material's error page."""
+    return _site_chrome(output, config.repo_url) if template_name == "404.html" else output
 
 
 def _site_or_github_target(source: str, target: str, files: Files) -> str:

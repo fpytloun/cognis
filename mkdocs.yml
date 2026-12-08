@@ -93,6 +93,7 @@ extra_css:
   - assets/site/extra.css
 
 extra_javascript:
+  - assets/site/theme-color.js
   - assets/site/promo-video.js
 
 markdown_extensions:
