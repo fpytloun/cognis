@@ -12,11 +12,12 @@
 }
 
 /* Porcelain palettes: ui/src/lib/theme/porcelain.css. */
-body {
+body[data-md-color-scheme] {
   --cognis-surface: #fff;
   --cognis-control-border: #d4d4d5;
   --cognis-action: #176a55;
   --cognis-action-hover: #10513f;
+  --cognis-accent-subtle: #e2e6e4;
   --cognis-on-action: #fff;
   --md-default-bg-color: #f9f9fa;
   --md-default-fg-color: #18191a;
@@ -31,6 +32,7 @@ body[data-md-color-scheme="slate"] {
   --cognis-control-border: #68696a;
   --cognis-action: #77be9f;
   --cognis-action-hover: #93d1b5;
+  --cognis-accent-subtle: #2b302d;
   --cognis-on-action: #111814;
   --md-default-bg-color: #111213;
   --md-default-fg-color: #eeeff0;
@@ -46,16 +48,30 @@ body[data-md-color-primary="custom"] {
   --cognis-reader-font: Archivo, Arial, system-ui, sans-serif;
   --md-typeset-a-color: var(--cognis-action);
   --md-accent-fg-color: var(--cognis-action-hover);
+  --md-accent-fg-color--transparent: var(--cognis-accent-subtle);
+  --md-primary-fg-color--light: var(--cognis-surface);
+  --md-primary-fg-color--dark: var(--md-primary-fg-color);
   --md-primary-bg-color: var(--md-default-fg-color);
   --md-primary-bg-color--light: var(--md-default-fg-color--light);
   --md-accent-bg-color: var(--cognis-on-action);
   --md-typeset-color: var(--md-default-fg-color);
+  --md-typeset-mark-color: var(--cognis-accent-subtle);
   --md-footer-bg-color: var(--md-primary-fg-color);
-  --md-footer-bg-color--dark: var(--md-code-bg-color);
+  --md-footer-bg-color--dark: var(--md-footer-bg-color);
   --md-footer-fg-color: var(--md-default-fg-color);
   --md-footer-fg-color--light: var(--md-default-fg-color--light);
   --md-footer-fg-color--lighter: var(--md-default-fg-color--lighter);
 }
+body ::selection { background-color: var(--cognis-accent-subtle); color: var(--md-default-fg-color); }
+.md-progress { background-color: var(--cognis-action); }
+.md-footer { border-block-start: 1px solid var(--md-default-fg-color--lightest); }
+.md-header .md-header__title { margin-inline-start: .35rem; }
+
+@media screen and (max-width: 76.234375em) {
+  .md-header__button[for="__drawer"] { order: -1; }
+  .md-header__button.md-logo { display: block; padding-inline: .1rem; }
+}
+
 .md-content .md-typeset { font: 400 .736rem/1.7 var(--cognis-reader-font); }
 .md-typeset :is(h1, h2, h3, h4) { color: var(--md-default-fg-color); font-weight: 600; line-height: 1.15; letter-spacing: -.025em; }
 .md-typeset h1 { font-size: clamp(1.16rem, 3vw, 1.6rem); }
@@ -69,6 +85,16 @@ body[data-md-color-primary="custom"] {
 .md-typeset :is(.grid.cards > ul > li, table:not([class]), pre > code) { border-radius: .5rem; }
 .md-typeset .md-button { background: var(--cognis-surface); color: var(--md-default-fg-color); border-color: var(--cognis-control-border); border-radius: .6rem; }
 .md-typeset .md-button--primary { background: var(--cognis-action); border-color: var(--cognis-action); color: var(--cognis-on-action); }
+
+.home-actions > p { display: flex; flex-wrap: wrap; gap: .25rem; }
+.home-actions .md-button { white-space: nowrap; padding-inline: 1.2rem; }
+.home-actions .home-actions__github {
+  display: inline-grid;
+  place-items: center;
+  min-inline-size: 2.4rem;
+  padding-inline: 0;
+}
+.home-actions__github svg { width: 1.1rem; height: 1.1rem; fill: currentColor; }
 
 .promo-video { aspect-ratio: 16 / 9; }
 .promo-video > * { display: block; position: relative; width: 100%; height: 100%; border: 0; border-radius: .5rem; }
