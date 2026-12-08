@@ -107,6 +107,7 @@ def _render_gallery(docs_dir: Path, files: Files) -> str:
             "    The first interactive demos will appear here shortly.\n"
         )
     cards = ['<div class="grid cards showcase-gallery" markdown>', ""]
+    new_tab = '{ target="_blank" rel="noopener" }'
     for index, app in enumerate(apps):
         title = _required_text(app, "title", index)
         description = _required_text(app, "description", index)
@@ -125,17 +126,19 @@ def _render_gallery(docs_dir: Path, files: Files) -> str:
         screenshot = app.get("screenshot")
         if screenshot:
             _require_file(files, f"showcase/{screenshot}", index)
-            cards.append(f"-   [![{html.escape(title)}]({screenshot}){{ loading=lazy }}]({href})")
+            cards.append(
+                f"-   [![{html.escape(title)}]({screenshot}){{ loading=lazy }}]({href}){new_tab}"
+            )
             cards.append("")
-            cards.append(f"    **[{title}]({href})**")
+            cards.append(f"    **[{title}]({href}){new_tab}**")
         else:
-            cards.append(f"-   **[{title}]({href})**")
+            cards.append(f"-   **[{title}]({href}){new_tab}**")
         cards.extend(["", f"    {description}", ""])
         if live_href:
             megabytes = round((docs_dir / "showcase" / live_href).stat().st_size / 1_000_000)
-            links = f"    **[Live app]({live_href})**, about {megabytes} MB, runs entirely in your browser"
+            links = f"    **[Live app]({live_href}){new_tab}**, about {megabytes} MB, runs entirely in your browser"
             if file:
-                links += f" · [Quick preview]({href})"
+                links += f" · [Snapshot]({href}){new_tab}"
             cards.extend([links, ""])
     cards.append("</div>")
     return "\n".join(cards) + "\n"

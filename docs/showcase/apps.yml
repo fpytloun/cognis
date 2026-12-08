@@ -3,7 +3,7 @@
 # Each entry has a static snapshot (`file`), a live app (`live`), or both:
 #   - `file` is a small offline HTML export (document menu Download -> Single HTML, or
 #     GET /api/v1/deliverables/{id}/download.html), saved as docs/showcase/apps/<name>.html and
-#     published unchanged. It shows the default view and works as the quick preview.
+#     published unchanged. It is the gallery's Snapshot.
 #   - `live` is a full live-app export (Download -> Live app, or
 #     GET /api/v1/deliverables/{id}/download-live.html). It is 20 to 25 MB, so it is not committed:
 #     publish it as an asset of a new `showcase-YYYY-MM-DD` GitHub release (a prerelease with
