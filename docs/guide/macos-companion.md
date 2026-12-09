@@ -5,8 +5,7 @@ second chat client. Requires macOS 15+, Xcode/Swift 6 and Node/npm for builds.
 Development bundles use whole-bundle ad-hoc signing.
 Physical GUI and communication-avatar acceptance are separate gates. M2 added build/update foundations, optional
 existing-executor controls, resident native notifications and opt-in login/
-background restore. See [`apps/apple/PLATFORM.md`](../../apps/apple/PLATFORM.md)
-for configuration, defaults and separate OS/signing/APNs gates.
+background restore.
 
 ## Build and run
 
