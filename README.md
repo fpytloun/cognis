@@ -10,9 +10,10 @@ models you choose. Agents research, write code, use a real browser,
 run scheduled workflows and build small apps from your data. You review the
 results from your desk or your phone.
 
-[Live demos](https://fpytloun.github.io/cognis/showcase/) ·
+[Website](https://cognis.run/) ·
+[Live demos](https://docs.cognis.run/showcase/) ·
 [2-minute video](https://youtu.be/fjPwNEow7h4) ·
-[Docs](https://fpytloun.github.io/cognis/) ·
+[Docs](https://docs.cognis.run/) ·
 source-available (BSL 1.1, Apache 2.0 from 2030)
 
 ## What makes it different
@@ -22,7 +23,7 @@ source-available (BSL 1.1, Apache 2.0 from 2030)
   DuckDB, with revisions and comments you send back to the agent. I run my
   family finance, a car service book, coffee ratings and a family tree this
   way. Documents export to one HTML file: a static snapshot, or a live app
-  with its data and DuckDB running in the browser. [Open the demos](https://fpytloun.github.io/cognis/showcase/).
+  with its data and DuckDB running in the browser. [Open the demos](https://docs.cognis.run/showcase/).
 - **Workflows that do not waste tokens.** Steps can be deterministic tool
   calls, Python programs and conditions. Agent steps run only where a step
   needs judgment, so an unchanged scheduled check finishes without starting
@@ -49,9 +50,9 @@ source-available (BSL 1.1, Apache 2.0 from 2030)
   as Signal and iMessage via BlueBubbles. Send long work to background tasks
   and keep chatting.
 
-Guardrails and memory are separate services: [Intaris](https://github.com/fpytloun/intaris)
+Guardrails and memory are separate services: [Intaris](https://github.com/cognisrun/intaris)
 checks tool calls against what you asked for (on by default), asks for approval
-on risky actions and keeps an audit trail. [Mnemory](https://github.com/fpytloun/mnemory)
+on risky actions and keeps an audit trail. [Mnemory](https://github.com/cognisrun/mnemory)
 gives agents long-term memory.
 
 Cognis is not a minimal single-binary tool. It runs as a few services and is
@@ -71,7 +72,7 @@ Start a fresh local installation with Git and Docker Compose. Compose pulls
 the release in `COGNIS_IMAGE_TAG` from `.env.local`.
 
 ```bash
-git clone https://github.com/fpytloun/cognis.git && cd cognis
+git clone https://github.com/cognisrun/cognis.git && cd cognis
 cp .env.local.example .env.local
 docker compose --env-file .env.local -f compose.local.yml -f compose.published.yml up -d --no-build --pull always --wait cognis mnemory intaris qdrant
 docker compose --env-file .env.local -f compose.local.yml logs cognis
@@ -157,8 +158,8 @@ installable mobile app.
   <img src="docs/assets/screenshots/pwa-chat.webp" alt="Mobile chat with file edits and command activity" width="32%" />
 </p>
 
-[See the complete product showcase](https://fpytloun.github.io/cognis/showcase/) and the
-[documentation site](https://fpytloun.github.io/cognis/). Compare the
+[See the complete product showcase](https://docs.cognis.run/showcase/) and the
+[documentation site](https://docs.cognis.run/). Compare the
 [appearance families in Light and Dark](docs/guide/appearance.md#appearance-gallery).
 
 ## Architecture
@@ -303,8 +304,8 @@ Still ahead:
 ## Documentation
 
 Read the documentation online at
-[fpytloun.github.io/cognis](https://fpytloun.github.io/cognis/), including
-[live demos](https://fpytloun.github.io/cognis/showcase/) of documents built
+[docs.cognis.run](https://docs.cognis.run/), including
+[live demos](https://docs.cognis.run/showcase/) of documents built
 in Cognis. The same guides live in this repository:
 
 - [Documentation Index](docs/README.md)
