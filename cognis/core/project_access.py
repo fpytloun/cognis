@@ -576,3 +576,28 @@ async def agent_usable_in_project(
         session, agent_id=str(agent.agent_id), user_email=user_email, project_id=project_id
     )
     return grant is not None
+
+
+async def agent_works_with_project(
+    session: AsyncSession,
+    *,
+    agent: Any,
+    user_email: str,
+    project_id: str,
+) -> bool:
+    """Return whether ``agent`` may use ``project_id`` content in ``user_email``'s work.
+
+    The agent must be assigned to a project the user belongs to, and the user
+    must be allowed to run it there by any grant, not only member sharing.
+    """
+
+    from cognis.store.project_queries import get_project_agent_member_assignment
+
+    assignment = await get_project_agent_member_assignment(
+        session, agent_id=str(agent.agent_id), user_email=user_email, project_id=project_id
+    )
+    if assignment is None:
+        return False
+    return await agent_usable_in_project(
+        session, agent=agent, user_email=user_email, project_id=project_id
+    )

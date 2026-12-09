@@ -1342,10 +1342,12 @@ def test_create_channel_tool_requires_explicit_finite_policy() -> None:
         "agent_id",
         "objective",
         "initial_message",
-        "allowed_tools",
         "expires_at",
     }
+    # One of the two grant sources is required at runtime (see
+    # test_managed_channel_tool_grant.py); the schema offers both.
     assert schema["properties"]["allowed_tools"]["type"] == "array"
+    assert schema["properties"]["step_profile_id"]["type"] == "string"
     assert "max_turns" not in schema["properties"]
 
 

@@ -25,7 +25,11 @@ from cognis.core.agent_profiles import (
     render_agent_profile_context,
     resolve_conversation_agent_profile,
 )
-from cognis.core.attachment_compat import is_video_mime_type, supports_native_image_input
+from cognis.core.attachment_compat import (
+    inline_text_size_error,
+    is_video_mime_type,
+    supports_native_image_input,
+)
 from cognis.core.attachment_utils import (
     attachment_label as _attachment_label,
 )
@@ -133,6 +137,10 @@ from cognis.models.tool import Permission, ToolDefinition
 from cognis.providers.llm.anthropic.contracts import (
     AnthropicContinuationStatus,
     AnthropicNativeEnvelope,
+)
+from cognis.providers.llm.per_message_effort import (
+    REASONING_EFFORT_SETTING,
+    REASONING_EFFORT_SETTING_EVENT_FIELD,
 )
 from cognis.providers.llm.responses_bridge import RESPONSES_TOOL_CALL_TYPES
 from cognis.providers.memory.policy import MemoryRuntimePolicy, resolve_memory_policy
@@ -383,6 +391,8 @@ def _native_attachment_blocks(
             unsupported.append(filename)
             continue
         mime_type = attachment.get("mime_type") or attachment.get("content_type")
+        has_artifact_id = isinstance(artifact_id, str) and bool(artifact_id)
+        size_bytes = int(attachment.get("size_bytes") or 0) if has_artifact_id else 0
         # The URL is only a stable reference: the provider boundary replaces
         # artifact blocks with inline content and withholds every remote URL.
         artifact_ref = (
@@ -390,9 +400,9 @@ def _native_attachment_blocks(
                 "artifact_id": artifact_id,
                 "filename": filename,
                 "mime_type": str(mime_type or ""),
-                "size_bytes": int(attachment.get("size_bytes") or 0),
+                "size_bytes": size_bytes,
             }
-            if isinstance(artifact_id, str) and artifact_id
+            if has_artifact_id
             else None
         )
         if kind == ArtifactKind.IMAGE.value and supports_native_image_input(
@@ -424,6 +434,20 @@ def _native_attachment_blocks(
             and not is_video_mime_type(mime_type)
             and getattr(model_info, "supports_file_input", False)
         ):
+            if artifact_ref is not None and (
+                reason := inline_text_size_error(mime_type, size_bytes)
+            ):
+                blocks.append(
+                    {
+                        "type": "text",
+                        "text": (
+                            f'[File "{filename}" (artifact_id="{artifact_id}") was not sent inline '
+                            f"because {reason}. Use artifact_read with that artifact_id if its "
+                            "content matters.]"
+                        ),
+                    }
+                )
+                continue
             blocks.append({"type": "file", "file": file_block})
             continue
         unsupported.append(filename)
@@ -4824,6 +4848,9 @@ def _events_to_messages_base(
                 }
                 if event_data.get("tool_context_notice_version") == 1:
                     developer_message = format_tool_notice(event_data)
+                effort_setting = event_data.get(REASONING_EFFORT_SETTING_EVENT_FIELD)
+                if isinstance(effort_setting, dict):
+                    developer_message[REASONING_EFFORT_SETTING] = dict(effort_setting)
                 if event_seq is not None:
                     developer_message[PROJECTION_EVENT_SEQS] = [event_seq]
                 messages.append(developer_message)

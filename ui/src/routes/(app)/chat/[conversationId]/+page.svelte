@@ -8358,7 +8358,8 @@ import X from 'lucide-svelte/icons/x';
     newChatAgentId = preferredNewConversationAgentId();
     newChatAgentProfileId = '';
     newChatAgentProfileMode = null;
-    newChatProjectId = selectedProjectId;
+    // The list's project filter is a view, not a choice; the agent default applies.
+    newChatProjectId = '';
     // On mobile the conversation list is a sliding overlay. Hide it before
     // showing the modal or the modal is obscured by the list drawer.
     mobileListOpen = false;
@@ -8372,7 +8373,8 @@ import X from 'lucide-svelte/icons/x';
     newChatAgentId = preferredNewConversationAgentId();
     newChatAgentProfileId = '';
     newChatAgentProfileMode = null;
-    newChatProjectId = selectedProjectId;
+    // An agent shared only through a project works only there (as in NewChatModal).
+    newChatProjectId = agents.find(agent => agent.agent_id === newChatAgentId)?.shared_via_project_ids?.[0] ?? '';
     mobileListOpen = false;
     await tick();
     await createNewConversation();

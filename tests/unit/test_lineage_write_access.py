@@ -839,7 +839,13 @@ async def test_assignment_keeps_shared_agent_and_specialist_restrictions(lineage
             granted_by=lender,
         )
         db.add(use_grant)
-        await upsert_project_agent(db, project_id=env.project_id, agent_id="lent", added_by=OWNER)
+        await upsert_project_agent(
+            db,
+            project_id=env.project_id,
+            agent_id="lent",
+            added_by=lender,
+            shared_with_members=True,
+        )
         await db.commit()
     # An agent shared with the person reads the project's documents, from another project.
     await open_topic_chat(env, "lent", "lent-chat", project_id=other.project_id)

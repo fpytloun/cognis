@@ -91,6 +91,9 @@ class _SessionFactory:
     async def rollback(self) -> None:
         return None
 
+    async def get(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
     async def execute(self, *_args: object, **_kwargs: object) -> object:
         return SimpleNamespace(scalar_one_or_none=lambda: None)
 
@@ -2866,11 +2869,105 @@ async def test_execute_workflow_defers_transient_executor_unavailable_then_succe
 
 
 @pytest.mark.asyncio
+async def test_unapproved_output_keeps_infrastructure_outage_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from cognis.providers.guardrails.errors import IntarisHTTPError
+
+    engine = _build_engine()
+    start = int((datetime.now(UTC) - timedelta(hours=11, minutes=59, seconds=50)).timestamp())
+    state = WorkflowState(loop_iterations={"infrastructure_since:run": start})
+    task = TaskModel(
+        task_id="task-unapproved",
+        title="Task",
+        created_by="user@example.com",
+        agent_id="agent-1",
+        status=TaskStatus.RUNNING,
+        workflow_state=state,
+    )
+    workflow = Workflow(
+        workflow_id="wf:test",
+        name="Test",
+        steps=[
+            StepDefinition(
+                name="run",
+                type="run",
+                prompt="Do work",
+                completion=CompletionConfig(evaluate=True),
+            )
+        ],
+    )
+    request = httpx.Request("GET", "https://example.org")
+    failure = IntarisHTTPError(
+        httpx.HTTPStatusError(
+            "unavailable", request=request, response=httpx.Response(503, request=request)
+        ),
+        operation="read_events",
+    )
+    monkeypatch.setattr(
+        engine, "_execute_run_step", AsyncMock(return_value=(StepOutput(summary="Draft"), "run"))
+    )
+    monkeypatch.setattr(engine, "_evaluate_step", AsyncMock(side_effect=failure))
+    monkeypatch.setattr(workflow_engine_module, "defer_running_task", AsyncMock(return_value=True))
+
+    result = await engine.execute_workflow(task, workflow)
+
+    assert result.status == TaskStatus.READY
+    assert state.loop_iterations["infrastructure_since:run"] == start
+    assert result.scheduled_for <= datetime.fromtimestamp(start + 12 * 60 * 60, UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after", [None, 86400])
+async def test_provider_deferral_never_exceeds_outage_deadline(
+    monkeypatch: pytest.MonkeyPatch, retry_after: int | None
+) -> None:
+    engine = _build_engine()
+    start = int((datetime.now(UTC) - timedelta(hours=11, minutes=59)).timestamp())
+    state = WorkflowState(loop_iterations={"infrastructure_since:run": start, "recovery:run": 120})
+    task = TaskModel(
+        task_id="task-deadline",
+        title="Task",
+        created_by="user@example.com",
+        agent_id="agent-1",
+        status=TaskStatus.RUNNING,
+        workflow_state=state,
+    )
+    workflow = Workflow(
+        workflow_id="wf:test",
+        name="Test",
+        steps=[StepDefinition(name="run", type="run", prompt="Do work")],
+    )
+    failure = StepOutput(
+        summary="Provider unavailable",
+        error="Provider unavailable",
+        metadata={"model_error": {"transient": True, "retry_after_seconds": retry_after}},
+    )
+    monkeypatch.setattr(engine, "_execute_run_step", AsyncMock(return_value=(failure, "step-run")))
+    monkeypatch.setattr(workflow_engine_module, "defer_running_task", AsyncMock(return_value=True))
+
+    result = await engine.execute_workflow(task, workflow)
+
+    assert result.status == TaskStatus.READY
+    assert result.scheduled_for <= datetime.fromtimestamp(start + 12 * 60 * 60, UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outage", ["fresh", "legacy_counter", "long"])
 async def test_provider_wait_releases_worker_without_spending_quality_attempts(
     monkeypatch: pytest.MonkeyPatch,
+    outage: str,
 ) -> None:
     engine = _build_engine()
     state = WorkflowState()
+    if outage != "fresh":
+        state.loop_iterations["recovery:run"] = 120
+    if outage == "long":
+        state.loop_iterations["infrastructure_since:run"] = int(
+            (datetime.now(UTC) - timedelta(hours=7)).timestamp()
+        )
     task = TaskModel(
         task_id="task-provider-wait",
         title="Task",
@@ -2917,10 +3014,12 @@ async def test_provider_wait_releases_worker_without_spending_quality_attempts(
 
     assert first.status == TaskStatus.READY
     assert 599 <= (first.scheduled_for - started).total_seconds() <= 605
-    assert state.loop_iterations["recovery:run"] == 1
+    assert state.loop_iterations["recovery:run"] == (121 if outage != "fresh" else 1)
     assert "attempts:run" not in state.loop_iterations
     assert defer.await_count == execute_step.await_count == 1
-    assert first.result_summary == failure.error
+    assert first.result_summary == (
+        f"{failure.error} Waiting for {7 if outage == 'long' else 0} hours 0 minutes."
+    )
     cleanup.assert_not_awaited()
 
     task.status = TaskStatus.RUNNING
@@ -2928,7 +3027,16 @@ async def test_provider_wait_releases_worker_without_spending_quality_attempts(
     second = await engine.execute_workflow(task, workflow)
     assert second.status == TaskStatus.COMPLETED
     assert "recovery:run" not in state.loop_iterations
+    assert "infrastructure_since:run" not in state.loop_iterations
     assert "attempts:run" not in state.loop_iterations
+
+    state.current_step_index = 0
+    state.status = "running"
+    task.status = TaskStatus.RUNNING
+    execute_step.return_value = (failure, "sr-provider-wait")
+    third = await engine.execute_workflow(task, workflow)
+    assert third.status == TaskStatus.READY
+    assert state.loop_iterations["infrastructure_since:run"] >= int(started.timestamp())
 
 
 @pytest.mark.asyncio
@@ -3254,10 +3362,12 @@ async def test_execute_workflow_never_pauses_for_transient_executor_unavailable(
     monkeypatch.setattr(engine, "_persist_workflow_state", _persist_workflow_state)
     monkeypatch.setattr(workflow_engine_module, "defer_running_task", _defer_running_task)
 
+    started = int(datetime.now(UTC).timestamp())
     result = await engine.execute_workflow(task, workflow)
 
     assert result.status == TaskStatus.READY
     assert state.status == "running"
     assert state.pending_pause_payload is None
     assert state.loop_iterations["transient_executor_unavailable:run"] == 201
+    assert state.loop_iterations["infrastructure_since:run"] >= started
     assert "attempts:run" not in state.loop_iterations

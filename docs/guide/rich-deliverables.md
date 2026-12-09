@@ -1082,6 +1082,11 @@ payload JSON.
   that temporary URL to access the revision.
 - **Channels** receive the accessible Markdown fallback rather than an
   interactive block tree.
+
+In the interactive Rich reader, open **More → Download** to choose **PDF**,
+**Single HTML (snapshot)**, **Live app** (if you can edit the document), or
+**Markdown**.
+
 - **PDF export** uses Cognis server-side rendering and caching. It is distinct
   from executor-side `document_generate`.
 - **Single HTML export** is a self-contained offline publication. It uses the
@@ -1095,6 +1100,22 @@ payload JSON.
   rather than an incomplete download. The export is limited to 32 MiB.
   Custom blocks show their declared fallback in the PDF and both HTML exports;
   only the live viewer runs them.
+- **Live app** (Download → Live app) turns a document with data sources into
+  one HTML file that works without Cognis, offline and from `file://` or any
+  static host such as GitHub Pages. Pages, filters, search, charts, tables, the
+  map, calendar and family tree work as in the live viewer: the file contains
+  the document's data sources as one DuckDB database and a DuckDB-WASM engine
+  (the same DuckDB version the server evaluates with) that runs the document's
+  queries in the browser. Actions, comments, document chat, custom blocks and
+  downloads are not included. It is offered only to readers who may change the
+  document (its owner, or a writer of its project), because the file contains
+  all data of the sources, not only what the document shows, and the images
+  the live viewer may show from them; each download is recorded in the audit
+  log. The dialog keeps the clock at the export time unless you choose to keep
+  it running, and adds the public OpenStreetMap basemap (loaded online by the reader's browser) only when you opt in.
+  A document whose bindings (`bind`) read filter values cannot be exported as a
+  live app. The file is about 15 MB plus the document's data and images, at
+  most 64 MiB.
 - **Markdown export** downloads the stored Markdown fallback for rich and
   Markdown deliverables. It is not available for plain-text or HTML deliverables.
 

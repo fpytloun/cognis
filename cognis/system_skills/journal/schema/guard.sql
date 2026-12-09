@@ -37,6 +37,15 @@ UNION ALL
 SELECT 'item ' || id || ': handler agent_id must be an agent ID, not ' || agent_id FROM touched
 WHERE NOT regexp_full_match(agent_id, '[a-z0-9_-]+')
 UNION ALL
+-- A handler task reads the source conversation of a chat item and delivers
+-- back to it, so a new item must name it. Checked only when the item is
+-- created: checks and handlers keep updating older items without one.
+SELECT 'item ' || id || ': source chat needs source_ref = the conversation ID (conv_...), not '
+       || coalesce('''' || source_ref || '''', 'NULL')
+FROM touched
+WHERE created_at = now() AND source = 'chat'
+  AND NOT coalesce(regexp_full_match(source_ref, 'conv_[0-9a-f]{32}'), false)
+UNION ALL
 SELECT 'item ' || id || ': closed items need closed_at' FROM touched
 WHERE state IN ('done', 'dropped') AND closed_at IS NULL
 UNION ALL

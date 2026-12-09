@@ -17,7 +17,7 @@ human-readable export, not a second source of truth.
 
 ## How it works
 
-![Journal architecture: two jobs. Ingest: collect checks read the sources without an LLM and write finished items and triage items to the journal. Action: a handler per agent wakes on journal changes and due times and handles its due items, triage included. Briefs, the dashboard and the Markdown export only read the journal](../assets/images/cognis-journal-architecture.svg)
+![Journal architecture: two jobs. Ingest: collect checks read the sources without an LLM and write finished items and triage items to the journal. Action: a handler per agent wakes on journal changes and due times and handles its due items, triage included. Briefs, the dashboard and the Markdown export only read the journal. An optional weekly review reads the journal's evidence and writes improvement proposals back as decisions](../assets/images/cognis-journal-architecture.svg)
 
 The journal has exactly two jobs.
 
@@ -33,6 +33,8 @@ The journal has exactly two jobs.
   as event preparation or a reply you were waiting for.
 
 Briefs, summaries and plans stay outside these jobs and only read the journal.
+An optional weekly improvement review (see Improvement review below) reads the same
+evidence and proposes changes as decisions for you; it changes nothing itself.
 When new messages arrive every 30 minutes, the handler runs every 30 minutes;
 when nothing is new, nothing runs. A journal revision, a
 calculated wake time, and a safety poll can trigger a handler precheck. The
@@ -40,6 +42,21 @@ agent that wrote an item normally handles it; a handoff changes `agent_id` and
 records a handoff event. The handler checks the source before acting. Small
 actions need the authority recorded on the item; substantial work goes into a
 task carrying the instruction and source references.
+
+Due work never starts a turn in a conversation; a handler or the task it
+creates continues work begun in a chat, and only the task's result delivery
+reaches the conversation. So an item from a chat (`source = 'chat'`) always names its
+conversation in `source_ref` (`conv_...`); the guard rejects one that does not.
+Before writing an item that continues such work, the agent saves the state of
+the work in artifacts (a research diary, notes, a branch, a ledger) and lists
+them in `data.context`; the transcript alone is not the state. `data.deliver_to`
+is the conversation the result goes back to, by default the source
+conversation. When the item is due, the handler reads the last messages of that
+conversation and the `data.context` references before it acts, and a task it
+creates carries `source_ref`, `data.context` and the instruction and delivers to
+`data.deliver_to`. The guard checks this when an item is created; items written
+before the rule keep working. A `waiting_for` item on a mail thread uses
+`source = 'mail'` with the thread ID in `source_ref`.
 
 ![Item lifecycle: an item is written, waits until next_at, becomes due, is handled by its agent and is closed, snoozed with a new next_at or handed off; a watch uses a one-shot check or a time to look again and expires when nothing happens](../assets/images/cognis-journal-item-lifecycle.svg)
 
@@ -92,6 +109,7 @@ The important inputs are:
 | `export_target`, `export_cron` | Optional existing Markdown export artifact and its schedule; a new export schedule defaults to 06:00. |
 | `disable_schedules` | IDs of schedules to disable, such as old hand-built ones or the export schedule. |
 | `triage_rules` | Your own rules for triaging new mail, chats and tasks, as free text: the language of item titles, which calendar to use, what to keep private. They are added to the handler's instructions. Omit to keep the current rules; an empty string removes them. |
+| `review` | The optional weekly improvement review (see Improvement review below): `{"enabled": true, "cron": "...", "agent_id": "..."}`. A new review schedule defaults to `0 18 * * 0` (Sundays 18:00 in the journal timezone) and to the current review agent, else the collector. `enabled: false` disables it. Omit to keep the review as it is; it is off until you enable it. |
 
 For example, provide `owner_email`, `handlers: [{"agent_id": "assistant",
 "active_days": [1, 2, 3, 4, 5]}]`, `collector: "assistant"` and
@@ -101,7 +119,8 @@ Add those separately below.
 
 Re-run `journal_setup` after updating the skill: the collector program is copied
 into the stored workflow, so updating the skill alone does not update that
-workflow. A re-run needs only `journal`, `owner_email` and `handlers` (agent
+workflow. The same re-run installs newer journal views (`v_export_markdown`,
+`v_notice`) and guard; no manual SQL is needed. A re-run needs only `journal`, `owner_email` and `handlers` (agent
 IDs). **An omitted input keeps the current value**: existing schedules keep
 their cron, active days, collector and enabled state, and an existing export
 schedule stays as it is and gets the new export program. Give an input only
@@ -279,6 +298,67 @@ Briefs, summaries and plans can query open and upcoming items directly with
 `data_sql`. Configure their agents or workflows to do so; setup does not
 automatically modify existing briefs. Leave out `kind = 'triage'` there: those
 items are the handler's own work queue.
+
+### New once, again when due
+
+An output such as a daily brief should show an item when it is new, then not
+again until it is due. The view `j.v_notice` answers this for any output. It
+lists every open item with `first_shown` and `last_shown`, maps from a channel
+name to the time that channel first and last showed the item (both NULL when
+no channel has shown it), `due_today` (`due_at`, else `next_at`, before the
+end of today in the journal timezone, so overdue items too) and
+`today_start`. Give each output one stable channel name, such as
+`daily_brief`; a new name needs no setup or schema change.
+
+```sql
+-- New: items of these kinds this channel has not shown yet.
+SELECT id, kind, title, owner, due_at, next_at, notes FROM j.v_notice
+WHERE kind IN ('decision', 'deadline', 'waiting_for') AND first_shown[$channel] IS NULL;
+
+-- Due again: shown before today, due today or overdue.
+SELECT id, kind, title, owner, due_at, next_at, notes FROM j.v_notice
+WHERE kind IN ('decision', 'deadline', 'waiting_for') AND due_today
+  AND last_shown[$channel] < today_start;
+```
+
+After the output went out, record what it showed, in one `data_sql` batch with
+a `commit`:
+
+```sql
+INSERT INTO j.notify_log
+SELECT now(), id, $channel, urgency, $dlv_id FROM j.items WHERE list_contains($shown_ids, id);
+```
+
+## Improvement review
+
+The review is an optional weekly job that turns what the journal saw into
+proposals for you. Enable it with setup's `review` input. Its first step reads
+the last 7 days with SQL only:
+
+- `check_gap` events: the handler found content a targeted check should have
+  caught;
+- checks with consecutive failures, and enabled checks, set up at least 7 days
+  ago, that made no item in 7 days;
+- open items whose `next_at` was pushed 3 or more times (`snooze` events: an
+  agent that only moves `next_at` later records that action);
+- `crew_health` items that came back for the same source;
+- triage sources (a sender, a room, a task) whose items ended in nothing 3 or
+  more times.
+
+Without such a signal the run ends silently, with no LLM. Otherwise the review
+agent writes at most three proposals, each a `decision` item owned by you with
+the ID `dec:improve-<slug>`. A proposal is concrete: a triage rule text, a
+check (recipe and parameters, or tool, arguments and transform), a source
+rule, or a new tool or skill. The agent skips a cause that an open proposal
+already covers or that you dropped in the last 30 days.
+
+The review changes nothing by itself. To accept a proposal, tell the agent in
+chat. It applies the change with `journal_add_check` (a check, tested as
+usual), `journal_setup` `triage_rules` (the whole new rule text), a source
+rule row, or the tool or skill work you approve, and then closes the
+decision. A proposal you reject is dropped with your reason. The review agent
+must have the Cognis Journal skill; setup grants it write access to the
+journal.
 
 ## Migrate a v1 journal
 

@@ -62,6 +62,7 @@ from cognis.providers.llm.anthropic.contracts import (
     ResolvedAnthropicRequestContext,
 )
 from cognis.providers.llm.anthropic.integration import (
+    ANTHROPIC_OUTPUT_CONFIG_KEY,
     NATIVE_REQUEST_CONTEXT_KWARG,
     NATIVE_TOOL_BUNDLE_KWARG,
     AnthropicContinuationRejected,
@@ -75,6 +76,7 @@ from cognis.providers.llm.anthropic.model_policy import (
 )
 from cognis.providers.llm.anthropic.transport import (
     AnthropicMessagesClient,
+    AnthropicTransportError,
     pooled_http_client,
 )
 from cognis.providers.llm.anthropic_subscription import (
@@ -163,6 +165,7 @@ from cognis.providers.llm.compatible_transport import (
 from cognis.providers.llm.errors import (
     FastModeFallbackRequired,
     LLMStreamProviderError,
+    MidStreamErrorCategory,
     MidStreamErrorPayload,
     OpenAIToolSearchFallbackRequired,
     ProviderReauthorizationRequired,
@@ -207,6 +210,12 @@ from cognis.providers.llm.ollama import (
     ollama_keep_alive,
     ollama_model_info_from_discovery,
     ollama_model_name,
+)
+from cognis.providers.llm.per_message_effort import (
+    FALLBACK_EFFORT_KWARG,
+    PerMessageEffort,
+    apply_per_message_effort,
+    without_rendered_effort,
 )
 from cognis.providers.llm.performance import LocalGenerationPerformanceObserver
 from cognis.providers.llm.prefix_divergence import PROMPT_PREFIX_TRACKER
@@ -1690,11 +1699,19 @@ def _apply_message_cache_hints(
 
     result = list(messages)
     applied = 0
+    marked: set[int] = set()
     last_ttl_rank: int | None = None
     for breakpoint in breakpoints:
         index = breakpoint["index"]
         if index >= len(result):
             continue
+        # An effort-only system message carries no content block; its
+        # predecessor ends the same cached prefix.
+        while index >= 0 and ANTHROPIC_OUTPUT_CONFIG_KEY in result[index]:
+            index -= 1
+        if index < 0 or index in marked:
+            continue
+        marked.add(index)
         ttl = breakpoint["ttl"]
         ttl_rank = 2 if ttl == "1h" else 1
         if last_ttl_rank is not None and ttl_rank > last_ttl_rank:
@@ -2442,6 +2459,9 @@ class LiteLLMProvider:
         # In-process cache of (provider_id, resolved_model) pairs where plain
         # text no-tool generations through Responses completed with no content.
         self._plain_text_responses_broken_keys: CapabilityMarkers = _CapabilityMarkers()
+        # (provider_id, resolved_model) pairs whose account rejected per-message
+        # effort; their requests change the top-level effort instead.
+        self._per_message_effort_broken_keys: CapabilityMarkers = _CapabilityMarkers()
         # In-process cache of (provider_id, resolved_model) pairs for which
         # native OpenAI Responses tool_search/allowed_tools handling was
         # observed to fail. These calls should keep using Responses transport
@@ -2935,6 +2955,87 @@ class LiteLLMProvider:
             "$credential:anthropic-api-key",
         )
 
+    def _per_message_effort(
+        self,
+        messages: list[dict[str, Any]],
+        request_kwargs: dict[str, Any],
+        *,
+        cache_breakpoint_index: Any,
+        provider: LLMProviderRow | None,
+        resolved_model: str,
+        model_info: ModelInfo,
+    ) -> PerMessageEffort:
+        """Decide whether recorded effort changes travel as per-message effort."""
+
+        enabled = (
+            provider is not None
+            and is_anthropic_native_provider(provider)
+            # Executors may run an older converter that cannot render markers.
+            and not self._should_route_to_executor(provider)
+            # Only the native Messages transport renders markers.
+            and str(request_kwargs.get("cognis_llm_api") or "").strip().lower() != "responses"
+            and anthropic_model_policy(resolved_model).supports_per_message_effort
+            and "thinking" not in request_kwargs
+            and "output_config" not in request_kwargs
+            and not self._capability_is_broken(
+                self._per_message_effort_broken_keys,
+                (provider.provider_id, resolved_model),
+                marker_name="per_message_effort",
+                provider=provider,
+            )
+        )
+        return apply_per_message_effort(
+            messages,
+            request_kwargs,
+            cache_breakpoint_index=cache_breakpoint_index,
+            enabled=enabled,
+            model_id=resolved_model,
+            provider_preset=_provider_preset(provider),
+            model_info=model_info,
+        )
+
+    @staticmethod
+    def _retry_without_per_message_effort(
+        exc: AnthropicTransportError, messages: list[dict[str, Any]]
+    ) -> bool:
+        """Whether a rejected request carried markers and is retried without them.
+
+        Accounts word a rejection of the marker or its beta differently, so any
+        invalid request (an HTTP 400, or an error event before output, which has
+        no status) qualifies; the retry tells whether the markers were the cause.
+        """
+
+        return (
+            exc.status_code == 400
+            or (
+                exc.status_code is None
+                and exc.payload.get("category") == MidStreamErrorCategory.INVALID_REQUEST.value
+            )
+        ) and any(ANTHROPIC_OUTPUT_CONFIG_KEY in message for message in messages)
+
+    def _mark_per_message_effort_rejected(
+        self, *, provider: LLMProviderRow, model: str, status_code: int | None
+    ) -> None:
+        """Gate per-message effort off after a request succeeded only without markers."""
+
+        newly_marked = self._mark_capability_broken(
+            self._per_message_effort_broken_keys,
+            (provider.provider_id, model),
+            marker_name="per_message_effort",
+            provider=provider,
+        )
+        if newly_marked:
+            logger.warning(
+                "Per-message effort rejected by provider; using top-level effort",
+                extra={
+                    "extra_data": {
+                        "provider_id": provider.provider_id,
+                        "model": model,
+                        "status_code": status_code,
+                    }
+                },
+            )
+
     def _record_anthropic_rate_limit_headers(
         self, provider_id: str, headers: Mapping[str, str]
     ) -> None:
@@ -2951,6 +3052,8 @@ class LiteLLMProvider:
         messages: list[dict[str, Any]],
         request_kwargs: dict[str, Any],
     ) -> dict[str, Any]:
+        request_kwargs = dict(request_kwargs)
+        fallback_effort = request_kwargs.pop(FALLBACK_EFFORT_KWARG, None)
         client, credential_ref = await self._native_anthropic_client(provider, request_kwargs)
         try:
             context, payload, bundle = build_native_request(
@@ -2973,14 +3076,33 @@ class LiteLLMProvider:
                 },
             )
             raise
-        return await client.complete(
-            context,
-            payload,
-            bundle,
-            provider_fingerprint=context.chain_id,
-            model_fingerprint=model,
-            usage_binding=request_kwargs.get(USAGE_BINDING_KEY),
+        try:
+            return await client.complete(
+                context,
+                payload,
+                bundle,
+                provider_fingerprint=context.chain_id,
+                model_fingerprint=model,
+                usage_binding=request_kwargs.get(USAGE_BINDING_KEY),
+            )
+        except AnthropicTransportError as exc:
+            if not self._retry_without_per_message_effort(exc, messages):
+                raise
+            rejected_status = exc.status_code
+        messages, request_kwargs = without_rendered_effort(
+            messages, request_kwargs, fallback_effort
         )
+        result = await self._native_anthropic_generate(
+            provider=provider,
+            model=model,
+            model_info=model_info,
+            messages=messages,
+            request_kwargs=request_kwargs,
+        )
+        self._mark_per_message_effort_rejected(
+            provider=provider, model=model, status_code=rejected_status
+        )
+        return result
 
     async def refresh_prompt_cache(self, llm_request_id: str) -> dict[str, Any] | None:
         """Re-read the cached prefix of a completed native request without generating output.
@@ -3035,6 +3157,8 @@ class LiteLLMProvider:
         prefix_session_id: str | None = None,
         llm_request_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        request_kwargs = dict(request_kwargs)
+        fallback_effort = request_kwargs.pop(FALLBACK_EFFORT_KWARG, None)
         client, credential_ref = await self._native_anthropic_client(provider, request_kwargs)
         try:
             context, payload, bundle = build_native_request(
@@ -3067,16 +3191,42 @@ class LiteLLMProvider:
                 payload=wire,
             )
 
-        async for chunk in client.stream(
-            context,
-            payload,
-            bundle,
-            provider_fingerprint=context.chain_id,
-            model_fingerprint=model,
-            usage_binding=request_kwargs.get(USAGE_BINDING_KEY),
-            on_payload=observe_prefix if prefix_session_id else None,
-        ):
-            yield chunk
+        streamed = False
+        try:
+            async for chunk in client.stream(
+                context,
+                payload,
+                bundle,
+                provider_fingerprint=context.chain_id,
+                model_fingerprint=model,
+                usage_binding=request_kwargs.get(USAGE_BINDING_KEY),
+                on_payload=observe_prefix if prefix_session_id else None,
+            ):
+                streamed = True
+                yield chunk
+        except AnthropicTransportError as exc:
+            if streamed or not self._retry_without_per_message_effort(exc, messages):
+                raise
+            messages, request_kwargs = without_rendered_effort(
+                messages, request_kwargs, fallback_effort
+            )
+            async for chunk in self._native_anthropic_stream(
+                provider=provider,
+                model=model,
+                model_info=model_info,
+                messages=messages,
+                request_kwargs=request_kwargs,
+                actor=actor,
+                keepalive_request_id=keepalive_request_id,
+                keepalive_attribution=keepalive_attribution,
+                prefix_session_id=prefix_session_id,
+                llm_request_id=llm_request_id,
+            ):
+                yield chunk
+            self._mark_per_message_effort_rejected(
+                provider=provider, model=model, status_code=exc.status_code
+            )
+            return
         if keepalive_request_id and _accepts_zero_output_refresh(payload):
             self._prompt_cache_templates[keepalive_request_id] = _PromptCacheTemplate(
                 provider=provider,
@@ -5105,6 +5255,13 @@ class LiteLLMProvider:
                 if key[0] != provider_id
             }
         )
+        self._per_message_effort_broken_keys = _CapabilityMarkers(
+            {
+                key: value
+                for key, value in self._per_message_effort_broken_keys.items()
+                if key[0] != provider_id
+            }
+        )
 
     def apply_tool_exposure_runtime_fallbacks(
         self,
@@ -5772,6 +5929,17 @@ class LiteLLMProvider:
             provider=provider,
             resolved_model=resolved_model,
         )
+        effort_plan = self._per_message_effort(
+            messages,
+            request_kwargs,
+            cache_breakpoint_index=cache_breakpoint_index,
+            provider=provider,
+            resolved_model=resolved_model,
+            model_info=model_info,
+        )
+        messages = effort_plan.messages
+        request_kwargs = effort_plan.request_kwargs
+        cache_breakpoint_index = effort_plan.cache_breakpoint_index
         request_kwargs = self._prepare_generation_request_kwargs(
             request_kwargs,
             model_id=resolved_model,
@@ -5878,6 +6046,7 @@ class LiteLLMProvider:
                             "_anthropic_thinking_blocks",
                             "_tool_is_error",
                             "_cache_control",
+                            ANTHROPIC_OUTPUT_CONFIG_KEY,
                         }
                     )
                     if is_anthropic_native_provider(provider)
@@ -6366,6 +6535,17 @@ class LiteLLMProvider:
             provider=provider,
             resolved_model=resolved_model,
         )
+        effort_plan = self._per_message_effort(
+            messages,
+            request_kwargs,
+            cache_breakpoint_index=cache_breakpoint_index,
+            provider=provider,
+            resolved_model=resolved_model,
+            model_info=model_info,
+        )
+        messages = effort_plan.messages
+        request_kwargs = effort_plan.request_kwargs
+        cache_breakpoint_index = effort_plan.cache_breakpoint_index
         phase_started_at = monotonic()
         request_kwargs = self._prepare_generation_request_kwargs(
             request_kwargs,
@@ -6460,6 +6640,7 @@ class LiteLLMProvider:
                             "_anthropic_thinking_blocks",
                             "_tool_is_error",
                             "_cache_control",
+                            ANTHROPIC_OUTPUT_CONFIG_KEY,
                         }
                     )
                     if is_anthropic_native_provider(provider)

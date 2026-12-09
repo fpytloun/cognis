@@ -271,13 +271,3 @@ export function summarizeDashboardIssues(response: DashboardIssuesResponse | nul
 export function isRunningTask(task: Pick<Task, 'status'>): boolean {
   return task.status === 'running';
 }
-
-/**
- * Default agent to use for the dashboard's local "New chat" action: the
- * active primary agent if one exists, otherwise the first primary agent.
- */
-export function defaultNewChatAgentId(agents: Agent[] | null | undefined): string | null {
-  const primary = primaryAgentsForStrip(agents);
-  if (primary.length === 0) return null;
-  return primary.find((agent) => agent.status === 'active')?.agent_id ?? primary[0].agent_id;
-}

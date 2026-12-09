@@ -21,10 +21,7 @@
   import WorkspaceLayer from '$lib/components/dashboard/WorkspaceLayer.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import { api, asApiError } from '$lib/api/client';
-  import {
-    defaultNewChatAgentId,
-    isDashboardTopicConversation,
-  } from '$lib/dashboard/dashboard';
+  import { isDashboardTopicConversation } from '$lib/dashboard/dashboard';
   import { addToast } from '$lib/stores/toasts';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
   import { auth } from '$lib/stores/auth';
@@ -1098,7 +1095,7 @@
     const focused = workspaceManager.snapshot().find((window) => window.key === focusedKey);
     const focusedAgentId = focused?.kind === 'agent' ? focused.entityId
       : focused?.agentId ?? conversations?.find((item) => item.conversation_id === focused?.entityId)?.agent_id;
-    newChatAgentId = preferredNewChatAgentId(agents ?? [], [focusedAgentId, newChatAgentId], defaultNewChatAgentId(agents) ?? undefined);
+    newChatAgentId = preferredNewChatAgentId(agents ?? [], [focusedAgentId, newChatAgentId]);
     newChatAgentProfileId = '';
     newChatAgentProfileMode = null;
     newChatError = '';
@@ -1119,8 +1116,12 @@
     newChatCreating = true;
     newChatError = '';
     try {
+      // An agent shared only through a project works only there.
+      const projectId = (agents ?? []).find((agent) => agent.agent_id === newChatAgentId)
+        ?.shared_via_project_ids?.[0] ?? null;
       const conversation = await createWebConversation({
         agentId: newChatAgentId, agentProfileId: newChatAgentProfileId, agentProfileMode: newChatAgentProfileMode,
+        projectId,
       });
       conversations = [conversation, ...(conversations ?? []).filter(
         (item) => item.conversation_id !== conversation.conversation_id,

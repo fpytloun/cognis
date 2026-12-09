@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import httpx
 
+from cognis.providers.circuit_breaker import CircuitBreakerError
+
 
 class IntarisDependencyError(Exception):
     """A content-free Intaris dependency failure, not an LLM provider failure."""
@@ -11,6 +13,7 @@ class IntarisDependencyError(Exception):
     operation: str
     transient: bool
     status_code: int | None = None
+    admission_failure: bool = False
 
 
 class IntarisHTTPError(httpx.HTTPStatusError, IntarisDependencyError):
@@ -37,3 +40,31 @@ class IntarisTransportError(httpx.RequestError, IntarisDependencyError):
             f"Intaris {operation} failed ({type(error).__name__}).",
             request=error.request,
         )
+
+
+class IntarisCircuitBreakerError(CircuitBreakerError, IntarisDependencyError):
+    """An open Intaris circuit, preserving the original breaker diagnostics."""
+
+    operation: str
+
+    def __init__(self, error: CircuitBreakerError, *, operation: str) -> None:
+        super().__init__(
+            str(error),
+            name=error.name,
+            state=error.state,
+            retry_after_seconds=error.retry_after_seconds,
+            operation=operation,
+            last_error_type=error.last_error_type,
+            last_failure_at=error.last_failure_at,
+        )
+        self.operation = operation
+        self.transient = True
+
+
+class IntarisRecoveryTimeout(IntarisDependencyError):
+    """Intaris stayed unavailable for a turn's whole in-place recovery wait."""
+
+    def __init__(self, *, operation: str, waited_seconds: int) -> None:
+        self.operation = operation
+        self.transient = True
+        super().__init__(f"Intaris stayed unavailable during {operation} for {waited_seconds}s.")

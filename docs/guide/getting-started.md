@@ -10,15 +10,19 @@ Use [Deployment](deployment.md) for production or [Local Compose](local-compose.
 for Cognis, Mnemory, Intaris, Qdrant, and an executor. The controller includes the
 UI but cannot execute host tools.
 
-From the repository, start a fresh interactive local installation:
+Start a fresh local installation with Git and Docker Compose. Compose pulls
+the release in `COGNIS_IMAGE_TAG` from `.env.local`.
 
 ```bash
+git clone https://github.com/fpytloun/cognis.git && cd cognis
 cp .env.local.example .env.local
-docker compose --env-file .env.local -f compose.local.yml up -d --build --wait cognis mnemory intaris qdrant
+docker compose --env-file .env.local -f compose.local.yml -f compose.published.yml up -d --no-build --pull always --wait cognis mnemory intaris qdrant
 docker compose --env-file .env.local -f compose.local.yml logs cognis
 ```
 
 Open the one-time setup URL from the logs and create the first admin account.
+To build from source instead (requires BuildKit), replace the `up` command with `docker compose --env-file .env.local -f compose.local.yml up -d --build --wait cognis mnemory intaris qdrant`.
+
 Leave both `COGNIS_LOCAL_ADMIN_EMAIL` and `COGNIS_LOCAL_ADMIN_PASSWORD` blank.
 Do not run the `seed` service for this path. That separate development/demo
 shortcut requires a populated provider API key and pre-creates the account,

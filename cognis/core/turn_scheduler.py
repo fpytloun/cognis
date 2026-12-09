@@ -12730,13 +12730,15 @@ class TurnScheduler:
                 if binding is not None and next_turn_state == "idle":
                     binding.version += 1
                     now = datetime.now(UTC)
-                    if result.final_content or result.attachments:
-                        authorized_attachments = await authorize_outbound_artifact_refs_in_session(
-                            db_session,
-                            result.attachments or [],
-                            user_email=binding.user_email,
-                            conversation_id=link.target_conversation_id,
-                        )
+                    from cognis.channels.managed import managed_final_outbox_content
+
+                    outbox_content = await managed_final_outbox_content(
+                        db_session,
+                        binding=binding,
+                        conversation_id=link.target_conversation_id,
+                        result=result,
+                    )
+                    if outbox_content is not None:
                         stable = hashlib.sha256(
                             (
                                 f"{binding.binding_id}:{result.turn_id}:"
@@ -12755,8 +12757,7 @@ class TurnScheduler:
                             account_id=binding.account_id,
                             chat_id=binding.chat_id,
                             thread_id=binding.thread_key or None,
-                            fallback_text=result.final_content,
-                            attachments=authorized_attachments,
+                            **outbox_content,
                             next_attempt_at=now,
                             managed_binding_id=binding.binding_id,
                             managed_binding_version=binding.version,

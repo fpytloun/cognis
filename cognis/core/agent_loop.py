@@ -310,7 +310,6 @@ from cognis.core.step_profiles import (
     channel_allowlist_boundary,
     step_profile_allows_tool,
     step_profile_exposes_directly,
-    step_profile_is_hard,
     step_profile_scope_admits,
     with_boundary,
 )
@@ -455,7 +454,7 @@ from cognis.models.workflow import (
 )
 from cognis.providers.circuit_breaker import CircuitBreakerError
 from cognis.providers.executor.delivery import AmbiguousToolOutcome, DeliveryState
-from cognis.providers.guardrails.errors import IntarisDependencyError
+from cognis.providers.guardrails.errors import IntarisDependencyError, IntarisRecoveryTimeout
 from cognis.providers.llm.anthropic.contracts import (
     CONTRACT_VERSION as ANTHROPIC_NATIVE_CONTRACT_VERSION,
 )
@@ -485,6 +484,12 @@ from cognis.providers.llm.errors import (
     classify_llm_exception,
 )
 from cognis.providers.llm.execution import PreparedInference
+from cognis.providers.llm.per_message_effort import (
+    REASONING_EFFORT_SETTING,
+    REASONING_EFFORT_SETTING_EVENT_FIELD,
+    REASONING_EFFORT_SETTING_SOURCE,
+    next_reasoning_effort_settings,
+)
 from cognis.providers.llm.reasoning import reasoning_mode_for_model
 from cognis.providers.llm.recovery import IncompatibleCandidate, commits_output
 from cognis.providers.llm.retry import (
@@ -3342,6 +3347,7 @@ def _strip_internal_message_fields(message: dict[str, Any]) -> dict[str, Any]:
             "_audit_source",
             "_audit_role",
             "_tool_is_error",
+            REASONING_EFFORT_SETTING,
         }
     }
 
@@ -4440,6 +4446,45 @@ def _tool_is_read_only(
                 return operation is not None and operation.mutation_kind is ToolMutationKind.READ
             return bool(definition.read_only)
     return False
+
+
+def _target_agent_tool_selection(agent: Any, tools: list[ToolDefinition]) -> list[ToolDefinition]:
+    """Keep the tools another agent's own runtime would select for itself.
+
+    Static tools follow the agent's builtin selection (allowlist, groups, default-off
+    tools, disables); every tool also passes the agent-level disable rules. The
+    agent is selected without a privileged access context, as a channel child runs.
+    """
+
+    from cognis.api.runtime_support import (
+        disabled_mcp_server_keys,
+        select_static_tools,
+        static_tool_definitions,
+        tool_disabled_by_agent_config,
+    )
+
+    config = agent.tools if isinstance(agent.tools, dict) else {}
+    static_names = {tool.name for tool in static_tool_definitions(knowledgebase_enabled=True)}
+    selected_static = {
+        stable_tool_id(tool)
+        for tool in select_static_tools(
+            agent, candidates=[tool for tool in tools if tool.name in static_names]
+        )
+    }
+    disabled_categories = set(config.get("disabled_categories") or [])
+    disabled_tools = set(config.get("disabled_tools") or [])
+    disabled_mcp_servers = disabled_mcp_server_keys(config)
+    return [
+        tool
+        for tool in tools
+        if (tool.name not in static_names or stable_tool_id(tool) in selected_static)
+        and not tool_disabled_by_agent_config(
+            tool,
+            disabled_categories=disabled_categories,
+            disabled_tools=disabled_tools,
+            disabled_mcp_servers=disabled_mcp_servers,
+        )
+    ]
 
 
 def _filter_model_inventory_tools(
@@ -7119,12 +7164,16 @@ class AgentLoop:
             if isinstance(ctx.execution_fence, TaskExecutionFence):
                 from cognis.core.task_tool_recovery import recover_task_tools
 
-                # Replays must pass the current hard profile, not a stale snapshot.
-                await self.prepare_dispatch_authority(ctx)
+                batches = await ctx.execution_fence.recovery_batches()
+                # Even an empty recovery checks the current profile.
+                if batches:
+                    await self.prepare_dispatch_authority(ctx)
+                else:
+                    await self._resolve_turn_tool_profile(ctx)
                 recovery = await recover_task_tools(
                     self,
                     ctx,
-                    await ctx.execution_fence.recovery_batches(),
+                    batches,
                     settlement_only=settlement_only,
                 )
                 if recovery.requires_delegation_continuation:
@@ -7236,6 +7285,14 @@ class AgentLoop:
             raise
         except AmbiguousToolOutcome:
             raise
+        except IntarisRecoveryTimeout:
+            # Intaris stayed down for the whole in-turn wait. A task suspends
+            # without another append: it could only re-send an ambiguously
+            # committed batch under a new idempotency key. Canonical history and
+            # the attempt-fenced dispatch descriptors own recovery on re-entry.
+            if not isinstance(ctx.execution_fence, TaskExecutionFence):
+                await self._emergency_flush_events(ctx, ctx.pending_events)
+            raise
         except (TaskRecoveryBlocked, IntarisDependencyError):
             await self._emergency_flush_events(ctx, ctx.pending_events)
             raise
@@ -7293,6 +7350,11 @@ class AgentLoop:
                 completed_at=datetime.now(UTC),
             )
         except Exception as exc:
+            if isinstance(exc, ExecutorRecoveryTimeout) and isinstance(
+                ctx.execution_fence, TaskExecutionFence
+            ):
+                await self._emergency_flush_events(ctx, ctx.pending_events)
+                raise
             logger.exception(
                 "Agent loop step failed",
                 extra={"extra_data": {"session_id": ctx.session.session_id}},
@@ -8169,6 +8231,7 @@ class AgentLoop:
                 from cognis.core.task_tool_recovery import recover_task_tools
 
                 assert isinstance(execution_fence, TaskExecutionFence)
+                await self.prepare_dispatch_authority(child_ctx)
                 return await recover_task_tools(
                     self,
                     child_ctx,
@@ -9550,6 +9613,46 @@ class AgentLoop:
             ),
         )
 
+    def _managed_channel_tool_candidates(
+        self, ctx: StepContext, target_agent: Any
+    ) -> list[ToolDefinition]:
+        """Return the tools this controller turn may grant to a managed channel child.
+
+        Inventory tools must be callable by the controller in this turn (its
+        agent permissions and hard profile scope) and authorized for the target
+        agent. Controller tools are limited to the grantable execution-contract
+        tools this turn itself exposes.
+        """
+
+        from cognis.core.external_managed_policy import MANAGED_CHANNEL_GRANTABLE_CONTROLLER_TOOLS
+
+        registry = self._get_tool_registry(ctx)
+        classified = ctx.classified_tool_definitions or {}
+        inventory = [
+            classified.get(stable_tool_id(tool), tool)
+            for tool in (registry.list_tools() if registry is not None else [])
+        ]
+        scope = self._tool_scope(ctx)
+        controller_ids = {
+            stable_tool_id(tool)
+            for tool in _filter_model_inventory_tools(ctx.agent, inventory)
+            if scope is None or scope.admits(tool)
+        }
+        candidates = [
+            tool
+            for tool in _filter_model_inventory_tools(target_agent, inventory)
+            if stable_tool_id(tool) in controller_ids
+        ]
+        candidates = _target_agent_tool_selection(target_agent, candidates)
+        controller = self._build_controller_tool_exposure(ctx)
+        candidates.extend(
+            tool
+            for tool in controller.definitions
+            if controller.alias_map.get(tool.name, tool.name)
+            in MANAGED_CHANNEL_GRANTABLE_CONTROLLER_TOOLS
+        )
+        return candidates
+
     def _exposable_controller_tools(
         self, ctx: StepContext, controller: Any
     ) -> tuple[list[dict[str, Any]], list[ToolDefinition]]:
@@ -9683,11 +9786,17 @@ class AgentLoop:
                 stable_tool_id(tool) for tool in authorized_deferred_controller_tools
             }
             configured_tool_groups = _configured_agent_tool_groups(ctx.agent)
+            # A managed channel's creator named every tool explicitly, and the
+            # channel has no discovery tools, so its allowlist is shown directly.
+            channel_allowlist = (
+                external_managed_policy(getattr(ctx.conversation, "context", None)) is not None
+            )
             default_visible_tool_ids = {
                 stable_tool_id(tool)
                 for tool in searchable_inventory_tools
                 if stable_tool_id(tool) not in deferred_controller_ids
-                if step_profile_exposes_directly(
+                if channel_allowlist
+                or step_profile_exposes_directly(
                     tool,
                     resolved_profile,
                     configured_tool_groups=configured_tool_groups,
@@ -10790,7 +10899,7 @@ class AgentLoop:
                 ctx.runtime_info.pop("reasoning_mode", None)
             from cognis.core.execution_metadata import persist_execution_metadata
 
-            await persist_execution_metadata(
+            previous_runtime = await persist_execution_metadata(
                 self.session_manager.session_factory,
                 session_id=ctx.session.session_id,
                 user_email=ctx.session.user_email,
@@ -10801,6 +10910,14 @@ class AgentLoop:
                 reasoning_mode=reasoning_mode,
                 turn_id=ctx.turn_id,
                 runtime_selection_revision=runtime_selection.revision,
+            )
+            # The effort this session's previous request ran with on this model.
+            # It only seeds the per-message effort baseline of a session recorded
+            # before baselines existed; history owns it afterwards.
+            previous_reasoning_effort = (
+                (previous_runtime.get("reasoning_effort"),)
+                if previous_runtime is not None and previous_runtime.get("model") == current_model
+                else None
             )
             registry = self._get_tool_registry(ctx)
             (
@@ -11130,6 +11247,28 @@ class AgentLoop:
                         role="developer",
                         source="agent_hook",
                         content=hook_message["content"],
+                    )
+            if retry_projected_model is None:
+                # Last, so they follow the turn's new input; replay keeps them
+                # here and derives the base and the effort in force from them.
+                for effort_setting in next_reasoning_effort_settings(
+                    messages,
+                    requested=reasoning_effort,
+                    previous=previous_reasoning_effort,
+                    model=current_model,
+                ):
+                    messages.append(effort_setting)
+                    self._append_pending_audit_message(
+                        messages,
+                        pending_audit_messages,
+                        role="developer",
+                        source=REASONING_EFFORT_SETTING_SOURCE,
+                        content=str(effort_setting["content"]),
+                        event_data={
+                            REASONING_EFFORT_SETTING_EVENT_FIELD: dict(
+                                effort_setting[REASONING_EFFORT_SETTING]
+                            )
+                        },
                     )
             if retry_projected_model is not None:
                 projected_model = retry_projected_model
@@ -17068,7 +17207,7 @@ class AgentLoop:
 
                     recovered_reply = self._get_recovered_step_response(ctx)
                     if recovered_reply is not None:
-                        await self._clear_interactive_pause_state(ctx)
+                        await self._clear_interactive_pause_state(ctx, owner_answered=True)
                         rec_content = json.dumps(recovered_reply)
                         messages.append(
                             {"role": "tool", "tool_call_id": tc.call_id, "content": rec_content}
@@ -17177,7 +17316,9 @@ class AgentLoop:
                             timeout=step_request_timeout_seconds,
                             cancel_event=ctx.cancel_event,
                         )
-                        await self._clear_interactive_pause_state(ctx)
+                        await self._clear_interactive_pause_state(
+                            ctx, owner_answered=resolution.decision not in {"cancel", "deny"}
+                        )
                         if resolution.decision == "cancel":
                             # No tool_result event needed: StepInterrupted propagates
                             # without calling _finalize_step, so events_to_record is discarded.
@@ -17335,7 +17476,9 @@ class AgentLoop:
                             timeout=float(timeout_seconds),
                             cancel_event=ctx.cancel_event,
                         )
-                        await self._clear_interactive_pause_state(ctx)
+                        await self._clear_interactive_pause_state(
+                            ctx, owner_answered=resolution.decision not in {"cancel", "deny"}
+                        )
                         if resolution.decision in {"cancel", "deny"}:
                             raise StepInterrupted(
                                 "Authentication request cancelled", explicit_cancel=True
@@ -18758,6 +18901,7 @@ class AgentLoop:
         )
 
         semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        suspensions: list[Exception] = []
 
         async def _bounded(child_tc: ToolCall, sem: asyncio.Semaphore = semaphore) -> ToolResult:
             async with sem:
@@ -18772,6 +18916,22 @@ class AgentLoop:
                         on_tool_result=on_tool_result,
                     )
                 except Exception as exc:  # noqa: BLE001
+                    if (
+                        child_tc.name == "delegate"
+                        and isinstance(ctx.execution_fence, TaskExecutionFence)
+                        and isinstance(
+                            exc,
+                            (
+                                TransientExecutorUnavailable,
+                                TaskRecoveryBlocked,
+                                IntarisDependencyError,
+                            ),
+                        )
+                    ):
+                        # Suspend the task as a single joined child does, once every
+                        # sibling settled; re-entry rejoins each reserved child.
+                        suspensions.append(exc)
+                        return ToolResult(output="", is_error=True)
                     return ToolResult(
                         output=json.dumps(
                             {
@@ -18803,6 +18963,8 @@ class AgentLoop:
                 ctx.runtime_info["_managed_parallel_boundary_generation"] = (
                     prior_boundary_generation
                 )
+        if suspensions:
+            raise suspensions[0]
         return {
             index: child_result
             for (index, _child_tc), child_result in zip(run, gathered, strict=True)
@@ -19409,7 +19571,13 @@ class AgentLoop:
                 reason=f"delegation_started:{child_session.session_id}",
                 on_token=on_token,
             )
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, IntarisRecoveryTimeout) and isinstance(
+                ctx.execution_fence, TaskExecutionFence
+            ):
+                # The task defers and re-entry rejoins the reserved child, which
+                # records this event again under its child-scoped append key.
+                raise
             logger.warning(
                 "delegation: failed to record started event immediately",
                 extra={"extra_data": {"child_session_id": child_session.session_id}},
@@ -21554,13 +21722,10 @@ class AgentLoop:
                 require_target_agent=_require_managed_target_agent,
                 row_payload=_row_payload,
                 managed_session_policy=dict(ctx.session_policy),
-                authorized_tool_ids=lambda agent: {
-                    stable_tool_id(tool)
-                    for tool in _filter_model_inventory_tools(
-                        agent,
-                        ctx.tool_registry.list_tools() if ctx.tool_registry is not None else [],
-                    )
-                },
+                channel_tool_candidates=lambda agent: self._managed_channel_tool_candidates(
+                    ctx, agent
+                ),
+                step_profile_registry=self._step_profile_registry or SEED_PROFILE_REGISTRY,
             )
 
         if tc.name == "agent_conversation_create":
@@ -25928,9 +26093,10 @@ class AgentLoop:
             while True:
                 self._raise_if_cancelled(ctx)
                 if loop.time() >= deadline:
-                    raise TimeoutError(
-                        f"Timed out waiting for Intaris recovery during {operation} after "
-                        f"{int(bounded_wait_seconds)}s"
+                    # A dependency outage, not a step timeout: task workflows
+                    # defer it inside the step's infrastructure outage window.
+                    raise IntarisRecoveryTimeout(
+                        operation=operation, waited_seconds=int(bounded_wait_seconds)
                     )
                 try:
                     health = await self.providers.guardrails.health()
@@ -26022,10 +26188,21 @@ class AgentLoop:
             and batch[0].data.get("source") == "durable_boundary_follow_up"
             else None
         )
+        started_child_id = (
+            batch[0].data.get("child_session_id")
+            if len(batch) == 1
+            and batch[0].type == "delegation"
+            and batch[0].data.get("status") == "started"
+            else None
+        )
         if isinstance(context_comment_id, str) and context_comment_id:
             idempotency_key = f"{intaris_id}:task_context_comment:{context_comment_id}"
         elif isinstance(durable_follow_up_id, str) and durable_follow_up_id:
             idempotency_key = f"{intaris_id}:durable_boundary_follow_up:{durable_follow_up_id}"
+        elif isinstance(started_child_id, str) and started_child_id:
+            # A rejoined child after a task deferral records its start once,
+            # although its payload (start time) differs.
+            idempotency_key = f"{intaris_id}:delegation_started:{started_child_id}"
         else:
             idempotency_key = self._intaris_batch_idempotency_key(
                 intaris_id, batch, reason=reason, nonce=ctx.intaris_batch_counter
@@ -26460,6 +26637,7 @@ class AgentLoop:
         role: str,
         source: str,
         content: str,
+        event_data: Mapping[str, Any] | None = None,
     ) -> None:
         position = len(messages) - 1
         prompt_message = messages[position] if position >= 0 else {}
@@ -26477,6 +26655,7 @@ class AgentLoop:
                 "visibility": "agent_context",
                 "model_role": model_role,
                 "canonical_role": role,
+                **(event_data or {}),
             }
             if replayable
             else {}
@@ -27834,16 +28013,17 @@ class AgentLoop:
                     )
             routed_tool_call = tc.model_copy(update={"runtime_metadata": runtime_metadata})
             fences_executor_dispatch = (
-                (registered is not None and registered.definition.source.type == "executor")
+                (
+                    registered is not None
+                    and registered.definition.source.type in {"executor", "local_mcp"}
+                )
                 or skill_recipe is not None
                 or (tc.name == "skill_load" and tc.arguments.get("require_assets_ready") is True)
                 or (tc.name == "data_sql" and executor_sql_required(tc.arguments))
             )
             admission_attempt = 0
-            if (
-                tc.runtime_metadata.get("admission_replay") is True
-                and ctx.workflow_step_scope is not None
-                and isinstance(ctx.execution_fence, TaskExecutionFence)
+            if tc.runtime_metadata.get("admission_replay") is True and isinstance(
+                ctx.execution_fence, TaskExecutionFence
             ):
                 # Only task recovery marks a replay, after it reconciled the earlier
                 # dispatch. Any other re-entry keeps the admitted identity, so
@@ -27853,6 +28033,14 @@ class AgentLoop:
                     turn_id=ctx.turn_id,
                     call_id=tc.call_id,
                 )
+            # Task calls present their admission identity to Intaris, declared or
+            # not. A program's nested calls and an approved re-evaluation, which
+            # its approval receipt already binds, are evaluated without one.
+            task_admission = (
+                isinstance(ctx.execution_fence, TaskExecutionFence)
+                and "_program_caller" not in tc.runtime_metadata
+                and approval_call_id is None
+            )
             result: ToolResult = await self.tool_router.execute(
                 routed_tool_call,
                 ctx.session,
@@ -27884,13 +28072,15 @@ class AgentLoop:
                     _after_executor_send
                     if registered is not None
                     and (
-                        registered.definition.source.type == "executor" or skill_recipe is not None
+                        registered.definition.source.type in {"executor", "local_mcp"}
+                        or skill_recipe is not None
                     )
                     else None
                 ),
                 workflow_step_scope=self._declared_step_scope(ctx, tc),
                 workflow_executor_id=target_executor_id or ctx.active_executor_id,
                 admission_attempt=admission_attempt,
+                task_admission=task_admission,
                 turn_id=ctx.turn_id,
                 **(
                     {"transaction_fence": ctx.execution_fence.assert_current}
@@ -27974,24 +28164,41 @@ class AgentLoop:
         except (ExecutorRecoveryTimeout, TransientExecutorUnavailable):
             outcome = "error"
             raise
-        except CircuitBreakerError as exc:
-            outcome = "error"
-            dependency = f" '{exc.name}'" if exc.name else ""
-            return ToolResult(
-                output=(
-                    f"Tool dependency{dependency} is temporarily unavailable because its "
-                    "circuit breaker is open. "
-                    f"Retry after {exc.retry_after_seconds:.1f} seconds."
-                ),
-                is_error=True,
-                metadata={
-                    "code": "tool_dependency_circuit_open",
-                    "retryable": True,
-                    "circuit": exc.metadata(),
-                },
-            )
         except Exception as exc:
             outcome = "error"
+            if (
+                isinstance(exc, IntarisDependencyError)
+                and exc.transient
+                and exc.admission_failure
+                and ctx.step_definition.type == "tool_call"
+                and isinstance(ctx.execution_fence, TaskExecutionFence)
+                and not tc.runtime_metadata.get("_program_caller")
+            ):
+                await ctx.execution_fence.bind_tool_dispatch(
+                    tc.call_id,
+                    None,
+                    None,
+                    session_id=ctx.session.intaris_session_id or ctx.session.session_id,
+                    turn_id=ctx.turn_id,
+                    dispatch_state="not_sent",
+                    executor_retry_attempt=tc.runtime_metadata.get("executor_retry_attempt", 0),
+                )
+                raise
+            if isinstance(exc, CircuitBreakerError):
+                dependency = f" '{exc.name}'" if exc.name else ""
+                return ToolResult(
+                    output=(
+                        f"Tool dependency{dependency} is temporarily unavailable because its "
+                        "circuit breaker is open. "
+                        f"Retry after {exc.retry_after_seconds:.1f} seconds."
+                    ),
+                    is_error=True,
+                    metadata={
+                        "code": "tool_dependency_circuit_open",
+                        "retryable": True,
+                        "circuit": exc.metadata(),
+                    },
+                )
             return ToolResult(output=f"Tool execution failed: {str(exc)[:1000]}", is_error=True)
         finally:
             if program_registration_id is not None:
@@ -29191,6 +29398,11 @@ class AgentLoop:
     ) -> bool:
         """Resolve a bash replay opt-in only after receipt reconciliation needs it."""
         if (
+            tc.runtime_metadata.get("executor_retry_attempt", 0)
+            >= _SAME_EXECUTOR_MAX_DISPATCH_ATTEMPTS - 1
+        ):
+            return False
+        if (
             registered is None
             or registered.definition.source.type != "executor"
             or registered.definition.name != "bash"
@@ -29198,11 +29410,6 @@ class AgentLoop:
             return bool(
                 registered is not None and self._tool_safe_for_same_executor_retry(registered)
             )
-        if (
-            tc.runtime_metadata.get("executor_retry_attempt", 0)
-            >= _SAME_EXECUTOR_MAX_DISPATCH_ATTEMPTS - 1
-        ):
-            return False
         explicit = tc.arguments.get("retryable")
         if explicit is not None:
             return explicit is True
@@ -29810,6 +30017,7 @@ class AgentLoop:
                     executor_id=executor_id,
                     executor_instance_id=None,
                     dispatch_state=DeliveryState.NOT_SENT.value,
+                    executor_retry_attempt=tc.runtime_metadata.get("executor_retry_attempt", 0),
                 )
             raise TransientExecutorUnavailable(
                 "Task is waiting for its assigned executor.",
@@ -29920,17 +30128,15 @@ class AgentLoop:
             replay_attempt = tc.runtime_metadata.get("executor_retry_attempt", 0)
             if await self._tool_call_can_replay_unknown(ctx, tc, registered):
                 # Reconciliation was attempted first. If transport failure still
-                # prevents an answer, retain the bounded replay decision and give
-                # a retryable bash command its own durable receipt identity.
-                if tc.name == "bash":
-                    tc = tc.model_copy(
-                        update={
-                            "runtime_metadata": {
-                                **tc.runtime_metadata,
-                                "executor_retry_attempt": replay_attempt + 1,
-                            }
+                # prevents an answer, give the replay its own receipt identity.
+                tc = tc.model_copy(
+                    update={
+                        "runtime_metadata": {
+                            **tc.runtime_metadata,
+                            "executor_retry_attempt": replay_attempt + 1,
                         }
-                    )
+                    }
+                )
                 return await self._handle_tool_after_same_executor_transient_failure(
                     ctx,
                     tc=tc,
@@ -33504,11 +33710,20 @@ class AgentLoop:
             )
             await db_session.commit()
 
-    async def _clear_interactive_pause_state(self, ctx: StepContext) -> None:
+    async def _clear_interactive_pause_state(
+        self, ctx: StepContext, *, owner_answered: bool = False
+    ) -> None:
         """Clear pause metadata after a task-backed interactive wait resumes."""
         if ctx.task_id is None or ctx.step_run_id is None or ctx.workflow_state is None:
             return
 
+        if owner_answered:
+            from cognis.core.workflow_engine import reset_infrastructure_waits
+
+            # An owner answer is an owner decision like a resume. Its result may not
+            # settle (an open Intaris circuit fails the flush at once), so reset the
+            # engine's shared state here; it is persisted below and on deferral.
+            reset_infrastructure_waits(ctx.workflow_state)
         ctx.workflow_state.status = "running"
         ctx.workflow_state.current_step_status = "running"
         ctx.workflow_state.pending_pause_type = None
@@ -37022,17 +37237,16 @@ class AgentLoop:
         (or without) the exposure pass that normally resolves the profile and
         classifies the inventory. Without this they would judge calls by a
         replica's older profile snapshot or by unclassified definitions. Program
-        steps always need the classified inventory: their nested tools are
-        admitted by the same classification the program plan applies. Raises
+        steps also need it for nested tool admission. Raises
         ``StepProfileUnavailableError`` when a referenced profile is gone, so
         callers can fail before recording a dispatch.
         """
 
-        profile = await self._resolve_turn_tool_profile(ctx)
-        program_step = getattr(ctx.step_definition, "type", None) == "program"
-        if ctx.classified_tool_definitions or not (step_profile_is_hard(profile) or program_step):
+        await self._resolve_turn_tool_profile(ctx)
+        if ctx.classified_tool_definitions:
             return
-        inventory = self._get_tool_registry(ctx).list_tools()
+        registry = self._get_tool_registry(ctx)
+        inventory = registry.list_tools() if registry is not None else []
         if self._session_factory is not None:
             classified = await resolve_tool_classifications(
                 inventory,

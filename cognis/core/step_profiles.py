@@ -547,6 +547,11 @@ class StepProfileRegistry:
         )
         return replace(shaping, boundaries=boundaries) if boundaries else shaping
 
+    def resolve_reference(self, profile_id: str, referenced_by: str) -> ResolvedStepProfile:
+        """Resolve one stored profile reference on its own, with default inheritance."""
+
+        return self._resolve_stored(profile_id, referenced_by, self._default_definition())
+
     def _default_definition(self) -> StepProfileDefinition:
         return (
             self._definitions.get(SYSTEM_DEFAULT_PROFILE_ID)
@@ -589,6 +594,11 @@ class StepProfileRegistry:
     ) -> ResolvedStepProfile | None:
         if not profile_id:
             return None
+        return self._resolve_stored(profile_id, level, default)
+
+    def _resolve_stored(
+        self, profile_id: str, level: str, default: StepProfileDefinition
+    ) -> ResolvedStepProfile:
         definition = self.require_definition(profile_id, level)
         return ResolvedStepProfile(
             profile_id=definition.profile_id,
@@ -690,6 +700,32 @@ def channel_allowlist_boundary(policy: Mapping[str, Any]) -> ResolvedStepProfile
         ),
         level="channel",
     )
+
+
+def channel_grant_admission(tool_name: str, profile: ResolvedStepProfile) -> bool | None:
+    """Return the channel's own decision for tools its creation grant fixes, else None.
+
+    The two child controls are part of every channel grant, so no other profile
+    of the target agent can remove them. Grantable execution-contract tools
+    (``write_deliverable``, ``attach_artifact``) are outside step profiles
+    elsewhere; in a channel they exist only when granted.
+    """
+
+    from cognis.core.external_managed_policy import (
+        MANAGED_CHANNEL_CONTROL_TOOL_IDS,
+        MANAGED_CHANNEL_GRANTABLE_CONTROLLER_TOOLS,
+    )
+
+    tool_id = f"builtin:{tool_name}"
+    if (
+        tool_id not in MANAGED_CHANNEL_CONTROL_TOOL_IDS
+        and tool_name not in MANAGED_CHANNEL_GRANTABLE_CONTROLLER_TOOLS
+    ):
+        return None
+    channels = [boundary for boundary in profile.boundaries if boundary.level == "channel"]
+    if not channels:
+        return None
+    return all(tool_id in boundary.config.tool_overrides.include for boundary in channels)
 
 
 def with_boundary(

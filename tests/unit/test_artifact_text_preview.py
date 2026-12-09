@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import re
+import uuid
+from typing import Any
+
 import pytest
 from fastapi import HTTPException
 
@@ -14,6 +18,82 @@ from cognis.artifacts.preview import (
     MERMAID_PREVIEW_MAX_DIAGRAMS,
     MERMAID_PREVIEW_MAX_SOURCE_BYTES,
 )
+from cognis.store.queries import create_artifact_record, create_session
+from cognis.tools.builtin.artifact_tools import handle_artifact_tool
+
+
+async def test_artifact_read_continues_long_lines_at_character_columns(
+    task_continuation_db: Any,
+) -> None:
+    owner = "owner@example.com"
+    factory = task_continuation_db
+    store = factory.artifact_store
+    artifact_id = f"art_{uuid.uuid4().hex}"
+    filename = "report.html"
+    long_line = "<p>" + "ě😀abcdef" * 800 + "</p>"
+    content = (f"before\r\n{long_line}\r\n" + "after" * 30 + "\n").encode() + (
+        b"another short line\n" * 600
+    )
+    await store.async_save("attachments", artifact_id, filename, content, "text/html")
+    async with factory() as db:
+        session = await create_session(db, "conv-owner", owner, "agent-owner")
+        await create_artifact_record(
+            db,
+            artifact_id=artifact_id,
+            namespace="attachments",
+            object_id=artifact_id,
+            filename=filename,
+            owner_email=owner,
+            conversation_id="conv-owner",
+            session_id=session.session_id,
+            kind="file",
+            mime_type="text/html",
+            size_bytes=len(content),
+            status="attached",
+            purpose="chat_input",
+        )
+        await db.commit()
+
+    async def read(**arguments: int) -> str:
+        result = await handle_artifact_tool(
+            "artifact_read",
+            {"artifact_id": artifact_id, **arguments},
+            llm=None,
+            artifact_store=store,
+            session_factory=factory,
+            user_email=owner,
+            runtime_metadata={
+                "conversation_id": "conv-owner",
+                "agent_id": "agent-owner",
+                "session_id": session.session_id,
+            },
+        )
+        assert not result.is_error, result.output
+        return result.output
+
+    assert await read(limit=1) == (
+        "1: before\n\n(Showing lines 1-1 of 603. Use offset=2 to continue.)"
+    )
+    cursor = {"offset": 1}
+    recovered = []
+    for _ in range(5):
+        page = await read(**cursor)
+        recovered.extend(line[3:] for line in page.splitlines() if line.startswith("2: "))
+        match = re.search(r"offset=(\d+), column=(\d+)", page)
+        if match is None:
+            assert page.endswith("3: after")
+            break
+        cursor = {"offset": int(match[1]), "column": int(match[2])}
+        if cursor["offset"] != 2:
+            assert cursor["offset"] > 2 and cursor["column"] == 0
+            short_page = await read(**cursor)
+            assert len(short_page) < 4200
+            assert re.search(r"offset=\d+, column=0", short_page)
+            break
+        assert cursor["column"] == sum(map(len, recovered))
+    else:
+        pytest.fail("Long-line continuation did not reach the next line")
+    assert "".join(recovered) == long_line
 
 
 def test_text_preview_accepts_json_with_generic_mime_type() -> None:

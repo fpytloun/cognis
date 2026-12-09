@@ -382,6 +382,15 @@ textarea:focus-visible,
   word-break: normal;
 }
 
+/* A Markdown image that names a stored file (`![alt](art_…)`), see actions/content-images.ts. */
+img.markdown-content-image {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: 32rem;
+  height: auto;
+}
+
 .docs-markdown .markdown-code-wrap,
 .docs-markdown .markdown-table-wrap {
   max-width: 100%;

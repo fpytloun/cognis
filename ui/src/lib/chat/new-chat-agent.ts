@@ -1,7 +1,11 @@
 import { CHAT_STORAGE_KEYS, parseStoredMultiFilter } from '$lib/chat-page';
 import type { Agent } from '$lib/types/api';
 
-/** Reuse the current chat context, then the Chat app's stored single-agent filter. */
+/**
+ * Reuse the current chat context, then the Chat app's stored single-agent filter,
+ * then the caller's fallback. Without any of those, start with the user's own
+ * agent: an agent shared only through a project would put the chat in that project.
+ */
 export function preferredNewChatAgentId(
   agents: Agent[],
   currentAgentIds: (string | null | undefined)[] = [],
@@ -18,6 +22,8 @@ export function preferredNewChatAgentId(
   } catch {
     // Browser storage can be unavailable; keep the normal eligible-agent fallback.
   }
-  return fallbackAgentId && eligible.has(fallbackAgentId)
-    ? fallbackAgentId : primary[0]?.agent_id ?? '';
+  if (fallbackAgentId && eligible.has(fallbackAgentId)) return fallbackAgentId;
+  const usableEverywhere = primary.filter((agent) => !agent.shared_via_project_ids?.length);
+  return (usableEverywhere.find((agent) => !agent.is_shared_with_me) ?? usableEverywhere[0] ?? primary[0])
+    ?.agent_id ?? '';
 }

@@ -124,6 +124,7 @@
   const dirty = $derived(editing && (displayed !== original || filename !== item.title));
   const validation = $derived(editing ? syntaxError(displayed, item.format, filename) : '');
   const downloadBase = $derived(`/api/v1/deliverables/${encodeURIComponent(item.id)}`);
+  const downloadQuery = $derived(accessorConversationId ? `?${new URLSearchParams({ accessor_conversation_id: accessorConversationId })}` : '');
   $effect(() => { onDirtyChange?.(dirty); onBusyChange?.(busy || feedbackBusy); });
   $effect(() => { if (!editing) displayed = text; });
   beforeNavigate((navigation) => {
@@ -341,8 +342,8 @@
           onCloseViewer={onClose ?? (() => { void goto('/library'); })}
           internalUrl={libraryHref(item)}
           standaloneUrl={`${downloadBase}/view${accessorConversationId ? `?${new URLSearchParams({ accessor_conversation_id: accessorConversationId })}` : ''}`}
-          pdfUrl={`${downloadBase}/download.pdf`} htmlUrl={`${downloadBase}/download.html`}
-          markdownUrl={['rich', 'markdown'].includes(item.format) ? `${downloadBase}/download.md` : ''}
+          pdfUrl={`${downloadBase}/download.pdf${downloadQuery}`} htmlUrl={`${downloadBase}/download.html${downloadQuery}`}
+          markdownUrl={['rich', 'markdown'].includes(item.format) ? `${downloadBase}/download.md${downloadQuery}` : ''}
           shareLinkCallback={canMutate ? createPublicLink : null}
           audioClient={appDocumentAudioClient} sidePanel={sidebar} details={{ open: !!detailsOpen, onToggle: toggleDetails, onLive: () => { if (detailsOpen) toggleDetails(); else { detailsOpen = true; if (!inWindow) rememberPanel('details', true); detailsReveal += 1; } } }}>
           {#snippet revisionControls(menu = false)}

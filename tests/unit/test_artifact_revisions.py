@@ -197,7 +197,12 @@ async def _seed(session: Any) -> None:
             permission=permission,
         )
     await upsert_project_agent(
-        session, project_id="proj_home", agent_id="butler", added_by=OWNER, is_default=True
+        session,
+        project_id="proj_home",
+        agent_id="butler",
+        added_by=OWNER,
+        is_default=True,
+        shared_with_members=True,
     )
     await upsert_project_agent(
         session, project_id="proj_work", agent_id="butler", added_by=OWNER, is_default=False

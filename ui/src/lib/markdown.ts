@@ -22,7 +22,10 @@ marked.use({
   },
 });
 
-const markdownRenderPolicyVersion = 'markdown-policy-v3';
+const markdownRenderPolicyVersion = 'markdown-policy-v4';
+const contentImageIdPattern = /^(?:art|att|img)_[0-9a-f]{32}$/;
+/** Marks a Markdown image whose source is a stored file ID; `contentImages` turns it into an image. */
+export const CONTENT_IMAGE_ATTR = 'data-cognis-content-image';
 const youtubeVideoIdPattern = /^[A-Za-z0-9_-]{11}$/;
 const youtubePlaceholderPattern = /<span data-cognis-youtube-embed="(\d+)"><\/span>/g;
 const safeIframeAllow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
@@ -317,7 +320,7 @@ function isSafeLinkHref(href: string): boolean {
   if (/^[./#?]/.test(value)) return true;
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' || url.protocol === 'http:' || url.protocol === 'mailto:';
+    return ['https:', 'http:', 'mailto:', 'tel:'].includes(url.protocol);
   } catch {
     return !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value);
   }
@@ -343,12 +346,16 @@ function resolveLinkToken(href: string, context: MarkdownRenderContext | undefin
   return isSafeLinkHref(result.href) ? result : null;
 }
 
-function resolveImageToken(src: string, context: MarkdownRenderContext | undefined): MarkdownResolvedImage | null {
+function resolveImageToken(
+  src: string,
+  context: MarkdownRenderContext | undefined,
+): MarkdownResolvedImage | { contentId: string } | null {
   if (!isSafeImageSrc(src)) return null;
   const resolved = context?.resolveImage?.(src);
   if (resolved === null) return null;
-  // Bare artifact IDs are attachment references, not relative image URLs.
-  if (resolved === undefined && /^(?:art|att|img)_[0-9a-f]{32}$/.test(src)) return null;
+  // Bare file IDs are stored content, not relative image URLs: the reader's
+  // own access decides whether they load (see actions/content-images.ts).
+  if (resolved === undefined && contentImageIdPattern.test(src)) return { contentId: src };
   const result = typeof resolved === 'string' ? { src: resolved } : resolved ?? { src };
   return isSafeImageSrc(result.src) ? result : null;
 }
@@ -598,6 +605,11 @@ function createLinkRenderer(state?: MarkdownRenderState): Renderer {
   renderer.image = (token) => {
     const resolved = resolveImageToken(token.href, state?.context);
     if (!resolved) return escapeHtml(token.text);
+    if ('contentId' in resolved) {
+      // The alt text stays visible wherever the image is not loaded.
+      const alt = escapeHtml(token.text);
+      return `<span class="markdown-content-image" ${CONTENT_IMAGE_ATTR}="${resolved.contentId}" data-alt="${alt}">${alt}</span>`;
+    }
     const title = resolved.title ?? token.title;
     const titleAttribute = title ? ` title="${escapeHtml(title)}"` : '';
     return `<img src="${escapeHtml(resolved.src)}" alt="${escapeHtml(resolved.alt ?? token.text)}"${titleAttribute}>`;

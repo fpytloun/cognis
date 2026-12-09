@@ -624,7 +624,7 @@ async def test_gmail_triage_makes_one_triage_item_per_new_thread(tmp_path: Path)
         "INSERT INTO j.cursors VALUES ('gmail', 'gmail-triage', '19a0000000000001', now())",
         # Another item already tracks this thread.
         "INSERT INTO j.items VALUES ('wait:garage', 'waiting_for', 'Quote from the garage', "
-        "'riker', 'ext:garage', 'chat', 'thwaiting', NULL, 'open', 'digest', NULL, "
+        "'riker', 'ext:garage', 'mail', 'thwaiting', NULL, 'open', 'digest', NULL, "
         "now() + INTERVAL 1 DAY, NULL, NULL, NULL, now(), 'riker', now(), 'riker', NULL)",
         "INSERT INTO j.events VALUES (now(), 'wait:garage', 'riker', 'add', NULL)",
     ]
@@ -831,7 +831,7 @@ async def test_an_open_item_of_an_older_mail_check_covers_its_thread(tmp_path: P
 async def test_gmail_replies_reopens_the_waiting_item_of_a_thread(tmp_path: Path) -> None:
     waiting = (
         "INSERT INTO j.items VALUES ('wait:1', 'waiting_for', 'Answer from the hotel', 'riker', "
-        "'user:alice@example.org', 'chat', 't1', NULL, 'snoozed', 'digest', NULL, "
+        "'user:alice@example.org', 'mail', 't1', NULL, 'snoozed', 'digest', NULL, "
         "now() + INTERVAL 3 DAY, NULL, NULL, NULL, now(), 'riker', now(), 'riker', NULL)"
     )
     store, _ = await run_recipe(

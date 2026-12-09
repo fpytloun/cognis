@@ -186,12 +186,20 @@ async def _credential(_ref: str) -> str:
 
 
 async def _first_response(
-    *, streaming: bool = False, oauth: bool = False, thinking_type: str = "adaptive"
+    *,
+    streaming: bool = False,
+    oauth: bool = False,
+    thinking_type: str = "adaptive",
+    effort_marker: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    history = [
+    history: list[dict[str, Any]] = [
         {"role": "system", "content": "Stable instructions"},
         {"role": "user", "content": "Read the file"},
     ]
+    if effort_marker:
+        history.append(
+            {"role": "system", "content": "", "_anthropic_output_config": {"effort": "high"}}
+        )
     context, request, bundle = _build(history, oauth=oauth, thinking={"type": thinking_type})
     blocks = [
         {"type": "thinking", "thinking": "", "signature": "signed-empty-thinking"},
@@ -334,6 +342,20 @@ async def test_changed_or_unproven_prefix_resets_only_thinking(change: str) -> N
     assert any(
         block["type"] == "tool_result" and block["content"] == "File contents" for block in blocks
     )
+
+
+@pytest.mark.parametrize("marker_kept", [True, False])
+async def test_thinking_after_an_effort_change_needs_that_change_in_its_prefix(
+    marker_kept: bool,
+) -> None:
+    history, kwargs = await _first_response(effort_marker=True)
+    if not marker_kept:
+        history = [message for message in history if "_anthropic_output_config" not in message]
+    context, request, bundle = _build(history, **kwargs)
+    wire = _payload(context, request, bundle, stream=False)
+    blocks = [block for message in wire["messages"] for block in message["content"]]
+    assert any(block["type"] == "thinking" for block in blocks) is marker_kept
+    assert any(block["type"] == "tool_use" and block["id"] == "toolu_read" for block in blocks)
 
 
 async def test_cache_annotations_and_appended_messages_are_not_prefix_edits() -> None:

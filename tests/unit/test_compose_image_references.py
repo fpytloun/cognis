@@ -33,6 +33,14 @@ def test_compose_and_example_use_published_companion_images() -> None:
         assert f"{service.upper()}_IMAGE={image}" in env
 
 
+def test_published_compose_uses_the_same_release_tag_and_native_platform() -> None:
+    compose = yaml.safe_load((ROOT / "compose.published.yml").read_text(encoding="utf-8"))
+    for service in ("cognis", "cognis-executor"):
+        config = compose["services"][service]
+        assert config["image"].startswith(f"ghcr.io/fpytloun/{service}:${{COGNIS_IMAGE_TAG:")
+        assert "platform" not in config
+
+
 def test_local_compose_docs_use_only_the_public_ghcr_image_references() -> None:
     documents = "\n".join(path.read_text(encoding="utf-8") for path in _markdown_files())
     for service, image in EXPECTED_IMAGES.items():

@@ -36,6 +36,7 @@ from cognis.models.tool import (
 )
 from cognis.models.workflow import StepDefinition, Workflow, WorkflowState, pin_effective_workflow
 from cognis.providers.auth.jwt import JWTAuthProvider
+from cognis.providers.guardrails.errors import IntarisHTTPError, IntarisTransportError
 from cognis.providers.guardrails.intaris import IntarisProvider
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 
@@ -265,7 +266,8 @@ async def test_transport_is_declaration_only_and_fail_closed(status):
             )
             assert result.admission_revision == 4
         else:
-            with pytest.raises(WorkflowStepDeclarationError):
+            expected = IntarisHTTPError if status == 503 else WorkflowStepDeclarationError
+            with pytest.raises(expected):
                 await provider.declare_workflow_step(
                     item, user_email="owner@test.local", agent_id="agent_scope"
                 )
@@ -411,7 +413,8 @@ async def test_transport_failure_or_unrecognized_receipt_is_never_success(reply)
     )
     provider.auth_provider.sign_workflow_step_jwt.return_value = "signed-controller-capability"
     try:
-        with pytest.raises(WorkflowStepDeclarationError):
+        expected = IntarisTransportError if reply == "transport" else WorkflowStepDeclarationError
+        with pytest.raises(expected):
             await provider.declare_workflow_step(
                 declaration(),
                 user_email="owner@test.local",

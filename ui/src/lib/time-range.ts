@@ -105,7 +105,7 @@ export function rangeDays(from: string, to: string): number {
 }
 
 /** "1. 11. 2026 – 30. 11. 2026" or "Nov 1, 2026 – Nov 30, 2026"; times are shown when present. */
-export function formatDateRange(from: string, to: string, locale: TimeRangeLocale): string {
+export function formatDateRange(from: string, to: string, locale: string): string {
   const format = (value: string) => {
     const date = new Date(`${value.slice(0, 10)}T00:00:00Z`);
     const day = formatter(locale, 'medium').format(date);
@@ -120,7 +120,7 @@ const STYLES = {
   medium: { dateStyle: 'medium' }, full: { dateStyle: 'full' }, weekday: { weekday: 'short' },
   month: { month: 'long', year: 'numeric' },
 } satisfies Record<string, Intl.DateTimeFormatOptions>;
-function formatter(locale: TimeRangeLocale, style: keyof typeof STYLES): Intl.DateTimeFormat {
+function formatter(locale: string, style: keyof typeof STYLES): Intl.DateTimeFormat {
   const key = `${locale}:${style}`;
   let format = FORMATTERS.get(key);
   if (!format) FORMATTERS.set(key, format = new Intl.DateTimeFormat(locale, { ...STYLES[style], timeZone: 'UTC' }));

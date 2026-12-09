@@ -21,6 +21,72 @@ MEMORY_MUTATION_TOOLS = frozenset(
 )
 
 
+MANAGED_CHANNEL_CONTROL_TOOL_IDS = (
+    "builtin:agent_conversation_send_controller",
+    "builtin:agent_conversation_complete",
+)
+# Execution-contract controller tools a channel child may be granted. Each one is
+# also offered on the child's direct-chat surface, so a grant always exposes it.
+MANAGED_CHANNEL_GRANTABLE_CONTROLLER_TOOLS = frozenset({"write_deliverable", "attach_artifact"})
+
+
+class ChannelToolGrantError(ValueError):
+    """A requested channel tool cannot be granted."""
+
+
+def is_external_memory_floor_excluded(tool_name: str) -> bool:
+    """Return whether the external floor removes a memory tool in every channel."""
+
+    return tool_name in MEMORY_MUTATION_TOOLS or (
+        tool_name.startswith("memory_") and tool_name not in MEMORY_SEARCH_TOOLS
+    )
+
+
+def resolve_channel_tool_grant(
+    candidates: list[ToolDefinition],
+    *,
+    allowed_tools: list[str],
+    profile_selects: Any = None,
+) -> list[str]:
+    """Resolve a channel's immutable tool allowlist to stable tool IDs.
+
+    ``candidates`` are the tools the controller may hand to the target agent.
+    Explicit ``allowed_tools`` entries (names or stable IDs) must each name a
+    candidate the external floor would keep. ``profile_selects`` (a predicate
+    over candidates, from a step profile's rules) adds every candidate it
+    selects, minus floor-excluded memory tools. The result never contains a
+    tool outside ``candidates``; the fixed child controls are added by the caller.
+    """
+
+    by_reference: dict[str, ToolDefinition] = {}
+    for tool in candidates:
+        by_reference.setdefault(stable_tool_id(tool), tool)
+        by_reference.setdefault(tool.name, tool)
+    granted: list[str] = []
+    for raw in allowed_tools:
+        value = str(raw).strip()
+        if value in MANAGED_CHANNEL_CONTROL_TOOL_IDS or value in {
+            tool_id.rsplit(":", 1)[-1] for tool_id in MANAGED_CHANNEL_CONTROL_TOOL_IDS
+        }:
+            continue
+        named = by_reference.get(value)
+        if not value or named is None:
+            raise ChannelToolGrantError(f"Tool is not currently available: {value}")
+        if is_external_memory_floor_excluded(named.name):
+            raise ChannelToolGrantError(
+                f"Tool cannot be granted to a managed channel: {value}. "
+                "Channels may only search memory."
+            )
+        granted.append(stable_tool_id(named))
+    if profile_selects is not None:
+        granted.extend(
+            stable_tool_id(tool)
+            for tool in candidates
+            if profile_selects(tool) and not is_external_memory_floor_excluded(tool.name)
+        )
+    return list(dict.fromkeys(granted))
+
+
 def external_managed_policy(context: Any) -> dict[str, Any] | None:
     """Return the immutable external policy snapshot from conversation context."""
 
@@ -75,9 +141,7 @@ def external_tool_allowed(
         return False
     if tool_id not in allowlist and tool_name not in allowlist:
         return False
-    if tool_name in MEMORY_MUTATION_TOOLS or (
-        tool_name.startswith("memory_") and tool_name not in MEMORY_SEARCH_TOOLS
-    ):
+    if is_external_memory_floor_excluded(tool_name):
         return False
     if tool_name in MEMORY_SEARCH_TOOLS:
         return bool(

@@ -845,7 +845,8 @@ class ProjectAgentRow(Base):
     """Agent assigned to a project.
 
     Assignment classifies agent work as project work (``is_default``) and
-    shares the agent with project members inside that project only.
+    lets the agent work with project content. Other project members may use
+    the agent, inside that project only, when ``shared_with_members`` is set.
     """
 
     __tablename__ = "project_agents"
@@ -871,6 +872,9 @@ class ProjectAgentRow(Base):
     )
     executor_scope: Mapped[str] = mapped_column(
         String, nullable=False, default="owner_executor", server_default="owner_executor"
+    )
+    shared_with_members: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
     )
     added_by: Mapped[str] = mapped_column(String, ForeignKey("users.email"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(

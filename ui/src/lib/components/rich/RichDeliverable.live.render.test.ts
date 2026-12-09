@@ -448,13 +448,68 @@ describe('Rich live viewer', () => {
     // The standalone toolbar keeps downloads in its ⋯ menu; the embedded card has its own menu.
     const standalone = surface === 'standalone';
     await fireEvent.click(screen.getByLabelText(standalone ? 'More document actions' : 'Download document'));
-    const pdf = new URL(screen.getByRole('link', { name: standalone ? 'Download PDF' : 'PDF' }).getAttribute('href')!);
-    const html = new URL(screen.getByRole('link', { name: standalone ? 'Download HTML' : 'Single HTML' }).getAttribute('href')!);
+    if (standalone) await fireEvent.click(await screen.findByRole('button', { name: /^Download$/ }));
+    const pdf = new URL((await screen.findByRole('link', { name: /^PDF$/ })).getAttribute('href')!);
+    const html = new URL(screen.getByRole('link', { name: standalone ? 'Single HTML (snapshot)' : 'Single HTML' }).getAttribute('href')!);
     expect(JSON.parse(pdf.searchParams.get('params')!)).toEqual({ coffee: ['A'] });
     expect(JSON.parse(html.searchParams.get('params')!)).toEqual({ coffee: ['A'] });
     expect(pdf.searchParams.getAll('params')).toHaveLength(1);
     expect(pdf.searchParams.get('keep')).toBe('1');
     expect(pdf.hash).toBe('#export');
+  });
+
+  it.each([[true, 1], [false, 0]] as const)('offers the live app to a reader who may change the document (%s)', async (writer, offered) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(result(750), {
+      headers: { 'X-Rich-Can-Export-Live': writer ? 'true' : 'false' },
+    })));
+    render(RichDeliverable, { props: {
+      payload, instanceId: id, surface: 'embedded', htmlUrl: `/api/v1/deliverables/${id}/download.html?accessor_conversation_id=c1`,
+    } });
+    await screen.findByText('750');
+    await vi.dynamicImportSettled();
+    await fireEvent.click(screen.getByLabelText('Download document'));
+    expect(screen.queryAllByRole('button', { name: 'Live app' })).toHaveLength(offered);
+    if (!writer) return;
+    await fireEvent.click(screen.getByRole('button', { name: 'Live app' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Download live app' });
+    expect(dialog).toHaveTextContent('all data of the document\'s sources (state)');
+    const created: HTMLAnchorElement[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { created.push(this); });
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Keep the clock running/ }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+    click.mockRestore();
+    const url = new URL(created[0].href);
+    expect(url.pathname).toBe(`/api/v1/deliverables/${id}/download-live.html`);
+    expect(url.searchParams.get('accessor_conversation_id')).toBe('c1');
+    expect(url.searchParams.get('live_clock')).toBe('true');
+    expect(url.searchParams.has('basemap')).toBe(false);
+    expect(screen.queryByRole('dialog', { name: 'Download live app' })).toBeNull();
+  });
+
+  it('downloads the followed revision the viewer shows as the live app', async () => {
+    const headId = 'dlv_' + 'c'.repeat(32);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).endsWith('/definition')
+      ? Response.json({ deliverable_id: headId, rich_payload: payload })
+      : Response.json({ ...result(750), deliverable_id: String(input).includes(headId) ? headId : id }, {
+        headers: { 'X-Rich-Can-Export-Live': 'true' },
+      })));
+    render(RichDeliverable, { props: {
+      payload, instanceId: id, surface: 'standalone', htmlUrl: `/api/v1/deliverables/${id}/download.html`,
+    } });
+    await waitFor(() => expect(Events.current).toBeDefined());
+    Events.current!.listeners.get('document_changed')?.(new MessageEvent('document_changed', {
+      data: JSON.stringify({ head_id: headId, heads: { state: 'rev_2' } }),
+    }));
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes(`${headId}/data`))).toBe(true));
+    await vi.dynamicImportSettled();
+    await fireEvent.click(screen.getByLabelText('More document actions'));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Download$/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Live app$/ }));
+    const created: HTMLAnchorElement[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { created.push(this); });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Download' }));
+    click.mockRestore();
+    expect(new URL(created[0].href).pathname).toBe(`/api/v1/deliverables/${headId}/download-live.html`);
   });
 
   it('does not display the old selection when a new filter request fails', async () => {

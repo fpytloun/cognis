@@ -13,6 +13,8 @@ interface StandalonePayload {
   title: string;
   media?: Record<string, string>;
   themeFamily?: unknown;
+  /** A live export's evaluation plan (`cognis/rendering/offline_deliverables.py`). */
+  live?: unknown;
 }
 
 function requiredElement<T extends Element>(selector: string, type: { new (): T }): T {
@@ -41,6 +43,7 @@ function parsePayload(template: HTMLTemplateElement): StandalonePayload {
     title: candidate.title,
     media: candidate.media,
     themeFamily: candidate.themeFamily,
+    live: candidate.live,
   };
 }
 
@@ -98,7 +101,37 @@ const mountViewer = () => mount(StandaloneViewer, {
     title: data.title,
   } },
 });
+// A live export evaluates its data in the page and has no controller: no actions, comments,
+// chat or downloads. Only the live build includes it; other bundles never load it.
+const mountLiveApp = async () => {
+  const [{ default: LiveExportViewer }, { startLiveEngine }, { liveExportClient }] = await Promise.all([
+    import('$lib/components/rich/live-export/LiveExportViewer.svelte'),
+    import('$lib/components/rich/live-export/engine'),
+    import('$lib/components/rich/live-export/client'),
+  ]);
+  const manifest = data.live as import('$lib/components/rich/live-export/evaluate').LiveManifest;
+  const engine = startLiveEngine({
+    timezone: manifest.timezone, frozenNow: manifest.frozen ? Date.parse(manifest.exported_at) : null,
+  });
+  mount(LiveExportViewer, {
+    target,
+    props: {
+      client: liveExportClient(data.payload as Record<string, unknown>, manifest, engine),
+      viewerProps: {
+        content: data.content,
+        instanceId: data.instanceId,
+        mediaUrlFor,
+        payload: data.payload,
+        surface: 'standalone',
+        mapTileUrl: manifest.tiles ?? '',
+        publicationThemeFamily: data.themeFamily == null ? null : normalizeThemeFamily(data.themeFamily),
+        title: data.title,
+      },
+    },
+  });
+};
+const start = template.dataset.live === 'true' && import.meta.env.MODE === 'live' ? mountLiveApp : mountViewer;
 // Mount once every renderer the document uses is loaded; the shell preloads them beside this entry.
 const pending = pendingSpecializedBlocks(data.payload);
-if (pending) void pending.then(mountViewer);
-else mountViewer();
+if (pending) void pending.then(start);
+else void start();

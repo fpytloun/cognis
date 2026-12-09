@@ -4,7 +4,8 @@ import { openNativeResourceWindow } from '$lib/native/host';
 
 /** Only authenticated deliverable readers can opt into the isolated app shell. */
 export function deliverableWindowUrl(internalUrl: string): URL | null {
-  if (typeof window === 'undefined') return null;
+  // A downloaded live app has no Library link and may have an opaque ("null") origin.
+  if (typeof window === 'undefined' || !internalUrl) return null;
   const url = new URL(internalUrl, window.location.origin);
   if (url.origin !== window.location.origin || !/^\/library\/deliverable\/[^/]+\/?$/.test(url.pathname)) return null;
   url.searchParams.set('window', '1');

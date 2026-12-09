@@ -31,9 +31,11 @@ Use `latest` or `general` for normal operation. The `minimal` tag omits
 browser, document, Git, Node, and `uvx` system tooling. The `development` tag
 adds preinstalled language servers.
 
-The default compose path builds Cognis and the executor from the checkout. Use
-prebuilt Cognis images only when you intentionally want to test a published
-image instead of local source.
+`compose.local.yml` alone uses the local image names for source builds. The
+[Getting Started](getting-started.md#1-deploy-the-components) quick start adds
+`compose.published.yml` and uses `--no-build --pull always`. The override selects
+the same `COGNIS_IMAGE_TAG` for both Cognis images; the executor still needs a
+token before you start it.
 
 ## Configure inference once in Cognis
 

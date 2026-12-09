@@ -28,6 +28,7 @@ from cognis.core.attachment_compat import (
     MAX_INLINE_REQUEST_BYTES,
     inline_data_url,
     inline_size_error,
+    inline_text_size_error,
 )
 from cognis.models.artifact import ArtifactKind
 from cognis.providers.llm.errors import MidStreamErrorCategory
@@ -278,6 +279,12 @@ async def _load_artifact_inputs(
         if input_kind == "file" and (size_error := inline_size_error(len(content))) is not None:
             undeliverable[key] = f"it is too large ({size_error})"
             rejection_categories[key] = "source_byte_limit"
+            continue
+        if input_kind == "file" and (
+            reason := inline_text_size_error(_file_media_type(selected_record), len(content))
+        ):
+            undeliverable[key] = reason
+            rejection_categories[key] = "native_text_byte_limit"
             continue
         try:
             if input_kind == "file":

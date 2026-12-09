@@ -218,6 +218,11 @@ ARTIFACT_READ_TOOL = ToolDefinition(
                 "type": "integer",
                 "description": "Line number to start from for text artifacts (1-indexed).",
             },
+            "column": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based character position within the offset line, as given by a long-line continuation hint.",
+            },
             "limit": {
                 "type": "integer",
                 "description": "Maximum number of lines to return for text artifacts.",
@@ -1351,6 +1356,7 @@ async def _handle_artifact_read(
         return nested.model_copy(update={"output": output, "metadata": metadata})
 
     offset = max(1, int(arguments.get("offset", 1)))
+    column = max(0, int(arguments["column"])) if "column" in arguments else None
     limit = int(arguments.get("limit", _MAX_READ_LINES))
     prompt = str(arguments.get("prompt") or "").strip() or None
     output_schema = arguments.get("output_schema")
@@ -1403,7 +1409,9 @@ async def _handle_artifact_read(
                 is_error=True,
             )
         return ToolResult(
-            output=_render_text_excerpt(ref.deliverable.content, offset, limit),
+            output=_render_text_excerpt(
+                ref.deliverable.content, offset, limit, column=column, paginate_long_lines=True
+            ),
             metadata={
                 "artifact_id": ref.artifact_id,
                 "deliverable_id": ref.artifact_id,
@@ -1434,6 +1442,7 @@ async def _handle_artifact_read(
         output_schema=output_schema,
         offset=offset,
         limit=limit,
+        column=column,
     )
 
 
@@ -1585,6 +1594,7 @@ async def _read_authorized_artifact_content(
     offset: int,
     limit: int,
     output_schema: dict[str, Any] | None = None,
+    column: int | None = None,
 ) -> ToolResult:
     artifact_id = row.artifact_id
     effective_owner_email = owner_email or user_email
@@ -1608,7 +1618,13 @@ async def _read_authorized_artifact_content(
                 is_error=True,
             )
         return ToolResult(
-            output=_render_text_excerpt(content.decode("utf-8", errors="replace"), offset, limit),
+            output=_render_text_excerpt(
+                content.decode("utf-8", errors="replace"),
+                offset,
+                limit,
+                column=column,
+                paginate_long_lines=True,
+            ),
             metadata={
                 "artifact_id": attachment.artifact_id,
                 "filename": attachment.filename,
@@ -3332,21 +3348,51 @@ def _is_text_artifact(mime_type: str, content: bytes) -> bool:
     return True
 
 
-def _render_text_excerpt(content: str, offset: int, limit: int) -> str:
+def _render_text_excerpt(
+    content: str,
+    offset: int,
+    limit: int,
+    *,
+    column: int | None = None,
+    paginate_long_lines: bool = False,
+) -> str:
     lines = content.splitlines(keepends=True)
     total = len(lines)
     selected = lines[offset - 1 : offset - 1 + limit]
     output_lines: list[str] = []
+    continuation_page = column is not None or (
+        paginate_long_lines
+        and any(len(line.rstrip("\n\r")) > _MAX_LINE_LENGTH for line in selected)
+    )
+    page_chars = 0
     for index, line in enumerate(selected, start=offset):
         rendered = line.rstrip("\n\r")
+        start = (column or 0) if index == offset else 0
+        if continuation_page:
+            # Keep the cursor on the same bounded page as the text it describes.
+            line_chars = min(max(0, len(rendered) - start), _MAX_LINE_LENGTH) + len(str(index)) + 3
+            if output_lines and page_chars + line_chars > 4000:
+                return "\n".join([*output_lines, f"[Continue with offset={index}, column=0.]"])
+            if len(rendered) - start > _MAX_LINE_LENGTH:
+                end = start + _MAX_LINE_LENGTH
+                return "\n".join(
+                    [
+                        *output_lines,
+                        f"{index}: {rendered[start:end]}",
+                        f"[Line {index} continues; read with offset={index}, column={end}.]",
+                    ]
+                )
+            rendered = rendered[start:]
+            page_chars += line_chars
         if len(rendered) > _MAX_LINE_LENGTH:
             rendered = rendered[:_MAX_LINE_LENGTH] + "..."
         output_lines.append(f"{index}: {rendered}")
     result = "\n".join(output_lines)
     if offset + limit - 1 < total:
+        next_cursor = f"offset={offset + limit}" + (", column=0" if continuation_page else "")
         result += (
             f"\n\n(Showing lines {offset}-{offset + len(selected) - 1} of {total}. "
-            f"Use offset={offset + limit} to continue.)"
+            f"Use {next_cursor} to continue.)"
         )
     return result
 

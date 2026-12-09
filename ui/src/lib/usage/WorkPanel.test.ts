@@ -36,15 +36,18 @@ describe('work cost ranking', () => {
     expect(onrow).toHaveBeenLastCalledWith({ conversation_ids: ['conv_1'] }, 'Conversation: Usage dashboard');
   });
 
-  it('splits the range total into conversations, scheduled and one-off tasks from exact empty groups', async () => {
-    const ranking = vi.fn<NonNullable<UsageDataSource['ranking']>>(async (_query, kind) => kind === 'task'
-      ? [group(null, 'Not a task', '6.00', 50), group('task_1', 'Refactor usage', '3.00', 6)]
-      : kind === 'schedule' ? [group(null, 'Not scheduled', '7.00', 55), group('sched_1', 'Daily brief', '3.00', 10)]
-      : kind === 'provider' ? [group('anthropic', 'anthropic', '8.00', 40), group('codex', 'codex', '2.00', 26)] : []);
+  it('splits the range total into conversations, scheduled and one-off tasks', async () => {
+    // Shaped like the server: the schedule ranking lists only linked schedules (no empty
+    // group), and provider rankings filtered by task origin partition the task cost.
+    const ranking = vi.fn<NonNullable<UsageDataSource['ranking']>>(async (_query, kind, _filters, scoped) => kind === 'task'
+      ? [group(null, 'Not a task', '95.00', 500), group('task_1', 'Refactor usage', '1.00', 6), group('task_2', 'Daily brief run', '4.00', 10)]
+      : kind === 'schedule' ? [group('sched_1', 'Daily brief', '4.00', 10)]
+      : kind === 'provider' && scoped.task_origin === 'scheduled' ? [group('anthropic', 'anthropic', '3.00', 7), group('codex', 'codex', '1.00', 3)]
+      : kind === 'provider' && scoped.task_origin === 'one_off' ? [group('anthropic', 'anthropic', '1.00', 6)]
+      : kind === 'provider' ? [group('anthropic', 'anthropic', '80.00', 400), group('codex', 'codex', '20.00', 116)] : []);
     render(WorkPanel, { query: fixtureQuery, source: { ranking } as unknown as UsageDataSource, onrow: vi.fn() });
     const donut = await screen.findByRole('img', { name: /Estimated cost by work type/ });
-    // 10 total: 6 outside tasks, 10 - 7 = 3 scheduled, remaining 1 one-off.
-    expect(donut.getAttribute('aria-label')).toBe('Estimated cost by work type: Conversations $6.00 (60%), Scheduled tasks $3.00 (30%), One-off tasks $1.00 (10%)');
+    expect(donut.getAttribute('aria-label')).toBe('Estimated cost by work type: Conversations $95.00 (95%), Scheduled tasks $4.00 (4%), One-off tasks $1.00 (1%)');
   });
 
   it('states an empty range plainly and surfaces load errors', async () => {

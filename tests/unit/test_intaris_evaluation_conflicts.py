@@ -288,6 +288,7 @@ async def test_agent_loop_post_approval_conflict_allows_fresh_approval_once(
         executor_connection=executor,
     )
     loop = object.__new__(AgentLoop)
+    loop._session_factory = None
     loop.session_manager = SimpleNamespace(session_factory=lambda: AsyncMock())
     loop.notification_service = SimpleNamespace(create=AsyncMock())
     loop.event_bus = SimpleNamespace(publish=AsyncMock())

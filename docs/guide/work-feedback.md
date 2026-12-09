@@ -295,7 +295,7 @@ questions get answers, requested edits become new revisions when authorized, and
 requested independent outputs become separate results. There is no Result choice.
 Sending comments alone does not request a source revision.
 
-Source revision remains limited to one exact selected document, its producing
+Feedback-linked source revision remains limited to one exact selected document, its producing
 agent, lineage and current head. The server derives the source from saved comment
 anchors, not the current viewer, unselected comments or comment wording.
 Native-message, diff, mixed-source and multiple-document packets do not grant
@@ -313,6 +313,8 @@ Result links describe the actual persisted outcome, not an agent's claimed
 relationship. Canonical artifact and deliverable writes record their feedback
 association in the successful database transaction. A failed write cannot leave
 a successful result association, and replay cannot claim an unrelated document.
+SQL writes follow normal data and tool permissions, including for a packet's
+source, but do not record a feedback result link.
 
 History can link a source, packet, exact child execution, and resulting revision.
 Current access rules still apply. Hidden threads and private moderation reasons

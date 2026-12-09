@@ -806,10 +806,7 @@ test.describe('multiple rich deliverables', () => {
         expect(Math.max(...heights) - Math.min(...heights)).toBeLessThan(0.5);
       } else {
         const mobileGridColumns = await metricGrid.evaluate((element) => getComputedStyle(element).gridTemplateColumns);
-        const mobileAnchorDisplay = await metricGrid.locator('.rich-block-anchor').first()
-          .evaluate((element) => getComputedStyle(element).display);
         expect(mobileGridColumns.split(' ').length).toBe(2);
-        expect(mobileAnchorDisplay).toBe('block');
       }
 
       // Status chips (generic cards, not a dashboard-only component).
@@ -910,5 +907,29 @@ test.describe('multiple rich deliverables', () => {
     const cardAnchorDisplay = await cardGrid.locator('.rich-block-anchor').first()
       .evaluate((element) => getComputedStyle(element).display);
     expect(cardAnchorDisplay).toBe('block');
+  });
+
+  test('stretches phone metric cards to the height of their own row', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 848 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto('/rich-deliverable-fixture?scenario=capacity-dashboard&width=390&surface=standalone&capture=viewer');
+    const cards = page.locator('[data-rich-grid-layout="equal"] .rich-metric');
+    await expect(cards).toHaveCount(4);
+    await expect(cards.last()).toContainText('104 GB');
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    const [first, second, third, fourth] = await cards.evaluateAll(elements => elements.map(element => {
+      const { x, top, bottom, height } = element.getBoundingClientRect();
+      const value = element.querySelector('.rich-metric-value')!;
+      return { x, top, bottom, height, valueOffset: value.getBoundingClientRect().top - top };
+    }));
+
+    for (const [left, right] of [[first, second], [third, fourth]]) {
+      expect(right.x).toBeGreaterThan(left.x);
+      expect(Math.abs(right.top - left.top)).toBeLessThan(1);
+      expect(Math.abs(right.bottom - left.bottom)).toBeLessThan(1);
+    }
+    expect(third.top).toBeGreaterThan(first.bottom);
+    expect(Math.abs(first.height - third.height)).toBeGreaterThan(1);
+    expect(Math.abs(first.valueOffset - third.valueOffset)).toBeLessThan(1);
   });
 });

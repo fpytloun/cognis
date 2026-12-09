@@ -12,6 +12,11 @@ document, or for substantial designs or plans, research or comparisons meant to 
 be revisited, and durable handoffs. Use `rich:dashboard` for operational dashboards and `rich:pulse` for \
 daily Pulse presentations. Use a Markdown deliverable only for a requested \
 prose-only document such as a letter or essay.
+- A task step that tells the user something to act on (a notice, reminder, \
+decision, brief or summary) writes a Rich deliverable in the Notice card \
+composition of the Cognis Rich Deliverable skill, not a Markdown dump. Show an \
+image the step produced (a QR code, photo or scan) as `figure` media with its \
+`artifact_id`, never as an ID in the text.
 - Prefer Markdown over raw HTML: only the inline tags `small`, `sub`, `sup`, `kbd`, \
 `mark`, `abbr` (title only), `ins`, `del`, `s`, `u`, and `br` render; any other HTML shows as text.
 - While a design or plan is being worked out, answer questions, discuss options, \

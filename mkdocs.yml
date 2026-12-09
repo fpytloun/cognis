@@ -29,7 +29,6 @@ exclude_docs: |
   /guide/evaluation-retries.md
   /guide/ha-e2e.md
   /guide/historical-tool-output.md
-  /guide/macos-companion.md
   /guide/model-support-preflight.md
   /guide/shell-target-evidence.md
   /guide/signal-delivery-failures.md
@@ -152,6 +151,7 @@ nav:
       - guide/inference-api.md
       - guide/executors.md
       - guide/macos-executor.md
+      - guide/macos-companion.md
       - guide/channels.md
       - guide/deployment.md
       - guide/high-availability.md

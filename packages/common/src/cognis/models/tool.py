@@ -718,8 +718,6 @@ class ToolCall(BaseModel):
     def executor_call_id(self) -> str:
         """Keep replay receipts distinct without changing the canonical call identity."""
         attempt = self.runtime_metadata.get("executor_retry_attempt", 0)
-        if self.name != "bash":
-            return self.call_id
         return executor_retry_call_id(self.call_id, attempt)
 
 

@@ -149,7 +149,8 @@ test('chat document actions and tables remain contained on a narrow screen', asy
   await expect(page.getByTestId('chat-document-footer')).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByTitle('More document actions').click();
-  const pdf = page.getByRole('link', { name: 'Download PDF', exact: true });
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  const pdf = page.getByRole('link', { name: 'PDF', exact: true });
   await expect(pdf).toBeVisible();
   await expect(pdf).toHaveAttribute('download', '');
 });

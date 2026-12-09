@@ -145,7 +145,7 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
     gap: 0.85rem;
-    align-items: start;
+    align-items: stretch;
   }
 
   .rich-dashboard-blocks.with-items {

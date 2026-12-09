@@ -373,7 +373,9 @@ async def test_intaris_wait_retires_notice_on_unsuccessful_exit(
     loop.providers = SimpleNamespace(guardrails=SimpleNamespace(health=health))
     loop.event_bus = SimpleNamespace(publish=AsyncMock())
     monkeypatch.setattr(agent_loop_module, "_INTARIS_RETRY_POLL_SECONDS", 0.01)
-    with pytest.raises(asyncio.CancelledError if cancelled else TimeoutError):
+    from cognis.providers.guardrails.errors import IntarisRecoveryTimeout
+
+    with pytest.raises(asyncio.CancelledError if cancelled else IntarisRecoveryTimeout):
         await loop._wait_for_intaris_recovery(
             SimpleNamespace(
                 cancel_event=None,
@@ -20328,6 +20330,193 @@ async def test_switch_agent_profile_reassembles_same_turn_with_new_reasoning(
 
 
 @pytest.mark.asyncio
+async def test_effort_switch_is_recorded_in_place_for_per_message_effort_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core.context import events_to_messages
+    from cognis.providers.llm.per_message_effort import (
+        REASONING_EFFORT_SETTING,
+        REASONING_EFFORT_SETTING_EVENT_FIELD,
+    )
+
+    recorded_events: list[SessionEvent] = []
+
+    class _Guardrails:
+        async def record_events(self, **kwargs: object) -> EventAppendResult:
+            events = list(kwargs["events"])
+            recorded_events.extend(events)
+            return EventAppendResult(ok=True, count=len(events), first_seq=1, last_seq=len(events))
+
+        async def report_reasoning(self, **_: object) -> ReasoningReportResult:
+            return ReasoningReportResult(
+                ok=True, intention="switch profile", updated_at="2026-07-13T00:00:00+00:00"
+            )
+
+        async def health(self) -> SimpleNamespace:
+            return SimpleNamespace(status="healthy")
+
+    class _LLM:
+        def __init__(self) -> None:
+            self.requests: list[tuple[str | None, list[dict[str, Any]]]] = []
+
+        async def get_model_info(self, model: str | None) -> SimpleNamespace:
+            return SimpleNamespace(
+                **vars(_test_model_info()), model_id=model, display_name=None, litellm_name=None
+            )
+
+        async def resolve_model_target(
+            self,
+            *,
+            explicit_model: str | None,
+            task_type: str,
+            explicit_provider_id: str | None = None,
+            acting_user_email: str | None = None,
+        ) -> tuple[str, str]:
+            del task_type, acting_user_email
+            return explicit_model or "claude-opus-5-5", explicit_provider_id or "anthropic"
+
+        def count_tokens(self, text: str, model: str | None = None) -> int:
+            del model
+            return len(text)
+
+        async def stream_generate(self, messages: list[dict[str, Any]], **kwargs: object):
+            self.requests.append(
+                (cast(str | None, kwargs.get("reasoning_effort")), [dict(m) for m in messages])
+            )
+            if len(self.requests) == 1:
+                yield {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_profile",
+                                        "function": {
+                                            "name": "switch_agent_profile",
+                                            "arguments": json.dumps(
+                                                {"profile_id": "senior", "reason": "Harder work."}
+                                            ),
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+                yield {"choices": [{"finish_reason": "tool_calls", "delta": {}}]}
+                return
+            yield {"choices": [{"delta": {"content": "done"}}]}
+
+    async def _persist_switch(**kwargs: object) -> None:
+        session = kwargs["session"]
+        session.agent_profile_id = cast(str, kwargs["profile_id"])
+
+    monkeypatch.setattr(
+        "cognis.core.profile_switching.persist_agent_profile_switch", _persist_switch
+    )
+    profiles = {
+        profile_id: AgentRuntimeProfile(
+            profile_id=profile_id,
+            description=f"{profile_id} work.",
+            model="claude-opus-5-5",
+            reasoning_effort=effort,
+            agent_switchable=True,
+        )
+        for profile_id, effort in (("developer", "low"), ("senior", "high"))
+    }
+    session = _SessionStub(
+        session_id="sess-1",
+        intaris_session_id="sess-1",
+        mnemory_session_id=None,
+        user_email="user@example.com",
+        agent_id="agent-1",
+        agent_profile_id="developer",
+        parent_session_id=None,
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=session,
+        conversation=SimpleNamespace(
+            conversation_id="conv-1",
+            agent_id="agent-1",
+            agent_profile_id="developer",
+            title=None,
+            title_source="unset",
+        ),
+        agent=AgentDefinition(
+            agent_id="agent-1",
+            owner_email="user@example.com",
+            name="Agent",
+            agent_profiles=profiles,
+            default_agent_profile_id="developer",
+        ),
+        policy=CHAT_POLICY,
+        user_message="Implement it.",
+        user_attachments=[],
+        system_initiated=False,
+        tool_registry=ToolRegistry(),
+        turn_id="turn-effort",
+    )
+
+    class _ReplayingAssembler(_FakeContextAssembler):
+        """Replays the recorded settings after the turn's user message, as Intaris does."""
+
+        async def assemble(self, **kwargs: object) -> SimpleNamespace:
+            result = await super().assemble(**kwargs)
+            result.messages = [
+                *result.messages,
+                *events_to_messages(
+                    [
+                        event
+                        for event in recorded_events
+                        if event.type == "developer_message"
+                        and REASONING_EFFORT_SETTING_EVENT_FIELD in event.data
+                    ]
+                ),
+            ]
+            return result
+
+    llm = _LLM()
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=llm, guardrails=_Guardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_ReplayingAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+
+    output = await agent_loop.run_step(ctx)
+
+    assert output is not None and output.content == "done"
+    assert [effort for effort, _messages in llm.requests] == ["low", "high"]
+    baseline = {"model": "claude-opus-5-5", "effort": "low", "baseline": True}
+    change = {"model": "claude-opus-5-5", "effort": "high", "baseline": False}
+    settings = [
+        [
+            message.get(REASONING_EFFORT_SETTING)
+            for message in messages
+            if REASONING_EFFORT_SETTING in message
+        ]
+        for _effort, messages in llm.requests
+    ]
+    assert settings == [[baseline], [baseline, change]]
+    # The change follows everything the switch request ended with.
+    assert llm.requests[1][1][-1].get(REASONING_EFFORT_SETTING) == change
+    recorded = [
+        event.data[REASONING_EFFORT_SETTING_EVENT_FIELD]
+        for event in recorded_events
+        if event.type == "developer_message" and REASONING_EFFORT_SETTING_EVENT_FIELD in event.data
+    ]
+    assert recorded == [baseline, change]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "inventory_outcome", ["ready", "failed", "cancelled", "mixed", "reconnected"]
 )
@@ -27301,6 +27490,107 @@ async def test_parallel_delegate_batches_run_concurrently() -> None:
         if getattr(event, "type", None) == "tool_call"
     ]
     assert tool_call_event_ids == ["d0", "d1", "d2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task_fence", [True, False])
+async def test_parallel_delegate_intaris_outage_suspends_task_after_siblings(
+    task_fence: bool,
+) -> None:
+    """In a task, a child that hits an Intaris outage suspends the step like a single join."""
+    from cognis.core.task_execution import TaskExecutionFence
+    from cognis.providers.guardrails.errors import IntarisRecoveryTimeout
+
+    finished: list[str] = []
+    agent_loop = _post_deliverable_loop()
+
+    async def fake_handle_orchestration_tool(tc: ToolCall, **kwargs: object) -> ToolResult:
+        if tc.call_id == "d0":
+            raise IntarisRecoveryTimeout(operation="delegation_started", waited_seconds=60)
+        await asyncio.sleep(0.01)
+        finished.append(tc.call_id)
+        return ToolResult(output=f"done-{tc.call_id}")
+
+    async def noop_flush(*args: object, **kwargs: object) -> None:
+        return None
+
+    agent_loop._handle_orchestration_tool = fake_handle_orchestration_tool  # type: ignore[assignment]
+    agent_loop._flush_events_incremental = noop_flush  # type: ignore[assignment]
+    ctx = _post_deliverable_ctx()
+    ctx.tool_registry = ToolRegistry()
+    if task_fence:
+        ctx.execution_fence = object.__new__(TaskExecutionFence)
+    delegates = [
+        ToolCall(call_id=f"d{i}", name="delegate", arguments={"task": f"explore {i}"})
+        for i in range(2)
+    ]
+
+    if task_fence:
+        with pytest.raises(IntarisRecoveryTimeout):
+            await agent_loop._precompute_parallel_orchestration_batches(
+                ctx, delegates, events_to_record=[]
+            )
+    else:
+        results = await agent_loop._precompute_parallel_orchestration_batches(
+            ctx, delegates, events_to_record=[]
+        )
+        # A chat keeps reporting the failed child to the model.
+        assert results[0].is_error
+        assert results[1].output == "done-d1"
+    # The sibling finished before the task suspended; re-entry rejoins it.
+    assert finished == ["d1"]
+
+
+@pytest.mark.asyncio
+async def test_delegation_started_event_is_recorded_once_per_child() -> None:
+    """A rejoined child's start event, rebuilt with a new timestamp, is not duplicated."""
+    stored: dict[str, list[SessionEvent]] = {}
+
+    class _Guardrails:
+        async def record_events(self, **kwargs: Any) -> EventAppendResult:
+            key = str(kwargs["idempotency_key"])
+            stored.setdefault(key, list(kwargs["events"]))
+            return EventAppendResult(ok=True, count=1, first_seq=1, last_seq=1)
+
+    class _Cache:
+        async def append_recorded_events(self, *args: object) -> None:
+            return None
+
+    agent_loop = object.__new__(AgentLoop)
+    agent_loop.providers = SimpleNamespace(guardrails=_Guardrails())
+    agent_loop.session_cache = _Cache()
+    ctx = StepContext(
+        step_definition=StepDefinition(name="build", type="run"),
+        session=_SessionStub(session_id="sess", intaris_session_id="intaris"),
+        conversation=SimpleNamespace(conversation_id="conv"),
+        agent=AgentDefinition(agent_id="agent", owner_email="user@example.com", name="Agent"),
+        policy=WORKFLOW_POLICY,
+        turn_id="turn",
+    )
+
+    def started(child: str, at: str) -> SessionEvent:
+        return SessionEvent(
+            type="delegation",
+            data={
+                "status": "started",
+                "call_id": "d0",
+                "child_session_id": child,
+                "started_at": at,
+            },
+        )
+
+    for at in ("2026-12-08T00:00:00+00:00", "2026-12-08T00:10:00+00:00"):
+        await agent_loop._record_events_strict(
+            ctx, [started("child-1", at)], reason="delegation_started:child-1"
+        )
+    await agent_loop._record_events_strict(
+        ctx,
+        [started("child-2", "2026-12-08T00:10:00+00:00")],
+        reason="delegation_started:child-2",
+    )
+
+    starts = [event.data["child_session_id"] for events in stored.values() for event in events]
+    assert sorted(starts) == ["child-1", "child-2"]
 
 
 @pytest.mark.asyncio

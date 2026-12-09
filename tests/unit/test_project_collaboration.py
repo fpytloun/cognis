@@ -40,12 +40,16 @@ from cognis.models.tool import stable_tool_id
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.project_queries import (
     get_default_project_for_agent,
+    get_project_agent_use_assignment,
+    list_project_agents,
     list_project_conversations,
+    list_project_shared_agents_for_user,
     remove_project_agent,
     upsert_project_agent,
 )
 from cognis.store.queries import (
     create_agent,
+    create_agent_grant,
     create_artifact_record,
     create_conversation,
     create_deliverable,
@@ -1180,7 +1184,12 @@ async def _seed_home(session: Any, *, password_hash: str = "test") -> None:
         permission="viewer",
     )
     await upsert_project_agent(
-        session, project_id="proj_home", agent_id="butler", added_by=OWNER, is_default=True
+        session,
+        project_id="proj_home",
+        agent_id="butler",
+        added_by=OWNER,
+        is_default=True,
+        shared_with_members=True,
     )
     await create_conversation(
         session,
@@ -1610,6 +1619,30 @@ def test_native_project_knowledge_tools_and_retrieval_revocation(tmp_path: Path)
                     )
                     is None
                 )
+            # An agent not shared with members still brings project knowledge
+            # to a member who may run it through a direct grant.
+            await upsert_project_agent(
+                session, project_id="proj_home", agent_id="private-bot", added_by=OWNER
+            )
+            await create_agent_grant(
+                session,
+                agent_id="private-bot",
+                grantee_user_email=WIFE,
+                executor_scope="grantee_executor",
+                granted_by=OWNER,
+            )
+            await session.commit()
+            assert await resolve_knowledgebase_access(
+                session,
+                knowledgebase_id=kb_id,
+                context=KnowledgebaseAccessContext(
+                    actor_email=WIFE,
+                    agent_id="private-bot",
+                    agent_owner_email=OWNER,
+                    project_id="proj_home",
+                ),
+                mode="use",
+            )
         with pytest.raises(PermissionError):
             await removal(args, _native_context(WIFE))
         await removal(args, _native_context())
@@ -2031,6 +2064,74 @@ def test_project_agent_grant_is_scoped_to_its_project(tmp_path: Path) -> None:
     _with_db(tmp_path, body)
 
 
+def test_unshared_project_agent_is_only_the_owners(tmp_path: Path) -> None:
+    async def body(factory: Any) -> None:
+        async def wife_access(session: Any) -> tuple[Any, list[str], list[str]]:
+            grant = await resolve_agent_use_grant(
+                session, agent_id="private-bot", user_email=WIFE, project_id="proj_home"
+            )
+            listed = [
+                agent.agent_id
+                for agent, _assignment, _project in await list_project_shared_agents_for_user(
+                    session, WIFE
+                )
+            ]
+            visible = [
+                agent.agent_id
+                for _assignment, agent in await list_project_agents(
+                    session, "proj_home", viewer_email=WIFE
+                )
+            ]
+            return grant, listed, visible
+
+        async with factory() as session:
+            await upsert_project_agent(
+                session, project_id="proj_home", agent_id="private-bot", added_by=OWNER
+            )
+            await session.commit()
+            grant, listed, visible = await wife_access(session)
+            assert grant is None
+            assert listed == ["butler"]
+            assert visible == ["butler"]
+            owner_visible = [
+                agent.agent_id
+                for _assignment, agent in await list_project_agents(
+                    session, "proj_home", viewer_email=OWNER
+                )
+            ]
+            assert sorted(owner_visible) == ["butler", "private-bot"]
+            # The owner keeps using the agent in the project, with its project knowledge.
+            assert await get_project_agent_use_assignment(
+                session, agent_id="private-bot", user_email=OWNER, project_id="proj_home"
+            )
+
+            await upsert_project_agent(
+                session,
+                project_id="proj_home",
+                agent_id="private-bot",
+                added_by=OWNER,
+                shared_with_members=True,
+            )
+            await session.commit()
+            grant, listed, visible = await wife_access(session)
+            assert grant is not None and grant.project_id == "proj_home"
+            assert sorted(listed) == ["butler", "private-bot"]
+            assert sorted(visible) == ["butler", "private-bot"]
+
+            await upsert_project_agent(
+                session,
+                project_id="proj_home",
+                agent_id="private-bot",
+                added_by=OWNER,
+                shared_with_members=False,
+            )
+            await session.commit()
+            grant, _listed, _visible = await wife_access(session)
+            assert grant is None
+
+    _with_db(tmp_path, body)
+
+
 def test_single_default_project_per_agent(tmp_path: Path) -> None:
     async def body(factory: Any) -> None:
         async with factory() as session:
@@ -2443,6 +2544,17 @@ def test_rest_roles_sharing_and_shared_reading(
             json={"executor_scope": "grantee_executor"},
         )
         assert assigned.status_code == 200, assigned.text
+        assert assigned.json()["shared_with_members"] is False
+        listed = client.get("/api/v1/agents?limit=100", headers=_headers(app, OWNER)).json()
+        assert "wife-agent" not in {item["agent_id"] for item in listed["items"]}
+        shared = client.put(
+            "/api/v1/projects/proj_home/agents/wife-agent",
+            headers=_headers(app, WIFE),
+            json={"shared_with_members": True},
+        )
+        assert shared.status_code == 200, shared.text
+        assert shared.json()["shared_with_members"] is True
+        assert shared.json()["executor_scope"] == "grantee_executor"
         # Managers still cannot share or archive.
         assert (
             client.post(

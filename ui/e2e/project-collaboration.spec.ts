@@ -139,9 +139,11 @@ test('Home project: owner assigns agent, shares, and partner reads and continues
   await expect(assignForm).toBeVisible();
   await assignForm.locator('select').first().selectOption(butlerId);
   await assignForm.getByLabel('Default project').check();
+  await assignForm.getByLabel('Share with members').check();
   await assignForm.getByRole('button', { name: 'Assign' }).click();
   await expect(page.getByTestId('project-agent-row')).toContainText('Butler');
   await expect(page.getByTestId('project-agent-row')).toContainText('default project');
+  await expect(page.getByTestId('project-agent-sharing')).toContainText('Shared with members');
   await shot(page, '01-owner-project-agents-tab');
 
   // Owner invites the partner as a member through the Sharing tab.

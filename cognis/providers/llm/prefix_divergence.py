@@ -422,18 +422,27 @@ class PromptPrefixTracker:
                 if isinstance(system, list)
                 else system,
                 "tools": [_block_without_cache_marker(tool) for tool in payload.get("tools") or []],
-                # Changing thinking mode or effort rewrites the cached prefix.
+                # Changing thinking mode or top-level effort rewrites the cached
+                # prefix; a per-message effort change is an item instead.
                 "thinking": payload.get("thinking"),
                 "effort": (payload.get("output_config") or {}).get("effort"),
             }
             items = [
-                {"role": message.get("role"), "content": [_bounded_media(block)]}
+                item
                 for message in payload.get("messages") or []
-                for block in (
-                    [{"type": "text", "text": message["content"]}]
-                    if isinstance(message.get("content"), str)
-                    else message.get("content") or []
+                for item in (
+                    [{"role": message.get("role"), "output_config": message["output_config"]}]
+                    if "output_config" in message
+                    else []
                 )
+                + [
+                    {"role": message.get("role"), "content": [_bounded_media(block)]}
+                    for block in (
+                        [{"type": "text", "text": message["content"]}]
+                        if isinstance(message.get("content"), str)
+                        else message.get("content") or []
+                    )
+                ]
             ]
         except Exception:
             logger.debug("prompt prefix divergence check failed", exc_info=True)

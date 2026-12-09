@@ -903,3 +903,115 @@ async def test_contact_receipt_for_a_document_mirror_closes_with_the_document(
             )
             await db.commit()
         assert (await client.get(url)).status_code == 404
+
+
+async def test_managed_channel_final_deliverable_reaches_the_app_participant(contact_env):
+    from cognis.channels.managed import managed_final_outbox_content
+    from cognis.core.artifact_inputs import (
+        authorize_channel_final_deliverable,
+        resolve_outbound_content_refs,
+    )
+    from cognis.core.deliverable_reads import readable_deliverables
+    from cognis.store.document_people import person_may_read_document
+    from cognis.store.models import DeliverableRow, DocumentUserGrant, ManagedConversationLink
+
+    env = contact_env
+    project_reader = "other@example.com"
+    outbox, binding = await enqueue(env, managed=True)
+    async with env.factory() as db:
+        project = await queries.create_project(db, owner_email=OWNER, name="Trips")
+        await queries.create_project_grant(
+            db,
+            project_id=project.project_id,
+            granted_by=OWNER,
+            grantee_user_email=project_reader,
+            permission="viewer",
+        )
+        link = await db.get(ManagedConversationLink, binding.link_id)
+        target_conversation_id = link.target_conversation_id
+        document = DeliverableRow(
+            project_id=project.project_id,
+            deliverable_id=f"dlv_{uuid.uuid4().hex}",
+            owner_email=OWNER,
+            owner_agent_id="contact-agent",
+            conversation_id=target_conversation_id,
+            title="Trip plan",
+            storage_object_id=uuid.uuid4().hex,
+            content_mime="text/markdown",
+            content_hash="0" * 64,
+            format="rich",
+            status="buffered",
+        )
+        db.add(document)
+        await db.commit()
+    # Only the channel's final delivery to its own participant may send the output:
+    # not an explicit send from the channel (any recipient), not the controller.
+    with pytest.raises(ValueError, match="Deliverable is unavailable"):
+        await resolve_outbound_content_refs(
+            env.factory,
+            [document.deliverable_id],
+            user_email=OWNER,
+            conversation_id=target_conversation_id,
+        )
+    async with env.factory() as db:
+        for conversation_id, participant in (
+            (env.source.conversation_id, RECIPIENT),
+            (target_conversation_id, project_reader),
+        ):
+            with pytest.raises(ValueError, match="Deliverable is unavailable"):
+                await authorize_channel_final_deliverable(
+                    db,
+                    document.deliverable_id,
+                    user_email=OWNER,
+                    conversation_id=conversation_id,
+                    participant_email=participant,
+                )
+        for person in (RECIPIENT, project_reader):
+            assert not await person_may_read_document(db, document, person)
+        content = await managed_final_outbox_content(
+            db,
+            binding=await db.get(ManagedChannelBinding, binding.binding_id),
+            conversation_id=target_conversation_id,
+            result=SimpleNamespace(
+                final_content="# Trip plan\n\nFull document body",
+                final_message="Here is the plan.",
+                final_deliverable_id=document.deliverable_id,
+                attachments=None,
+            ),
+        )
+        row = await db.get(ChannelDeliveryOutboxRow, outbox.delivery_id)
+        row.fallback_text = content["fallback_text"]
+        row.attachments_json = content["attachments"]
+        row.deliverable_id = content["deliverable_id"]
+        await db.commit()
+    await env.service.deliver(outbox.delivery_id)
+    view = await env.service.view(binding.binding_id, RECIPIENT)
+    assert view.messages[0].content == "Here is the plan."
+    assert [item.model_dump() for item in view.messages[0].deliverables] == [
+        {
+            "deliverable_id": document.deliverable_id,
+            "lineage_id": document.deliverable_id,
+            "revision": 1,
+            "title": "Trip plan",
+            "format": "rich",
+        }
+    ]
+    async with env.factory() as db:
+        stored = await db.get(DeliverableRow, document.deliverable_id)
+        assert await person_may_read_document(db, stored, RECIPIENT)
+        assert set(await readable_deliverables(db, [stored.deliverable_id], RECIPIENT)) == {
+            stored.deliverable_id
+        }
+        # Delivery shares the document with its participant only: not with the
+        # project, nor through a lineage grant the owner gives anyone else.
+        db.add(
+            DocumentUserGrant(
+                kind="deliverable",
+                lineage_id=stored.deliverable_id,
+                principal_email=project_reader,
+                owner_email=OWNER,
+            )
+        )
+        await db.flush()
+        assert not await person_may_read_document(db, stored, project_reader)
+        assert not await readable_deliverables(db, [stored.deliverable_id], project_reader)

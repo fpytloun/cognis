@@ -10,10 +10,16 @@ import pytest
 
 from cognis.core.management import validate_workflow_definition
 from cognis.core.workflow_rendering import WorkflowRenderer
-from tests.unit.journal_skill_support import OWNER_ACTOR, JournalStore, create_journal, skill_text
+from tests.unit.journal_skill_support import (
+    CONVERSATION,
+    OWNER_ACTOR,
+    JournalStore,
+    create_journal,
+    skill_text,
+)
 
 JOURNAL = "art_" + "d" * 32
-TEMPLATES = ["journal-handler", "journal-collect", "journal-export"]
+TEMPLATES = ["journal-handler", "journal-collect", "journal-export", "journal-review"]
 
 
 def template(name: str) -> dict[str, Any]:
@@ -49,7 +55,7 @@ def test_handler_due_query_renders_and_runs(tmp_path: Path, state: str) -> None:
     store.sql(
         [
             "INSERT INTO j.items VALUES ('rem:1', 'reminder', 'Call the bank', 'lumi', "
-            f"'{OWNER_ACTOR}', 'chat', NULL, NULL, '{state}', 'digest', NULL, "
+            f"'{OWNER_ACTOR}', 'chat', '{CONVERSATION}', NULL, '{state}', 'digest', NULL, "
             "now() - INTERVAL 1 HOUR, NULL, NULL, NULL, now(), current_actor(), now(), "
             "current_actor(), NULL)",
             "INSERT INTO j.events VALUES (now(), 'rem:1', current_actor(), 'add', NULL)",
@@ -104,6 +110,13 @@ def test_handler_prompt_names_the_handler_and_journal() -> None:
 
     assert f"`{JOURNAL}`" in text and "agent_id = 'lumi'" in text
     assert "triage rules" not in text
+    assert (
+        "For an item with `source = 'chat'`, before acting read the end of its source "
+        "conversation with `read_conversation_messages` (`conversation_id` = `source_ref`"
+    ) in text
+    assert "only when `source_ref` starts with `conv_`" in text
+    assert "read every reference in `data.context`" in text
+    assert "delivers to `data.deliver_to` when it is set" in text
 
 
 def test_triage_items_are_due_and_the_users_triage_rules_reach_the_handler(

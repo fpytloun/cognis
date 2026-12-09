@@ -50,6 +50,7 @@ async def test_program_target_checks_actual_connection_before_prepare() -> None:
     )
     router = _Router()
     loop = object.__new__(AgentLoop)
+    loop._session_factory = None
     loop.tool_router = router
     loop.providers = SimpleNamespace(executor=None)
     loop.session_manager = SimpleNamespace(session_factory=None)
@@ -122,6 +123,7 @@ async def test_program_children_bind_to_the_kernel_the_executor_started() -> Non
         )
     )
     loop = object.__new__(AgentLoop)
+    loop._session_factory = None
     loop.providers = SimpleNamespace(executor=None)
     loop.session_manager = SimpleNamespace(session_factory=None)
     loop.session_cache = SimpleNamespace(
@@ -228,6 +230,7 @@ async def test_dispatch_rejects_incompatible_editor(model_id: str, tool_name: st
     )
     router = _Router()
     loop = object.__new__(AgentLoop)
+    loop._session_factory = None
     loop.tool_router = router
     loop.session_cache = None
     loop.providers = SimpleNamespace(executor=None)
@@ -280,6 +283,7 @@ async def test_regular_agent_tool_uses_shared_dispatch_and_strips_target_executo
     )
     router = _Router()
     loop = object.__new__(AgentLoop)
+    loop._session_factory = None
     loop.tool_router = router
     loop.providers = SimpleNamespace(executor=None)
     loop.session_manager = SimpleNamespace(session_factory=None)
@@ -395,6 +399,7 @@ async def test_shared_dispatch_rejects_target_executor_for_non_executor_tool() -
     )
     router = _Router()
     loop = object.__new__(AgentLoop)
+    loop._session_factory = None
     loop.tool_router = router
     loop.providers = SimpleNamespace(executor=None)
     loop.session_manager = SimpleNamespace(session_factory=None)

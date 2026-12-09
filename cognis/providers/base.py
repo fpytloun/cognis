@@ -172,6 +172,7 @@ class GuardrailsProvider(Protocol):
         context: dict[str, Any] | None = None,
         *,
         workflow_binding: WorkflowEvaluationBinding | None = None,
+        logical_call_id: str | None = None,
     ) -> EvaluationResult: ...
 
     async def report_reasoning(

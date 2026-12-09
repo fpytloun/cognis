@@ -22,12 +22,13 @@ async def persist_execution_metadata(
     reasoning_mode: str | None,
     turn_id: str | None = None,
     runtime_selection_revision: int = 0,
-) -> None:
+) -> dict[str, Any] | None:
     """Replace this session's runtime snapshot in a short row-locked transaction.
 
     The execution loop owns cancellation and serializes execution. Repeated calls
     with the same selection are idempotent. No external I/O occurs in this lock.
     The session identity prevents copied retry metadata from claiming execution.
+    Returns the snapshot this call replaced, if it belonged to this session.
     """
     snapshot = {
         "session_id": session_id,
@@ -50,6 +51,11 @@ async def persist_execution_metadata(
             raise ValueError("Execution session metadata owner was not found")
         metadata = dict(row.delegation_metadata or {})
         current = metadata.get("execution_runtime")
+        previous = (
+            dict(current)
+            if isinstance(current, dict) and current.get("session_id") == session_id
+            else None
+        )
         comparable = dict(current) if isinstance(current, dict) else None
         if comparable is not None:
             comparable.pop("recorded_at", None)
@@ -59,3 +65,4 @@ async def persist_execution_metadata(
             metadata["execution_runtime"] = snapshot
             row.delegation_metadata = metadata
             await db.commit()
+    return previous

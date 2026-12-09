@@ -57,7 +57,7 @@ Homebrew prefix, including `/opt/homebrew` and `/usr/local`.
 
 ## Upgrade and uninstall
 
-### Optional companion controls (M2 developer preview)
+### Optional companion controls
 
 The native companion can inspect an **existing** conventional Homebrew
 installation, and explicitly start/stop/restart its current-user service. It

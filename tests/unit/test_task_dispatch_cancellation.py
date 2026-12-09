@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from cognis.core.events import EventBus
 from cognis.core.invariants.task_dispatches import reconcile_cancelled_dispatches
+from cognis.core.task_execution import TaskExecutionFence, TaskExecutionStore
 from cognis.core.task_queue import TaskQueue
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.models.tool import ToolCall
@@ -121,6 +123,25 @@ async def test_queue_reconciler_uses_explicit_provider_without_starting_workflow
 
 
 @pytest.mark.asyncio
+async def test_cancelled_unbound_not_sent_is_retired(cancelled_task):
+    factory, task_id, batch = cancelled_task
+    descriptor = {
+        **batch["tool_calls"][0],
+        "dispatch_state": "not_sent",
+        "executor_id": None,
+        "executor_instance_id": None,
+    }
+    async with factory() as db:
+        row = await db.get(Task, task_id)
+        row.result_data = {"execution_recovery": {"batch": {**batch, "tool_calls": [descriptor]}}}
+        await db.commit()
+    assert await reconcile_cancelled_dispatches(factory, None, task_id=task_id) == 1
+    assert await reconcile_cancelled_dispatches(factory, None, task_id=task_id) == 0
+    async with factory() as db:
+        assert not (await db.get(Task, task_id)).result_data["execution_recovery"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider_available", [False, True])
 async def test_cancelled_not_sent_needs_no_connection_and_preserves_unknown_sibling(
     cancelled_task, provider_available
@@ -219,6 +240,41 @@ async def test_cancelled_retry_targets_live_attempt_instead_of_original_receipt(
     assert await reconcile_cancelled_dispatches(factory, provider, task_id=task_id) == 1
     async with factory() as db:
         assert not (await db.get(Task, task_id)).result_data["execution_recovery"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_unbound_reservation_acknowledges_last_bound_receipt(cancelled_task):
+    factory, task_id, batch = cancelled_task
+    descriptor = batch["tool_calls"][0]
+    key = f"{batch['session_id']}:{batch['turn_id']}"
+    async with factory() as db:
+        row = await db.get(Task, task_id)
+        row.status = "running"
+        row.result_data = {"execution_recovery": {key: batch}}
+        await db.commit()
+    store = TaskExecutionStore(
+        factory, owner_id="controller-a", max_active_global=1, max_active_per_agent=1
+    )
+    claim = await store.claim_existing(task_id, statuses={"running"})
+    assert claim is not None
+    fence = TaskExecutionFence(store, claim, asyncio.Event())
+    await fence.reserve_executor_replay(
+        session_id=batch["session_id"],
+        turn_id=batch["turn_id"],
+        call_id=descriptor["call_id"],
+        previous_attempt=0,
+    )
+    async with factory() as db:
+        row = await db.get(Task, task_id)
+        row.status = "cancelled"
+        await db.commit()
+    connection = _connection(batch)
+    connection.fetch_tool_result.return_value["state"] = "terminal"
+    provider = SimpleNamespace(get_ready_connection=Mock(return_value=connection))
+    assert await reconcile_cancelled_dispatches(factory, provider, task_id=task_id) == 1
+    assert connection.fetch_tool_result.await_args.args[0] == descriptor["call_id"]
+    # Acknowledgements reach only the executor bound in the final descriptor.
+    assert connection.rpc_call.await_args.args[1]["call_id"] == descriptor["call_id"]
 
 
 @pytest.mark.asyncio

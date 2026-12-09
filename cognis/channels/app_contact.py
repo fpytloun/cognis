@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from cognis.channels.constants import (
     CHANNEL_RECIPIENT_MESSAGE_SOURCE,
     CHANNEL_TOOL_MESSAGE_SOURCE,
+    MANAGED_CHANNEL_FINAL_SOURCE,
 )
 from cognis.core.artifact_inputs import is_deliverable_attachment, safe_attachment_metadata
 from cognis.core.deliverable_presentation import assistant_deliverable_event
@@ -51,8 +52,10 @@ from cognis.store.models import (
     User,
 )
 
+# A managed channel agent's final is a message it sends the participant, so the
+# documents it carries are shared like an explicit send.
 _DOCUMENT_SHARING_SOURCES = frozenset(
-    {CHANNEL_TOOL_MESSAGE_SOURCE, CHANNEL_RECIPIENT_MESSAGE_SOURCE}
+    {CHANNEL_TOOL_MESSAGE_SOURCE, CHANNEL_RECIPIENT_MESSAGE_SOURCE, MANAGED_CHANNEL_FINAL_SOURCE}
 )
 
 
@@ -264,7 +267,17 @@ class AppContactService:
                         db, attachment.get("artifact_id", "")
                     )
                     if not await outbound_artifact_grant_is_valid(
-                        db, attachment=attachment, artifact=artifact, owner_email=sender_email
+                        db,
+                        attachment=attachment,
+                        artifact=artifact,
+                        owner_email=sender_email,
+                        # The route check above bound this channel to its participant.
+                        channel_participant=(
+                            recipient_email
+                            if binding is not None
+                            and outbox.source_type == MANAGED_CHANNEL_FINAL_SOURCE
+                            else None
+                        ),
                     ):
                         raise ValueError("App attachment is no longer available")
                 # Refusal is possible only before the projection exists: from then on a

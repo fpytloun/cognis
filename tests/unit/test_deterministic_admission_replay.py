@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -30,10 +31,17 @@ from cognis.core.tool_router import ToolRouter
 from cognis.core.workflow_step_scope import WorkflowStepDeclarationError, WorkflowStepReceipt
 from cognis.models.session import EventAppendResult, EventReadResult
 from cognis.models.task import TaskStatus
-from cognis.models.tool import EvaluationResult, ToolResult
+from cognis.models.tool import EvaluationResult, ToolDefinition, ToolResult, ToolSource
 from cognis.models.workflow import StepDefinition, Workflow, WorkflowState
+from cognis.providers.circuit_breaker import CircuitBreakerError
 from cognis.providers.executor.delivery import ExecutorDeliveryError
 from cognis.providers.guardrails.conflicts import EvaluationConflict
+from cognis.providers.guardrails.errors import (
+    IntarisCircuitBreakerError,
+    IntarisDependencyError,
+    IntarisHTTPError,
+    IntarisTransportError,
+)
 from cognis.store.models import StepRun
 from cognis.store.models import Task as TaskRow
 from cognis.store.queries import create_task
@@ -119,6 +127,8 @@ async def _durable_runtime(tmp_path, monkeypatch):
     engine._providers.guardrails = ledger
     loop.artifact_store = engine._agent_loop.artifact_store
     loop.tool_output_store = None
+    loop._session_factory = factory
+    loop._tool_classification_queue = None
     loop.tool_router = ToolRouter(
         guardrails=ledger, session_factory=factory, artifact_store=loop.artifact_store
     )
@@ -212,6 +222,57 @@ async def _step_run_renders(rt) -> list[str]:
 
 def _outcome(task) -> str:
     return json.dumps(task.workflow_state.step_outputs, default=str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outage", ["http", "circuit"])
+async def test_deterministic_session_outage_defers_and_recovers(tmp_path, monkeypatch, outage):
+    rt = await _durable_runtime(tmp_path, monkeypatch)
+    original = rt.engine._reuse_or_create_step_session.return_value
+    request = httpx.Request("POST", "https://intaris.example.org/session")
+    failure: IntarisDependencyError = IntarisHTTPError(
+        httpx.HTTPStatusError(
+            "unavailable", request=request, response=httpx.Response(503, request=request)
+        ),
+        operation="create_session",
+    )
+    if outage == "circuit":
+        failure = IntarisCircuitBreakerError(CircuitBreakerError(), operation="create_session")
+    rt.engine._reuse_or_create_step_session.side_effect = [failure, original, original]
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        first = await controller.run(rt, claim, rt.workflow)
+        assert first.status == TaskStatus.READY
+        async with rt.factory() as db:
+            run = (await db.execute(select(StepRun))).scalars().one()
+            run_id = run.step_run_id
+            assert run.status == "running"
+        for _ in range(2):
+            await _make_due(rt, rt.task.task_id)
+            claim = await controller.store.claim_ready()
+            result = await controller.run(rt, claim, rt.workflow)
+            if result.status == TaskStatus.COMPLETED:
+                break
+        assert result.status == TaskStatus.COMPLETED, _outcome(result)
+        async with rt.factory() as db:
+            runs = (
+                (await db.execute(select(StepRun).where(StepRun.step_name == "transport_assets")))
+                .scalars()
+                .all()
+            )
+            assert len(runs) == 1
+            assert runs[0].step_run_id == run_id
+        assert rt.ledger.conflicts == []
+        events = [event for stream in rt.ledger._events.values() for event in stream]
+        for event_type in ("tool_call", "tool_result"):
+            identities = [
+                event["data"]["call_id"] for event in events if event["type"] == event_type
+            ]
+            assert identities
+            assert len(identities) == len(set(identities))
+    finally:
+        await rt.db.dispose()
 
 
 @pytest.mark.asyncio
@@ -364,6 +425,218 @@ async def _append_runtime(tmp_path, monkeypatch, first_dispatch):
     return await _executor_tool_runtime(
         tmp_path, monkeypatch, WRITE_TOOL, "content", first_dispatch
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["503", "429", "transport"])
+async def test_real_declaration_outage_defers_before_one_dispatch(tmp_path, monkeypatch, failure):
+    from cognis.core.workflow_step_scope import WorkflowStepDeclaration
+    from cognis.providers.guardrails.intaris import IntarisProvider
+
+    async def execute(call, before_send, on_sent):
+        await before_send("exec-active", "instance-before")
+        rt.executions.append(call.arguments["content"])
+        await on_sent("exec-active", "instance-before")
+        return ToolResult(output="done")
+
+    rt = await _append_runtime(tmp_path, monkeypatch, execute)
+    auth = SimpleNamespace(sign_workflow_step_jwt=lambda *args, **kwargs: "synthetic-token")
+    provider = IntarisProvider("https://intaris.example.org", auth)
+    await provider.client.aclose()
+    requests = []
+
+    async def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            if failure == "transport":
+                raise httpx.ReadTimeout("unavailable", request=request)
+            return httpx.Response(int(failure), request=request)
+        declaration = WorkflowStepDeclaration.model_validate(
+            json.loads(request.content)["workflow_step"]
+        )
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "declaration_digest": declaration.declaration_digest,
+                "admission_revision": 1,
+            },
+            request=request,
+        )
+
+    provider.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="https://intaris.example.org"
+    )
+    rt.ledger.declare_workflow_step = provider.declare_workflow_step
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        first = await controller.run(rt, claim, _append_workflow())
+        assert first.status == TaskStatus.READY
+        assert rt.executions == []
+        assert rt.ledger.admissions == []
+        await _make_due(rt, rt.task.task_id)
+        result = await controller.run(rt, await controller.store.claim_ready(), _append_workflow())
+        assert result.status == TaskStatus.COMPLETED, _outcome(result)
+        assert rt.executions == ["checked"]
+        assert len(requests) == 2
+        assert len(rt.ledger.admissions) == 1
+        assert rt.ledger.admissions[0].endswith(".a1")
+    finally:
+        await provider.client.aclose()
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outage_type", ["circuit", "http", "transport"])
+async def test_admission_outage_reconciles_before_one_dispatch(tmp_path, monkeypatch, outage_type):
+    async def execute(call, before_send, on_sent):
+        await before_send("exec-active", "instance-before")
+        rt.executions.append(call.arguments["content"])
+        await on_sent("exec-active", "instance-before")
+        return ToolResult(output="done")
+
+    rt = await _append_runtime(tmp_path, monkeypatch, execute)
+    evaluate = rt.ledger.evaluate
+
+    async def outage(*args, **kwargs):
+        rt.ledger.evaluate = evaluate
+        # Intaris may admit the call before its response is lost.
+        await evaluate(*args, **kwargs)
+        if outage_type == "circuit":
+            raise IntarisCircuitBreakerError(CircuitBreakerError(), operation="evaluate")
+        request = httpx.Request("POST", "https://intaris.example.org/evaluate")
+        if outage_type == "http":
+            raise IntarisHTTPError(
+                httpx.HTTPStatusError(
+                    "unavailable", request=request, response=httpx.Response(503, request=request)
+                ),
+                operation="evaluate",
+            )
+        raise IntarisTransportError(
+            httpx.ReadTimeout("unavailable", request=request), operation="evaluate"
+        )
+
+    rt.ledger.evaluate = outage
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        first = await controller.run(rt, claim, _append_workflow())
+        assert first.status == TaskStatus.READY
+        assert rt.executions == []
+        async with rt.factory() as db:
+            row = await db.get(TaskRow, rt.task.task_id)
+            batches = row.result_data["execution_recovery"]
+            calls = [call for batch in batches.values() for call in batch["tool_calls"]]
+            assert len(calls) == 1
+            assert calls[0]["dispatch_state"] == "not_sent"
+            assert calls[0].get("executor_id") is None
+        await _make_due(rt, rt.task.task_id)
+        result = await controller.run(rt, await controller.store.claim_ready(), _append_workflow())
+        assert result.status == TaskStatus.COMPLETED, _outcome(result)
+        assert rt.executions == ["checked"]
+        original, replay = rt.ledger.admissions
+        assert replay == f"{original}.a1"
+        assert rt.ledger.conflicts == []
+        events = [event for stream in rt.ledger._events.values() for event in stream]
+        event_ids = []
+        for kind in ("tool_call", "tool_result"):
+            matching = [event for event in events if event["type"] == kind]
+            assert len(matching) == 1
+            event_ids.append(matching[0]["data"]["call_id"])
+        assert event_ids[0] == event_ids[1]
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_delegate_admission_outage_replays_before_child_creation(tmp_path, monkeypatch):
+    from cognis.tools.builtin.orchestration import DELEGATE_TOOL
+
+    rt = await _durable_runtime(tmp_path, monkeypatch)
+    rt.engine._resolve_step_runtime.return_value.tool_registry.register(
+        RegisteredTool(definition=DELEGATE_TOOL)
+    )
+    execute = AsyncMock(return_value=(ToolResult(output="done"), None))
+    monkeypatch.setattr("cognis.core.tool_router.handle_delegate_tool_call", execute)
+    evaluate = rt.ledger.evaluate
+
+    async def outage(*args, **kwargs):
+        rt.ledger.evaluate = evaluate
+        await evaluate(*args, **kwargs)
+        raise IntarisCircuitBreakerError(CircuitBreakerError(), operation="evaluate")
+
+    rt.ledger.evaluate = outage
+    workflow = _executor_step_workflow(
+        {
+            "tool": "delegate",
+            "allow_side_effects": True,
+            "args": {"agent_id": "agent-1", "task": "Check the result."},
+        }
+    )
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        first = await controller.run(rt, claim, workflow)
+        assert first.status == TaskStatus.READY
+        execute.assert_not_awaited()
+        await _make_due(rt, rt.task.task_id)
+        result = await controller.run(rt, await controller.store.claim_ready(), workflow)
+        assert result.status == TaskStatus.COMPLETED, _outcome(result)
+        execute.assert_awaited_once()
+        original, replay = rt.ledger.admissions
+        assert replay == f"{original}.a1"
+        assert rt.ledger.conflicts == []
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["before_checkpoint", "after_checkpoint"])
+async def test_program_intaris_outage_respects_dispatch_checkpoint(tmp_path, monkeypatch, stage):
+    from cognis.tools.builtin.tool_output import READ_TOOL_OUTPUT
+    from cognis.tools.executor.definitions import PYTHON_EXECUTE_TOOL
+    from tests.unit.test_workflow_program import _program_step
+
+    rt = await _durable_runtime(tmp_path, monkeypatch)
+    rt.engine._agent_loop.prepare_dispatch_authority = AsyncMock()
+    registry = rt.engine._resolve_step_runtime.return_value.tool_registry
+    registry.register(RegisteredTool(definition=PYTHON_EXECUTE_TOOL))
+    registry.register(RegisteredTool(definition=READ_TOOL_OUTPUT))
+    record = rt.ledger.record_events
+
+    async def outage(**kwargs):
+        if any(event.type == "tool_call" for event in kwargs["events"]):
+            raise IntarisCircuitBreakerError(CircuitBreakerError(), operation="record_events")
+        return await record(**kwargs)
+
+    if stage == "after_checkpoint":
+        rt.ledger.record_events = outage
+    else:
+        rt.engine._reuse_or_create_step_session.side_effect = IntarisCircuitBreakerError(
+            CircuitBreakerError(), operation="create_session"
+        )
+    workflow = Workflow(workflow_id="wf-program-outage", name="Program", steps=[_program_step()])
+    try:
+        async with rt.factory() as db:
+            row = await db.get(TaskRow, rt.task.task_id)
+            row.creation_origin = "owner_configured"
+            row.source_type = "api"
+            await db.commit()
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        result = await controller.run(rt, claim, workflow)
+        if stage == "after_checkpoint":
+            assert result.status == TaskStatus.FAILED
+            assert "Circuit breaker" in result.workflow_state.step_outputs["aggregate"]["error"]
+        else:
+            assert result.status == TaskStatus.READY
+            async with rt.factory() as db:
+                run = (await db.execute(select(StepRun))).scalars().one()
+                assert run.runtime_info.get("dispatch_started") is False
+        assert rt.calls == []
+    finally:
+        await rt.db.dispose()
 
 
 @pytest.mark.asyncio
@@ -545,6 +818,317 @@ async def test_unknown_read_only_outcome_replays_exact_redacted_arguments(tmp_pa
         assert rt.executions == ["/notes/private.md", "/notes/private.md"]
         original = rt.ledger.admissions[0]
         assert rt.ledger.admissions == [original, f"{original}.a1"]
+        assert rt.ledger.conflicts == []
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("capability", "receipt", "restart_capability"),
+    [
+        ("read", False, None),
+        ("read", True, None),
+        ("write", False, None),
+        ("read", True, "write"),
+        ("read", True, "pending"),
+        ("read", False, "write"),
+        ("read", False, "pending"),
+        ("read", "not_sent", "write"),
+        ("read", "in_process", None),
+    ],
+)
+async def test_classified_mcp_recovery(
+    tmp_path, monkeypatch, capability, receipt, restart_capability
+):
+    from cognis.store.queries import upsert_tool_classification
+    from cognis.tools.classification import (
+        classify_tool_definition,
+        stable_tool_id,
+        tool_classification_scope,
+        tool_fingerprint,
+    )
+
+    tool = ToolDefinition(
+        name="mcp_fixture__lookup",
+        description="Look up an item",
+        parameters={"type": "object", "properties": {"key": {"type": "string"}}},
+        annotations={},
+        source=ToolSource(
+            type="local_mcp", server_id="fixture", server_name="fixture", raw_tool_name="lookup"
+        ),
+    )
+
+    async def interrupted(call, before_send, on_sent):
+        async with rt.factory() as db:
+            step_run = (
+                await db.execute(select(StepRun).where(StepRun.task_id == rt.task.task_id))
+            ).scalar_one()
+            assert step_run.runtime_info["dispatch_started"] is True
+            assert step_run.runtime_info["tool_read_only"] is (capability == "read")
+        if receipt:
+            await before_send("exec-active", "instance-before")
+        if receipt != "not_sent":
+            rt.executions.append(call.arguments["key"])
+        if receipt:
+            await on_sent("exec-active", "instance-before")
+        raise _ControllerStopped
+
+    rt = await _executor_tool_runtime(tmp_path, monkeypatch, tool, "key", interrupted)
+    del rt.engine._agent_loop._get_classified_tool_registry
+    in_process_attempts = []
+    if receipt == "in_process":
+
+        async def in_process_execute(call, **kwargs):
+            in_process_attempts.append(call.runtime_metadata.get("executor_retry_attempt", 0))
+            raise _ControllerStopped
+
+        rt.connection.tool_execute = in_process_execute
+    rt.connection.fetch_tool_result = AsyncMock(
+        return_value={
+            "executor_instance_id": "instance-before",
+            "state": "unknown" if receipt == "not_sent" else "terminal",
+            "result": {"output": "receipt result"},
+        }
+    )
+    async with rt.factory() as db:
+        await upsert_tool_classification(
+            db,
+            scope_key=tool_classification_scope(rt.task.created_by),
+            owner_email=rt.task.created_by,
+            tool_id=stable_tool_id(tool),
+            source_type=tool.source.type,
+            fingerprint=tool_fingerprint(classify_tool_definition(tool)),
+            tool_payload=tool.model_dump(mode="json"),
+            status="ready",
+            category="office",
+            capabilities=[capability],
+            classification_source="llm",
+            classification_confidence=0.99,
+        )
+        await db.commit()
+    workflow = _executor_step_workflow(
+        {"tool": tool.name, "args": {"key": "item"}, "allow_side_effects": capability == "write"}
+    )
+    try:
+        first = _Controller.start(rt.factory)
+        claim = await first.store.claim_existing(rt.task.task_id, statuses={"running"})
+        with pytest.raises(_ControllerStopped):
+            await first.run(rt, claim, workflow)
+        if receipt == "in_process":
+            for attempt in (1, 2):
+                controller = _Controller.start(rt.factory)
+                claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+                with pytest.raises(_ControllerStopped):
+                    await controller.run(rt, claim, workflow)
+                async with rt.factory() as db:
+                    row = await db.get(TaskRow, rt.task.task_id)
+                    batches = row.result_data["execution_recovery"]
+                descriptor = next(iter(batches.values()))["tool_calls"][0]
+                assert descriptor["executor_retry_attempt"] == attempt
+            controller = _Controller.start(rt.factory)
+            claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+            recovered = await controller.run(rt, claim, workflow)
+            assert recovered.status == TaskStatus.FAILED
+            assert "was not replayed" in recovered.workflow_state.step_outputs["append"]["error"]
+            assert in_process_attempts == [0, 1, 2]
+            return
+        if restart_capability:
+            async with rt.factory() as db:
+                await upsert_tool_classification(
+                    db,
+                    scope_key=tool_classification_scope(rt.task.created_by),
+                    owner_email=rt.task.created_by,
+                    tool_id=stable_tool_id(tool),
+                    source_type=tool.source.type,
+                    fingerprint=tool_fingerprint(classify_tool_definition(tool)),
+                    tool_payload=tool.model_dump(mode="json"),
+                    status="pending" if restart_capability == "pending" else "ready",
+                    category="office",
+                    capabilities=["write"],
+                    classification_source="llm",
+                    classification_confidence=0.99,
+                )
+                await db.commit()
+        if receipt:
+            async with rt.factory() as db:
+                row = await db.get(TaskRow, rt.task.task_id)
+                batches = row.result_data["execution_recovery"]
+            descriptor = next(iter(batches.values()))["tool_calls"][0]
+            assert descriptor["dispatch_state"] == "sent"
+            assert descriptor["executor_id"] == "exec-active"
+            assert descriptor["executor_instance_id"] == "instance-before"
+        second = _Controller.start(rt.factory)
+        claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        recovered = await second.run(rt, claim, workflow)
+        if receipt == "not_sent":
+            assert recovered.status == TaskStatus.FAILED
+            assert "blocked" in recovered.workflow_state.step_outputs["append"]["error"]
+            assert rt.executions == []
+            assert len(rt.ledger.admissions) == 1
+            return
+        if capability == "write" or (restart_capability and not receipt):
+            assert recovered.status == TaskStatus.FAILED
+            assert "was not replayed" in recovered.workflow_state.step_outputs["append"]["error"]
+            assert rt.executions == ["item"]
+            assert len(rt.ledger.admissions) == 1
+            return
+        assert recovered.status == TaskStatus.COMPLETED, _outcome(recovered)
+        assert rt.executions == (["item"] if receipt else ["item", "item"])
+        original = rt.ledger.admissions[0]
+        assert rt.ledger.admissions == ([original] if receipt else [original, f"{original}.a1"])
+        if receipt:
+            rt.connection.fetch_tool_result.assert_awaited_once()
+        assert rt.ledger.conflicts == []
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receipt", "prebind_crashes"),
+    [(receipt, crashes) for receipt in ("accepted", "interrupted") for crashes in (0, 2, -1)]
+    + [("interrupted", -2)],
+)
+async def test_classified_mcp_replay_uses_new_journal_identity(
+    tmp_path, monkeypatch, receipt, prebind_crashes
+):
+    from cognis.executor.call_journal import CallJournal
+    from cognis.models.tool import executor_retry_call_id
+    from cognis.store.queries import upsert_tool_classification
+    from cognis.tools.classification import (
+        classify_tool_definition,
+        stable_tool_id,
+        tool_classification_scope,
+        tool_fingerprint,
+    )
+
+    tool = ToolDefinition(
+        name="mcp_fixture__lookup",
+        description="Look up an item",
+        parameters={"type": "object", "properties": {"key": {"type": "string"}}},
+        annotations={},
+        source=ToolSource(
+            type="local_mcp", server_id="fixture", server_name="fixture", raw_tool_name="lookup"
+        ),
+    )
+    journal = CallJournal(tmp_path / "calls.sqlite3")
+    rt = await _executor_tool_runtime(tmp_path, monkeypatch, tool, "key", None)
+    del rt.engine._agent_loop._get_classified_tool_registry
+    call_ids = []
+    crashes = 0
+
+    async def execute(call, *, before_send, on_sent, **kwargs):
+        nonlocal crashes
+        if call_ids and prebind_crashes == -1 and not crashes:
+            crashes += 1
+            raise ExecutorDeliveryError(
+                "Executor disconnected before send", "not_sent", executor_id="exec-active"
+            )
+        if call_ids and crashes < prebind_crashes:
+            crashes += 1
+            raise _ControllerStopped
+        await before_send("exec-active", "instance-before")
+        async with rt.factory() as db:
+            row = await db.get(TaskRow, rt.task.task_id)
+            batches = row.result_data["execution_recovery"]
+            descriptor = next(iter(batches.values()))["tool_calls"][0]
+            assert descriptor.get("executor_retry_attempt", 0) == len(call_ids)
+        call_ids.append(call.executor_call_id)
+        params = {
+            "call_id": call.executor_call_id,
+            "tool_name": call.name,
+            "arguments": call.arguments,
+            "execution_scope_id": call.execution_scope_id,
+            "runtime_metadata": call.runtime_metadata,
+        }
+        accepted = await journal.accept(params, "instance-before")
+        await on_sent("exec-active", "instance-before")
+        if not accepted:
+            return ToolResult(output="Executor call already accepted", is_error=True)
+        if len(call_ids) == 1:
+            if receipt == "interrupted":
+                await journal.complete(
+                    call.executor_call_id,
+                    {
+                        "output": "Executor shutdown",
+                        "is_error": True,
+                        "metadata": {"code": "executor_shutdown", "execution_interrupted": True},
+                    },
+                )
+            raise _ControllerStopped
+        rt.executions.append(call.arguments["key"])
+        await journal.complete(call.executor_call_id, {"output": "done", "is_error": False})
+        return ToolResult(output="done")
+
+    async def fetch(call_id, **kwargs):
+        return await journal.fetch(call_id, "instance-before")
+
+    rt.connection.tool_execute = execute
+    rt.connection.fetch_tool_result = fetch
+    async with rt.factory() as db:
+        await upsert_tool_classification(
+            db,
+            scope_key=tool_classification_scope(rt.task.created_by),
+            owner_email=rt.task.created_by,
+            tool_id=stable_tool_id(tool),
+            source_type=tool.source.type,
+            fingerprint=tool_fingerprint(classify_tool_definition(tool)),
+            tool_payload=tool.model_dump(mode="json"),
+            status="ready",
+            category="office",
+            capabilities=["read"],
+            classification_source="llm",
+            classification_confidence=0.99,
+        )
+        await db.commit()
+    workflow = _executor_step_workflow({"tool": tool.name, "args": {"key": "item"}})
+    try:
+        first = _Controller.start(rt.factory)
+        claim = await first.store.claim_existing(rt.task.task_id, statuses={"running"})
+        with pytest.raises(_ControllerStopped):
+            await first.run(rt, claim, workflow)
+        if prebind_crashes == -2:
+            evaluate = rt.ledger.evaluate
+
+            async def outage(*args, **kwargs):
+                rt.ledger.evaluate = evaluate
+                raise IntarisCircuitBreakerError(CircuitBreakerError(), operation="evaluate")
+
+            rt.ledger.evaluate = outage
+        if prebind_crashes in (-1, -2):
+            controller = _Controller.start(rt.factory)
+            claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+            deferred = await controller.run(rt, claim, workflow)
+            assert deferred.status == TaskStatus.READY
+            async with rt.factory() as db:
+                row = await db.get(TaskRow, rt.task.task_id)
+                descriptor = next(iter(row.result_data["execution_recovery"].values()))[
+                    "tool_calls"
+                ][0]
+            assert descriptor.get("executor_retry_attempt", 0) == 0
+            assert descriptor["reserved_executor_attempt"] == 1
+            assert descriptor["dispatch_state"] == "sent"
+            assert descriptor["executor_id"] == "exec-active"
+            assert descriptor["executor_instance_id"] == "instance-before"
+            assert len(call_ids) == 1
+            await _make_due(rt, rt.task.task_id)
+        for _ in range(prebind_crashes):
+            controller = _Controller.start(rt.factory)
+            claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+            with pytest.raises(_ControllerStopped):
+                await controller.run(rt, claim, workflow)
+        second = _Controller.start(rt.factory)
+        claim = (
+            await second.store.claim_ready()
+            if prebind_crashes in (-1, -2)
+            else await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        )
+        recovered = await second.run(rt, claim, workflow)
+        assert recovered.status == TaskStatus.COMPLETED, _outcome(recovered)
+        assert call_ids == [call_ids[0], executor_retry_call_id(call_ids[0], 1)]
+        assert rt.executions == ["item"]
+        assert len(rt.ledger.admissions) == 2 + max(prebind_crashes, crashes)
         assert rt.ledger.conflicts == []
     finally:
         await rt.db.dispose()

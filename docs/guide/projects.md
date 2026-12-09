@@ -181,6 +181,15 @@ browser, not synced between devices. Existing saved main-dashboard chat windows
 are imported once; project layouts remain separate. Phones do not display the
 dock or its pin control.
 
+The **Agents** tab assigns agents you own to the project. An assigned agent works
+with the project's documents and knowledge, and **Default project** classifies its
+channel and direct chats as project work. Assignment alone does not let other
+members use the agent: turn on **Share with members** for that, and choose
+whether they run it on your executor or on their own. Members see and use only
+shared agents. Turning sharing off stops their next turns, tasks and schedules
+with that agent; their existing chats stay readable. Members you shared the
+agent with directly, outside the project, keep using it.
+
 **New chat in project** and an agent's **New project chat** create a topic chat
 assigned to this project, regardless of the agent's default project.
 Other members' shared conversations remain read-only. **Continue in my chat**

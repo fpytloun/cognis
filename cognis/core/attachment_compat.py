@@ -31,6 +31,8 @@ _MIME_ALIASES = {
 # attachment data.
 MAX_INLINE_ATTACHMENT_BYTES = 20 * 1024 * 1024
 MAX_INLINE_REQUEST_BYTES = 28 * 1024 * 1024
+# Native text documents can expand into prompt tokens after context estimation.
+MAX_INLINE_TEXT_ATTACHMENT_BYTES = 50_000
 
 # Gemini accepts at most 100 MB of inline data per request; base64 adds a third.
 MAX_NATIVE_VIDEO_BYTES = 64 * 1024 * 1024
@@ -48,6 +50,21 @@ def normalize_mime_type(value: object) -> str | None:
     if not mime_type:
         return None
     return _MIME_ALIASES.get(mime_type, mime_type)
+
+
+def inline_text_size_error(mime_type: object, size_bytes: int) -> str | None:
+    """Explain why native text must stay a reference, or return None."""
+    normalized = normalize_mime_type(mime_type)
+    if (
+        normalized
+        and normalized.startswith("text/")
+        and size_bytes > MAX_INLINE_TEXT_ATTACHMENT_BYTES
+    ):
+        return (
+            f"its {normalized} content is {size_bytes} bytes, above the "
+            f"{MAX_INLINE_TEXT_ATTACHMENT_BYTES}-byte native text limit"
+        )
+    return None
 
 
 def infer_mime_type(value: object, *, filename: object = None) -> str | None:

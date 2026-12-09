@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { contentImageResolver, contentImages } from '$lib/content-images';
   import { renderMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
 
   export let block: RichBlock;
+  const resolveContentImage = contentImageResolver();
 
   $: rendered = renderMarkdown(blockText(block));
   $: publicationHtml = renderPublicationMarkdown(rendered, block);
@@ -61,4 +63,4 @@
   }
 </script>
 
-<div class="rich-markdown" data-rich-block-type="markdown" data-rich-role={role || undefined}>{@html publicationHtml}</div>
+<div class="rich-markdown" data-rich-block-type="markdown" data-rich-role={role || undefined} use:contentImages={{ html: publicationHtml, resolve: resolveContentImage }}>{@html publicationHtml}</div>

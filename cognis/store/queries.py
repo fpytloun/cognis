@@ -7515,15 +7515,21 @@ async def update_task_status(
     if result_summary is not None:
         values["result_summary"] = result_summary
     if result_data is not None:
-        # Dispatch metadata has a fenced owner and cannot be resurrected or
-        # overwritten by a workflow's older in-memory business result snapshot.
-        current = await session.get(Task, task_id, with_for_update=True)
-        execution_recovery = (
-            (current.result_data or {}).get("execution_recovery") if current is not None else None
-        )
-        data = {key: value for key, value in result_data.items() if key != "execution_recovery"}
+        # Fenced dispatch and progress metadata cannot be resurrected or
+        # overwritten by an older in-memory business result snapshot.
+        current = await session.get(Task, task_id, with_for_update=True, populate_existing=True)
+        current_data = (current.result_data or {}) if current is not None else {}
+        execution_recovery = current_data.get("execution_recovery")
+        tool_progress = current_data.get("last_tool_progress_at")
+        data = {
+            key: value
+            for key, value in result_data.items()
+            if key not in {"execution_recovery", "last_tool_progress_at"}
+        }
         if execution_recovery:
             data["execution_recovery"] = execution_recovery
+        if isinstance(tool_progress, str):
+            data["last_tool_progress_at"] = tool_progress
         values["result_data"] = data
     if applied_completion_mode is not None:
         values["applied_completion_mode"] = applied_completion_mode

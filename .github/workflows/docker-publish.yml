@@ -27,7 +27,12 @@ jobs:
   controller-publish:
     needs: release-gate
     if: needs.release-gate.outputs.project == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
 
     steps:
       - uses: actions/checkout@v4
@@ -52,11 +57,8 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ env.RELEASE_TAG }}
-            ghcr.io/${{ github.repository }}:latest
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.title=cognis-controller
             org.opencontainers.image.description=Cognis controller image
@@ -64,28 +66,28 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ env.RELEASE_TAG }}
             org.opencontainers.image.created=${{ env.RELEASE_CREATED }}
-          cache-from: type=gha,scope=controller
-          cache-to: type=gha,mode=max,scope=controller
+          cache-from: type=gha,scope=controller-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=controller-${{ matrix.arch }}
 
-      - name: Write controller image reference
-        run: |
-          mkdir -p docker-image-artifacts
-          {
-            printf 'image=ghcr.io/%s\n' '${{ github.repository }}'
-            printf 'release_tag=%s\n' '${{ env.RELEASE_TAG }}'
-            printf 'digest=%s\n' '${{ steps.build.outputs.digest }}'
-          } > docker-image-artifacts/controller.txt
-
-      - name: Upload controller image reference
+      - run: printf '%s\n' '${{ steps.build.outputs.digest }}' > controller
+      - name: Upload controller digest
         uses: actions/upload-artifact@v4
         with:
-          name: docker-image-controller
-          path: docker-image-artifacts/controller.txt
+          name: digests-controller-${{ matrix.arch }}
+          path: controller
+          overwrite: true
 
   executor-publish:
     needs: release-gate
     if: needs.release-gate.outputs.project == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest, browser: chrome }
+          - { arch: arm64, runner: ubuntu-24.04-arm, browser: chromium }
+    runs-on: ${{ matrix.runner }}
+    env:
+      EXECUTOR_OUTPUT: type=image,name=ghcr.io/${{ github.repository }}-executor,push-by-digest=true,name-canonical=true,push=true
 
     steps:
       - uses: actions/checkout@v4
@@ -113,11 +115,8 @@ jobs:
           context: .
           file: Dockerfile.executor
           target: minimal
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}-executor:minimal
-            ghcr.io/${{ github.repository }}-executor:${{ env.RELEASE_TAG }}-minimal
+          platforms: linux/${{ matrix.arch }}
+          outputs: ${{ env.EXECUTOR_OUTPUT }}
           labels: |
             org.opencontainers.image.title=cognis-executor-minimal
             org.opencontainers.image.description=Minimal Cognis remote executor
@@ -125,7 +124,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ env.RELEASE_TAG }}-minimal
             org.opencontainers.image.created=${{ env.RELEASE_CREATED }}
-          cache-from: type=gha,scope=executor
+          cache-from: type=gha,scope=executor-${{ matrix.arch }}
 
       - name: Build and push general executor
         id: build_general
@@ -134,13 +133,9 @@ jobs:
           context: .
           file: Dockerfile.executor
           target: general
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}-executor:latest
-            ghcr.io/${{ github.repository }}-executor:general
-            ghcr.io/${{ github.repository }}-executor:${{ env.RELEASE_TAG }}
-            ghcr.io/${{ github.repository }}-executor:${{ env.RELEASE_TAG }}-general
+          platforms: linux/${{ matrix.arch }}
+          outputs: ${{ env.EXECUTOR_OUTPUT }}
+          build-args: COGNIS_EXECUTOR_BROWSERS=${{ matrix.browser }}
           labels: |
             org.opencontainers.image.title=cognis-executor
             org.opencontainers.image.description=General-purpose Cognis remote executor
@@ -148,7 +143,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ env.RELEASE_TAG }}
             org.opencontainers.image.created=${{ env.RELEASE_CREATED }}
-          cache-from: type=gha,scope=executor
+          cache-from: type=gha,scope=executor-${{ matrix.arch }}
 
       - name: Build and push development executor
         id: build_development
@@ -157,11 +152,9 @@ jobs:
           context: .
           file: Dockerfile.executor
           target: development
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}-executor:development
-            ghcr.io/${{ github.repository }}-executor:${{ env.RELEASE_TAG }}-development
+          platforms: linux/${{ matrix.arch }}
+          outputs: ${{ env.EXECUTOR_OUTPUT }}
+          build-args: COGNIS_EXECUTOR_BROWSERS=${{ matrix.browser }}
           labels: |
             org.opencontainers.image.title=cognis-executor-development
             org.opencontainers.image.description=Cognis remote executor with preinstalled language servers
@@ -169,19 +162,75 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ env.RELEASE_TAG }}-development
             org.opencontainers.image.created=${{ env.RELEASE_CREATED }}
-          cache-from: type=gha,scope=executor
-          cache-to: type=gha,mode=max,scope=executor
+          cache-from: type=gha,scope=executor-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=executor-${{ matrix.arch }}
 
-      - name: Write executor image references
+      - name: Collect executor digests
         run: |
+          printf '%s\n' '${{ steps.build_minimal.outputs.digest }}' > minimal
+          printf '%s\n' '${{ steps.build_general.outputs.digest }}' > general
+          printf '%s\n' '${{ steps.build_development.outputs.digest }}' > development
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-executor-${{ matrix.arch }}
+          path: |
+            minimal
+            general
+            development
+          overwrite: true
+
+  merge:
+    needs: [controller-publish, executor-publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: digests
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-platform indexes and aliases
+        shell: bash
+        run: |
+          controller="ghcr.io/${GITHUB_REPOSITORY}"
+          executor="${controller}-executor"
+          merge() (
+            set -e
+            family="$1" target="$2" ref="$3" image="${3%:*}"
+            amd=$(<"digests/digests-${family}-amd64/${target}")
+            arm=$(<"digests/digests-${family}-arm64/${target}")
+            docker buildx imagetools create --metadata-file index.json -t "$ref" "${image}@${amd:?}" "${image}@${arm:?}" >&2
+            digest=$(jq -er '.["containerimage.descriptor"].digest' index.json)
+            docker buildx imagetools inspect "$image@$digest" --format '{{json .Manifest}}' |
+              jq -er '([.manifests[].platform | select(.os=="linux") | .architecture]) as $arch
+                | select(($arch | index("amd64")) != null and ($arch | index("arm64")) != null) | .digest'
+          )
+          c=$(merge controller controller "$controller:$RELEASE_TAG")
+          m=$(merge executor minimal "$executor:$RELEASE_TAG-minimal")
+          g=$(merge executor general "$executor:$RELEASE_TAG")
+          d=$(merge executor development "$executor:$RELEASE_TAG-development")
+
+          docker buildx imagetools create -t "$controller:latest" "$controller@$c"
+          docker buildx imagetools create -t "$executor:minimal" "$executor@$m"
+          docker buildx imagetools create -t "$executor:latest" -t "$executor:general" \
+            -t "$executor:$RELEASE_TAG-general" "$executor@$g"
+          docker buildx imagetools create -t "$executor:development" "$executor@$d"
+
           mkdir -p docker-image-artifacts
-          {
-            printf 'image=ghcr.io/%s-executor\n' '${{ github.repository }}'
-            printf 'release_tag=%s\n' '${{ env.RELEASE_TAG }}'
-            printf 'minimal_digest=%s\n' '${{ steps.build_minimal.outputs.digest }}'
-            printf 'general_digest=%s\n' '${{ steps.build_general.outputs.digest }}'
-            printf 'development_digest=%s\n' '${{ steps.build_development.outputs.digest }}'
-          } > docker-image-artifacts/executor.txt
+          printf 'image=%s\nrelease_tag=%s\ndigest=%s\n' "$controller" "$RELEASE_TAG" "$c" \
+            > docker-image-artifacts/controller.txt
+          printf 'image=%s\nrelease_tag=%s\nminimal_digest=%s\ngeneral_digest=%s\ndevelopment_digest=%s\n' \
+            "$executor" "$RELEASE_TAG" "$m" "$g" "$d" > docker-image-artifacts/executor.txt
+
+      - name: Upload controller image reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image-controller
+          path: docker-image-artifacts/controller.txt
 
       - name: Upload executor image references
         uses: actions/upload-artifact@v4

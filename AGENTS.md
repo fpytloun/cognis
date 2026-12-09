@@ -143,6 +143,10 @@ mutation. Automatic child continuations persist their active turn and typed
 retry bookkeeping before dispatch; transcript and todo content stay in Intaris.
 Child configuration/tool scope changes and legacy calls without reserved identity
 require reconciliation.
+The task fence stamps content-free tool progress when settled descriptors retire;
+status rewrites preserve it, and the workflow uses it to restart the shared
+per-step infrastructure outage window. Owner resume, retry and revision start a
+fresh window.
 These metadata-only compatibility checks add no content store or schema.
 
 Delegation tool-call events retain exact recovery arguments in Intaris separately
@@ -167,17 +171,30 @@ dispatch descriptor owns a bounded retry-attempt integer, not command content.
 Each attempt has a distinct executor receipt ID and the original canonical
 call ID. Receipt reconciliation precedes replay; canonical result persistence
 precedes acknowledgment of all terminal attempts and descriptor retirement.
+Classified-read replays use the same bounded executor-attempt mechanism.
+An unbound replay reservation retains the last bound WebSocket attempt and identity; unbound in-process dispatches consume attempts.
 Authorization and the original task/turn cancellation owner remain unchanged.
 Classifier I/O runs outside metadata transactions. Explicit cancellation is
 never replayed; only newly marked executor-shutdown interruptions opt into
 interruption recovery. Legacy unmarked cancellation results remain terminal.
 
-Intaris admits each declared logical call once. Only task recovery that proved a
+Intaris admits each logical task call once. Only task recovery that proved a
 replay safe (non-delivery, read-only, or the bash opt-in) marks the call
 `admission_replay`; the fence then reserves the next `admission_attempt` on the
-existing dispatch descriptor, under the claim and task row lock, before admission,
-and the declaration uses `<call>.aN`. Call IDs, events and receipts are unchanged.
-An unmarked re-entry keeps the admitted identity, so Intaris still rejects it.
+existing dispatch descriptor, under the claim and task row lock, before admission.
+A declared call's declaration uses `<call>.aN`; an undeclared task call (run steps,
+delegated children) sends the same `<call>.aN` as its Intaris `logical_call_id`.
+A program's nested calls and approval re-evaluations, which their receipts bind,
+carry none. Identified calls never use the router's read-decision cache; a
+reserved replay otherwise takes its call's normal authorization path. Call IDs,
+events and receipts are unchanged. An unmarked re-entry keeps the admitted
+identity, so Intaris still rejects it. A call an allow rule or disabled guardrails
+approve without Intaris has no admission, and legacy-evaluation sessions ignore
+the identity (deterministic steps drop their declaration there).
+Run steps replay a call (an affirmatively undelivered classified read, or a
+replay-safe unknown outcome) only while fewer than two admission attempts are
+reserved, the same-executor dispatch budget. An undelivered call they do not
+replay gets a "not replayed" result, and the model may issue a new call.
 Descriptors without the field count attempt 0 as admitted. Deterministic replays
 use the engine's exact rendering (events hold redacted previews) and only when its
 digest matches the interrupted dispatch; a mismatch fails before the step run's
@@ -586,7 +603,9 @@ snapshot is added to every channel turn as a hard boundary (`level="channel"`,
 snapshot IDs present in the explicit allowlist; an empty snapshot admits
 nothing), so channels get the same scope enforcement while
 `external_managed_policy` keeps the memory floor and schema filtering; the
-conversation's own profile can never widen it. The most specific level shapes
+conversation's own profile can never widen it. In a channel the creation grant
+alone decides the two child controls and `write_deliverable`/`attach_artifact`
+(`step_profiles.channel_grant_admission`). The most specific level shapes
 exposure and every less
 specific hard profile is an intersecting boundary. A step can harden a stored
 profile but never soften a hard one. Hard mode is enforced as an immutable,
@@ -601,12 +620,15 @@ removes authority: admitted calls keep the full Intaris evaluation. Rejections
 are synthetic results with no side effects, no new lock, transaction or retry
 path; turn cancellation and dispatch fences are unchanged. The scope judges
 the turn's classified definitions (the ones exposure used). Task-tool recovery
-and deterministic `tool_call` steps resolve the current profile (and classify
-the inventory when hard) before dispatching, so a replay never runs under an
-older snapshot. Recovery has no exemption: every replayed or rejoined
-orchestration call passes the current scope. Accepted limit: if a profile is
-tightened while a task is interrupted, a delegation whose child already
-finished reports `tool_not_in_profile` to the parent (the child session keeps
+and deterministic `tool_call` steps resolve the current profile and classified
+inventory before dispatching, so a replay never runs under an older snapshot.
+Receipt-capable WebSocket MCP calls use the existing dispatch fence and receipt
+recovery; in-process executors have no receipts. Recovered MCP receipts are
+sanitized but do not run live OAuth refresh/reissue; auth failures settle as errors.
+Pending MCP classifications never authorize replay. Recovery has no exemption:
+every replayed or rejoined orchestration call passes the current scope. Accepted
+limit: if a profile is tightened while a task is interrupted, a delegation whose
+child already finished reports `tool_not_in_profile` to the parent (the child session keeps
 its result) rather than delivering it. A hard
 `system:default` bounds every step. Reruns keep the task profile. Delegated
 children and a chat opened from a task step run with

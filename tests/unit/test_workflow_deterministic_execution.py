@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import uuid
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -619,6 +620,7 @@ class _DeterministicAgentLoop:
     "mode",
     [
         "receipt",
+        "receipt_timeout",
         "before_dispatch",
         "unresolved_read_only",
         "unresolved_bash",
@@ -632,6 +634,7 @@ async def test_task_dispatch_recovery_after_owner_restart(
     from uuid import uuid4
 
     from cognis.core.agent_loop import AgentLoop
+    from cognis.core.executor_recovery import ExecutorRecoveryTimeout, ExecutorRecoveryWindow
     from cognis.core.runtime import TransientExecutorUnavailable
     from cognis.core.task_execution import (
         TaskExecutionFence,
@@ -771,6 +774,12 @@ async def test_task_dispatch_recovery_after_owner_restart(
             pytest.fail("Reconciliation must suspend before releasing task ownership")
         if mode in {"before_dispatch", "reconciled_not_sent"}:
             return ToolResult(output='{"value":42}')
+        if mode == "receipt_timeout":
+            now = datetime.now(UTC)
+            raise ExecutorRecoveryTimeout(
+                ExecutorRecoveryWindow(executor_id, now - timedelta(seconds=900), now, 0),
+                phase="tool_replay",
+            )
         raise TransientExecutorUnavailable(
             "Accepted call is still active", executor_id=executor_id, retry_after_seconds=30
         )
@@ -880,6 +889,7 @@ async def test_task_dispatch_recovery_after_owner_restart(
             loop._reconcile_accepted_tool_call.await_count
             == {
                 "receipt": 1,
+                "receipt_timeout": 1,
                 "before_dispatch": 0,
                 "unresolved_read_only": 2,
                 "unresolved_bash": 2,
@@ -983,7 +993,8 @@ async def _engine_runtime(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "cause", ["auth_denial", "uncertain_effect", "step_profile_gone", "real_failure"]
+    "cause",
+    ["auth_denial", "uncertain_effect", "step_profile_gone", "real_failure", "intaris_spent"],
 )
 async def test_recovery_failure_keeps_source_and_truthful_status(tmp_path, cause):
     import httpx
@@ -1012,13 +1023,20 @@ async def test_recovery_failure_keeps_source_and_truthful_status(tmp_path, cause
     task.result_summary = "Workflow is recovering interrupted execution."
     task.result_data = source
     request = httpx.Request("GET", "https://guardrails.example.com/events")
-    if cause == "auth_denial":
+    if cause in {"auth_denial", "intaris_spent"}:
         failure = IntarisHTTPError(
             httpx.HTTPStatusError(
-                "private diagnostic", request=request, response=httpx.Response(401, request=request)
+                "private diagnostic",
+                request=request,
+                response=httpx.Response(503 if cause == "intaris_spent" else 401, request=request),
             ),
             operation="read_events",
         )
+        if cause == "intaris_spent":
+            task.interaction_mode_override = "none"
+            task.workflow_state.loop_iterations["infrastructure_since:execute"] = int(
+                (datetime.now(UTC) - timedelta(hours=13)).timestamp()
+            )
     elif cause == "uncertain_effect":
         failure = TaskRecoveryBlocked("Mutation outcome needs reconciliation.")
     elif cause == "step_profile_gone":
@@ -1056,6 +1074,570 @@ async def test_recovery_failure_keeps_source_and_truthful_status(tmp_path, cause
                     for call in event_bus.publish.await_args_list
                 )
         engine._execute_run_step.assert_awaited_once()
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["alternating", "model"])
+async def test_infrastructure_outage_window_survives_dependency_changes(
+    tmp_path, monkeypatch, scenario
+):
+    import httpx
+
+    import cognis.core.workflow_engine as workflow_engine_module
+    from cognis.core.task_queue import _row_to_task_model
+    from cognis.providers.guardrails.errors import IntarisHTTPError
+    from cognis.store.models import Task
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    task.interaction_mode_override = "none"
+    now = datetime.now(UTC)
+    current_time = [now]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current_time[0]
+
+    monkeypatch.setattr(workflow_engine_module, "datetime", Clock)
+    model_failure = StepOutput(
+        summary="Provider unavailable",
+        error="Provider unavailable",
+        metadata={"model_error": {"transient": True, "retry_after_seconds": 600}},
+    )
+    request = httpx.Request("GET", "https://example.org")
+    intaris_failure = IntarisHTTPError(
+        httpx.HTTPStatusError(
+            "unavailable", request=request, response=httpx.Response(503, request=request)
+        ),
+        operation="read_events",
+    )
+    executor_failure = TransientExecutorUnavailable("Executor unavailable", retry_after_seconds=1)
+    outcomes = (
+        [executor_failure, intaris_failure, executor_failure, intaris_failure]
+        if scenario == "alternating"
+        else [executor_failure, model_failure]
+    )
+    times = [0, 4, 8, 12.01] if scenario == "alternating" else [0, 12.01]
+
+    async def execute(*_args, **_kwargs):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome, "step-run"
+
+    engine._execute_run_step = execute
+    workflow = Workflow(
+        workflow_id="different-dependency",
+        name="Different dependency",
+        steps=[StepDefinition(name="execute", type="run")],
+    )
+    try:
+        starts = []
+        for index, hours in enumerate(times):
+            current_time[0] = now + timedelta(hours=hours)
+            result = await engine.execute_workflow(task, workflow)
+            if index == len(times) - 1:
+                assert result.status == TaskStatus.FAILED
+                assert ("Intaris" if scenario == "alternating" else "Provider unavailable") in (
+                    result.result_summary
+                )
+                break
+            assert result.status == TaskStatus.READY
+            starts.append(result.workflow_state.loop_iterations.get("infrastructure_since:execute"))
+            async with factory() as db:
+                row = await db.get(Task, task.task_id)
+                row.status = "running"
+                await db.commit()
+                task = _row_to_task_model(row)
+            task.interaction_mode_override = "none"
+        assert starts == [int(now.timestamp())] * (len(times) - 1)
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["executor", "executor_timeout", "intaris", "model"])
+@pytest.mark.parametrize("recovery_case", ["prior", "empty", "current"])
+async def test_unattended_infrastructure_expiry_blocks_only_current_attempt(
+    tmp_path, kind, recovery_case
+):
+    import httpx
+
+    from cognis.core.executor_recovery import ExecutorRecoveryTimeout, ExecutorRecoveryWindow
+    from cognis.providers.guardrails.errors import IntarisHTTPError
+    from cognis.store.models import Task
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    has_current = recovery_case == "current"
+    task.interaction_mode_override = "none"
+    task.workflow_state.loop_iterations["infrastructure_since:execute"] = int(
+        (datetime.now(UTC) - timedelta(hours=13)).timestamp()
+    )
+    async with factory() as db:
+        row = await db.get(Task, task.task_id)
+        row.result_data = {
+            "execution_recovery": {
+                "turn-a": {
+                    "attempt_number": (
+                        task.attempt_number + 1 if recovery_case == "prior" else task.attempt_number
+                    ),
+                    "tool_calls": (
+                        []
+                        if recovery_case == "empty"
+                        else [{"call_id": "call-a", "tool_name": "read", "dispatch_state": "sent"}]
+                    ),
+                }
+            }
+        }
+        await db.commit()
+    if kind == "executor":
+        engine._execute_run_step = AsyncMock(
+            side_effect=TransientExecutorUnavailable("Executor unavailable", retry_after_seconds=1)
+        )
+    elif kind == "executor_timeout":
+        now = datetime.now(UTC)
+        engine._execute_run_step = AsyncMock(
+            side_effect=ExecutorRecoveryTimeout(
+                ExecutorRecoveryWindow("executor-a", now - timedelta(seconds=900), now, 0),
+                phase="runtime_admission",
+            )
+        )
+    elif kind == "intaris":
+        request = httpx.Request("GET", "https://example.org")
+        failure = IntarisHTTPError(
+            httpx.HTTPStatusError(
+                "unavailable", request=request, response=httpx.Response(503, request=request)
+            ),
+            operation="read_events",
+        )
+        engine._execute_run_step = AsyncMock(side_effect=failure)
+    else:
+        engine._execute_run_step = AsyncMock(
+            return_value=(
+                StepOutput(
+                    summary="Provider unavailable",
+                    error="Provider unavailable",
+                    metadata={"model_error": {"transient": True}},
+                ),
+                "step-run",
+            )
+        )
+    workflow = Workflow(
+        workflow_id="pending-expiry",
+        name="Pending expiry",
+        steps=[StepDefinition(name="execute", type="run")],
+    )
+    try:
+        result = await engine.execute_workflow(task, workflow)
+        assert result.status == (TaskStatus.PAUSED if has_current else TaskStatus.FAILED)
+        async with factory() as db:
+            row = await db.get(Task, task.task_id)
+            assert row.result_data["execution_recovery"]
+            if has_current:
+                assert result.workflow_state.resume_failed_step
+                blocked = row.result_data["recovery_blocked"]
+                assert blocked["error_type"] == (
+                    "IntarisHTTPError" if kind == "intaris" else "TaskRecoveryBlocked"
+                )
+                expected_reason = (
+                    "Intaris"
+                    if kind == "intaris"
+                    else "did not become ready"
+                    if kind == "executor_timeout"
+                    else "unavailable"
+                )
+                assert expected_reason in blocked["reason"]
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_interactive_model_expiry_with_pending_calls_still_uses_gate(tmp_path):
+    from cognis.core.agent_loop import StepInterrupted
+    from cognis.store.models import Task
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    task.interaction_mode_override = "step_requests"
+    task.workflow_state.loop_iterations["infrastructure_since:execute"] = int(
+        (datetime.now(UTC) - timedelta(hours=13)).timestamp()
+    )
+    async with factory() as db:
+        row = await db.get(Task, task.task_id)
+        row.result_data = {
+            "execution_recovery": {
+                "turn-a": {
+                    "attempt_number": task.attempt_number,
+                    "tool_calls": [
+                        {"call_id": "call-a", "tool_name": "read", "dispatch_state": "sent"}
+                    ],
+                }
+            }
+        }
+        await db.commit()
+    engine._execute_run_step = AsyncMock(
+        return_value=(
+            StepOutput(
+                summary="Provider unavailable",
+                error="Provider unavailable",
+                metadata={"model_error": {"transient": True}},
+            ),
+            "step-run",
+        )
+    )
+    engine._notification_service = SimpleNamespace(
+        create=AsyncMock(), wait_for_resolution=AsyncMock(side_effect=StepInterrupted(task.task_id))
+    )
+    workflow = Workflow(
+        workflow_id="interactive-pending-expiry",
+        name="Interactive pending expiry",
+        steps=[StepDefinition(name="execute", type="run")],
+    )
+    try:
+        result = await engine.execute_workflow(task, workflow)
+        assert result.status == TaskStatus.PAUSED
+        assert result.workflow_state.pending_pause_type == "gate"
+        async with factory() as db:
+            row = await db.get(Task, task.task_id)
+            assert row.result_data["execution_recovery"]
+            assert "recovery_blocked" not in row.result_data
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["executor", "intaris"])
+@pytest.mark.parametrize("run_exiting", [False, True])
+async def test_owner_resume_after_expired_outage_starts_one_fresh_window(
+    tmp_path, kind, run_exiting
+):
+    import httpx
+
+    from cognis.core.task_queue import TaskQueue, _row_to_task_model
+    from cognis.providers.guardrails.errors import IntarisHTTPError
+    from cognis.store.models import Task
+
+    db_engine, factory, engine, task, event_bus = await _engine_runtime(tmp_path)
+    task.interaction_mode_override = "step_requests"
+    start = int((datetime.now(UTC) - timedelta(hours=13)).timestamp())
+    task.workflow_state.loop_iterations["infrastructure_since:execute"] = start
+    request = httpx.Request("GET", "https://example.org")
+    failure = IntarisHTTPError(
+        httpx.HTTPStatusError(
+            "unavailable", request=request, response=httpx.Response(503, request=request)
+        ),
+        operation="read_events",
+    )
+    if kind == "executor":
+        engine._execute_run_step = AsyncMock(
+            side_effect=TransientExecutorUnavailable("Executor unavailable", retry_after_seconds=1)
+        )
+    else:
+        engine._execute_run_step = AsyncMock(side_effect=failure)
+    workflow = Workflow(
+        workflow_id="expired-resume",
+        name="Expired resume",
+        steps=[StepDefinition(name="execute", type="run")],
+    )
+    queue = TaskQueue(
+        session_factory=factory,
+        workflow_engine=SimpleNamespace(
+            _pause_waiter=SimpleNamespace(find_pending=lambda task_id: None)
+        ),
+        workflow_registry=SimpleNamespace(),
+        event_bus=event_bus,
+    )
+    launched: list[TaskModel] = []
+    queue._launch_claimed_task_run = lambda resumed, _claim: launched.append(resumed)
+
+    async def rerun() -> TaskModel:
+        async with factory() as db:
+            row = await db.get(Task, task.task_id)
+            row.status = "running"
+            await db.commit()
+            current = _row_to_task_model(row)
+        current.interaction_mode_override = "step_requests"
+        return await engine.execute_workflow(current, workflow)
+
+    exiting = asyncio.Event()
+    try:
+        first = await engine.execute_workflow(task, workflow)
+        assert first.status == TaskStatus.PAUSED
+        if run_exiting:
+            # The run committed its pause but has not exited yet (its run control
+            # is not set); stale-task recovery continues from the persisted state.
+            queue._active_runs[task.task_id] = asyncio.create_task(exiting.wait())
+            queue._run_controls[task.task_id] = asyncio.Event()
+        # The owner resumes the task through the queue while the dependency is down.
+        resumed_at = int(datetime.now(UTC).timestamp())
+        resumed = await queue.resume_task(task.task_id)
+        assert resumed.status == TaskStatus.RUNNING
+        assert len(launched) == (0 if run_exiting else 1)
+        assert "infrastructure_since:execute" not in resumed.workflow_state.loop_iterations
+        if run_exiting:
+            from cognis.core.task_execution import StaleTaskExecutionOwner
+
+            # The exiting run persists its paused snapshot on the way out (as its
+            # StepInterrupted handler does); that stale write must not restore
+            # the old window.
+            with pytest.raises(StaleTaskExecutionOwner):
+                await engine._persist_workflow_state(first)
+        async with factory() as db:
+            row = await db.get(Task, task.task_id)
+            assert row.status == "running"
+            assert "infrastructure_since:execute" not in row.workflow_state["loop_iterations"]
+        # Automatic transient model retries keep the one fresh window.
+        engine._execute_run_step = AsyncMock(
+            return_value=(
+                StepOutput(
+                    summary="Provider unavailable",
+                    error="Provider unavailable",
+                    metadata={"model_error": {"transient": True}},
+                ),
+                "step-run",
+            )
+        )
+        second = await rerun()
+        assert second.status == TaskStatus.READY
+        fresh = second.workflow_state.loop_iterations["infrastructure_since:execute"]
+        fresh_us = second.workflow_state.loop_iterations["infrastructure_started_us:execute"]
+        assert fresh >= resumed_at
+        third = await rerun()
+        assert third.status == TaskStatus.READY
+        assert third.workflow_state.loop_iterations["infrastructure_since:execute"] == fresh
+        assert third.workflow_state.loop_iterations["infrastructure_started_us:execute"] == fresh_us
+    finally:
+        exiting.set()
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_live_exhaustion_gate_retry_starts_fresh_window(tmp_path):
+    db_engine, _, engine, task, _ = await _engine_runtime(tmp_path)
+    task.interaction_mode_override = "step_requests"
+    state = task.workflow_state
+    state.loop_iterations["infrastructure_since:execute"] = int(
+        (datetime.now(UTC) - timedelta(hours=13)).timestamp()
+    )
+    step = StepDefinition(name="execute", type="run")
+    workflow = Workflow(workflow_id="gate-retry", name="Gate retry", steps=[step])
+    # The owner answers the exhaustion gate with its "Retry step" option.
+    engine._handle_gate_step = AsyncMock(return_value="revise(execute)")
+    try:
+        assert await engine._handle_exhausted(
+            task, step, state, workflow, "gate", last_error="Provider unavailable"
+        )
+        assert "infrastructure_since:execute" not in state.loop_iterations
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["executor", "intaris", "model"])
+@pytest.mark.parametrize("retry_after", [None, 86400])
+async def test_infrastructure_deadline_caps_scheduling(tmp_path, kind, retry_after):
+    from cognis.core.task_queue import _row_to_task_model
+    from cognis.providers.circuit_breaker import CircuitBreakerError
+    from cognis.providers.guardrails.errors import IntarisCircuitBreakerError
+    from cognis.store.models import Task
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    start = int((datetime.now(UTC) - timedelta(hours=11, minutes=59)).timestamp())
+    task.workflow_state.loop_iterations["infrastructure_since:execute"] = start
+    if kind == "executor":
+        task.workflow_state.loop_iterations["transient_executor_unavailable:execute"] = 20
+        failure = TransientExecutorUnavailable(
+            "Executor unavailable", retry_after_seconds=retry_after
+        )
+    elif kind == "intaris":
+        task.workflow_state.loop_iterations["transient_intaris_unavailable"] = 20
+        failure = IntarisCircuitBreakerError(
+            CircuitBreakerError(retry_after_seconds=retry_after or 0), operation="read_events"
+        )
+    else:
+        task.workflow_state.loop_iterations["recovery:execute"] = 20
+        failure = StepOutput(
+            summary="Provider unavailable",
+            error="Provider unavailable",
+            metadata={"model_error": {"transient": True, "retry_after_seconds": retry_after}},
+        )
+    engine._execute_run_step = (
+        AsyncMock(return_value=(failure, "step-run"))
+        if kind == "model"
+        else AsyncMock(side_effect=failure)
+    )
+    workflow = Workflow(
+        workflow_id="deferral-deadline",
+        name="Deferral deadline",
+        steps=[StepDefinition(name="execute", type="run")],
+    )
+    try:
+        result = await engine.execute_workflow(task, workflow)
+        assert result.status == TaskStatus.READY
+        assert result.scheduled_for <= datetime.fromtimestamp(start + 12 * 60 * 60, UTC)
+        async with factory() as db:
+            row = await db.get(Task, task.task_id)
+            row.status = "running"
+            await db.commit()
+            resumed = _row_to_task_model(row)
+        resumed.interaction_mode_override = "none"
+        resumed.workflow_state.loop_iterations["infrastructure_since:execute"] = int(
+            (datetime.now(UTC) - timedelta(hours=13)).timestamp()
+        )
+        engine._execute_run_step.reset_mock()
+        expired = await engine.execute_workflow(resumed, workflow)
+        assert expired.status == TaskStatus.FAILED
+        engine._execute_run_step.assert_awaited_once()
+        if kind == "executor":
+            assert expired.result_summary == str(failure)
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["executor", "intaris", "model"])
+async def test_settled_tool_starts_fresh_window_across_reentry(tmp_path, kind):
+    import httpx
+
+    from cognis.core.task_execution import (
+        TaskExecutionFence,
+        TaskExecutionStore,
+        bind_task_execution_fence,
+        current_task_execution_fence,
+        reset_task_execution_fence,
+    )
+    from cognis.core.task_queue import _row_to_task_model
+    from cognis.providers.guardrails.errors import IntarisHTTPError
+    from cognis.store.models import Task
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    old_start = int((datetime.now(UTC) - timedelta(hours=7)).timestamp())
+    start_key = "infrastructure_since:execute"
+    task.workflow_state.loop_iterations[start_key] = old_start
+    workflow = Workflow(
+        workflow_id="progress-reentry",
+        name="Progress reentry",
+        steps=[StepDefinition(name="execute", type="run")],
+    )
+
+    async def run_with_claim(task, *, progress):
+        store = TaskExecutionStore(
+            factory, owner_id="controller-a", max_active_global=1, max_active_per_agent=1
+        )
+        claim = await store.claim_existing(task.task_id, statuses={"running"})
+        assert claim is not None
+        fence = TaskExecutionFence(store, claim, asyncio.Event())
+        token = bind_task_execution_fence(fence)
+
+        async def execute(*_args, **_kwargs):
+            if progress:
+                active = current_task_execution_fence()
+                assert active is not None
+                await active.record_tool_dispatch(
+                    session_id="session-a",
+                    turn_id="turn-a",
+                    descriptors=[
+                        {"call_id": "call-a", "tool_name": "read", "dispatch_state": "pending"}
+                    ],
+                )
+                await active.complete_tool_dispatch(
+                    session_id="session-a", turn_id="turn-a", call_ids=["call-a"]
+                )
+            if kind == "executor":
+                raise TransientExecutorUnavailable("Executor unavailable", retry_after_seconds=1)
+            if kind == "model":
+                return (
+                    StepOutput(
+                        summary="Provider unavailable",
+                        error="Provider unavailable",
+                        metadata={"model_error": {"transient": True}},
+                    ),
+                    "step-run",
+                )
+            request = httpx.Request("GET", "https://example.org")
+            raise IntarisHTTPError(
+                httpx.HTTPStatusError(
+                    "unavailable", request=request, response=httpx.Response(503, request=request)
+                ),
+                operation="read_events",
+            )
+
+        engine._execute_run_step = execute
+        try:
+            return await engine.execute_workflow(task, workflow)
+        finally:
+            reset_task_execution_fence(token)
+            await fence.close()
+
+    try:
+        first = await run_with_claim(task, progress=True)
+        assert first.status == TaskStatus.READY
+        async with factory() as db:
+            row = await db.get(Task, task.task_id)
+            assert row.result_data["last_tool_progress_at"]
+            fresh_start = row.workflow_state["loop_iterations"][start_key]
+            assert fresh_start > old_start
+            row.status = "running"
+            await db.commit()
+            resumed = _row_to_task_model(row)
+        second = await run_with_claim(resumed, progress=False)
+        assert second.status == TaskStatus.READY
+        async with factory() as db:
+            row = await db.get(Task, task.task_id)
+            assert row.workflow_state["loop_iterations"][start_key] == fresh_start
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["executor", "model"])
+@pytest.mark.parametrize("mode", ["none", "step_requests"])
+async def test_infrastructure_window_expiry_stops_step(tmp_path, kind, mode):
+    from cognis.core.agent_loop import StepInterrupted
+    from cognis.core.executor_recovery import ExecutorRecoveryTimeout, ExecutorRecoveryWindow
+    from cognis.store.models import Task
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    task.interaction_mode_override = mode
+    now = datetime.now(UTC)
+    task.workflow_state.loop_iterations["infrastructure_since:execute"] = int(
+        (now - timedelta(hours=13)).timestamp()
+    )
+    workflow = Workflow(
+        workflow_id="recovery-expiry",
+        name="Recovery expiry",
+        steps=[StepDefinition(name="execute", type="run")],
+    )
+    if kind == "executor":
+        failure = ExecutorRecoveryTimeout(
+            ExecutorRecoveryWindow("executor-a", now - timedelta(seconds=900), now, 0),
+            phase="runtime_admission",
+        )
+        engine._execute_run_step = AsyncMock(side_effect=failure)
+    else:
+        failure = StepOutput(
+            summary="Provider unavailable",
+            error="Provider unavailable",
+            metadata={"model_error": {"reason_class": "connection", "transient": True}},
+        )
+        engine._execute_run_step = AsyncMock(return_value=(failure, "step-run"))
+        if mode == "step_requests":
+            engine._notification_service = SimpleNamespace(
+                create=AsyncMock(),
+                wait_for_resolution=AsyncMock(side_effect=StepInterrupted(task.task_id)),
+            )
+    try:
+        result = await engine.execute_workflow(task, workflow)
+        assert result.status == (TaskStatus.FAILED if mode == "none" else TaskStatus.PAUSED)
+        engine._execute_run_step.assert_awaited_once()
+        async with factory() as db:
+            row = await db.get(Task, task.task_id)
+            if kind == "executor" and mode == "none":
+                assert row.result_summary == str(failure)
+                assert row.result_data["code"] == "executor_recovery_timeout"
+            if kind == "executor" and mode != "none":
+                assert row.result_data["recovery_blocked"]["reason"] == str(failure)
     finally:
         await db_engine.dispose()
 
@@ -2891,10 +3473,14 @@ async def test_explicit_side_effect_timeout_is_not_replayed_and_marks_ambiguity(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
 async def test_transient_executor_unavailability_defers_deterministic_tool_step(
     tmp_path: object,
     monkeypatch: pytest.MonkeyPatch,
+    timeout: bool,
 ) -> None:
+    from cognis.core.executor_recovery import ExecutorRecoveryTimeout, ExecutorRecoveryWindow
+
     agent_loop = _DeterministicAgentLoop()
     db_engine, session_factory, engine, task, _event_bus = await _engine_runtime(
         tmp_path,
@@ -2923,16 +3509,21 @@ async def test_transient_executor_unavailability_defers_deterministic_tool_step(
             )
         ),
     )
+    now = datetime.now(UTC)
+    failure = (
+        ExecutorRecoveryTimeout(
+            ExecutorRecoveryWindow("executor-a", now - timedelta(seconds=900), now, 0),
+            phase="runtime_admission",
+        )
+        if timeout
+        else TransientExecutorUnavailable(
+            "executor reconnecting", executor_id="executor-a", retry_after_seconds=2
+        )
+    )
     monkeypatch.setattr(
         engine,
         "_resolve_step_runtime",
-        AsyncMock(
-            side_effect=TransientExecutorUnavailable(
-                "executor reconnecting",
-                executor_id="executor-a",
-                retry_after_seconds=2,
-            )
-        ),
+        AsyncMock(side_effect=failure),
     )
     workflow = Workflow(
         workflow_id="wf-defer",

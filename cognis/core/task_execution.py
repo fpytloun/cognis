@@ -8,7 +8,7 @@ import hashlib
 import uuid
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import sqlalchemy as sa
@@ -647,7 +647,7 @@ class TaskExecutionFence:
     async def bind_tool_dispatch(
         self,
         call_id: str,
-        executor_id: str,
+        executor_id: str | None,
         executor_instance_id: str | None,
         *,
         session_id: str,
@@ -668,6 +668,11 @@ class TaskExecutionFence:
             descriptor = next((d for d in calls if d["call_id"] == call_id), None)
             if descriptor is None:
                 raise StaleTaskExecutionOwner("Missing durable task dispatch descriptor")
+            if (
+                dispatch_state == "not_sent"
+                and descriptor.get("reserved_executor_attempt") == executor_retry_attempt
+            ):
+                return
             descriptor.update(
                 executor_id=executor_id,
                 executor_instance_id=executor_instance_id,
@@ -675,9 +680,48 @@ class TaskExecutionFence:
             )
             if executor_retry_attempt:
                 descriptor["executor_retry_attempt"] = executor_retry_attempt
+            if descriptor.get("reserved_executor_attempt") == executor_retry_attempt:
+                descriptor.pop("reserved_executor_attempt")
             batches[key] = {**batch, "tool_calls": calls}
             task.result_data = {**data, "execution_recovery": batches}
             await db.commit()
+
+    async def reserve_executor_replay(
+        self,
+        *,
+        session_id: str,
+        turn_id: str | None,
+        call_id: str,
+        previous_attempt: int,
+    ) -> int:
+        """Reserve the next executor attempt before a safe unknown-outcome replay."""
+        async with self._claim_lock, self.store._session_factory() as db:
+            await self.assert_current(db)
+            task = await db.get(Task, self.claim.task_id, with_for_update=True)
+            assert task is not None
+            data = dict(task.result_data or {})
+            batches = dict(data.get("execution_recovery") or {})
+            key = f"{session_id}:{turn_id}"
+            batch = dict(batches.get(key) or {})
+            calls = [dict(d) for d in batch.get("tool_calls", [])]
+            descriptor = next((d for d in calls if d["call_id"] == call_id), None)
+            if (
+                descriptor is None
+                or descriptor.get("executor_retry_attempt", 0) != previous_attempt
+            ):
+                raise StaleTaskExecutionOwner("Task executor replay reservation changed")
+            attempt = previous_attempt + 1
+            # In-process executors do not bind before execution, so consume their attempts.
+            if descriptor.get("executor_id") and descriptor.get("executor_instance_id"):
+                if descriptor.get("reserved_executor_attempt", attempt) != attempt:
+                    raise StaleTaskExecutionOwner("Task executor replay reservation changed")
+                descriptor["reserved_executor_attempt"] = attempt
+            else:
+                descriptor.update(executor_retry_attempt=attempt, dispatch_state="pending")
+            batches[key] = {**batch, "tool_calls": calls}
+            task.result_data = {**data, "execution_recovery": batches}
+            await db.commit()
+            return attempt
 
     async def reserve_admission_replay(
         self,
@@ -1057,7 +1101,11 @@ class TaskExecutionFence:
                 batches[key] = {**batch, "tool_calls": remaining}
             else:
                 batches.pop(key, None)
-            task.result_data = {**data, "execution_recovery": batches}
+            task.result_data = {
+                **data,
+                "execution_recovery": batches,
+                **({"last_tool_progress_at": datetime.now(UTC).isoformat()} if settled else {}),
+            }
             await db.commit()
             return [
                 {**descriptor, "session_id": session_id, "turn_id": turn_id}

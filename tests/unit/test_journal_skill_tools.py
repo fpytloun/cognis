@@ -12,6 +12,7 @@ import pytest
 
 from tests.unit.journal_skill_platform import GMAIL, HANDLERS, Platform
 from tests.unit.journal_skill_support import (
+    CONVERSATION,
     OWNER_ACTOR,
     JournalStore,
     create_journal,
@@ -66,7 +67,8 @@ async def test_setup_creates_a_working_journal_and_is_idempotent(tmp_path: Path)
     store.sql(
         [
             "INSERT INTO j.items VALUES ('rem:1', 'reminder', 'Call', 'lumi', "
-            f"'{OWNER_ACTOR}', 'chat', NULL, NULL, 'open', 'digest', NULL, NULL, NULL, NULL, "
+            f"'{OWNER_ACTOR}', 'chat', '{CONVERSATION}', NULL, 'open', 'digest', NULL, NULL, "
+            "NULL, NULL, "
             "NULL, now(), current_actor(), now(), current_actor(), NULL)",
             "INSERT INTO j.events VALUES (now(), 'rem:1', current_actor(), 'add', NULL)",
         ],
@@ -133,6 +135,7 @@ async def test_a_new_journal_can_be_previewed(tmp_path: Path) -> None:
         ("grant", "write"),
         ("grant", "write"),
         ("journal", "create"),
+        ("meta", "set"),
         ("meta", "set"),
         ("meta", "set"),
         ("meta", "set"),
@@ -285,6 +288,111 @@ async def test_setup_brings_an_older_guard_up_to_date_and_sets_triage_rules(
     await setup(platform, journal=JOURNAL, dashboard=False, triage_rules="")
 
     assert store.query("SELECT value FROM j.meta WHERE key = 'triage_rules'") == [{"value": ""}]
+
+
+async def test_setup_installs_the_chat_source_rule_over_older_chat_items(tmp_path: Path) -> None:
+    store = create_journal(tmp_path / "journal.duckdb", meta={"owner": OWNER_ACTOR})
+    # A journal whose guard predates the rule, holding a chat item without its conversation.
+    old_guard = re.sub(
+        r"-- A handler task reads.*?UNION ALL\n(?=SELECT 'item ' \|\| id \|\| ': closed)",
+        "",
+        skill_text("schema/guard.sql"),
+        flags=re.S,
+    )
+    assert "source chat" not in old_guard
+    store.sql(old_guard, actor="riker", commit="old guard")
+    store.sql(
+        [
+            "INSERT INTO j.items VALUES ('rem:old', 'reminder', 'Call', 'riker', "
+            f"'{OWNER_ACTOR}', 'chat', NULL, NULL, 'open', 'digest', NULL, NULL, NULL, NULL, "
+            "NULL, now(), current_actor(), now(), current_actor(), NULL)",
+            "INSERT INTO j.events VALUES (now(), 'rem:old', current_actor(), 'add', NULL)",
+        ],
+        actor="riker",
+        commit="old item",
+    )
+    platform = Platform(tmp_path, {JOURNAL: store}, actor="riker")
+
+    result = await setup(platform, journal=JOURNAL, dashboard=False)
+
+    assert {"kind": "meta", "id": "guard_digest", "action": "set"} in result["changes"]
+    assert store.query("SELECT id, source_ref FROM j.items") == [
+        {"id": "rem:old", "source_ref": None}
+    ]
+    with pytest.raises(Exception, match="source chat needs source_ref"):
+        store.sql(
+            [
+                "INSERT INTO j.items VALUES ('rem:new', 'reminder', 'Call', 'riker', "
+                f"'{OWNER_ACTOR}', 'chat', NULL, NULL, 'open', 'digest', NULL, NULL, NULL, "
+                "NULL, NULL, now(), current_actor(), now(), current_actor(), NULL)",
+                "INSERT INTO j.events VALUES (now(), 'rem:new', current_actor(), 'add', NULL)",
+            ],
+            actor="riker",
+            commit="new item",
+        )
+
+
+async def test_setup_turns_on_the_review_and_installs_the_notice_view_on_an_existing_journal(
+    tmp_path: Path,
+) -> None:
+    store = create_journal(tmp_path / "journal.duckdb", meta={"owner": OWNER_ACTOR})
+    # A v2 journal set up before the notice view and the review existed.
+    store.sql("DROP VIEW j.v_notice", actor="riker", commit="older journal")
+    platform = Platform(tmp_path, {JOURNAL: store}, actor="riker")
+
+    result = await setup(
+        platform,
+        journal=JOURNAL,
+        dashboard=False,
+        review={"enabled": True, "cron": "0 18 * * 0", "agent_id": "laforge"},
+    )
+
+    assert store.query("SELECT count(*) AS n FROM j.v_notice") == [{"n": 0}]
+    review_id = result["workflows"]["review"]
+    workflow = platform.workflows[review_id]
+    assert [item["name"] for item in workflow["steps"]] == [
+        "signals",
+        "has_signals",
+        "idle",
+        "proposals",
+        "propose",
+    ]
+    [schedule] = [row for row in platform.schedules.values() if row["workflow_id"] == review_id]
+    assert schedule["agent_id"] == "laforge" and schedule["enabled"] is True
+    assert schedule["cron_expr"] == "0 18 * * 0" and schedule["timezone"] == "Europe/Prague"
+    assert schedule["vars"] == {"journal": JOURNAL} and schedule["precheck"] is True
+    # The review agent writes its proposals into the journal.
+    assert platform.shares[JOURNAL]["laforge"] == "write"
+    platform.mutations.clear()
+
+    kept = await setup(platform, journal=JOURNAL, dashboard=False)
+
+    assert kept["changes"] == [] and platform.mutations == []
+
+    off = await setup(platform, journal=JOURNAL, dashboard=False, review={"enabled": False})
+
+    assert platform.schedules[schedule["schedule_id"]]["enabled"] is False
+    assert off["disabled_schedules"] == [schedule["schedule_id"]]
+    assert (await setup(platform, journal=JOURNAL, dashboard=False))["disabled_schedules"] == [
+        schedule["schedule_id"]
+    ]
+
+    # Turned on again without an agent: the collector runs it, laforge's stays off.
+    await setup(platform, journal=JOURNAL, dashboard=False, review={"enabled": True})
+
+    reviews = {
+        row["agent_id"]: row
+        for row in platform.schedules.values()
+        if row["workflow_id"] == review_id
+    }
+    assert reviews["laforge"]["enabled"] is False
+    assert reviews["riker"]["enabled"] is True and reviews["riker"]["cron_expr"] == "0 18 * * 0"
+
+    await setup(
+        platform, journal=JOURNAL, dashboard=False, review={"enabled": True, "agent_id": "laforge"}
+    )
+
+    assert reviews["laforge"]["enabled"] is True and reviews["riker"]["enabled"] is False
 
 
 async def test_setup_refuses_a_v1_journal(tmp_path: Path) -> None:
@@ -634,8 +742,9 @@ async def test_export_of_a_journal_larger_than_one_query_result(
     store.sql(
         [
             "INSERT INTO j.items SELECT 'rem:' || i, 'reminder', 'Žluťoučký kůň číslo ' || i, "
-            f"'lumi', '{OWNER_ACTOR}', 'chat', NULL, NULL, 'open', 'digest', NULL, NULL, NULL, "
-            "NULL, NULL, now(), current_actor(), now(), current_actor(), NULL FROM range(600) r(i)",
+            f"'lumi', '{OWNER_ACTOR}', 'chat', '{CONVERSATION}', NULL, 'open', 'digest', NULL, "
+            "NULL, NULL, NULL, NULL, now(), current_actor(), now(), current_actor(), NULL "
+            "FROM range(600) r(i)",
             "INSERT INTO j.events SELECT now(), 'rem:' || i, current_actor(), 'add', NULL "
             "FROM range(600) r(i)",
         ],
@@ -654,8 +763,8 @@ async def test_export_of_a_journal_larger_than_one_query_result(
             store.sql(
                 [
                     "INSERT INTO j.items VALUES ('rem:-', 'reminder', 'Added meanwhile', 'lumi', "
-                    f"'{OWNER_ACTOR}', 'chat', NULL, NULL, 'open', 'digest', NULL, NULL, NULL, "
-                    "NULL, NULL, now(), current_actor(), now(), current_actor(), NULL)",
+                    f"'{OWNER_ACTOR}', 'chat', '{CONVERSATION}', NULL, 'open', 'digest', NULL, "
+                    "NULL, NULL, NULL, NULL, now(), current_actor(), now(), current_actor(), NULL)",
                     "INSERT INTO j.events VALUES (now(), 'rem:-', current_actor(), 'add', NULL)",
                 ],
                 actor="lumi",

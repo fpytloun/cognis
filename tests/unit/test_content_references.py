@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import sqlalchemy as sa
@@ -19,7 +20,7 @@ from cognis.core.content_references import (
 )
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.store.deliverable_storage import store_deliverable_payload
-from cognis.store.models import ContentReferenceRow, DeliverableRow
+from cognis.store.models import ArtifactRecordRow, ContentReferenceRow, DeliverableRow
 from cognis.tools.builtin import workflow as write_tool
 from tests.unit.content_trash_env import OWNER, trash_env  # noqa: F401 - fixture
 
@@ -121,6 +122,41 @@ def test_urls_embed_or_link_and_inline_actions_name_ids() -> None:
         ("url_embed", C, False),
         ("url_embed", B, False),
         ("workflow_arg", A, False),
+    }
+
+
+def test_markdown_images_naming_a_file_embed_it() -> None:
+    content = f"![QR Platba]({A})\n\n![logo][brand]\n\n[brand]: {B}\n\nPlain mention of {C}."
+    assert _kinds(extract_references(None, content, markdown=True)) == {
+        ("url_embed", A),
+        ("url_embed", B),
+    }
+
+
+def test_only_rich_markdown_blocks_show_images_named_by_file() -> None:
+    payload = {
+        "blocks": [
+            {"type": "markdown", "content": f"![chart]({C}) and [file]({D})"},
+            {"type": "code", "language": "markdown", "content": f"![QR]({A})"},
+            {"type": "callout", "content": f"See ![logo]({B})"},
+        ]
+    }
+    # The derived Markdown fallback of a Rich revision is not what readers see.
+    assert _kinds(extract_references(payload, f"![QR]({A})")) == {("url_embed", C)}
+    # HTML and plain content show image syntax as text.
+    assert extract_references(None, f"<p>![QR]({A})</p>") == []
+
+
+def test_a_markdown_image_written_as_code_is_no_reference() -> None:
+    chart = f"art_{'9' * 32}"
+    content = (
+        f"Write `![QR]({A})` to show it:\n\n```markdown\n![QR]({B})\n````\n\n"
+        f"Or indent it:\n\n    ![QR]({B})\n\n"
+        f"![logo][brand]\n\n[brand]:\n    {C}\n\n![chart]({chart})\n"
+    )
+    assert _kinds(extract_references(None, content, markdown=True)) == {
+        ("url_embed", C),
+        ("url_embed", chart),
     }
 
 
@@ -315,6 +351,22 @@ async def test_a_write_records_its_references_in_the_same_transaction(trash_env)
         row = await session.get(DeliverableRow, ref)
         assert row.references_version == EXTRACTOR_VERSION
         assert await references_ready(session)
+
+
+async def test_a_markdown_image_of_a_temporary_file_keeps_it(trash_env):  # noqa: F811
+    env = trash_env
+    image = await env.file(status="temporary")
+    async with env.factory() as session:
+        await session.execute(
+            sa.update(ArtifactRecordRow)
+            .where(ArtifactRecordRow.artifact_id == image)
+            .values(expires_at=datetime.now(UTC) + timedelta(hours=1))
+        )
+        await session.commit()
+    ref = await env.document(content=f"Záloha je po splatnosti.\n\n![QR Platba]({image})")
+    assert await _references(env) == {(ref, "url_embed", "artifact", image, None)}
+    # A tool output the document shows no longer expires with the tool's session.
+    assert await env.status(image) == "attached"
 
 
 async def test_a_write_naming_a_trashed_file_fails(trash_env):  # noqa: F811

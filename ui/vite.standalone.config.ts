@@ -33,7 +33,9 @@ function enforceStandaloneDependencyBoundary(): Plugin {
   };
 }
 
-function excludePrivateFavoriteControls(offline: boolean): Plugin {
+/** `offline`: single-file publications; `live`: live apps, which keep the map and calendar. */
+function excludePrivateFavoriteControls(mode: string): Plugin {
+  const offline = mode === 'offline' || mode === 'live';
   return {
     name: 'cognis-standalone-private-favorites',
     enforce: 'pre',
@@ -49,10 +51,10 @@ function excludePrivateFavoriteControls(offline: boolean): Plugin {
         return fileURLToPath(new URL('./src/lib/components/rich/blocks/CustomFallback.svelte', import.meta.url));
       }
       // Offline publications have no map rows or tiles: the map shows its fallback, without Leaflet.
-      if (offline && source.endsWith('/map/MapBlock.svelte')) {
+      if (mode === 'offline' && source.endsWith('/map/MapBlock.svelte')) {
         return fileURLToPath(new URL('./src/lib/components/rich/map/MapOffline.svelte', import.meta.url));
       }
-      if (offline && source.endsWith('/calendar/CalendarBlock.svelte')) {
+      if (mode === 'offline' && source.endsWith('/calendar/CalendarBlock.svelte')) {
         return fileURLToPath(new URL('./src/lib/components/rich/calendar/CalendarOffline.svelte', import.meta.url));
       }
       // Hosted pages load research, decision and agenda renderers as their own chunks; the
@@ -64,13 +66,16 @@ function excludePrivateFavoriteControls(offline: boolean): Plugin {
   };
 }
 
+// `offline` (single-file publications) and `live` (live apps) build one self-contained script.
+const singleFile = (mode: string) => mode === 'offline' || mode === 'live';
+
 export default defineConfig(({ mode }) => ({
-  base: mode === 'offline' ? './' : standaloneBase,
+  base: singleFile(mode) ? './' : standaloneBase,
   // Offline publications deliberately include lazy renderers (Mermaid,
   // charts, markdown) in one script; the hosted entry retains its budget.
-  plugins: mode === 'offline'
-    ? [excludePrivateFavoriteControls(true), svelte()]
-    : [excludePrivateFavoriteControls(false), svelte(), enforceStandaloneDependencyBoundary(), ...bundleAnalysis()],
+  plugins: singleFile(mode)
+    ? [excludePrivateFavoriteControls(mode), svelte()]
+    : [excludePrivateFavoriteControls(mode), svelte(), enforceStandaloneDependencyBoundary(), ...bundleAnalysis()],
   resolve: {
     alias: {
       '$app/paths': fileURLToPath(new URL('./src/standalone-paths.ts', import.meta.url)),
@@ -84,13 +89,13 @@ export default defineConfig(({ mode }) => ({
     emptyOutDir: true,
     manifest: true,
     modulePreload: { polyfill: false },
-    outDir: mode === 'offline' ? 'standalone-build/offline' : 'standalone-build',
-    assetsInlineLimit: mode === 'offline' ? Number.MAX_SAFE_INTEGER : 4096,
-    cssCodeSplit: mode !== 'offline',
+    outDir: singleFile(mode) ? `standalone-build/${mode}` : 'standalone-build',
+    assetsInlineLimit: singleFile(mode) ? Number.MAX_SAFE_INTEGER : 4096,
+    cssCodeSplit: !singleFile(mode),
     rollupOptions: {
       input: fileURLToPath(new URL('./src/standalone.ts', import.meta.url)),
       output: {
-        ...(mode === 'offline' ? { format: 'iife' as const, inlineDynamicImports: true } : {}),
+        ...(singleFile(mode) ? { format: 'iife' as const, inlineDynamicImports: true } : {}),
         assetFileNames: 'assets/[name]-[hash][extname]',
         chunkFileNames: 'assets/[name]-[hash].js',
         entryFileNames: 'assets/[name]-[hash].js',

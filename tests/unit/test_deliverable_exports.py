@@ -756,6 +756,44 @@ async def test_managed_deliverable_has_no_owner_global_browser_or_public_fallbac
     assert public_markdown.status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_managed_deliverable_exports_follow_the_chat_scope_of_the_view(
+    task_continuation_db: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.test_artifact_virtual_deliverable_refs import _seed_managed_deliverables
+
+    await _seed_managed_deliverables(task_continuation_db)
+    formats = {"download.pdf": b"%PDF", "download.html": b"<!doctype html>", "download.md": b""}
+
+    def fetch(client: TestClient, suffix: str, accessor: str | None = None) -> Any:
+        params = {"accessor_conversation_id": accessor} if accessor else None
+        return client.get(f"/api/v1/deliverables/dlv_child/{suffix}", params=params)
+
+    with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
+        for suffix, magic in formats.items():
+            for accessor in ("conv-controller", "conv-child"):
+                response = fetch(client, suffix, accessor)
+                assert response.status_code == 200, (suffix, accessor)
+                assert response.content.lstrip().lower().startswith(magic.lower())
+            assert fetch(client, suffix).status_code == 404
+            assert fetch(client, suffix, "conv-sibling").status_code == 404
+            assert fetch(client, suffix, "conv-unrelated").status_code == 404
+        # The standalone page hands its scope on to the downloads it offers.
+        view = client.get(
+            "/api/v1/deliverables/dlv_child/view",
+            params={"accessor_conversation_id": "conv-controller"},
+        )
+    assert view.status_code == 200
+    assert (
+        "/api/v1/deliverables/dlv_child/download.pdf?accessor_conversation_id=conv-controller"
+        in (view.text)
+    )
+    with _client(task_continuation_db, monkeypatch, email="other@example.com") as client:
+        for suffix in formats:
+            assert fetch(client, suffix, "conv-controller").status_code == 404
+
+
 def test_day_agenda_renders_canonical_source_and_sanitizes_url_with_compatibility_fallback() -> (
     None
 ):
@@ -1383,6 +1421,163 @@ async def test_publication_allocates_one_global_id_namespace_and_titled_markdown
     assert "Summary" in outline_titles
     assert "Content heading" in outline_titles
     assert "Detail heading" in outline_titles
+
+
+def test_key_value_facts_render_inline_links_and_emphasis_like_the_web_viewer() -> None:
+    payload, _warnings = normalize_rich_payload(
+        {
+            "title": "Movers",
+            "blocks": [
+                {
+                    "type": "key_value",
+                    "items": [
+                        {"label": "Phone", "value": "[123 456 789](tel:+420123456789)"},
+                        {"label": "Amount", "value": "**32 213 Kč**", "tone": "warning"},
+                        {"label": "Steps", "value": "- not a list item"},
+                        {"label": "Script", "value": "<script>alert(1)</script>"},
+                        {
+                            "label": "Hours",
+                            "value": "Call the office\n\n[After-hours]: tel:+12025550123",
+                        },
+                        {
+                            "label": "Night",
+                            "value": "Call the office\r\r[Night]: tel:+12025550124",
+                        },
+                        {"label": "Mail", "value": "[Alice](mailto:alice@example.com)"},
+                        {"label": "Chat", "value": "[chat](sms:+420123456789)"},
+                        {"label": "Code", "value": "snake_case_name and 5 * 3"},
+                    ],
+                },
+                {"type": "kv", "items": {"Phone": "[606](tel:+420606)"}},
+            ],
+        }
+    )
+    soup = BeautifulSoup(render_standalone_html(_row(rich_payload=payload)), "html.parser")
+    values = soup.select("main .block-kv dd")
+
+    assert values[0].find("a")["href"] == "tel:+420123456789"
+    assert values[0].get_text(strip=True) == "123 456 789"
+    assert values[1].find("strong").get_text() == "32 213 Kč"
+    assert values[2].get_text(strip=True) == "- not a list item"
+    assert soup.select("main script") == []
+    assert "<script>alert(1)</script>" in values[3].get_text()
+    # Nothing in a multi-line fact is consumed as a reference definition.
+    assert "[After-hours]: tel:+12025550123" in values[4].get_text()
+    assert "[Night]: tel:+12025550124" in values[5].get_text()
+    assert values[6].find("a")["href"] == "mailto:alice@example.com"
+    assert values[7].find("a", href=True) is None
+    assert values[8].get_text(strip=True) == "snake_case_name and 5 * 3"
+    assert values[9].find("a")["href"] == "tel:+420606"
+
+
+def test_phone_and_mail_links_survive_and_other_schemes_do_not() -> None:
+    payload, _warnings = normalize_rich_payload(
+        {
+            "title": "Call the movers",
+            "blocks": [
+                {
+                    "type": "markdown",
+                    "content": (
+                        "Call [123 456 789](tel:+420123456789) or write to "
+                        "[Alice](mailto:alice@example.com), not [chat](sms:+420123456789)."
+                    ),
+                },
+                {"type": "action", "title": "Call 123 456 789", "href": "tel:+420123456789"},
+            ],
+        }
+    )
+    soup = BeautifulSoup(render_standalone_html(_row(rich_payload=payload)), "html.parser")
+    hrefs = [link["href"] for link in soup.select("main a[href]")]
+
+    assert hrefs.count("tel:+420123456789") == 2
+    assert "mailto:alice@example.com" in hrefs
+    assert not [href for href in hrefs if href.startswith("sms:")]
+
+
+@pytest.mark.parametrize(
+    "href",
+    ["sms:+420123456789", "javascript:alert(1)", "java%73cript:alert(1)", "TEL:+420123456789"],
+)
+def test_rich_href_rejects_schemes_other_than_web_mail_and_phone(href: str) -> None:
+    if href == "TEL:+420123456789":
+        payload, _warnings = normalize_rich_payload(
+            {"title": "T", "blocks": [{"type": "action", "title": "Call", "href": href}]}
+        )
+        assert payload["blocks"][0]["href"] == href
+        return
+    with pytest.raises(RichPayloadValidationError):
+        normalize_rich_payload(
+            {"title": "T", "blocks": [{"type": "action", "title": "Go", "href": href}]}
+        )
+
+
+def test_web_only_rich_urls_still_reject_phone_links() -> None:
+    with pytest.raises(RichPayloadValidationError):
+        normalize_rich_payload(
+            {
+                "title": "T",
+                "blocks": [
+                    {
+                        "type": "product_comparison",
+                        "products": [
+                            {"id": "a", "name": "A", "href": "tel:+420123456789"},
+                            {"id": "b", "name": "B"},
+                        ],
+                    }
+                ],
+            }
+        )
+
+
+def test_a_link_action_titled_like_its_heading_id_keeps_one_clickable_title() -> None:
+    soup = BeautifulSoup(
+        render_standalone_html(
+            _row(
+                rich_payload={
+                    "blocks": [{"type": "action", "title": "call", "href": "tel:+420123456789"}]
+                }
+            )
+        ),
+        "html.parser",
+    )
+    links = soup.select("main a.card-headline-link")
+
+    assert [(link["href"], link.get_text()) for link in links] == [("tel:+420123456789", "call")]
+    assert links[0].find_parent(["h2", "h3", "h4"]) is not None
+
+
+def _pdf_fill_colours(content: bytes) -> set[tuple[float, float, float]]:
+    reader = PdfReader(BytesIO(content))
+    found: set[tuple[float, float, float]] = set()
+    for page in reader.pages:
+        data = page.get_contents().get_data().decode("latin-1")
+        for red, green, blue in re.findall(r"([\d.]+) ([\d.]+) ([\d.]+) rg", data):
+            found.add((round(float(red), 3), round(float(green), 3), round(float(blue), 3)))
+    return found
+
+
+def _rgb(hex_colour: str) -> tuple[float, float, float]:
+    return tuple(round(int(hex_colour[i : i + 2], 16) / 255, 3) for i in (1, 3, 5))  # type: ignore[return-value]
+
+
+async def test_pdf_paints_callout_tones_and_a_neutral_draft_quote() -> None:
+    rendered = render_standalone_html(
+        _row(
+            rich_payload={
+                "blocks": [
+                    {"type": "callout", "tone": "warning", "title": "Check", "content": "Risk."},
+                    {"type": "callout", "tone": "success", "title": "Done", "content": "Paid."},
+                    {"type": "quote", "content": "Draft reply.", "byline": "Draft"},
+                ]
+            }
+        ),
+        render_target="pdf",
+    )
+    fills = _pdf_fill_colours((await render_pdf_bytes(rendered)).content)
+
+    assert _rgb("#fdf3e6") in fills  # warning callout
+    assert _rgb("#edf8f3") in fills  # success is the positive tone
+    assert _rgb("#f2f2f2") in fills  # neutral grey quote, no accent tint
 
 
 def test_ieee_citations_are_first_use_ordered_deduplicated_and_sanitized() -> None:
@@ -3726,17 +3921,53 @@ async def test_download_formats_are_offline_and_scoped(
 
 
 @pytest.mark.asyncio
+async def test_single_html_preserves_evaluated_filter_blocks(
+    task_continuation_db: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cognis import json_codec
+
+    block = {"type": "select", "title": "Rating", "param": "rating"}
+    row = _row(
+        rich_payload={
+            "data_sources": {"ratings": {"artifact": "art_" + "a" * 32}},
+            "params": {"rating": {"type": "enum", "options": ["All", "Rated"], "default": "All"}},
+            "blocks": [block],
+        }
+    )
+    evaluation = SimpleNamespace(
+        params={"rating": "Rated"}, blocks={}, source_vector={}, media_manifest={}, series_colors={}
+    )
+    monkeypatch.setattr(deliverable_routes, "_authorized_deliverable", AsyncMock(return_value=row))
+    monkeypatch.setattr(
+        deliverable_routes,
+        "data_service",
+        lambda _factory: SimpleNamespace(evaluate=AsyncMock(return_value=evaluation)),
+    )
+    with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
+        response = client.get(
+            "/api/v1/deliverables/dlv_render/download.html",
+            params={"params": '{"rating":"Rated"}'},
+        )
+    assert response.status_code == 200
+    template = BeautifulSoup(response.text, "html.parser").select_one("template[data-offline]")
+    assert template is not None
+    assert json_codec.loads(template.get_text())["payload"]["blocks"] == [
+        {**block, "value": "Rated"}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_markdown_export_excludes_plain_and_html_formats(
     task_continuation_db: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def authorized(_request: object, _id: str) -> object:
+    async def authorized(_request: object, _id: str, **_scope: object) -> object:
         return _row(format="plain")
 
     monkeypatch.setattr(deliverable_routes, "_authorized_deliverable", authorized)
     with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
         assert client.get("/api/v1/deliverables/dlv_render/download.md").status_code == 404
 
-        async def html_format(_request: object, _id: str) -> object:
+        async def html_format(_request: object, _id: str, **_scope: object) -> object:
             return _row(format="html")
 
         monkeypatch.setattr(deliverable_routes, "_authorized_deliverable", html_format)
@@ -3774,7 +4005,7 @@ async def test_single_html_embeds_manifest_media_and_fails_if_missing(
         }
     )
 
-    async def authorized(_request: object, _id: str) -> object:
+    async def authorized(_request: object, _id: str, **_scope: object) -> object:
         return row
 
     async def media(_session: object, _store: object, _row: object, _key: str) -> object:

@@ -1,14 +1,30 @@
 <script lang="ts">
-  import type { RichBlock, RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { blockTitle, RICH_FILTER_BLOCK_TYPES, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { resolveNumberFormat } from '$lib/rich-value-tone';
+  import { addDays, browserTimeRangeLocale, formatDateRange } from '$lib/time-range';
   import { blockSpan } from './block-helpers';
   import RichBlockView from './RichBlockView.svelte';
   import RichAnnotations from '../feedback/annotations/RichAnnotations.svelte';
   import FilterGroup from './FilterGroup.svelte';
-  import { RICH_FILTER_BLOCK_TYPES } from '$lib/rich-deliverable';
+  import { datePresetLabel } from './date-presets';
+  import { getLiveContext } from './live-data';
+  import { getRichViewerContext } from './viewer-context';
 
   export let blocks: RichBlock[] = [];
   export let sources: Record<string, unknown>[] = [];
   export let mediaUrlFor: RichMediaUrlFor = () => '';
+  const viewer = getRichViewerContext();
+  const liveState = getLiveContext()?.state;
+
+  function snapshotValue(block: RichBlock, value: unknown, locale: string): string {
+    if (block.type === 'date_range') {
+      if (typeof value === 'string' && value.trim()) return datePresetLabel(value, locale.toLowerCase().startsWith('cs') ? 'cs' : 'en');
+      if (!Array.isArray(value) || !value[0] || !value[1]) return '';
+      return formatDateRange(String(value[0]).slice(0, 10), addDays(String(value[1]).slice(0, 10), -1), locale);
+    }
+    if (typeof value === 'boolean') return value ? 'On' : 'Off';
+    return Array.isArray(value) ? value.map(String).join(', ') : String(value ?? '').trim();
+  }
   $: groups = blocks.reduce<{ filters: boolean; items: { block: RichBlock; index: number }[] }[]>((groups, block, index) => {
     const filters = RICH_FILTER_BLOCK_TYPES.has(String(block.type));
     const previous = groups.at(-1);
@@ -25,7 +41,15 @@
 
 <div class="rich-block-list">
   {#each groups as group}
-    {#if group.filters}
+    {#if group.filters && viewer?.exportMode}
+      {@const locale = (resolveNumberFormat(viewer.numberFormat()).locale ?? viewer.language() ?? browserTimeRangeLocale()).replaceAll('_', '-')}
+      {@const summary = group.items.flatMap(({ block }) => {
+        const name = String(block.param ?? '');
+        const value = snapshotValue(block, Object.hasOwn(block, 'value') ? block.value : $liveState?.params[name], locale);
+        return value ? [`${blockTitle(block) || name}: ${value}`] : [];
+      })}
+      {#if summary.length}<p class="snapshot-filters">Snapshot · {summary.join(' · ')}</p>{/if}
+    {:else if group.filters}
       <FilterGroup saveDefaults={group.items.some(({ block }) => block.__filter_defaults === true)}>
         {#each group.items as { block, index }}{@render annotated(block, index)}{/each}
       </FilterGroup>
@@ -47,6 +71,8 @@
 {/snippet}
 
 <style>
+  .snapshot-filters { grid-column: 1 / -1; margin: 0; color: var(--rich-text-secondary); font-size: var(--rich-fs-sm); overflow-wrap: anywhere; }
+
   .rich-legacy-anchor {
     display: block;
     height: 0;

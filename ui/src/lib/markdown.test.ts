@@ -245,12 +245,16 @@ describe('renderMarkdown', () => {
     expect(html).not.toContain('<img');
   });
 
-  it('renders bare image attachment references as labels, not broken image URLs', () => {
+  it('renders stored file images as labelled placeholders, not broken image URLs', () => {
     const ref = `art_${'1'.repeat(32)}`;
     const html = renderMarkdown(`![Overview](${ref}) ![Logo](./logo.png)`);
+    const template = document.createElement('template');
+    template.innerHTML = html;
 
-    expect(html).toContain('Overview');
-    expect(html).not.toContain(ref);
+    const placeholder = template.content.querySelector('[data-cognis-content-image]');
+    expect(placeholder?.getAttribute('data-cognis-content-image')).toBe(ref);
+    expect(placeholder?.textContent).toBe('Overview');
+    expect(template.content.querySelectorAll('img')).toHaveLength(1);
     expect(html).toContain('src="./logo.png"');
   });
 
@@ -268,6 +272,23 @@ describe('renderMarkdown', () => {
     expect(html).toContain('target="_blank"');
     expect(html).toContain('rel="noopener noreferrer"');
     expect(html).toContain('href="/settings"');
+  });
+
+  it('keeps phone and mail links but no other schemes', () => {
+    const template = document.createElement('template');
+    template.innerHTML = renderMarkdown(
+      '[123 456 789](tel:+420123456789), [Alice](mailto:alice@example.com), [chat](sms:+420123456789), '
+        + '[x](TEL:+420123456789), [y](javascript:alert(1)), [z](java%73cript:alert(1))',
+    );
+    const links = [...template.content.querySelectorAll('a')].map((link) => link.getAttribute('href') ?? '');
+
+    expect(links.slice(0, 3).map((href) => href.toLowerCase())).toEqual([
+      'tel:+420123456789', 'mailto:alice@example.com', 'tel:+420123456789',
+    ]);
+    // An encoded scheme is a relative path to the browser; nothing navigates outside these schemes.
+    const protocols = links.map((href) => new URL(href, 'https://cognis.example.test/chat').protocol);
+    expect(protocols.every((protocol) => ['https:', 'mailto:', 'tel:'].includes(protocol))).toBe(true);
+    expect(template.content.textContent).toContain('chat');
   });
 
   it('linkifies bare http and https URLs', () => {

@@ -421,6 +421,7 @@ def project_agent_to_response(
         agent_owner_email=str(agent.owner_email),
         is_default=bool(assignment.is_default),
         executor_scope=normalize_executor_scope(str(assignment.executor_scope)),
+        shared_with_members=bool(assignment.shared_with_members),
         added_by=str(assignment.added_by),
         is_owned_by_caller=viewer_email is not None and viewer_email == agent.owner_email,
         created_at=getattr(assignment, "created_at", None),

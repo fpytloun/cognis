@@ -157,6 +157,12 @@ promise a link to the full report: neither the parent tool call nor the original
 session ID is proof that the report was saved there. A follow-up delegation returns
 its own output; inherited verdicts remain in its history, not in the returned report.
 
+Native text attachments (`text/*`) above 50,000 raw bytes stay references
+instead of being sent inline, both in the current turn and on replay. The
+reference names the file, MIME type and size; `artifact_read` reads it in
+pages. If a long line continues, pass the returned `offset` and zero-based
+`column` to read the rest of that line. Image and PDF limits are unchanged.
+
 ### Earlier turns' thinking
 
 Claude models with preserved thinking (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable

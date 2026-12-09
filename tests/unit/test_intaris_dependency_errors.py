@@ -6,7 +6,12 @@ import httpx
 import pytest
 
 from cognis.core.turn_scheduler import classify_turn_error
-from cognis.providers.guardrails.errors import IntarisHTTPError, IntarisTransportError
+from cognis.providers.circuit_breaker import CircuitBreaker, CircuitBreakerError, CircuitState
+from cognis.providers.guardrails.errors import (
+    IntarisDependencyError,
+    IntarisHTTPError,
+    IntarisTransportError,
+)
 from cognis.providers.guardrails.intaris import IntarisProvider
 
 
@@ -36,6 +41,29 @@ async def test_auth_denial_is_not_retried_or_classified_as_llm() -> None:
     assert "private" not in error.message
     assert "private" not in str(caught.value)
     await provider.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_open_intaris_breaker_retains_both_error_contracts() -> None:
+    provider = IntarisProvider("https://guardrails.example.com", auth_provider=SimpleNamespace())
+    breaker = CircuitBreaker(name="intaris")
+    breaker.state = CircuitState.OPEN
+
+    async def unreachable() -> None:
+        pytest.fail("open breaker must not call Intaris")
+
+    try:
+        with pytest.raises(CircuitBreakerError) as caught:
+            await provider._call_with_retry(
+                unreachable, operation="intaris create_session", breaker=breaker
+            )
+        assert isinstance(caught.value, IntarisDependencyError)
+        assert caught.value.transient
+        assert caught.value.operation == "create_session"
+        error = await classify_turn_error(SimpleNamespace(), caught.value)
+        assert error.transient and error.recoverable
+    finally:
+        await provider.client.aclose()
 
 
 @pytest.mark.asyncio

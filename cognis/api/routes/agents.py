@@ -481,6 +481,13 @@ async def agent_projects(request: Request, agent_id: str) -> list[AgentProjectAs
             resolution = await resolve_project_role(session, project, user.email)
             if resolution.role is None:
                 continue
+            # Same visibility as the project's Agents tab.
+            if not (
+                assignment.shared_with_members
+                or row.owner_email == user.email
+                or project.owner_email == user.email
+            ):
+                continue
             items.append(
                 AgentProjectAssignmentResponse(
                     project_id=project.project_id,

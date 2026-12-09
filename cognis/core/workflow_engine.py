@@ -156,6 +156,110 @@ logger = get_logger(__name__)
 # Intaris captures at most this many characters per user source; a longer
 # message is stored truncated and is no longer citable as a complete statement.
 _INTARIS_SOURCE_MAX_CHARS = 16_000
+_TRANSIENT_INTARIS_DEFERRAL_KEY = "transient_intaris_unavailable"
+_INFRASTRUCTURE_DEFERRAL_WINDOW_SECONDS = 12 * 60 * 60
+_TRANSIENT_INTARIS_BASE_DELAY_SECONDS = 30
+
+
+def _infrastructure_wait(
+    state: WorkflowState,
+    step: str,
+    *,
+    task: TaskModel,
+    interaction_mode: str,
+    result_data: dict[str, Any] | None,
+    failure_reason: str,
+) -> tuple[int, bool]:
+    if result_data is not None:
+        _apply_tool_progress(state, step, result_data)
+    now = datetime.now(UTC).timestamp()
+    key = f"infrastructure_since:{step}"
+    if key not in state.loop_iterations:
+        state.loop_iterations[key] = int(now)
+        state.loop_iterations[f"infrastructure_started_us:{step}"] = int(now * 1_000_000)
+    waited = max(0, int(now) - state.loop_iterations[key])
+    expired = waited >= _INFRASTRUCTURE_DEFERRAL_WINDOW_SECONDS
+    if expired and interaction_mode == "none":
+        if result_data is None:
+            raise StaleTaskExecutionOwner(task.task_id)
+        batches = result_data.get("execution_recovery") or {}
+        if any(
+            batch.get("attempt_number") == task.attempt_number and batch.get("tool_calls")
+            for batch in batches.values()
+        ):
+            raise TaskRecoveryBlocked(
+                f"{failure_reason} Unsettled tool calls require reconciliation."
+            )
+    return waited, expired
+
+
+def _apply_tool_progress(state: WorkflowState, step: str, result_data: dict[str, Any]) -> None:
+    key = f"infrastructure_since:{step}"
+    started = state.loop_iterations.get(key)
+    stamp = result_data.get("last_tool_progress_at")
+    if started is None or not isinstance(stamp, str):
+        return
+    progress = datetime.fromisoformat(stamp)
+    progress_us = int(progress.timestamp() * 1_000_000)
+    progress_key = f"infrastructure_progress:{step}"
+    started_key = f"infrastructure_started_us:{step}"
+    if progress_us > state.loop_iterations.get(
+        started_key, started * 1_000_000
+    ) and progress_us > state.loop_iterations.get(progress_key, 0):
+        now = datetime.now(UTC).timestamp()
+        state.loop_iterations[key] = int(now)
+        state.loop_iterations[started_key] = int(now * 1_000_000)
+        state.loop_iterations[progress_key] = progress_us
+
+
+def _clear_infrastructure_waits(state: WorkflowState, step: str) -> None:
+    state.loop_iterations.pop(f"infrastructure_since:{step}", None)
+    state.loop_iterations.pop(f"infrastructure_started_us:{step}", None)
+    state.loop_iterations.pop(f"infrastructure_progress:{step}", None)
+    state.loop_iterations.pop(f"transient_executor_unavailable:{step}", None)
+    state.loop_iterations.pop(_TRANSIENT_INTARIS_DEFERRAL_KEY, None)
+
+
+def reset_infrastructure_waits(state: WorkflowState) -> None:
+    """Start a fresh outage window for every step after an owner decision."""
+    state.loop_iterations = {
+        key: value
+        for key, value in state.loop_iterations.items()
+        if key != _TRANSIENT_INTARIS_DEFERRAL_KEY
+        and not key.startswith(
+            (
+                "infrastructure_since:",
+                "infrastructure_started_us:",
+                "infrastructure_progress:",
+                "transient_executor_unavailable:",
+            )
+        )
+    }
+
+
+def _waiting_sentence(seconds: int) -> str:
+    hours, minutes = divmod(seconds // 60, 60)
+    return (
+        f"Waiting for {hours} hour{'s' if hours != 1 else ''} "
+        f"{minutes} minute{'s' if minutes != 1 else ''}."
+    )
+
+
+def _infrastructure_delay(retry_after: object, attempts: int, base: int) -> float:
+    if (
+        isinstance(retry_after, (int, float))
+        and not isinstance(retry_after, bool)
+        and math.isfinite(retry_after)
+        and retry_after > 0
+    ):
+        return float(retry_after)
+    return min(600.0, float(base * 2 ** min(attempts - 1, 10)))
+
+
+def _infrastructure_retry_at(state: WorkflowState, step: str, delay: float) -> datetime:
+    start = state.loop_iterations[f"infrastructure_since:{step}"]
+    deadline = datetime.fromtimestamp(start + _INFRASTRUCTURE_DEFERRAL_WINDOW_SECONDS, UTC)
+    return min(datetime.now(UTC) + timedelta(seconds=delay), deadline)
 
 
 def _normalize_executor_path(value: str | None) -> str | None:
@@ -748,6 +852,7 @@ class WorkflowEngine:
         max_workflow_seconds = DEFAULT_MAX_WORKFLOW_SECONDS
         loop_time = asyncio.get_running_loop()
         active_elapsed_seconds = 0.0
+        persist_failure = False
         state = task.workflow_state or WorkflowState()
         task.workflow_state = state
 
@@ -816,7 +921,7 @@ class WorkflowEngine:
                                 cancel_event=cancel_event,
                             )
                         )
-                    except TransientExecutorUnavailable as exc:
+                    except (TransientExecutorUnavailable, ExecutorRecoveryTimeout) as exc:
                         deferred = await self._handle_transient_executor_unavailable(
                             task,
                             step_def,
@@ -826,14 +931,9 @@ class WorkflowEngine:
                         )
                         if deferred:
                             return task
-                        state.status = "paused"
-                        task.status = TaskStatus.PAUSED
-                        await self._persist_workflow_state(task, sync_status=True)
-                        WORKFLOWS_TOTAL.labels(
-                            workflow_name=workflow.name,
-                            status=task.status,
-                        ).inc()
-                        return task
+                        if (task.interaction_mode_override or workflow.interaction.mode) != "none":
+                            raise TaskRecoveryBlocked(str(exc)) from exc
+                        raise
                     except _SharedActionSessionBusy:
                         await self._defer_for_shared_action_session(task, step_def, state)
                         return task
@@ -848,6 +948,7 @@ class WorkflowEngine:
                         )
 
                     if deterministic_result.workflow_status is not None:
+                        _clear_infrastructure_waits(state, step_def.name)
                         state.status = cast(Any, deterministic_result.workflow_status)
                         state.current_step_index = len(workflow.steps)
                         await self._persist_workflow_state(task)
@@ -884,6 +985,7 @@ class WorkflowEngine:
                                 state.status = "failed"
                                 break
 
+                    _clear_infrastructure_waits(state, step_def.name)
                     self._advance_after_deterministic_step(
                         state, workflow, step_def, deterministic_result
                     )
@@ -959,6 +1061,7 @@ class WorkflowEngine:
                             },
                         )
                         state.skipped_steps.append(step_def.name)
+                        _clear_infrastructure_waits(state, step_def.name)
                         state.current_step_index += 1
                         await self._persist_workflow_state(task)
                         continue
@@ -975,7 +1078,7 @@ class WorkflowEngine:
                             cancel_event=cancel_event,
                         )
                     )
-                except TransientExecutorUnavailable as exc:
+                except (TransientExecutorUnavailable, ExecutorRecoveryTimeout) as exc:
                     deferred = await self._handle_transient_executor_unavailable(
                         task,
                         step_def,
@@ -985,11 +1088,9 @@ class WorkflowEngine:
                     )
                     if deferred:
                         return task
-                    state.status = "paused"
-                    task.status = TaskStatus.PAUSED
-                    await self._persist_workflow_state(task, sync_status=True)
-                    WORKFLOWS_TOTAL.labels(workflow_name=workflow.name, status=task.status).inc()
-                    return task
+                    if (task.interaction_mode_override or workflow.interaction.mode) != "none":
+                        raise TaskRecoveryBlocked(str(exc)) from exc
+                    raise
                 if isinstance(step_execution, tuple):
                     step_result, step_run_id = step_execution
                 else:
@@ -1133,6 +1234,7 @@ class WorkflowEngine:
                         continue
 
                 # Step approved or no evaluation — commit the output and advance.
+                _clear_infrastructure_waits(state, step_def.name)
                 if step_result.deliverable_id is not None and not (
                     completion and completion.evaluate
                 ):
@@ -1344,45 +1446,79 @@ class WorkflowEngine:
             from cognis.store.models import Task as TaskRow
             from cognis.store.queries import pause_running_task_for_infrastructure
 
-            state.status = "paused"
-            state.current_step_status = "paused"
-            state.resume_failed_step = True
-            task.status = TaskStatus.PAUSED
-            task.result_summary = str(exc)
-            task.workflow_state = state
-            async with self._session_factory() as db_session:
-                await assert_task_execution_fence(db_session)
-                row = await db_session.get(TaskRow, task.task_id)
-                if row is not None:
-                    row.result_data = {
-                        **(row.result_data or {}),
-                        "recovery_blocked": {
-                            "error_type": type(exc).__name__,
+            unsettled_expiry = False
+            if isinstance(exc, IntarisDependencyError) and exc.transient:
+                try:
+                    if await self._defer_for_transient_intaris_failure(task, state, workflow, exc):
+                        return task
+                except TaskRecoveryBlocked:
+                    unsettled_expiry = True
+            terminal_failure = False
+            if (
+                isinstance(exc, IntarisDependencyError)
+                and exc.transient
+                and (task.interaction_mode_override or workflow.interaction.mode) == "none"
+                and not unsettled_expiry
+            ):
+                async with self._session_factory() as db_session:
+                    await assert_task_execution_fence(db_session)
+                    row = await db_session.get(TaskRow, task.task_id)
+                    if row is None:
+                        raise StaleTaskExecutionOwner(task.task_id) from exc
+                    result_data = dict(row.result_data or {})
+                terminal_failure = True
+                state.loop_iterations.pop(_TRANSIENT_INTARIS_DEFERRAL_KEY, None)
+                task.status = TaskStatus.FAILED
+                task.completed_at = datetime.now(UTC)
+                task.result_summary = (
+                    "Intaris stayed unavailable after automatic retries; "
+                    "nothing is waiting for reconciliation."
+                )
+                result_data.pop("recovery_blocked", None)
+                task.result_data = result_data
+                task.workflow_state = state
+                persist_failure = True
+            if not terminal_failure:
+                state.loop_iterations.pop(_TRANSIENT_INTARIS_DEFERRAL_KEY, None)
+                state.status = "paused"
+                state.current_step_status = "paused"
+                state.resume_failed_step = True
+                task.status = TaskStatus.PAUSED
+                task.result_summary = str(exc)
+                task.workflow_state = state
+                async with self._session_factory() as db_session:
+                    await assert_task_execution_fence(db_session)
+                    row = await db_session.get(TaskRow, task.task_id)
+                    if row is not None:
+                        row.result_data = {
+                            **(row.result_data or {}),
+                            "recovery_blocked": {
+                                "error_type": type(exc).__name__,
+                                "reason": str(exc),
+                            },
+                        }
+                    paused = await pause_running_task_for_infrastructure(
+                        db_session,
+                        task.task_id,
+                        workflow_state=state.model_dump(mode="json"),
+                        result_summary=str(exc),
+                    )
+                    if not paused:
+                        await db_session.rollback()
+                        raise StaleTaskExecutionOwner(task.task_id) from exc
+                    await db_session.commit()
+                await self._event_bus.publish(
+                    Event(
+                        type=EventType.TASK_PAUSED,
+                        data={
+                            "task_id": task.task_id,
+                            "task_title": task.title,
+                            "conversation_id": task.source_ref,
                             "reason": str(exc),
                         },
-                    }
-                paused = await pause_running_task_for_infrastructure(
-                    db_session,
-                    task.task_id,
-                    workflow_state=state.model_dump(mode="json"),
-                    result_summary=str(exc),
+                    )
                 )
-                if not paused:
-                    await db_session.rollback()
-                    raise StaleTaskExecutionOwner(task.task_id) from exc
-                await db_session.commit()
-            await self._event_bus.publish(
-                Event(
-                    type=EventType.TASK_PAUSED,
-                    data={
-                        "task_id": task.task_id,
-                        "task_title": task.title,
-                        "conversation_id": task.source_ref,
-                        "reason": str(exc),
-                    },
-                )
-            )
-            return task
+                return task
         except StaleTaskExecutionOwner:
             raise
         except Exception as exc:
@@ -1397,6 +1533,11 @@ class WorkflowEngine:
             if isinstance(exc, ExecutorRecoveryTimeout):
                 task.result_summary = str(exc)
                 task.result_data = task_input_result_data(task.result_data) | dict(exc.detail)
+            elif isinstance(exc, TransientExecutorUnavailable):
+                task.result_summary = str(exc)
+            persist_failure = True
+
+        if persist_failure:
             async with self._session_factory() as db_session:
                 await assert_task_execution_fence(db_session)
                 await fail_running_step_runs_for_task(
@@ -1888,6 +2029,14 @@ class WorkflowEngine:
         ):
             raise
         except TruncatedToolOutputError as exc:
+            return await self._fail_deterministic_step(
+                task, step_def, step_run_id, runtime_info, str(exc)
+            )
+        except IntarisDependencyError as exc:
+            if exc.transient and not (
+                step_def.type == "program" and runtime_info.get("dispatch_started") is True
+            ):
+                raise
             return await self._fail_deterministic_step(
                 task, step_def, step_run_id, runtime_info, str(exc)
             )
@@ -2535,13 +2684,6 @@ class WorkflowEngine:
                 raise ValueError(f"deterministic step references unknown tool {tool_name!r}")
             if is_program:
                 _validate_program_tool_wrapper(registered)
-            # A tool_call is judged by its rendered operation: manage_schedules
-            # status is a read, its delete is not.
-            read_only = (
-                registered.definition.read_only is True
-                if is_program
-                else call_is_read_only(registered.definition, rendered_args)
-            )
             allow_side_effects = (
                 tool_config.allow_side_effects
                 if tool_config is not None
@@ -2554,31 +2696,9 @@ class WorkflowEngine:
                     "program execution requires a pinned workflow configured by the owner "
                     "or the owner's own primary agent"
                 )
-            runtime_info.update(
-                {
-                    **(runtime.runtime_info or {}),
-                    **profile.audit_metadata(),
-                    "tool_read_only": read_only,
-                    "durable_tool_dispatch": (
-                        not is_program and current_task_execution_fence() is not None
-                    ),
-                    "allow_side_effects": allow_side_effects,
-                    "deterministic_substate": "executing",
-                    "session_id": session.session_id,
-                    "intaris_session_id": session.intaris_session_id,
-                }
-            )
             if is_program:
                 # Executor metadata is untrusted with respect to the workflow source pin.
                 runtime_info["program_digest"] = pinned_program_digest
-            if not is_program and not read_only and not allow_side_effects:
-                raise PermissionError(
-                    "deterministic tool_call blocked because the call is write-capable "
-                    "or lacks explicit read-only metadata (a tool with operations must "
-                    "select a read operation); set allow_side_effects=true "
-                    "only for an intentionally authorized workflow"
-                )
-
             trigger_context = await self._task_trigger_context(task)
             ctx = StepContext(
                 step_definition=step_def,
@@ -2630,13 +2750,55 @@ class WorkflowEngine:
             # Before dispatch_started: a step whose profile is gone fails here,
             # never dispatched, so a retry after the fix can run it again.
             await self._agent_loop.prepare_dispatch_authority(ctx)
+            classified_registry = registry.with_definition_overrides(
+                ctx.classified_tool_definitions
+            )
+            classified_tool = classified_registry.get(tool_name)
+            assert classified_tool is not None
+            if (
+                classified_tool.definition.source.type in {"local_mcp", "intaris_mcp"}
+                and classified_tool.definition.classification_status != "ready"
+            ):
+                classified_tool = registered
+            # Operation-sensitive tools are judged by the rendered call.
+            read_only = (
+                classified_tool.definition.read_only is True
+                if is_program
+                else call_is_read_only(classified_tool.definition, rendered_args)
+            )
+            runtime_info.update(
+                {
+                    **(runtime.runtime_info or {}),
+                    **profile.audit_metadata(),
+                    "tool_read_only": read_only,
+                    "durable_tool_dispatch": (
+                        not is_program and current_task_execution_fence() is not None
+                    ),
+                    "allow_side_effects": allow_side_effects,
+                    "deterministic_substate": "executing",
+                    "session_id": session.session_id,
+                    "intaris_session_id": session.intaris_session_id,
+                }
+            )
+            if (
+                not recovering_dispatch
+                and not is_program
+                and not read_only
+                and not allow_side_effects
+            ):
+                raise PermissionError(
+                    "deterministic tool_call blocked because the call is write-capable "
+                    "or lacks explicit read-only metadata (a tool with operations must "
+                    "select a read operation); set allow_side_effects=true "
+                    "only for an intentionally authorized workflow"
+                )
             if is_program:
                 assert program_config is not None
                 # Judge nested tools by the classified inventory the program plan
                 # admits at runtime; raw MCP definitions are never read-only.
                 _validate_program_tool_allowlist(
                     program_config.tools,
-                    registry.with_definition_overrides(ctx.classified_tool_definitions),
+                    classified_registry,
                     allow_side_effects=program_config.allow_side_effects,
                 )
             tool_call = ToolCall(
@@ -2765,6 +2927,13 @@ class WorkflowEngine:
                             }
                         )
                 if result is None:
+                    if recovering_dispatch and not read_only and not allow_side_effects:
+                        raise PermissionError(
+                            "deterministic tool_call blocked because the call is write-capable "
+                            "or lacks explicit read-only metadata (a tool with operations must "
+                            "select a read operation); set allow_side_effects=true "
+                            "only for an intentionally authorized workflow"
+                        )
                     dispatch = self._agent_loop.execute_controller_tool(ctx, dispatch_call)
                     if dispatch_timeout is not None:
                         result = await asyncio.wait_for(dispatch, timeout=dispatch_timeout)
@@ -3634,7 +3803,7 @@ class WorkflowEngine:
         step_def: StepDefinition,
         state: WorkflowState,
         workflow: Workflow,
-        exc: TransientExecutorUnavailable,
+        exc: TransientExecutorUnavailable | ExecutorRecoveryTimeout,
     ) -> bool:
         """Defer a task when its selected executor is temporarily unavailable.
 
@@ -3642,26 +3811,42 @@ class WorkflowEngine:
         or quality attempts. Executor pins and incomplete tool calls are kept.
         """
 
+        from cognis.store.models import Task as TaskRow
+
         attempt_key = f"transient_executor_unavailable:{step_def.name}"
-        deferrals = state.loop_iterations.get(attempt_key, 0) + 1
-        state.loop_iterations[attempt_key] = deferrals
-        state.loop_iterations[f"recovery:{step_def.name}"] = 1
-        state.current_step_status = None
-        state.last_retry_reason = None
-        state.last_evaluation_feedback = None
-
-        retry_after_seconds = max(1, int(exc.retry_after_seconds or 0))
-        scheduled_for = datetime.now(UTC) + timedelta(seconds=retry_after_seconds)
-        task.status = TaskStatus.READY
-        task.scheduled_for = scheduled_for
-        task.result_summary = "Workflow is waiting for the selected executor to become ready."
-        state.status = "running"
-        state.pending_pause_type = None
-        state.pending_pause_payload = None
-        state.version += 1
-
         async with self._session_factory() as db_session:
             await assert_task_execution_fence(db_session)
+            row = await db_session.get(TaskRow, task.task_id, with_for_update=True)
+            waited, expired = _infrastructure_wait(
+                state,
+                step_def.name,
+                task=task,
+                interaction_mode=task.interaction_mode_override or workflow.interaction.mode,
+                result_data=dict(row.result_data or {}) if row else None,
+                failure_reason=str(exc),
+            )
+            if expired:
+                return False
+            deferrals = state.loop_iterations.get(attempt_key, 0) + 1
+            state.loop_iterations[attempt_key] = deferrals
+            state.loop_iterations[f"recovery:{step_def.name}"] = 1
+            state.current_step_status = None
+            state.last_retry_reason = None
+            state.last_evaluation_feedback = None
+            retry_after_seconds = _infrastructure_delay(
+                getattr(exc, "retry_after_seconds", None), deferrals, 5
+            )
+            scheduled_for = _infrastructure_retry_at(state, step_def.name, retry_after_seconds)
+            task.status = TaskStatus.READY
+            task.scheduled_for = scheduled_for
+            task.result_summary = (
+                "Workflow is waiting for the selected executor to become ready. "
+                + _waiting_sentence(waited)
+            )
+            state.status = "running"
+            state.pending_pause_type = None
+            state.pending_pause_payload = None
+            state.version += 1
             ok = await defer_running_task(
                 db_session,
                 task.task_id,
@@ -3679,7 +3864,87 @@ class WorkflowEngine:
                 "extra_data": {
                     "task_id": task.task_id,
                     "step": step_def.name,
-                    "executor_id": exc.executor_id,
+                    "executor_id": (
+                        exc.executor_id
+                        if isinstance(exc, TransientExecutorUnavailable)
+                        else exc.window.executor_id
+                    ),
+                    "deferrals": deferrals,
+                    "scheduled_for": scheduled_for.isoformat(),
+                }
+            },
+        )
+        return True
+
+    async def _defer_for_transient_intaris_failure(
+        self,
+        task: TaskModel,
+        state: WorkflowState,
+        workflow: Workflow,
+        exc: IntarisDependencyError,
+    ) -> bool:
+        """Requeue the interrupted step with backoff while Intaris is unavailable.
+
+        The task re-enters the step exactly as an owner resume would, so pending
+        calls go through normal recovery. Returns False once the bounded retries
+        are spent; the caller then pauses or fails the task.
+        """
+
+        step = (
+            workflow.steps[state.current_step_index].name
+            if state.current_step_index < len(workflow.steps)
+            else "workflow"
+        )
+        from cognis.store.models import Task as TaskRow
+
+        async with self._session_factory() as db_session:
+            await assert_task_execution_fence(db_session)
+            row = await db_session.get(TaskRow, task.task_id, with_for_update=True)
+            waited, expired = _infrastructure_wait(
+                state,
+                step,
+                task=task,
+                interaction_mode=task.interaction_mode_override or workflow.interaction.mode,
+                result_data=dict(row.result_data or {}) if row else None,
+                failure_reason=str(exc),
+            )
+            deferrals = state.loop_iterations.get(_TRANSIENT_INTARIS_DEFERRAL_KEY, 0) + 1
+            if expired:
+                return False
+            delay = _infrastructure_delay(
+                getattr(exc, "retry_after_seconds", None),
+                deferrals,
+                _TRANSIENT_INTARIS_BASE_DELAY_SECONDS,
+            )
+            scheduled_for = _infrastructure_retry_at(state, step, delay)
+            state.loop_iterations[_TRANSIENT_INTARIS_DEFERRAL_KEY] = deferrals
+            state.status = "running"
+            state.current_step_status = None
+            state.resume_failed_step = True
+            state.pending_pause_type = None
+            state.pending_pause_payload = None
+            state.version += 1
+            task.status = TaskStatus.READY
+            task.scheduled_for = scheduled_for
+            task.result_summary = f"{exc} Retrying automatically. {_waiting_sentence(waited)}"
+            task.workflow_state = state
+            if not await defer_running_task(
+                db_session,
+                task.task_id,
+                scheduled_for=scheduled_for,
+                workflow_state=state.model_dump(mode="json"),
+                result_summary=task.result_summary,
+            ):
+                await db_session.rollback()
+                raise StaleTaskExecutionOwner(task.task_id) from exc
+            await db_session.commit()
+        logger.warning(
+            "Deferred workflow after transient Intaris failure",
+            extra={
+                "extra_data": {
+                    "task_id": task.task_id,
+                    "operation": exc.operation,
+                    "status_code": exc.status_code,
                     "deferrals": deferrals,
                     "scheduled_for": scheduled_for.isoformat(),
                 }
@@ -3857,7 +4122,7 @@ class WorkflowEngine:
             # A closed session is reused only to settle tool receipts, which
             # admits nothing.
             recovering_in_session = (
-                recovering
+                (recovering or is_retry)
                 and latest_step_run is not None
                 and latest_step_run.session_id == session.session_id
                 and self._is_reusable_step_session_status(session.status)
@@ -4041,7 +4306,7 @@ class WorkflowEngine:
             )
             task.workspace_root = runtime_workspace_root
             task.working_directory = runtime_working_directory
-        except TransientExecutorUnavailable:
+        except (TransientExecutorUnavailable, ExecutorRecoveryTimeout):
             async with self._session_factory() as db_session:
                 await assert_task_execution_fence(db_session)
                 await update_step_run(
@@ -4514,15 +4779,13 @@ class WorkflowEngine:
             raise
         except StaleTaskExecutionOwner:
             raise
-        except IntarisDependencyError as exc:
-            if exc.transient:
-                raise TransientExecutorUnavailable(str(exc), retry_after_seconds=30) from exc
+        except IntarisDependencyError:
             raise
         except (TaskRecoveryBlocked, StepProfileUnavailableError):
             # Pending calls are blocked, not failed: keep the step run for the
             # resumed recovery (run_step raises the profile error only then).
             raise
-        except TransientExecutorUnavailable:
+        except (TransientExecutorUnavailable, ExecutorRecoveryTimeout):
             # Keep the running step and its execution identity for re-entry.
             # This is suspension, not a failed or cancelled execution.
             raise
@@ -5528,6 +5791,7 @@ class WorkflowEngine:
                 if target is None:
                     state.status = "failed"
                 else:
+                    _clear_infrastructure_waits(state, step_def.name)
                     state.current_step_index = target
                     await self._persist_workflow_state(task, sync_status=True)
             return True
@@ -5880,49 +6144,56 @@ class WorkflowEngine:
         failure: StepOutput,
     ) -> bool:
         """Release the worker while preserving the failed step's session and quality budget."""
-        from cognis.core.session_recovery import SESSION_TRANSIENT_MAX_ATTEMPTS
+        from cognis.store.models import Task as TaskRow
 
         recovery_key = f"recovery:{step_def.name}"
         attempts = state.loop_iterations.get(recovery_key, 0) + 1
         state.loop_iterations[recovery_key] = attempts
         state.last_retry_reason = "execution_failed"
         state.last_evaluation_feedback = failure.error
-        if attempts >= SESSION_TRANSIENT_MAX_ATTEMPTS:
-            state.loop_iterations.pop(recovery_key, None)
-            return await self._handle_exhausted(
-                task, step_def, state, workflow, "gate", last_error=failure.error
-            )
-        model_error = failure.metadata.get("model_error", {})
-        retry_after = (
-            model_error.get("retry_after_seconds") if isinstance(model_error, dict) else None
-        )
-        delay = (
-            float(retry_after)
-            if isinstance(retry_after, (int, float))
-            and not isinstance(retry_after, bool)
-            and math.isfinite(retry_after)
-            and retry_after > 0
-            else min(60.0, 2.0 ** min(attempts, 6))
-        )
-        scheduled_for = datetime.now(UTC) + timedelta(seconds=delay)
-        task.status = TaskStatus.READY
-        task.scheduled_for = scheduled_for
-        task.result_summary = failure.error or failure.summary
-        state.current_step_status = None
         # The failed StepRun remains evidence. Resumption reuses its session
         # and the already recorded tool results rather than replaying tools.
         async with self._session_factory() as db_session:
             await assert_task_execution_fence(db_session)
-            changed = await defer_running_task(
-                db_session,
-                task.task_id,
-                scheduled_for=scheduled_for,
-                workflow_state=state.model_dump(mode="json"),
-                result_summary=task.result_summary,
+            row = await db_session.get(TaskRow, task.task_id, with_for_update=True)
+            waited, expired = _infrastructure_wait(
+                state,
+                step_def.name,
+                task=task,
+                interaction_mode=task.interaction_mode_override or workflow.interaction.mode,
+                result_data=dict(row.result_data or {}) if row else None,
+                failure_reason=failure.error or failure.summary,
             )
-            if not changed:
-                raise StaleTaskExecutionOwner(task.task_id)
-            await db_session.commit()
+            if not expired:
+                model_error = failure.metadata.get("model_error", {})
+                retry_after = (
+                    model_error.get("retry_after_seconds")
+                    if isinstance(model_error, dict)
+                    else None
+                )
+                delay = _infrastructure_delay(retry_after, attempts, 2)
+                scheduled_for = _infrastructure_retry_at(state, step_def.name, delay)
+                task.status = TaskStatus.READY
+                task.scheduled_for = scheduled_for
+                task.result_summary = (
+                    f"{failure.error or failure.summary} {_waiting_sentence(waited)}"
+                )
+                state.current_step_status = None
+                changed = await defer_running_task(
+                    db_session,
+                    task.task_id,
+                    scheduled_for=scheduled_for,
+                    workflow_state=state.model_dump(mode="json"),
+                    result_summary=task.result_summary,
+                )
+                if not changed:
+                    raise StaleTaskExecutionOwner(task.task_id)
+                await db_session.commit()
+        if expired:
+            state.loop_iterations.pop(recovery_key, None)
+            return await self._handle_exhausted(
+                task, step_def, state, workflow, "gate", last_error=failure.error
+            )
         return True
 
     async def _handle_exhausted(
@@ -6008,6 +6279,7 @@ class WorkflowEngine:
                     }
                 },
             )
+            _clear_infrastructure_waits(state, step_def.name)
             state.current_step_index += 1
             await self._persist_workflow_state(task)
             return True
@@ -6042,6 +6314,7 @@ class WorkflowEngine:
                 state.last_retry_reason = None
                 state.last_revision_context = None
                 state.last_operator_instruction = None
+                _clear_infrastructure_waits(state, step_def.name)
                 state.current_step_index += 1
                 await self._persist_workflow_state(task)
                 return True
@@ -6060,6 +6333,8 @@ class WorkflowEngine:
                     state.current_step_index = target_idx
                     # Reset attempt counter so the step gets fresh attempts
                     state.loop_iterations.pop(f"attempts:{revise_target}", None)
+                    # The owner chose to retry: the next outage gets a fresh window.
+                    reset_infrastructure_waits(state)
                     await self._persist_workflow_state(task)
                     return True
             return False
@@ -7551,11 +7826,8 @@ class WorkflowEngine:
         of the key holds it; otherwise the run uses a session of its own.
         """
         fence = current_task_execution_fence()
-        pending_recovery = (
-            any(batch.get("tool_calls") for batch in (await fence.recovery_batches()).values())
-            if fence is not None
-            else False
-        )
+        recovery_batches = await fence.recovery_batches() if fence is not None else {}
+        pending_recovery = any(batch.get("tool_calls") for batch in recovery_batches.values())
         try:
             async with self._session_factory() as db_session:
                 prior_run = await get_latest_step_run_for_task_step(
@@ -7585,6 +7857,44 @@ class WorkflowEngine:
                         if session_row is not None
                         else None
                     )
+                    if session_row is not None and conv_row is not None:
+                        dispatch_sessions = {
+                            key.partition(":")[0]
+                            for key, batch in recovery_batches.items()
+                            if batch.get("tool_calls")
+                            and key.partition(":")[2] == prior_run.step_run_id
+                        }
+                        if (
+                            step_def.type == "run"
+                            and getattr(prior_run, "status", None) != "approved"
+                        ) or (
+                            step_def.type != "run"
+                            and getattr(conv_row, "active_session_id", None) in dispatch_sessions
+                        ):
+                            session_row = await self._rotated_step_session(
+                                db_session, session_row, conv_row
+                            )
+                        if session_row.session_id != prior_run.session_id:
+                            # Bind the run to the session it continued in before any
+                            # recovery uses it. Its event boundary belonged to the
+                            # predecessor; recovery rederives it from canonical history.
+                            await assert_task_execution_fence(db_session)
+                            if not await update_step_run(
+                                db_session,
+                                prior_run.step_run_id,
+                                session_id=session_row.session_id,
+                                intaris_session_id=session_row.intaris_session_id,
+                                runtime_info={
+                                    **(
+                                        prior_run.runtime_info
+                                        if isinstance(prior_run.runtime_info, dict)
+                                        else {}
+                                    ),
+                                    "step_event_start_seq": None,
+                                },
+                            ):
+                                raise StaleTaskExecutionOwner(task.task_id)
+                            await db_session.commit()
                     session = _to_session_model(session_row) if session_row is not None else None
                     conversation = (
                         _to_conversation_model(conv_row) if conv_row is not None else None
@@ -7620,9 +7930,11 @@ class WorkflowEngine:
                             ),
                         )
                     seeded_from_prior = await self._fork_session_events(
-                        source_cognis_session_id=prior_run.session_id,
+                        source_cognis_session_id=session.session_id,
                         source_intaris_session_id=(
-                            prior_run.intaris_session_id or session.intaris_session_id
+                            session.intaris_session_id
+                            if session.session_id != prior_run.session_id
+                            else prior_run.intaris_session_id or session.intaris_session_id
                         ),
                         target_session=resumed_session,
                         source_label=f"{step_def.name}:resume",
@@ -7636,6 +7948,8 @@ class WorkflowEngine:
                 raise RuntimeError(
                     f"Continued step {step_def.name!r} has no recoverable prior conversation"
                 )
+        except StaleTaskExecutionOwner:
+            raise
         except Exception:
             if require_same_conversation:
                 raise
@@ -7677,6 +7991,58 @@ class WorkflowEngine:
             deterministic_chain=continue_deterministic,
         )
         return conversation, session, False
+
+    @staticmethod
+    async def _rotated_step_session(
+        db_session: Any,
+        step_session: Any,
+        conversation: Any,
+    ) -> Any:
+        """Return the compaction successor a step continued in, or its recorded session.
+
+        Compaction inside a step rotates its root session and advances the
+        conversation's active session, but the StepRun keeps the session it
+        started in until the next resume rebinds it. The active root is selected
+        only when its compaction chain is not owned by another step.
+        """
+        from sqlalchemy import select
+
+        from cognis.store.models import StepRun
+        from cognis.store.queries import get_session_row
+
+        active_id = getattr(conversation, "active_session_id", None)
+        if not active_id or active_id == step_session.session_id:
+            return step_session
+        chain: list[Any] = []
+        cursor = await get_session_row(db_session, active_id)
+        while cursor is not None and cursor.session_id != step_session.session_id:
+            if (
+                len(chain) >= 64
+                or cursor.parent_session_id is not None
+                or cursor.conversation_id != step_session.conversation_id
+                or cursor.user_email != step_session.user_email
+                or cursor.agent_id != step_session.agent_id
+            ):
+                return step_session
+            chain.append(cursor)
+            cursor = (
+                await get_session_row(db_session, cursor.previous_session_id)
+                if cursor.previous_session_id
+                else None
+            )
+        # Only compaction rotation links a step's sessions.
+        if cursor is None or any(
+            row.status != "completed" or row.completion_reason != "compacted"
+            for row in [*chain[1:], cursor]
+        ):
+            return step_session
+        # A successor that another StepRun owns is that run's session, not this one's.
+        claimed = await db_session.scalar(
+            select(StepRun.step_run_id)
+            .where(StepRun.session_id.in_([row.session_id for row in chain]))
+            .limit(1)
+        )
+        return step_session if claimed is not None else chain[0]
 
     async def _previous_deterministic_session(
         self,

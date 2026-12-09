@@ -4,6 +4,36 @@ import DocumentActions from './DocumentActions.svelte';
 import DocumentActionsHarness from './DocumentActions.harness.test.svelte';
 import './PublicLinkDialog.svelte';
 
+describe('DocumentActions downloads', () => {
+  it.each([true, false])('groups scoped links and offers Live app only when available (%s)', async (writer) => {
+    const onLiveApp = vi.fn();
+    const scope = '?accessor_conversation_id=conv_fixture';
+    const formats = [['PDF', 'pdf'], ['Single HTML (snapshot)', 'html'], ['Markdown', 'md']];
+    const view = render(DocumentActions, {
+      toolbar: true, pdfUrl: `/download.pdf${scope}`, htmlUrl: `/download.html${scope}`,
+      markdownUrl: `/download.md${scope}`, onLiveApp: writer ? onLiveApp : undefined,
+    });
+    await fireEvent.click(screen.getByLabelText('More document actions'));
+    const menu = within(view.container.querySelector('.chat-document-menu') as HTMLElement);
+    await fireEvent.click(await menu.findByRole('button', { name: /^Download$/ }));
+    expect(menu.getAllByRole('link')).toHaveLength(3);
+    for (const [label, ext] of formats) {
+      const link = menu.getByRole('link', { name: label });
+      expect(link).toHaveAttribute('href', `/download.${ext}${scope}`);
+      expect(link).toHaveAttribute('download');
+    }
+    const live = menu.queryByRole('button', { name: 'Live app' });
+    if (writer) {
+      await fireEvent.click(live!);
+      expect(onLiveApp).toHaveBeenCalledOnce();
+    } else {
+      expect(live).toBeNull();
+      await fireEvent.click(menu.getByRole('button', { name: 'Download, back to document actions' }));
+      expect(menu.getByRole('button', { name: /^Download$/ })).toBeVisible();
+    }
+  });
+});
+
 describe('DocumentActions sharing', () => {
   it('keeps document search in the extended menu', async () => {
     let searching = false;

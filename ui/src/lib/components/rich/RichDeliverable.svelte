@@ -23,6 +23,7 @@
     richPresentation,
     richFilterParams,
     richUsesCustomSourceArtifact,
+    richHasBlock,
     type RichMediaUrlFor,
   } from '$lib/rich-deliverable';
   import RichBlockList from './RichBlockList.svelte';
@@ -113,7 +114,8 @@
   export let sidePanel: Snippet<[Snippet<[() => void]>?, DocumentChatDock?]> | undefined = undefined;
   // 'live' opens Details at its Live status section (the Details toggle's badge).
   let detailsOpen: boolean | 'live' = false;
-  $: hasDetails = !!normalizedPayload && instanceId.startsWith('dlv_');
+  // A data client without details (a live export) has no controller to ask.
+  $: hasDetails = !!normalizedPayload && instanceId.startsWith('dlv_') && (!dataClient || !!dataClient.details);
   $: showDetailsAction = !sidePanel && hasDetails;
   /** A host that owns the Details panel (the Library's sidebar) reports whether it is open and toggles it. */
   export let details: { open: boolean; onToggle: () => void; onLive: () => void } | undefined = undefined;
@@ -141,6 +143,9 @@
     () => ({ evaluated: $liveState.result?.series_colors, definition: livePayload ?? payload }),
     () => normalizedPayload?.language, (mediaKey, revisionId) => mediaUrlFor(mediaKey, revisionId),
     mediaKey => authorizedMediaUrlFor(mediaKey));
+  /** Basemap tiles of a live export, which has no tile route of its own. */
+  export let mapTileUrl = '';
+  $: viewerContext.mapTileUrl = mapTileUrl;
   let pageHash = typeof window === 'undefined' ? '' : window.location.hash.slice(1);
   let selectedPage = '';
   $: pages = normalized.pages ?? [];
@@ -342,23 +347,27 @@
   $: downloadPdfUrl = exportUrl(pdfUrl, exportParams);
   $: downloadHtmlUrl = exportUrl(htmlUrl, exportParams);
   $: downloadMarkdownUrl = exportUrl(markdownUrl, exportParams);
+  // A live export carries every row of the sources: only readers who may change the document get it.
+  // It opens with the document's defaults, like the document itself, and is the revision shown
+  // (a followed head), keeping the download's chat scope.
+  $: liveAppUrl = $liveState.canExportLive && htmlUrl.includes(`/deliverables/${encodeURIComponent(instanceId)}/download.html`)
+    ? htmlUrl.replace(`/deliverables/${encodeURIComponent(instanceId)}/download.html`,
+      `/deliverables/${encodeURIComponent(liveRevisionId || instanceId)}/download-live.html`) : '';
+  let liveAppOpen = false;
   $: authorizedMediaUrlFor = (mediaKey: string) =>
     normalizedPayload.media_manifest?.[mediaKey] ? mediaUrlFor(mediaKey, liveRevisionId || undefined) : '';
   $: normalized = resolveRichMedia(normalizedPayload, authorizedMediaUrlFor);
   $: pageBlocks = pages.find(page => page.id === selectedPage)?.blocks ?? normalized.blocks;
-  $: paged = pages.length > 0 && !exportMode;
-  $: exportBlocks = exportMode && pages.length
-    ? pages.flatMap(page => [{ type: 'markdown', content: `# ${page.title}` }, ...page.blocks])
-    : null;
+  $: paged = pages.length > 0;
   // A paged document has one header, shown above the page bar on every page. It is the first
   // block of the first page when that block owns the identity (hero, dashboard section header or
   // leading H1), and that page then renders without it. Otherwise it is the title, lede and badges.
-  $: identityFirst = paged ? pages[0].blocks[0] : (exportBlocks ?? pageBlocks)[0];
+  $: identityFirst = paged ? pages[0].blocks[0] : pageBlocks[0];
   $: hoistedHeader = paged && payloadOwnsIdentity ? identityFirst : null;
   // A leading `# Title` line is the header; the rest of that Markdown block stays on the first page.
   $: titleSplit = hoistedHeader?.type === 'markdown' ? /^\s*(#[ \t]+\S[^\n]*)\n?([\s\S]*)$/.exec(blockText(hoistedHeader)) : null;
   $: firstPageRest = titleSplit?.[2].trim() ? [{ ...hoistedHeader, content: titleSplit[2] }] : [];
-  $: viewBlocks = exportBlocks ?? (hoistedHeader && selectedPage === pages[0].id ? [...firstPageRest, ...pageBlocks.slice(1)] : pageBlocks);
+  $: viewBlocks = hoistedHeader && selectedPage === pages[0].id ? [...firstPageRest, ...pageBlocks.slice(1)] : pageBlocks;
   $: live.filterParams.set(richFilterParams(viewBlocks));
   $: metadata = normalized.metadata;
   $: presentation = richPresentation(metadata);
@@ -958,10 +967,10 @@
       {/if}
       {#if surface === 'standalone' && embeddedDocumentUrl}
         <iframe src={embeddedDocumentUrl} title="Artifact preview" sandbox="allow-scripts" referrerpolicy="no-referrer" class="artifact-document-frame"></iframe>
-      {:else if viewBlocks.length > 0}
-        <div role={pages.length && !exportMode ? 'tabpanel' : undefined}
+       {:else if viewBlocks.length > 0 || (exportMode && paged)}
+        <div role={paged ? 'tabpanel' : undefined}
           id={`${instanceNamespace}-pages-panel-${selectedPage}`}
-          aria-labelledby={pages.length && !exportMode ? `${instanceNamespace}-pages-tab-${selectedPage}` : undefined}>
+          aria-labelledby={paged ? `${instanceNamespace}-pages-tab-${selectedPage}` : undefined}>
         {#key selectedPage}
           <FeedbackWorkspace><RichBlockList blocks={documentBlocks} sources={normalized.sources} mediaUrlFor={authorizedMediaUrlFor} /></FeedbackWorkspace>
         {/key}
@@ -1033,7 +1042,8 @@
   {/snippet}
   {#snippet documentActions(opened = false, fullscreen = false)}
     <DocumentActions toolbar={opened} onSearch={embeddedDocumentUrl ? undefined : searchDocument} openFullView={!opened && surface === 'embedded' ? openFullView : undefined} copyDocument={copyFallback} {copied}
-      pdfUrl={downloadPdfUrl} htmlUrl={downloadHtmlUrl} markdownUrl={downloadMarkdownUrl} {internalUrl} standaloneUrl={surface === 'embedded' ? standaloneUrl : ''} createLink={viewLinkCallback}
+      pdfUrl={downloadPdfUrl} htmlUrl={downloadHtmlUrl} markdownUrl={downloadMarkdownUrl} {internalUrl}
+      onLiveApp={liveAppUrl ? () => { liveAppOpen = true; } : undefined} standaloneUrl={surface === 'embedded' ? standaloneUrl : ''} createLink={viewLinkCallback}
       collapsible={!opened && collapsedByDefault} {inlineDisclosure} expanded={inlineExpanded} controlsId={`${instanceNamespace}-inline-document`} toggleExpanded={toggleInlineDocument}
       {extraActions} {revisionControls} {menuActions} chatItem={opened && !(inWindow && !fullscreen) ? chatMenuItem : undefined} detailsToggle={opened && detailsToggleShown && !(inWindow && !fullscreen) ? detailsToggleControl : undefined} onShowDetails={showDetailsAction ? () => { detailsOpen = true; } : undefined} {inLibrary}
       onClose={fullscreen ? closeFullView : inWindow ? undefined : onCloseViewer ?? closePreview ?? undefined}
@@ -1146,6 +1156,12 @@
   <div use:portal class="rich-action-overlay"><DocumentChatOverlay view={chatView} params={currentChatParams} /></div>
 {/if}
 
+{#if liveAppOpen && liveAppUrl}
+  {#await import('./live-export/LiveAppExportDialog.svelte') then dialog}
+    <dialog.default url={liveAppUrl} sources={Object.keys(normalizedPayload.data_sources ?? {})}
+      hasMap={richHasBlock(normalizedPayload, 'map')} onClose={() => { liveAppOpen = false; }} />
+  {/await}
+{/if}
 {#if !exportMode && instanceId && actionClient !== null}
   <!-- Keep the shared action sheet outside clipped hosts and above fullscreen. -->
   <div use:portal bind:this={actionOverlayHost} class="rich-action-overlay">

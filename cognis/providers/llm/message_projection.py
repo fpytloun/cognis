@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cognis import json_codec as json
+from cognis.providers.llm.anthropic.integration import ANTHROPIC_OUTPUT_CONFIG_KEY
 
 SYSTEM_NOTICE_INSTRUCTION = (
     "Messages wrapped in <system-notice> are internal Cognis controller notices, "
@@ -115,6 +116,10 @@ def _project_anthropic_messages(
     leading_prefix = True
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
+            continue
+        if ANTHROPIC_OUTPUT_CONFIG_KEY in message:
+            # An effort-only system message stays a system message in place.
+            projected.append(dict(message))
             continue
         if message.get("role") in {"user", "assistant", "tool"}:
             leading_prefix = False
@@ -297,9 +302,13 @@ def _terminal_system_turn_index(
     messages: list[dict[str, Any]],
     explicit_controller_notice_present: bool,
 ) -> int | None:
-    if explicit_controller_notice_present or not messages:
+    if explicit_controller_notice_present:
         return None
     last_index = len(messages) - 1
+    while last_index >= 0 and ANTHROPIC_OUTPUT_CONFIG_KEY in messages[last_index]:
+        last_index -= 1
+    if last_index < 0:
+        return None
     last = messages[last_index]
     if not isinstance(last, dict):
         return None

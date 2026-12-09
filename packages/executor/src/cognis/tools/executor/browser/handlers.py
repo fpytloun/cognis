@@ -14,8 +14,8 @@ from urllib.parse import urlparse
 from cognis import json_codec as json
 from cognis.models.tool import ToolResult
 from cognis.tools.executor.browser import humanizer
+from cognis.tools.executor.browser.install import default_browser_channel
 from cognis.tools.executor.browser.manager import (
-    BROWSER_DEFAULT_CHANNEL,
     BROWSER_DEFAULT_ENGINE,
     BROWSER_DEFAULT_IDLE_TIMEOUT_SECONDS,
     BROWSER_DEFAULT_MAX_SESSIONS,
@@ -298,7 +298,7 @@ def _browser_config(runtime_metadata: dict[str, Any]) -> dict[str, Any]:
         "headed_allowed": runtime_metadata.get("browser_headed_allowed", False),
         "engine": runtime_metadata.get("browser_engine", BROWSER_DEFAULT_ENGINE),
         "runtime": runtime_metadata.get("browser_runtime", BROWSER_DEFAULT_RUNTIME),
-        "channel": runtime_metadata.get("browser_channel", BROWSER_DEFAULT_CHANNEL),
+        "channel": runtime_metadata.get("browser_channel", default_browser_channel()),
         "max_sessions": runtime_metadata.get("browser_max_sessions", BROWSER_DEFAULT_MAX_SESSIONS),
         "idle_timeout_seconds": runtime_metadata.get(
             "browser_idle_timeout_seconds", BROWSER_DEFAULT_IDLE_TIMEOUT_SECONDS
@@ -381,7 +381,7 @@ def build_manager_from_config(runtime_metadata: dict[str, Any]) -> BrowserManage
         runtime=str(cfg.get("runtime", BROWSER_DEFAULT_RUNTIME)),
         channel=(
             None
-            if (channel_value := cfg.get("channel", BROWSER_DEFAULT_CHANNEL)) is None
+            if (channel_value := cfg.get("channel", default_browser_channel())) is None
             else str(channel_value)
         ),
         headed_allowed=bool(cfg.get("headed_allowed", False)),

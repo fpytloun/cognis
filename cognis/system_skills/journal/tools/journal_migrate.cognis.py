@@ -16,6 +16,7 @@
 #   "schema/v2.sql",
 #   "schema/guard.sql",
 #   "schema/export.sql",
+#   "schema/notice.sql",
 #   "schema/migrations/1_to_2.sql",
 # ]
 # limits = { wall_seconds = 120, max_calls = 10 }
@@ -100,7 +101,7 @@ else:
     ]:
         if chat or not name.endswith("_chat"):
             batch.append(part[name])
-    batch += [assets["schema/guard.sql"], assets["schema/export.sql"]]
+    batch += [assets["schema/guard.sql"], assets["schema/export.sql"], assets["schema/notice.sql"]]
     report = (
         "SELECT (SELECT to_json(list({kind: kind, state: state, items: n} ORDER BY kind, state)) "
         "FROM (SELECT kind, state, count(*) AS n FROM j.items GROUP BY ALL)) AS items, "

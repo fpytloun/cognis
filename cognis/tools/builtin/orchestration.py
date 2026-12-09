@@ -1161,6 +1161,9 @@ AGENT_CONVERSATION_CREATE_CHANNEL_TOOL = ToolDefinition(
         "without access to the sender's execution session. Prefer this when feedback is useful. "
         "The objective, target identity, expiry, and tool allowlist are immutable. "
         "expires_at must be in the future and no more than 30 days away. "
+        "Grant tools with allowed_tools, step_profile_id, or both (their union); only tools "
+        "this turn may call and the target agent may use can be granted, and channels never "
+        "get memory writes. Every granted tool is exposed directly to the channel agent. "
         "agent_conversation_send_controller and agent_conversation_complete are added "
         "automatically and can also be named explicitly in allowed_tools."
     ),
@@ -1189,8 +1192,17 @@ AGENT_CONVERSATION_CREATE_CHANNEL_TOOL = ToolDefinition(
                 "items": {"type": "string"},
                 "uniqueItems": True,
                 "description": (
-                    "Explicit tool names or stable IDs. The two fixed child control tools are "
-                    "always added. Naming them explicitly does not grant any other tool."
+                    "Explicit tool names or stable IDs, including write_deliverable and "
+                    "attach_artifact. The two fixed child control tools are always added. "
+                    "Naming them explicitly does not grant any other tool."
+                ),
+            },
+            "step_profile_id": {
+                "type": "string",
+                "description": (
+                    "Step profile whose tool rules select granted tools, resolved once at "
+                    "creation into the immutable allowlist; later profile edits do not change "
+                    "the channel. Combined with allowed_tools as a union."
                 ),
             },
             "expires_at": {
@@ -1204,7 +1216,6 @@ AGENT_CONVERSATION_CREATE_CHANNEL_TOOL = ToolDefinition(
             "agent_id",
             "objective",
             "initial_message",
-            "allowed_tools",
             "expires_at",
         ],
         "additionalProperties": False,

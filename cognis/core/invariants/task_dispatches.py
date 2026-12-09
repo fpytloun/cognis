@@ -106,12 +106,12 @@ async def reconcile_cancelled_dispatches(
                 executor_id = descriptor.get("executor_id")
                 call_id = descriptor.get("call_id")
                 accepted_instance = descriptor.get("executor_instance_id")
-                if not executor_id or not call_id:
+                if not call_id:
                     continue
                 if descriptor.get("dispatch_state") == "not_sent":
                     completed.setdefault(key, set()).add(call_id)
                     continue
-                if websocket_provider is None or not accepted_instance:
+                if not executor_id or websocket_provider is None or not accepted_instance:
                     continue
                 try:
                     connection = websocket_provider.get_ready_connection(executor_id)

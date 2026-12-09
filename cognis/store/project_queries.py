@@ -233,14 +233,25 @@ async def get_project_agent(
 
 
 async def list_project_agents(
-    session: AsyncSession, project_id: str
+    session: AsyncSession, project_id: str, *, viewer_email: str
 ) -> list[tuple[ProjectAgentRow, Agent]]:
-    """List agents assigned to a project together with their agent rows."""
+    """List a project's agents the viewer may see, with their agent rows.
+
+    Members see agents shared with them and their own; the project owner sees all.
+    """
 
     result = await session.execute(
         select(ProjectAgentRow, Agent)
         .join(Agent, Agent.agent_id == ProjectAgentRow.agent_id)
-        .where(ProjectAgentRow.project_id == project_id)
+        .join(ProjectRow, ProjectRow.project_id == ProjectAgentRow.project_id)
+        .where(
+            ProjectAgentRow.project_id == project_id,
+            sa.or_(
+                ProjectAgentRow.shared_with_members.is_(True),
+                Agent.owner_email == viewer_email,
+                ProjectRow.owner_email == viewer_email,
+            ),
+        )
         .order_by(ProjectAgentRow.is_default.desc(), Agent.name.asc(), Agent.agent_id.asc())
     )
     return [(assignment, agent) for assignment, agent in result.all()]
@@ -268,6 +279,7 @@ async def upsert_project_agent(
     added_by: str,
     executor_scope: str | None = None,
     is_default: bool | None = None,
+    shared_with_members: bool | None = None,
 ) -> ProjectAgentRow:
     """Create or update an assignment.
 
@@ -295,6 +307,7 @@ async def upsert_project_agent(
             added_by=added_by,
             executor_scope=executor_scope or "owner_executor",
             is_default=bool(is_default),
+            shared_with_members=bool(shared_with_members),
         )
         session.add(row)
     else:
@@ -302,6 +315,8 @@ async def upsert_project_agent(
             row.executor_scope = executor_scope
         if is_default is not None:
             row.is_default = is_default
+        if shared_with_members is not None:
+            row.shared_with_members = shared_with_members
         row.updated_at = _utcnow()
     await session.flush()
     return row
@@ -355,13 +370,31 @@ def _member_project_ids(user_email: str) -> Any:
     )
 
 
-async def get_project_agent_use_assignment(
+def _in_users_project(user_email: str) -> sa.ColumnElement[bool]:
+    return sa.or_(
+        ProjectRow.owner_email == user_email,
+        ProjectRow.project_id.in_(_member_project_ids(user_email)),
+    )
+
+
+def _usable_assignment(user_email: str) -> sa.ColumnElement[bool]:
+    """An assignment the user may use: the user's own agent or one shared with members.
+
+    The query must join ``Agent`` on the assignment's agent.
+    """
+    return sa.and_(
+        _in_users_project(user_email),
+        sa.or_(ProjectAgentRow.shared_with_members.is_(True), Agent.owner_email == user_email),
+    )
+
+
+async def get_project_agent_member_assignment(
     session: AsyncSession, *, agent_id: str, user_email: str, project_id: str
 ) -> ProjectAgentRow | None:
-    """Return the assignment that lets ``user_email`` use an agent inside a project.
+    """Return the agent's assignment to an active project the user belongs to.
 
-    Requires an active project, the agent assigned to it, and the user being
-    the project owner or holding a member/manager grant.
+    This says the agent works with the project's content for this user; it
+    does not say the user may run the agent. Callers check that separately.
     """
 
     result = await session.execute(
@@ -371,10 +404,32 @@ async def get_project_agent_use_assignment(
             ProjectAgentRow.agent_id == agent_id,
             ProjectAgentRow.project_id == project_id,
             ProjectRow.status == "active",
-            sa.or_(
-                ProjectRow.owner_email == user_email,
-                ProjectRow.project_id.in_(_member_project_ids(user_email)),
-            ),
+            _in_users_project(user_email),
+        )
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def get_project_agent_use_assignment(
+    session: AsyncSession, *, agent_id: str, user_email: str, project_id: str
+) -> ProjectAgentRow | None:
+    """Return the assignment that lets ``user_email`` use an agent inside a project.
+
+    Requires an active project, the agent assigned to it, the user being the
+    project owner or holding a member/manager grant, and the assignment shared
+    with members unless the user owns the agent.
+    """
+
+    result = await session.execute(
+        select(ProjectAgentRow)
+        .join(ProjectRow, ProjectRow.project_id == ProjectAgentRow.project_id)
+        .join(Agent, Agent.agent_id == ProjectAgentRow.agent_id)
+        .where(
+            ProjectAgentRow.agent_id == agent_id,
+            ProjectAgentRow.project_id == project_id,
+            ProjectRow.status == "active",
+            _usable_assignment(user_email),
         )
         .limit(1)
     )
@@ -389,13 +444,11 @@ async def user_has_any_project_agent_access(
     result = await session.execute(
         select(ProjectAgentRow.project_id)
         .join(ProjectRow, ProjectRow.project_id == ProjectAgentRow.project_id)
+        .join(Agent, Agent.agent_id == ProjectAgentRow.agent_id)
         .where(
             ProjectAgentRow.agent_id == agent_id,
             ProjectRow.status == "active",
-            sa.or_(
-                ProjectRow.owner_email == user_email,
-                ProjectRow.project_id.in_(_member_project_ids(user_email)),
-            ),
+            _usable_assignment(user_email),
         )
         .limit(1)
     )
@@ -417,10 +470,7 @@ async def list_project_shared_agents_for_user(
         .where(
             ProjectRow.status == "active",
             Agent.owner_email != user_email,
-            sa.or_(
-                ProjectRow.owner_email == user_email,
-                ProjectRow.project_id.in_(_member_project_ids(user_email)),
-            ),
+            _usable_assignment(user_email),
         )
         .order_by(ProjectRow.name.asc(), Agent.name.asc())
     )

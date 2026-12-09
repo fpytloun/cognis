@@ -907,6 +907,91 @@ async def _running_packet(
 
 
 @pytest.mark.asyncio
+async def test_data_sql_writes_with_feedback_packet(harness: Harness, tmp_path: Path) -> None:
+    import duckdb
+
+    from cognis.core.evaluation_runtime import EvaluationRuntime
+    from cognis.core.rich_data import RichDataService
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import ToolCall
+    from cognis.tools.builtin.workflow import DATA_SQL_TOOL
+    from cognis.tools.registry import RegisteredTool, ToolRegistry
+
+    path = tmp_path / "source.duckdb"
+    with duckdb.connect(str(path)) as db:
+        db.execute("CREATE TABLE items (id INTEGER)")
+    context = dto.ChatFeedbackContext(kind="chat", conversation_id=harness.conversation_id)
+    source = await harness.source(
+        path.read_bytes(), "application/x-duckdb", "source.duckdb", context=context
+    )
+    other = await harness.source(
+        path.read_bytes(), "application/x-duckdb", "other.duckdb", context=context
+    )
+    receipt, scope, _ = await _running_packet(harness, source)
+    assert await harness.service.agents.scope_packets(scope)
+    runtime = EvaluationRuntime()
+    service = RichDataService(harness.factory, harness.store, runtime)
+    harness.factory.configure(info={"rich_data_service": service})
+    router = ToolRouter(
+        guardrails=SimpleNamespace(), session_factory=harness.factory, artifact_store=harness.store
+    )
+    router.configure_feedback_tools(harness.service.agents)
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=DATA_SQL_TOOL))
+    agent = AgentDefinition(
+        agent_id=harness.agent_id,
+        owner_email=OWNER,
+        name="SQL agent",
+        permissions=AgentPermissions(tool_permissions={"*": "allow"}),
+    )
+    session = SessionModel(
+        session_id=scope.session_id,
+        user_email=OWNER,
+        agent_id=harness.agent_id,
+        conversation_id=harness.conversation_id,
+    )
+
+    async def run(call_id: str, **arguments: Any) -> tuple[bool, dict[str, Any]]:
+        result = await router.execute(
+            ToolCall(name="data_sql", call_id=call_id, arguments=arguments),
+            session,
+            agent,
+            registry,
+            None,
+            turn_id=receipt.admission.turn_id,
+        )
+        return result.is_error, json.loads(
+            (result.metadata or {}).get("_raw_output", result.output)
+        )
+
+    try:
+        for index, document in enumerate((other, source), start=1):
+            artifact_id = document.source.content_ref
+            error, result = await run(
+                f"commit-{index}",
+                sources={"j": artifact_id},
+                sql=f"INSERT INTO j.items VALUES ({index})",
+                commit="Add item",
+            )
+            assert not error, result
+            error, result = await run(
+                f"read-{index}", sources={"j": artifact_id}, sql="SELECT id FROM j.items"
+            )
+            assert not error and result["rows"] == [{"id": index}]
+        error, result = await run("save", sql="SELECT 42 AS id", save_as={"format": "duckdb"})
+        assert not error, result
+        error, result = await run(
+            "read-saved", sources={"j": result["artifact_id"]}, sql="SELECT id FROM j.data"
+        )
+        assert not error and result["rows"] == [{"id": 42}]
+    finally:
+        await runtime.close()
+        await service.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "outcome"),
     [

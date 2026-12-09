@@ -63,6 +63,7 @@ from cognis.core.tool_output_recovery import (
 )
 from cognis.core.tool_result_context import COMPACT_ATTACHMENT_RENDERING_POLICY_VERSION
 from cognis.providers.llm.anthropic.thinking_replay import THINKING_TYPES
+from cognis.providers.llm.per_message_effort import REASONING_EFFORT_SETTING
 
 # ── Policy constants (the only place they are defined) ───────────────────────
 
@@ -845,6 +846,8 @@ def _notice_supersession_key(message: dict[str, Any]) -> str | None:
         not isinstance(source, str)
         or message.get("role") not in {"system", "developer"}
         or source in _POSITIONAL_NOTICE_SOURCES
+        # Each effort setting applies from its own position onward.
+        or REASONING_EFFORT_SETTING in message
         or _is_real_turn_boundary(message)
         or message.get(TOOL_ATTACHMENT_CONTEXT)
         or message.get("_delegation_result_replay")

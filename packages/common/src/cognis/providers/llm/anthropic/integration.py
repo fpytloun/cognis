@@ -50,6 +50,9 @@ CCH_POSITIONS = (4, 7, 20)
 NATIVE_REQUEST_CONTEXT_KWARG = "cognis_anthropic_request_context"
 NATIVE_TOOL_BUNDLE_KWARG = "cognis_anthropic_tool_bundle"
 NATIVE_CONTINUATION_REQUIRED_KWARG = "cognis_anthropic_continuation_required"
+# A canonical message carrying this mapping is sent as an effort-only
+# ``{"role": "system", "content": [], "output_config": ...}`` message in place.
+ANTHROPIC_OUTPUT_CONFIG_KEY = "_anthropic_output_config"
 
 logger = logging.getLogger(__name__)
 
@@ -553,6 +556,11 @@ def _convert_messages(
     leading_prefix = True
     for message in messages:
         role = str(message.get("role") or "")
+        output_config = message.get(ANTHROPIC_OUTPUT_CONFIG_KEY)
+        if isinstance(output_config, Mapping):
+            # Never merged: it renders nothing and must keep its position.
+            output.append({"role": "system", "content": [], "output_config": dict(output_config)})
+            continue
         cache_control = _message_cache_control(message)
         if role in {"user", "assistant", "tool"}:
             leading_prefix = False

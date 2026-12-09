@@ -23,6 +23,7 @@ from cognis.models.runtime_capabilities import (
     CapabilityStatus,
     RuntimeCapabilityReport,
 )
+from cognis.tools.executor.browser.install import default_browser_channel
 
 _MAX_ITEMS = 256
 _MAX_NAME_LENGTH = 100
@@ -37,6 +38,7 @@ _KNOWN_CHANNELS = frozenset(
         "msedge-beta",
         "msedge-dev",
         "msedge-canary",
+        "chromium",
         "chromium-headless-shell",
         "chromium-tip-of-tree",
     }
@@ -193,7 +195,7 @@ def _lsp_status(*, enabled: bool) -> CapabilityStatus:
 def _browser_report(browser_config: dict[str, Any] | None) -> BrowserCapabilityReport:
     config = browser_config or {}
     runtime = config.get("runtime", "patchright")
-    channel = config.get("channel", "chrome")
+    channel = config.get("channel", default_browser_channel())
     runtimes = {
         "patchright": _package_status("patchright", label="Patchright"),
         "playwright": _package_status("playwright", label="Playwright"),

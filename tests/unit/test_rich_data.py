@@ -191,6 +191,7 @@ async def test_details_project_reader_artifact_and_source_authority(
                 project_id="details-project",
                 agent_id=actor.agent_id,
                 added_by=actor.user_email,
+                shared_with_members=True,
             )
         )
         session.add(
@@ -944,6 +945,252 @@ async def test_html_fallback_and_exports_evaluate_current_source(dashboard) -> N
     text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(pdf.content)).pages)
     assert re.search(r"\b900\b", text), text
     assert not re.search(r"\b450\b", text), text
+
+
+@pytest.fixture
+def live_app_build(tmp_path, monkeypatch):
+    """A minimal live app build: one script, one stylesheet and placeholder engine files."""
+    import gzip
+
+    build = tmp_path / "standalone-build"
+    live = build / "live"
+    for directory in (build / ".vite", live / ".vite", live / "assets", live / "engine"):
+        directory.mkdir(parents=True)
+    (live / "assets" / "standalone-Live0001.js").write_text("void 0;", encoding="utf-8")
+    (live / "assets" / "style-Live0001.css").write_text(":root{}", encoding="utf-8")
+    (live / ".vite" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "src/standalone.ts": {
+                    "file": "assets/standalone-Live0001.js",
+                    "isEntry": True,
+                    "css": ["assets/style-Live0001.css"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    for name in ("engine.wasm.gz", "worker.js.gz", "icu.wasm.gz", "json.wasm.gz"):
+        (live / "engine" / name).write_bytes(gzip.compress(name.encode()))
+    monkeypatch.setattr("cognis.ui_assets.resolve_standalone_build_dir", lambda: build)
+    return build
+
+
+def _live_app(text: str) -> tuple[dict, bytes]:
+    import base64
+    import gzip
+    import html
+    import re
+
+    bootstrap = re.search(
+        r'<template id="cognis-deliverable-payload" data-offline="true" data-live="true">'
+        r"(.*?)</template>",
+        text,
+        re.DOTALL,
+    )
+    catalog = re.search(
+        r'<script type="application/octet-stream" id="cognis-live-catalog">'
+        r"([A-Za-z0-9+/=]+)</script>",
+        text,
+    )
+    assert bootstrap and catalog
+    return (
+        json.loads(html.unescape(bootstrap.group(1))),
+        gzip.decompress(base64.b64decode(catalog.group(1))),
+    )
+
+
+async def test_a_writer_downloads_a_live_app_with_the_sources_and_an_audit_entry(
+    dashboard, live_app_build, tmp_path
+) -> None:
+    import duckdb
+    import sqlalchemy as sa
+
+    from cognis.store.models import AuditLog
+
+    client, factory, _actor, source, row, _service = dashboard
+    app = client._transport.app
+    # The controller's tile upstream (credentials, private host) never enters the file.
+    app.state.map_tiles = SimpleNamespace(
+        template="https://tiles.example.org/{z}/{x}/{y}.png?key=s"
+    )
+    data = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/data")
+    assert data.headers["X-Rich-Can-Export-Live"] == "true"
+
+    frozen = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/download-live.html")
+    assert frozen.status_code == 200, frozen.text[:300]
+    assert "attachment" in frozen.headers["Content-Disposition"]
+    assert "'wasm-unsafe-eval'" in frozen.text and "openstreetmap" not in frozen.text
+    bootstrap, catalog = _live_app(frozen.text)
+    live = bootstrap["live"]
+    assert live["frozen"] is True and live["tiles"] is None
+    # The browser runs the stored query with the factor parameter against the catalog.
+    [(address, plan)] = live["blocks"].items()
+    assert plan == {"queries": {"value": ["factor"]}, "binds": [], "depends": ["factor"]}
+    assert live["snapshot"]["blocks"][address]["fields"]["value"] == 750
+    assert "query" in bootstrap["payload"]["blocks"][0]["value"]
+    path = tmp_path / "catalog.duckdb"
+    path.write_bytes(catalog)
+    connection = duckdb.connect(str(path), read_only=True)
+    try:
+        assert connection.execute("SELECT stock FROM state").fetchall() == [(750,)]
+    finally:
+        connection.close()
+
+    running = await client.get(
+        f"/api/v1/deliverables/{row.deliverable_id}/download-live.html",
+        params={"live_clock": "true", "basemap": "true"},
+    )
+    assert running.status_code == 200
+    live = _live_app(running.text)[0]["live"]
+    assert live["frozen"] is False
+    assert live["tiles"] == "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    assert "img-src data: blob: https://tile.openstreetmap.org;" in running.text
+    assert "tiles.example.org" not in running.text
+    async with factory() as session:
+        audits = (
+            await session.scalars(
+                sa.select(AuditLog).where(AuditLog.event_type == "deliverable_live_export")
+            )
+        ).all()
+    assert [(audit.user_email, audit.details["deliverable_id"]) for audit in audits] == [
+        ("owner@example.com", row.deliverable_id)
+    ] * 2
+    assert audits[0].details["sources"] == [source.artifact_id]
+
+
+async def test_a_live_app_is_refused_when_a_source_changes_during_the_export(
+    dashboard, live_app_build, monkeypatch
+) -> None:
+    client, factory, actor, source, row, service = dashboard
+    catalog = service.live_catalog
+
+    async def catalog_then_new_revision(document):
+        result = await catalog(document)
+        await write_artifact_document(
+            session_factory=factory,
+            artifact_store=factory.artifact_store,
+            actor=actor,
+            content=b'{"stock":450}',
+            filename="state.json",
+            mime_type="application/json",
+            kind="file",
+            purpose="artifact_write",
+            supersedes=source.artifact_id,
+        )
+        return result
+
+    monkeypatch.setattr(service, "live_catalog", catalog_then_new_revision)
+    response = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/download-live.html")
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "live_export_sources_changed"
+
+
+async def test_a_live_app_never_embeds_last_good_data_of_an_older_revision(
+    dashboard, live_app_build
+) -> None:
+    client, factory, actor, source, row, _service = dashboard
+    data = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/data")
+    assert data.json()["blocks"]["$.blocks[0]"]["fields"]["value"] == 750
+    # The new revision lacks the queried column: the viewer shows the last good value.
+    await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=b'{"other":1}',
+        filename="state.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=source.artifact_id,
+    )
+    data = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/data")
+    assert data.json()["blocks"]["$.blocks[0]"]["status"] == "stale"
+    response = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/download-live.html")
+    assert response.status_code == 200
+    block = _live_app(response.text)[0]["live"]["snapshot"]["blocks"]["$.blocks[0]"]
+    assert (block["status"], block["fields"], block["error"]) == ("failed", {}, "binding_failed")
+
+
+async def test_a_live_app_never_embeds_last_good_filter_options(dashboard, live_app_build) -> None:
+    client, factory, actor, source, _row, _service = dashboard
+    authoring = await resolve_deliverable_authoring(
+        {
+            "action": "rich",
+            "payload": {
+                "title": "Options",
+                "params": {
+                    "kind": {
+                        "type": "enum",
+                        "options": {"bind": "{{ [data.state.stock] }}"},
+                    }
+                },
+                "data_sources": {"state": {"artifact": source.artifact_id}},
+                "blocks": [{"type": "select", "param": "kind", "title": "Kind"}],
+            },
+        },
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        owner_email=actor.user_email,
+        conversation_id=actor.conversation_id,
+        agent_id=actor.agent_id,
+    )
+    row = await write_deliverable_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        turn_id="options",
+        step_run_id=None,
+        authoring=authoring,
+    )
+    data = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/data")
+    assert data.json()["options"] == {"kind": [750]}
+    # The new revision cannot produce the options: the viewer keeps the last good ones.
+    await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=b'{"other":1}',
+        filename="state.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=source.artifact_id,
+    )
+    data = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/data")
+    assert data.json()["options"] == {"kind": [750]}
+    response = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/download-live.html")
+    assert response.status_code == 503
+
+
+async def test_readers_without_write_access_cannot_download_a_live_app(
+    dashboard, live_app_build
+) -> None:
+    from cognis.store.models import DocumentUserGrant, User
+
+    client, factory, actor, _source, row, _service = dashboard
+    app = client._transport.app
+    url = f"/api/v1/deliverables/{row.deliverable_id}/download-live.html"
+    app.state.current_user.role = "viewer"
+    denied = await client.get(url)
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["code"] == "live_export_denied"
+    async with factory() as session:
+        session.add(User(email="reader@example.com", role="user", is_active=True))
+        session.add(
+            DocumentUserGrant(
+                kind="deliverable",
+                lineage_id=row.lineage_id or row.deliverable_id,
+                principal_email="reader@example.com",
+                owner_email=actor.user_email,
+            )
+        )
+        await session.commit()
+    app.state.current_user = SimpleNamespace(email="reader@example.com", role="user")
+    data = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/data")
+    assert data.status_code == 200
+    assert data.headers["X-Rich-Can-Export-Live"] == "false"
+    assert (await client.get(url)).status_code == 403
 
 
 async def test_defaults_use_owner_mutation_policy_and_write_a_revision(dashboard) -> None:

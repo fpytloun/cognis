@@ -81,6 +81,7 @@ async def setup(tmp_path):
             project_id=project.project_id,
             agent_id=agent.agent_id,
             added_by="owner@test.com",
+            shared_with_members=True,
         )
         grants = {}
         conversations = {}

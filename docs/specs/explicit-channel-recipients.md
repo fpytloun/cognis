@@ -60,5 +60,38 @@ A repeated release can report a new managed binding without changing its ownersh
 Managed-channel creation adds `agent_conversation_send_controller` and
 `agent_conversation_complete` automatically. These fixed controls can appear
 in `allowed_tools`. No other tool bypasses normal availability and
-authorization checks. `expires_at` must be timezone-aware, in the future, and
+authorization checks.
+
+The creator grants tools with `allowed_tools`, `step_profile_id`, or both; the
+grant is their union. A grantable tool is an inventory tool that both the
+creating turn (its agent permissions and hard profile scope) and the target
+agent may call (its permissions and its own tool selection, including disabled
+and builtin-allowlist rules), or `write_deliverable` / `attach_artifact` when the creating
+turn exposes them. An explicit entry outside that set, or a memory tool other
+than search, fails the whole creation. A profile's tool rules select from the
+same set, and memory tools other than search are dropped. The result is
+resolved once into the immutable stable-ID allowlist; `step_profile_id` is kept
+in the snapshot as provenance only, so later profile edits or deletion never
+change an existing channel. Every granted tool is exposed directly to the
+channel agent, which has no discovery tools. Filesystem tools are granted
+whole: path limits belong in the objective, executor workspace, or Intaris
+policy, not in the allowlist. `expires_at` must be timezone-aware, in the future, and
 no more than 30 days away.
+
+The two fixed controls and the grantable execution-contract tools are decided
+by the channel grant alone, at exposure and at dispatch: a hard profile of
+the target agent cannot remove the controls, and an ungranted
+`write_deliverable` or `attach_artifact` call is rejected before its handler.
+
+Documents a channel writes stay managed outputs (fenced from project readers,
+Library sharing, explicit sends and other conversations) with one exception:
+the managed final delivery of a Cognis app channel sends the channel's own
+document to that binding's participant. The participant then receives it as a
+shared document (the turn's own message beside it, and a person read grant like
+Library sharing, which the owner can revoke); only that participant's grant
+opens channel revisions, so a lineage grant the owner later gives anyone else
+does not. The grant covers the lineage, so while it stays active the
+participant can also open later revisions the channel writes before they are
+delivered. External channels receive the deliverable's channel projection, as
+for a regular channel turn. The owner cannot share a channel output with anyone
+new until a regular chat publishes it.

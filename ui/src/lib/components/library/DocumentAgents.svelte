@@ -140,7 +140,7 @@
 </section>
 
 {#if open}
-  <BlockingDialog label="Share with agents" onClose={close} dismissible={!busy} backdropDismissible={!dirty} panelClass="max-w-xl" bodyClass="space-y-4">
+  <BlockingDialog label="Share with agents" onClose={close} dismissible={!busy} backdropDismissible={!dirty} class="z-[2147483100]" panelClass="max-w-xl" bodyClass="space-y-4">
     {#snippet header()}
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0"><h2 class="text-lg font-semibold text-strong">Share with agents</h2><p class="mt-1 truncate text-sm text-muted">{item.title || 'Untitled document'}</p></div>

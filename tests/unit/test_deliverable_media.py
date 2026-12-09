@@ -1191,6 +1191,7 @@ async def test_custom_source_of_unpublished_managed_output_stays_with_its_owner(
             project_id=project.project_id,
             agent_id="agent-grandchild",
             added_by="owner@example.com",
+            shared_with_members=True,
         )
         await create_project_grant(
             session,

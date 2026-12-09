@@ -17,8 +17,10 @@
 # schedules of the journal whose prechecks are bypassed; precheck_bypassed lists the ones \
 # still bypassed. Use dry_run first (it also previews a new journal). Existing journals must \
 # be on schema 2 (journal_migrate). Checks are added with journal_add_check. triage_rules \
-# sets the user's own triage rules that the handler applies to triage items; a journal whose \
-# guard view is older than this skill's gets the current one."""
+# sets the user's own triage rules that the handler applies to triage items. review turns the \
+# optional weekly improvement review (workflow journal-review) on or off; omitted, an \
+# existing review schedule stays as it is. A journal whose guard or views (v_export_markdown, \
+# v_notice) are older than this skill's gets the current ones."""
 # side_effects = true
 # tools = [
 #   "builtin:data_sql",
@@ -37,9 +39,11 @@
 #   "schema/v2.sql",
 #   "schema/guard.sql",
 #   "schema/export.sql",
+#   "schema/notice.sql",
 #   "workflows/journal-handler.json",
 #   "workflows/journal-collect.json",
 #   "workflows/journal-export.json",
+#   "workflows/journal-review.json",
 #   "programs/collect.py",
 #   "tools/journal_export.cognis.py",
 #   "dashboard/dashboard.rich.json",
@@ -69,6 +73,15 @@
 # type = "array"
 # minItems = 1
 # items = { type = "object", required = ["agent_id"], additionalProperties = false, properties.agent_id = { type = "string", pattern = "^[a-z0-9_-]+$" }, properties.active_days = { type = "array", items = { type = "integer", minimum = 1, maximum = 7 }, minItems = 1, description = "ISO weekdays the handler works (new schedule: all). Omit to keep the current ones." } }
+#
+# [parameters.properties.review]
+# type = "object"
+# required = ["enabled"]
+# additionalProperties = false
+# description = "Weekly improvement review: the agent turns the journal's evidence of the last 7 days into at most 3 proposals (decision items for the owner) and changes nothing itself. Omit to keep the current review schedule as it is (or have none)."
+# properties.enabled = { type = "boolean", description = "true creates or enables the review schedule; false disables it." }
+# properties.cron = { type = "string", description = "Review cron in the journal's timezone (new one: 0 18 * * 0, Sundays 18:00). Omit to keep the current cron." }
+# properties.agent_id = { type = "string", pattern = "^[a-z0-9_-]+$", description = "Agent that runs the review and handles its proposals; default the current review agent, else the collector." }
 #
 # [output_schema]
 # type = "object"
@@ -148,6 +161,7 @@ if created_journal and not dry_run:
         sql=[
             assets["schema/guard.sql"],
             assets["schema/export.sql"],
+            assets["schema/notice.sql"],
             "INSERT INTO j.meta VALUES ('schema_version', '2'), ('timezone', $tz), "
             "('quiet_hours', '22-7'), ('check_failure_limit', '5'), ('allowed_tools', '[]')",
         ],
@@ -160,7 +174,10 @@ ids = {
     "handler": "journal-handler-" + hashlib.sha256(owner_email.encode()).hexdigest()[:12],
     "collect": "journal-collect-" + key,
     "export": "journal-export-" + key,
+    "review": "journal-review-" + key,
 }
+review = inputs.get("review")
+VIEWS = ["schema/export.sql", "schema/notice.sql"]
 
 # 2. Settings and canonical check tools, in one commit.
 if planned_journal:
@@ -205,6 +222,8 @@ desired_meta = {
     "allowed_tools": json.dumps(canonical_allowed),
     # The guard view is installed with the journal; a newer skill's guard replaces it.
     "guard_digest": digest(assets["schema/guard.sql"]),
+    # Likewise the read views; CREATE OR REPLACE keeps them in step with the skill.
+    "views_digest": digest([assets[name] for name in VIEWS]),
 }
 if "triage_rules" in inputs:
     desired_meta["triage_rules"] = inputs["triage_rules"].strip()
@@ -228,6 +247,8 @@ if inputs.get("dashboard", True) and not dashboard_ref:
         meta_changes["dashboard"] = dashboard_ref
 if (meta_changes or renames) and not dry_run:
     statements = [assets["schema/guard.sql"]] if "guard_digest" in meta_changes else []
+    if "views_digest" in meta_changes:
+        statements += [assets[name] for name in VIEWS]
     params = {}
     for index, (old, new) in enumerate(renames.items()):
         params[f"old{index}"], params[f"new{index}"] = old, new
@@ -250,24 +271,6 @@ if (meta_changes or renames) and not dry_run:
         expected={"j": head},
     )
 
-# 3. Write access for the handler agents and the collector.
-writers = set()
-if not planned_journal:
-    access = (await cognis.tools.artifact_share(content_ref=journal, action="get")).data
-    writers = {
-        agent["agent_id"]
-        for agent in access["agents"]
-        if "write" in (agent.get("explicit_permission"), agent.get("inherited_permission"))
-    }
-    writers.add(access.get("owner_agent_id"))
-for agent_id in sorted({item["agent_id"] for item in handlers} | {collector}):
-    if agent_id not in writers:
-        change("grant", agent_id, "write")
-        if not dry_run:
-            await cognis.tools.artifact_share(
-                content_ref=journal, action="grant", agent_id=agent_id, permission="write"
-            )
-
 # The owner's schedules of this journal. A schedule keeps its settings unless
 # an input names them: an omitted cron or active_days is not a reset.
 listed = await cognis.tools.manage_schedules(action="list")
@@ -283,9 +286,40 @@ def journal_schedules(rows):
     ]
 
 
-export_schedules = [
-    row for row in journal_schedules(existing) if row.get("workflow_id") == ids["export"]
-]
+def of(role):
+    return [row for row in journal_schedules(existing) if row.get("workflow_id") == ids[role]]
+
+
+export_schedules = of("export")
+review_schedules = of("review")
+review_agent = None
+if review and review["enabled"]:
+    review_agent = (
+        review.get("agent_id")
+        or next((row["agent_id"] for row in review_schedules if row.get("enabled")), None)
+        or collector
+    )
+
+# 3. Write access for the handler agents, the collector and the review agent.
+writers = set()
+if not planned_journal:
+    access = (await cognis.tools.artifact_share(content_ref=journal, action="get")).data
+    writers = {
+        agent["agent_id"]
+        for agent in access["agents"]
+        if "write" in (agent.get("explicit_permission"), agent.get("inherited_permission"))
+    }
+    writers.add(access.get("owner_agent_id"))
+agents = {item["agent_id"] for item in handlers} | {collector}
+if review_agent:
+    agents.add(review_agent)
+for agent_id in sorted(agents):
+    if agent_id not in writers:
+        change("grant", agent_id, "write")
+        if not dry_run:
+            await cognis.tools.artifact_share(
+                content_ref=journal, action="grant", agent_id=agent_id, permission="write"
+            )
 
 # 4. Workflows, keyed by a digest tag so an unchanged template writes nothing.
 # The collect program may call only the tools of enabled checks: a tool listed
@@ -299,6 +333,8 @@ if inputs.get("export_target") or export_schedules:
     export = json.loads(assets["workflows/journal-export.json"])
     export["steps"][0]["program"]["code"] = assets["tools/journal_export.cognis.py"]
     templates["export"] = export
+if review_agent or review_schedules:
+    templates["review"] = json.loads(assets["workflows/journal-review.json"])
 for role, definition in templates.items():
     definition = {**definition, "workflow_id": ids[role]}
     tag = "cognis-journal:" + digest(definition)
@@ -362,6 +398,21 @@ if inputs.get("export_target"):
             "vars": {"journal": journal, "export": inputs["export_target"]},
         }
     )
+if review_agent:
+    # review.enabled turns the schedule on; other review schedules of the journal
+    # (another agent's) are disabled below.
+    desired.append(
+        {
+            "name": "Journal review",
+            "workflow_id": ids["review"],
+            "agent_id": review_agent,
+            "cron_expr": review.get("cron"),
+            "default_cron": "0 18 * * 0",
+            "trigger_lineages": [],
+            "vars": {"journal": journal},
+            "enable": True,
+        }
+    )
 common = {
     "schedule_type": "cron",
     "timezone": tz,
@@ -373,6 +424,7 @@ disabled = []
 for want in desired:
     default_cron = want.pop("default_cron")
     default_vars = want.pop("default_vars", {})
+    enable = want.pop("enable", False)
     want = {**common, **want}
     match = next(
         (
@@ -408,6 +460,8 @@ for want in desired:
         **{name: value for name, value in want["vars"].items() if value is not None},
     }
     diff = {name: value for name, value in want.items() if match.get(name) != value}
+    if enable and not match.get("enabled"):
+        diff["enabled"] = True
     if match.get("creation_origin") not in GRANTING:
         change("schedule", match["schedule_id"], "repair_provenance")
         diff.setdefault("precheck", True)
@@ -417,16 +471,18 @@ for want in desired:
             await cognis.tools.manage_schedules(
                 action="update", schedule_id=match["schedule_id"], **diff
             )
-    if not match.get("enabled"):
+    if not diff.get("enabled", match.get("enabled")):
         disabled.append(match["schedule_id"])
 
 # Other schedules of this journal (an export schedule without export_target, a
 # handler or collector no longer listed) are kept as they are: only an explicit
-# export_cron and a provenance repair touch them.
+# export_cron, a review input and a provenance repair touch them.
 for row in mine:
     if row["schedule_id"] in matched:
         continue
     diff = {}
+    if review and row.get("workflow_id") == ids["review"] and row.get("enabled"):
+        diff["enabled"] = False
     if (
         row.get("workflow_id") == ids["export"]
         and inputs.get("export_cron")
@@ -442,7 +498,7 @@ for row in mine:
             await cognis.tools.manage_schedules(
                 action="update", schedule_id=row["schedule_id"], **diff
             )
-    if not row.get("enabled"):
+    if not diff.get("enabled", row.get("enabled")):
         disabled.append(row["schedule_id"])
 
 for schedule_id in inputs.get("disable_schedules") or []:

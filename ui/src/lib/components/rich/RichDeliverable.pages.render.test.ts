@@ -212,17 +212,68 @@ it('evaluates only the shown page, reuses loaded pages and reloads them after a 
   expect(await screen.findByText('100')).toBeVisible();
 });
 
-it('static export includes every page and every tab panel without navigation', async () => {
-  render(RichDeliverable, { props: { surface: 'standalone', exportMode: true, payload: {
+it('offline HTML navigates document pages but keeps authored tab panels expanded and live controls hidden', async () => {
+  history.replaceState({}, '', '/dashboard#data');
+  render(RichDeliverable, { props: { instanceId: id, surface: 'standalone', exportMode: true, payload: {
     title: 'Export', pages: [
       { id: 'overview', title: 'Overview', blocks: [{ type: 'markdown', content: 'First page.' }] },
       { id: 'data', title: 'Data', blocks: [{ type: 'tabs', items: [
         { title: 'Alpha', content: 'First alternative.' }, { title: 'Beta', content: 'Second alternative.' },
-      ] }] },
+      ] }, { type: 'actions', items: [{ run: 'refresh', label: 'Refresh ledger' }] }] },
     ],
+    actions: { refresh: { label: 'Refresh ledger' } },
+    chat: {},
   } } });
-  expect(await screen.findByText('First page.')).toBeVisible();
+  const pages = await screen.findByRole('tablist', { name: 'Document pages' });
+  expect(within(pages).getByRole('tab', { name: 'Data' })).toHaveAttribute('aria-selected', 'true');
   expect(await screen.findByText('First alternative.')).toBeVisible();
   expect(screen.getByText('Second alternative.')).toBeVisible();
-  expect(screen.queryByRole('tablist')).toBeNull();
+  expect(screen.queryByText('First page.')).not.toBeInTheDocument();
+  expect(screen.getAllByRole('tablist')).toEqual([pages]);
+  expect(screen.queryByRole('button', { name: /refresh ledger|document actions|chat|comments/i })).not.toBeInTheDocument();
+
+  await fireEvent.click(within(pages).getByRole('tab', { name: 'Overview' }));
+  expect(location.hash).toBe('#overview');
+  const panel = await screen.findByRole('tabpanel', { name: 'Overview' });
+  expect(await within(panel).findByText('First page.')).toBeVisible();
+  expect(screen.queryByText('First alternative.')).not.toBeInTheDocument();
+});
+
+it('shows one localized snapshot summary instead of the filters inside a columns block', async () => {
+  render(RichDeliverable, { props: { surface: 'standalone', exportMode: true, payload: {
+    number_format: { locale: 'en-GB' },
+    params: {
+      period: { type: 'date_range', default: 'today', max_span_days: 366 },
+      rating: { type: 'enum', options: ['All', 'Rated'], default: 'Rated' },
+      buyer: { type: 'enum', options: ['Everyone'], default: 'Everyone' },
+      origin: { type: 'enum', options: ['Kenya'], multiple: true, default: ['Kenya'] },
+      search: { type: 'text', default: '', max_length: 80 },
+      rated: { type: 'boolean', default: false },
+    },
+    pages: [{ id: 'coffee', title: 'Coffee', blocks: [{ type: 'columns', blocks: [
+      { type: 'date_range', title: 'Period', param: 'period', value: ['2025-12-08T00:00:00+01:00', '2026-12-08T00:00:00+01:00'] },
+      { type: 'select', label: 'Rating', param: 'rating', value: 'All' },
+      { type: 'select', title: 'Bought by', param: 'buyer' },
+      { type: 'search', title: 'Find coffee', param: 'search' },
+      { type: 'select', title: 'Origin', param: 'origin', value: [] },
+      { type: 'toggle', title: 'Rated only', param: 'rated' },
+    ] }] }],
+  } } });
+  const panel = await screen.findByRole('tabpanel', { name: 'Coffee' });
+  expect(within(panel).getByText('Snapshot · Period: 8 Dec 2025 – 7 Dec 2026 · Rating: All · Bought by: Everyone · Rated only: Off')).toBeVisible();
+  expect(within(panel).queryByRole('searchbox')).toBeNull();
+  expect(within(panel).queryByText('Origin')).toBeNull();
+});
+
+it('keeps the document-wide Markdown fallback out of a page with only the shared header', async () => {
+  render(RichDeliverable, { props: {
+    surface: 'standalone', exportMode: true, content: 'Second page body from the document fallback.',
+    payload: { pages: [
+      { id: 'overview', title: 'Overview', blocks: [{ type: 'hero', title: 'Dashboard heading' }] },
+      { id: 'data', title: 'Data', blocks: [{ type: 'markdown', content: 'Second page body.' }] },
+    ] },
+  } });
+  expect(await screen.findByRole('heading', { name: 'Dashboard heading' })).toBeVisible();
+  expect(await screen.findByRole('tabpanel', { name: 'Overview' })).toBeInTheDocument();
+  expect(screen.queryByText(/Second page body/)).not.toBeInTheDocument();
 });

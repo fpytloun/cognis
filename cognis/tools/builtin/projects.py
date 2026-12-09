@@ -284,15 +284,18 @@ DETACH_WORKFLOW_FROM_PROJECT_TOOL = _tool(
 ASSIGN_AGENT_TO_PROJECT_TOOL = _tool(
     "assign_agent_to_project",
     "Assign one of the user's own primary agents to a project, or update its assignment. "
-    "Assignment shares the agent with every project member, usable only inside that project. "
+    "Assignment lets the agent work with project content. "
     "is_default=true classifies the agent's channel, main, and direct chats as project work. "
-    "executor_scope chooses whose executor members use: owner_executor (the agent owner's "
-    "executor and credentials) or grantee_executor (each member brings their own). "
+    "shared_with_members=true also lets every project member use the agent inside that "
+    "project (new assignments are not shared). executor_scope chooses whose executor members "
+    "use: owner_executor (the agent owner's executor and credentials) or grantee_executor "
+    "(each member brings their own). "
     "Requires the manager role and agent ownership; only do this when the user asks.",
     {
         "project_id": _PROJECT_ID,
         "agent_id": {"type": "string"},
         "is_default": {"type": "boolean"},
+        "shared_with_members": {"type": "boolean"},
         "executor_scope": {"type": "string", "enum": ["owner_executor", "grantee_executor"]},
     },
     ["project_id", "agent_id"],
@@ -509,7 +512,7 @@ def build_project_tool_handlers(
             row = await _require_role(session, str(arguments["project_id"]), user_email, "view")
             sources = await list_project_sources(session, row.project_id)
             workflow_ids = await list_project_workflow_ids(session, row.project_id)
-            agents = await list_project_agents(session, row.project_id)
+            agents = await list_project_agents(session, row.project_id, viewer_email=user_email)
             knowledgebases = await list_project_knowledgebases(
                 session, user_email=user_email, project_id=row.project_id
             )
@@ -708,6 +711,7 @@ def build_project_tool_handlers(
                 added_by=user_email,
                 executor_scope=arguments.get("executor_scope"),
                 is_default=arguments.get("is_default"),
+                shared_with_members=arguments.get("shared_with_members"),
             )
             await session.commit()
             await session.refresh(assignment)

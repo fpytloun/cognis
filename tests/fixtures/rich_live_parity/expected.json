@@ -1,0 +1,1978 @@
+{
+ "cases": [
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": null,
+     "fields": {
+      "delta": 100.0,
+      "delta_detail": "of 352.84",
+      "tone": "positive",
+      "value": 352.84
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "sparkline": [
+       {
+        "x": "2025-12-30",
+        "y": 3
+       },
+       {
+        "x": "2026-01-14",
+        "y": 5
+       },
+       {
+        "x": "2026-02-20",
+        "y": 1
+       },
+       {
+        "x": "2026-03-01",
+        "y": 8
+       },
+       {
+        "x": "2026-03-14",
+        "y": 2
+       }
+      ],
+      "value": 18
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "value": 3
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": null,
+     "fields": {
+      "value": null
+     },
+     "status": "empty"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "North",
+        "points": [
+         {
+          "x": "2025-12",
+          "y": 120.5
+         },
+         {
+          "x": "2026-02",
+          "y": 42.25
+         },
+         {
+          "x": "2026-03",
+          "y": 99.99
+         }
+        ]
+       },
+       {
+        "label": "South",
+        "points": [
+         {
+          "x": "2026-01",
+          "y": 80.0
+         },
+         {
+          "x": "2026-03",
+          "y": 10.1
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "",
+        "points": [
+         {
+          "x": "Closed",
+          "y": 2
+         },
+         {
+          "x": "Open",
+          "y": 3
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "archived": false,
+        "booked": "2025-12-30",
+        "code": "X1",
+        "created": "2025-12-30T08:15:00",
+        "id": 1,
+        "owner": "Ann",
+        "status": "Open",
+        "tags": "a,b",
+        "units": 3
+       },
+       {
+        "amount": 10.1,
+        "archived": false,
+        "booked": "2026-03-01",
+        "code": null,
+        "created": "2026-03-01T00:00:00",
+        "id": 4,
+        "owner": "Dana",
+        "status": "Open",
+        "tags": "c",
+        "units": 8
+       },
+       {
+        "amount": 99.99,
+        "archived": false,
+        "booked": "2026-03-14",
+        "code": "Z9",
+        "created": "2026-03-14T18:30:00",
+        "id": 5,
+        "owner": "Anna",
+        "status": "Open",
+        "tags": "a",
+        "units": 2
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "label": "Ann",
+        "value": 12.5
+       },
+       {
+        "label": "Ben",
+        "value": null
+       },
+       {
+        "label": "O'Brien",
+        "value": 7.25
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "query_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "supplied": {}
+  },
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": null,
+     "fields": {
+      "delta": 43.2,
+      "delta_detail": "of 352.84",
+      "tone": "positive",
+      "value": 152.34
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "sparkline": [
+       {
+        "x": "2025-12-30",
+        "y": 3
+       },
+       {
+        "x": "2026-01-14",
+        "y": 5
+       },
+       {
+        "x": "2026-02-20",
+        "y": 1
+       },
+       {
+        "x": "2026-03-01",
+        "y": 8
+       },
+       {
+        "x": "2026-03-14",
+        "y": 2
+       }
+      ],
+      "value": 18
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "value": 3
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": null,
+     "fields": {
+      "value": null
+     },
+     "status": "empty"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "North",
+        "points": [
+         {
+          "x": "2025-12",
+          "y": 120.5
+         },
+         {
+          "x": "2026-02",
+          "y": 42.25
+         },
+         {
+          "x": "2026-03",
+          "y": 99.99
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "",
+        "points": [
+         {
+          "x": "Closed",
+          "y": 2
+         },
+         {
+          "x": "Open",
+          "y": 3
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "archived": false,
+        "booked": "2025-12-30",
+        "code": "X1",
+        "created": "2025-12-30T08:15:00",
+        "id": 1,
+        "owner": "Ann",
+        "status": "Open",
+        "tags": "a,b",
+        "units": 3
+       },
+       {
+        "amount": 99.99,
+        "archived": false,
+        "booked": "2026-03-14",
+        "code": "Z9",
+        "created": "2026-03-14T18:30:00",
+        "id": 5,
+        "owner": "Anna",
+        "status": "Open",
+        "tags": "a",
+        "units": 2
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "label": "Ann",
+        "value": 12.5
+       },
+       {
+        "label": "Ben",
+        "value": null
+       },
+       {
+        "label": "O'Brien",
+        "value": 7.25
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-02-14T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [
+     "North"
+    ],
+    "search": "an",
+    "status": "Open"
+   },
+   "query_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-02-14T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [
+     "North"
+    ],
+    "search": "an",
+    "status": "Open"
+   },
+   "supplied": {
+    "period": "last_30_days",
+    "region": [
+     "North"
+    ],
+    "search": "an"
+   }
+  },
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": null,
+     "fields": {
+      "delta": 22.7,
+      "delta_detail": "of 352.84",
+      "tone": "warning",
+      "value": 80.0
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "sparkline": [
+       {
+        "x": "2025-12-30",
+        "y": 3
+       },
+       {
+        "x": "2026-01-14",
+        "y": 5
+       },
+       {
+        "x": "2026-02-20",
+        "y": 1
+       },
+       {
+        "x": "2026-03-01",
+        "y": 8
+       },
+       {
+        "x": "2026-03-14",
+        "y": 2
+       }
+      ],
+      "value": 16
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "value": 3
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": null,
+     "fields": {
+      "value": null
+     },
+     "status": "empty"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "North",
+        "points": [
+         {
+          "x": "2025-12",
+          "y": 120.5
+         },
+         {
+          "x": "2026-02",
+          "y": 42.25
+         },
+         {
+          "x": "2026-03",
+          "y": 99.99
+         }
+        ]
+       },
+       {
+        "label": "South",
+        "points": [
+         {
+          "x": "2026-01",
+          "y": 80.0
+         },
+         {
+          "x": "2026-03",
+          "y": 10.1
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "",
+        "points": [
+         {
+          "x": "Closed",
+          "y": 2
+         },
+         {
+          "x": "Open",
+          "y": 3
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 80.0,
+        "archived": false,
+        "booked": "2026-01-14",
+        "code": "Y2",
+        "created": "2026-01-14T23:59:59.123456",
+        "id": 2,
+        "owner": "O'Brien",
+        "status": "Closed",
+        "tags": null,
+        "units": 5
+       },
+       {
+        "amount": 42.25,
+        "archived": true,
+        "booked": "2026-02-20",
+        "code": null,
+        "created": "2026-02-20T12:00:00",
+        "id": 3,
+        "owner": "Ben",
+        "status": "Closed",
+        "tags": null,
+        "units": 1
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "label": "Ann",
+        "value": 12.5
+       },
+       {
+        "label": "Ben",
+        "value": null
+       },
+       {
+        "label": "O'Brien",
+        "value": 7.25
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": false,
+    "minimum": 3,
+    "period": [
+     "2026-01-01T00:00:00+01:00",
+     "2026-02-01T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Closed"
+   },
+   "query_params": {
+    "archived": false,
+    "minimum": 3,
+    "period": [
+     "2026-01-01T00:00:00+01:00",
+     "2026-02-01T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Closed"
+   },
+   "supplied": {
+    "minimum": 3,
+    "period": [
+     "2026-01-01",
+     "2026-02-01"
+    ],
+    "status": "Closed"
+   }
+  },
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": null,
+     "fields": {
+      "delta": 100.0,
+      "delta_detail": "of 352.84",
+      "tone": "positive",
+      "value": 352.84
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "sparkline": [
+       {
+        "x": "2025-12-30",
+        "y": 3
+       },
+       {
+        "x": "2026-01-14",
+        "y": 5
+       },
+       {
+        "x": "2026-02-20",
+        "y": 1
+       },
+       {
+        "x": "2026-03-01",
+        "y": 8
+       },
+       {
+        "x": "2026-03-14",
+        "y": 2
+       }
+      ],
+      "value": 1
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "value": 3
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": null,
+     "fields": {
+      "value": null
+     },
+     "status": "empty"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": "no_data_for_selection",
+     "fields": {},
+     "status": "empty"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "",
+        "points": [
+         {
+          "x": "Closed",
+          "y": 2
+         },
+         {
+          "x": "Open",
+          "y": 3
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": "no_data_for_selection",
+     "fields": {},
+     "status": "empty"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "label": "Ann",
+        "value": 12.5
+       },
+       {
+        "label": "Ben",
+        "value": null
+       },
+       {
+        "label": "O'Brien",
+        "value": 7.25
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [
+    "region"
+   ],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": true,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [
+     "Nowhere"
+    ],
+    "search": "",
+    "status": "Open"
+   },
+   "query_params": {
+    "archived": true,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [
+     "Nowhere"
+    ],
+    "search": "",
+    "status": "Open"
+   },
+   "supplied": {
+    "archived": true,
+    "region": [
+     "Nowhere"
+    ]
+   }
+  },
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": null,
+     "fields": {
+      "delta": 65.8,
+      "delta_detail": "of 352.84",
+      "tone": "positive",
+      "value": 232.34
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "sparkline": [
+       {
+        "x": "2025-12-30",
+        "y": 3
+       },
+       {
+        "x": "2026-01-14",
+        "y": 5
+       },
+       {
+        "x": "2026-02-20",
+        "y": 1
+       },
+       {
+        "x": "2026-03-01",
+        "y": 8
+       },
+       {
+        "x": "2026-03-14",
+        "y": 2
+       }
+      ],
+      "value": 18
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "value": 3
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": null,
+     "fields": {
+      "value": null
+     },
+     "status": "empty"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "North",
+        "points": [
+         {
+          "x": "2025-12",
+          "y": 120.5
+         },
+         {
+          "x": "2026-02",
+          "y": 42.25
+         },
+         {
+          "x": "2026-03",
+          "y": 99.99
+         }
+        ]
+       },
+       {
+        "label": "South",
+        "points": [
+         {
+          "x": "2026-01",
+          "y": 80.0
+         },
+         {
+          "x": "2026-03",
+          "y": 10.1
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "",
+        "points": [
+         {
+          "x": "Closed",
+          "y": 2
+         },
+         {
+          "x": "Open",
+          "y": 3
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "rows": []
+     },
+     "status": "empty"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "label": "Ann",
+        "value": 12.5
+       },
+       {
+        "label": "Ben",
+        "value": null
+       },
+       {
+        "label": "O'Brien",
+        "value": 7.25
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-01-01T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [
+     "South",
+     "North"
+    ],
+    "search": "O'Brien",
+    "status": "Open"
+   },
+   "query_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-01-01T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [
+     "South",
+     "North"
+    ],
+    "search": "O'Brien",
+    "status": "Open"
+   },
+   "supplied": {
+    "period": "this_year",
+    "region": [
+     "South",
+     "North"
+    ],
+    "search": "O'Brien"
+   }
+  },
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": null,
+     "fields": {
+      "delta": 56.8,
+      "delta_detail": "of 352.84",
+      "tone": "positive",
+      "value": 200.5
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "sparkline": [
+       {
+        "x": "2025-12-30",
+        "y": 3
+       },
+       {
+        "x": "2026-01-14",
+        "y": 5
+       },
+       {
+        "x": "2026-02-20",
+        "y": 1
+       },
+       {
+        "x": "2026-03-01",
+        "y": 8
+       },
+       {
+        "x": "2026-03-14",
+        "y": 2
+       }
+      ],
+      "value": 18
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "value": 3
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": null,
+     "fields": {
+      "value": null
+     },
+     "status": "empty"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "North",
+        "points": [
+         {
+          "x": "2025-12",
+          "y": 120.5
+         },
+         {
+          "x": "2026-02",
+          "y": 42.25
+         },
+         {
+          "x": "2026-03",
+          "y": 99.99
+         }
+        ]
+       },
+       {
+        "label": "South",
+        "points": [
+         {
+          "x": "2026-01",
+          "y": 80.0
+         },
+         {
+          "x": "2026-03",
+          "y": 10.1
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "",
+        "points": [
+         {
+          "x": "Closed",
+          "y": 2
+         },
+         {
+          "x": "Open",
+          "y": 3
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "archived": false,
+        "booked": "2025-12-30",
+        "code": "X1",
+        "created": "2025-12-30T08:15:00",
+        "id": 1,
+        "owner": "Ann",
+        "status": "Open",
+        "tags": "a,b",
+        "units": 3
+       },
+       {
+        "amount": 10.1,
+        "archived": false,
+        "booked": "2026-03-01",
+        "code": null,
+        "created": "2026-03-01T00:00:00",
+        "id": 4,
+        "owner": "Dana",
+        "status": "Open",
+        "tags": "c",
+        "units": 8
+       },
+       {
+        "amount": 99.99,
+        "archived": false,
+        "booked": "2026-03-14",
+        "code": "Z9",
+        "created": "2026-03-14T18:30:00",
+        "id": 5,
+        "owner": "Anna",
+        "status": "Open",
+        "tags": "a",
+        "units": 2
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "label": "Ann",
+        "value": 12.5
+       },
+       {
+        "label": "Ben",
+        "value": null
+       },
+       {
+        "label": "O'Brien",
+        "value": 7.25
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-10-26T02:30:00+02:00",
+     "2026-02-01T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "query_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-10-26T02:30:00+02:00",
+     "2026-02-01T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "supplied": {
+    "period": [
+     "2025-10-26T02:30:00",
+     "2026-02-01"
+    ]
+   }
+  },
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": null,
+     "fields": {
+      "delta": 0.0,
+      "delta_detail": "of 352.84",
+      "tone": "warning",
+      "value": 0.0
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "sparkline": [
+       {
+        "x": "2025-12-30",
+        "y": 3
+       },
+       {
+        "x": "2026-01-14",
+        "y": 5
+       },
+       {
+        "x": "2026-02-20",
+        "y": 1
+       },
+       {
+        "x": "2026-03-01",
+        "y": 8
+       },
+       {
+        "x": "2026-03-14",
+        "y": 2
+       }
+      ],
+      "value": 18
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "value": 3
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": null,
+     "fields": {
+      "value": null
+     },
+     "status": "empty"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "North",
+        "points": [
+         {
+          "x": "2025-12",
+          "y": 120.5
+         },
+         {
+          "x": "2026-02",
+          "y": 42.25
+         },
+         {
+          "x": "2026-03",
+          "y": 99.99
+         }
+        ]
+       },
+       {
+        "label": "South",
+        "points": [
+         {
+          "x": "2026-01",
+          "y": 80.0
+         },
+         {
+          "x": "2026-03",
+          "y": 10.1
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "",
+        "points": [
+         {
+          "x": "Closed",
+          "y": 2
+         },
+         {
+          "x": "Open",
+          "y": 3
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "archived": false,
+        "booked": "2025-12-30",
+        "code": "X1",
+        "created": "2025-12-30T08:15:00",
+        "id": 1,
+        "owner": "Ann",
+        "status": "Open",
+        "tags": "a,b",
+        "units": 3
+       },
+       {
+        "amount": 10.1,
+        "archived": false,
+        "booked": "2026-03-01",
+        "code": null,
+        "created": "2026-03-01T00:00:00",
+        "id": 4,
+        "owner": "Dana",
+        "status": "Open",
+        "tags": "c",
+        "units": 8
+       },
+       {
+        "amount": 99.99,
+        "archived": false,
+        "booked": "2026-03-14",
+        "code": "Z9",
+        "created": "2026-03-14T18:30:00",
+        "id": 5,
+        "owner": "Anna",
+        "status": "Open",
+        "tags": "a",
+        "units": 2
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "label": "Ann",
+        "value": 12.5
+       },
+       {
+        "label": "Ben",
+        "value": null
+       },
+       {
+        "label": "O'Brien",
+        "value": 7.25
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-03-29T02:30:00+01:00",
+     "2026-03-30T02:00:00+02:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "query_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-03-29T03:30:00+02:00",
+     "2026-03-30T02:00:00+02:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "supplied": {
+    "period": [
+     "2026-03-29T02:30:00",
+     "2026-03-30T00:00:00Z"
+    ]
+   }
+  },
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": null,
+     "fields": {
+      "delta": 22.7,
+      "delta_detail": "of 352.84",
+      "tone": "warning",
+      "value": 80.0
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "sparkline": [
+       {
+        "x": "2025-12-30",
+        "y": 3
+       },
+       {
+        "x": "2026-01-14",
+        "y": 5
+       },
+       {
+        "x": "2026-02-20",
+        "y": 1
+       },
+       {
+        "x": "2026-03-01",
+        "y": 8
+       },
+       {
+        "x": "2026-03-14",
+        "y": 2
+       }
+      ],
+      "value": 18
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "value": 3
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": null,
+     "fields": {
+      "value": null
+     },
+     "status": "empty"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "North",
+        "points": [
+         {
+          "x": "2025-12",
+          "y": 120.5
+         },
+         {
+          "x": "2026-02",
+          "y": 42.25
+         },
+         {
+          "x": "2026-03",
+          "y": 99.99
+         }
+        ]
+       },
+       {
+        "label": "South",
+        "points": [
+         {
+          "x": "2026-01",
+          "y": 80.0
+         },
+         {
+          "x": "2026-03",
+          "y": 10.1
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": null,
+     "fields": {
+      "series": [
+       {
+        "label": "",
+        "points": [
+         {
+          "x": "Closed",
+          "y": 2
+         },
+         {
+          "x": "Open",
+          "y": 3
+         }
+        ]
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "archived": false,
+        "booked": "2025-12-30",
+        "code": "X1",
+        "created": "2025-12-30T08:15:00",
+        "id": 1,
+        "owner": "Ann",
+        "status": "Open",
+        "tags": "a,b",
+        "units": 3
+       },
+       {
+        "amount": 10.1,
+        "archived": false,
+        "booked": "2026-03-01",
+        "code": null,
+        "created": "2026-03-01T00:00:00",
+        "id": 4,
+        "owner": "Dana",
+        "status": "Open",
+        "tags": "c",
+        "units": 8
+       },
+       {
+        "amount": 99.99,
+        "archived": false,
+        "booked": "2026-03-14",
+        "code": "Z9",
+        "created": "2026-03-14T18:30:00",
+        "id": 5,
+        "owner": "Anna",
+        "status": "Open",
+        "tags": "a",
+        "units": 2
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "label": "Ann",
+        "value": 12.5
+       },
+       {
+        "label": "Ben",
+        "value": null
+       },
+       {
+        "label": "O'Brien",
+        "value": 7.25
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-01-02T05:30:00+01:00",
+     "2026-02-01T00:00:00.250000+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "query_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-01-02T05:30:00+01:00",
+     "2026-02-01T00:00:00.250000+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "supplied": {
+    "period": [
+     "2026-01-01T23:30:00-05:00",
+     "2026-02-01T00:00:00.25"
+    ]
+   }
+  },
+  {
+   "blocks": {
+    "$.pages[0].blocks[1].blocks[0]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[0].blocks[1].blocks[1]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[0].blocks[1].blocks[2]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[0].blocks[1].blocks[3]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[0].blocks[2]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[0].blocks[3]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[1]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[2]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[3]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    }
+   },
+   "default_params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2025-12-16T00:00:00+01:00",
+     "2026-03-16T00:00:00+01:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "invalid_params": [],
+   "options": {
+    "region": [
+     "North",
+     "South"
+    ],
+    "status": [
+     "Open",
+     "Closed"
+    ]
+   },
+   "params": {
+    "archived": false,
+    "minimum": 1,
+    "period": [
+     "2026-03-29T02:30:00+01:00",
+     "2026-03-29T03:00:00+02:00"
+    ],
+    "region": [],
+    "search": "",
+    "status": "Open"
+   },
+   "query_params": null,
+   "supplied": {
+    "period": [
+     "2026-03-29T02:30:00",
+     "2026-03-29T03:00:00"
+    ]
+   }
+  },
+  {
+   "error": "invalid_parameters",
+   "supplied": {
+    "period": [
+     "2026-02-30",
+     "2026-03-01"
+    ]
+   }
+  },
+  {
+   "error": "invalid_parameters",
+   "supplied": {
+    "period": [
+     "2026-02-01",
+     "2026-02-01"
+    ]
+   }
+  },
+  {
+   "error": "invalid_parameters",
+   "supplied": {
+    "period": [
+     "2024-01-01",
+     "2026-01-01"
+    ]
+   }
+  }
+ ],
+ "now": "2026-03-15T10:30:00+00:00",
+ "plan": {
+  "blocks": {
+   "$.pages[0].blocks[1].blocks[0]": {
+    "binds": [],
+    "depends": [
+     "period"
+    ],
+    "queries": {
+     "value": [
+      "period"
+     ]
+    }
+   },
+   "$.pages[0].blocks[1].blocks[1]": {
+    "binds": [],
+    "depends": [
+     "archived",
+     "minimum"
+    ],
+    "queries": {
+     "sparkline": [],
+     "value": [
+      "archived",
+      "minimum"
+     ]
+    }
+   },
+   "$.pages[0].blocks[1].blocks[2]": {
+    "binds": [
+     "value"
+    ],
+    "depends": [],
+    "queries": {}
+   },
+   "$.pages[0].blocks[1].blocks[3]": {
+    "binds": [],
+    "depends": [],
+    "queries": {
+     "value": []
+    }
+   },
+   "$.pages[0].blocks[2]": {
+    "binds": [],
+    "depends": [
+     "region"
+    ],
+    "queries": {
+     "series": [
+      "region"
+     ]
+    }
+   },
+   "$.pages[0].blocks[3]": {
+    "binds": [],
+    "depends": [],
+    "queries": {
+     "series": []
+    }
+   },
+   "$.pages[1].blocks[1]": {
+    "binds": [],
+    "depends": [
+     "region",
+     "search",
+     "status"
+    ],
+    "queries": {
+     "rows": [
+      "region",
+      "search",
+      "status"
+     ]
+    }
+   },
+   "$.pages[1].blocks[2]": {
+    "binds": [],
+    "depends": [],
+    "queries": {
+     "items": []
+    }
+   },
+   "$.pages[1].blocks[3]": {
+    "binds": [],
+    "depends": [],
+    "queries": {
+     "rows": []
+    }
+   }
+  },
+  "pages": {
+   "entries": [
+    "$.pages[1].blocks[1]",
+    "$.pages[1].blocks[2]",
+    "$.pages[1].blocks[3]"
+   ],
+   "overview": [
+    "$.pages[0].blocks[1].blocks[0]",
+    "$.pages[0].blocks[1].blocks[1]",
+    "$.pages[0].blocks[1].blocks[2]",
+    "$.pages[0].blocks[1].blocks[3]",
+    "$.pages[0].blocks[2]",
+    "$.pages[0].blocks[3]"
+   ]
+  },
+  "refs": [],
+  "viewer_param": "viewer_email"
+ }
+}

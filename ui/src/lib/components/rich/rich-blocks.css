@@ -1692,6 +1692,13 @@
   }
 }
 
+:is(.rich-grid, .rich-columns) > .rich-block-list > .rich-block-anchor:has(> .rich-metric) {
+  display: flex;
+  align-self: stretch;
+  min-width: 0;
+}
+.rich-columns > .rich-block-list > .rich-block-anchor > .rich-metric { flex: 1; }
+
 .rich-kv dl {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
@@ -2322,7 +2329,8 @@ th.row-action-cell {
 }
 
 .rich-figure figcaption {
-  padding: .65rem .1rem .15rem;
+  padding: .4rem .1rem .15rem;
+  text-align: center;
   color: var(--rich-text);
   font-size: var(--rich-fs-sm);
   font-weight: var(--rich-fw-medium);
@@ -2332,6 +2340,7 @@ th.row-action-cell {
 .rich-figure-source {
   margin: 0;
   padding: .15rem .1rem 0;
+  text-align: center;
   color: var(--rich-muted);
   font-size: var(--rich-fs-xs);
 }
@@ -2516,17 +2525,19 @@ th.row-action-cell {
   color: var(--rich-text-secondary) !important;
 }
 
+/* Quoted or drafted text is neutral: the accent marks links and controls, and
+   a warm accent (Paper) must not make a draft reply read as an alert. */
 .rich-quote {
   margin: 0;
-  border-left: 3px solid var(--rich-accent);
-  border-radius: var(--rich-radius-md);
-  background: color-mix(in srgb, var(--rich-accent) 14%, var(--rich-surface-wash));
-  padding: 1rem 1.15rem;
+  border-left: 3px solid color-mix(in srgb, var(--rich-text) 30%, transparent);
+  border-radius: 0 var(--rich-radius-md) var(--rich-radius-md) 0;
+  background: var(--rich-surface-wash);
+  padding: .85rem 1.1rem;
 }
 
 .rich-quote p {
   margin: 0;
-  color: var(--rich-text-secondary);
+  color: var(--rich-text);
   font-size: var(--rich-fs-md);
   line-height: var(--rich-lh-loose);
 }
@@ -2635,6 +2646,16 @@ th.row-action-cell {
   display: inline-flex;
   align-items: center;
   gap: .35rem;
+  border: 1px solid var(--rich-accent);
+  border-radius: var(--rich-radius-md);
+  padding: .4rem .85rem;
+  color: var(--rich-accent);
+  text-decoration: none;
+  transition: background-color 150ms ease;
+}
+
+.rich-card-action h4 a:hover {
+  background: color-mix(in srgb, var(--rich-accent) 12%, transparent);
 }
 
 .rich-card-action h4 a::after {

@@ -1,0 +1,43 @@
+{
+ "title": "Live parity",
+ "timezone": "Europe/Prague",
+ "data_sources": {
+  "facts": {"artifact": "art_00000000000000000000000000000001"},
+  "ledger": {"artifact": "art_00000000000000000000000000000002"}
+ },
+ "params": {
+  "region": {"type": "enum", "multiple": true, "default": [], "options": {"bind": "{{ data.facts | map(attribute='region') | unique | sort | list }}"}},
+  "status": {"type": "enum", "default": "Open", "options": ["Open", "Closed"]},
+  "period": {"type": "date_range", "default": "last_90_days", "max_span_days": 400},
+  "search": {"type": "text", "default": "", "max_length": 80},
+  "minimum": {"type": "number", "min": 0, "max": 10, "default": 1, "integer": true},
+  "archived": {"type": "boolean", "default": false}
+ },
+ "pages": [
+  {
+   "id": "overview",
+   "title": "Overview",
+   "blocks": [
+    {"type": "hero", "title": "Ledger"},
+    {"type": "grid", "blocks": [
+     {"type": "metric", "label": "Amount", "value": {"query": "WITH cur AS (SELECT coalesce(sum(amount), 0) AS c FROM ledger.entries WHERE booked >= $period[1][1:10]::DATE AND booked < $period[2][1:10]::DATE), prev AS (SELECT coalesce(sum(amount), 0) AS p FROM ledger.entries) SELECT c AS value, CASE WHEN p > 0 THEN round(c / p * 100, 1) END AS delta, 'of ' || p::VARCHAR AS delta_detail, CASE WHEN c > 100 THEN 'positive' ELSE 'warning' END AS tone FROM cur, prev"}},
+     {"type": "metric", "label": "Units", "value": {"query": "SELECT sum(units) AS value FROM ledger.entries WHERE units >= $minimum AND archived = $archived"}, "sparkline": {"query": "SELECT strftime(booked, '%Y-%m-%d') AS x, units AS y FROM ledger.entries ORDER BY booked"}},
+     {"type": "metric", "label": "Facts", "value": {"bind": "{{ data.facts | count }}"}},
+     {"type": "metric", "label": "Nothing", "value": {"query": "SELECT amount AS value FROM ledger.entries WHERE id < 0"}}
+    ]},
+    {"type": "chart", "title": "By region", "chart_type": "bar", "spec_version": "cognis.chart.v1", "series": {"query": "SELECT strftime(booked, '%Y-%m') AS x, sum(amount) AS y, region AS series FROM ledger.entries WHERE len($region) = 0 OR list_contains($region, region) GROUP BY 1, 3 ORDER BY 1, 3"}},
+    {"type": "chart", "title": "Share", "chart_type": "donut", "spec_version": "cognis.chart.v1", "series": {"query": "SELECT status AS x, count(*) AS y FROM ledger.entries GROUP BY 1 ORDER BY 1"}}
+   ]
+  },
+  {
+   "id": "entries",
+   "title": "Entries",
+   "blocks": [
+    {"type": "search", "param": "search"},
+    {"type": "data_table", "title": "Entries", "row_key": "id", "columns": [{"key": "owner", "label": "Owner"}, {"key": "amount", "label": "Amount"}], "rows": {"query": "SELECT id, booked, created, owner, amount, units, array_to_string(tags, ',') AS tags, meta.code AS code, status, archived FROM ledger.entries WHERE (len($region) = 0 OR list_contains($region, region)) AND status = $status AND (len($search) = 0 OR contains(lower(owner), lower($search))) ORDER BY id"}},
+    {"type": "key_value", "title": "Facts", "items": {"query": "SELECT owner AS label, amount AS value FROM facts ORDER BY owner"}},
+    {"type": "data_table", "title": "Broken", "columns": [{"key": "x", "label": "X"}], "rows": {"query": "SELECT missing_column AS x FROM ledger.entries"}}
+   ]
+  }
+ ]
+}

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from duckdb import OutOfMemoryException
 
+from cognis.core.evaluation_runtime import LIVE_EXPORT_BOUND_PARAMETERS
 from cognis.core.workflow_rendering import AnalyticsRenderer, WorkflowRenderError
 from cognis.data_sql import (
     SQL_ERRORS,
@@ -38,26 +39,40 @@ class _InvalidSelection(ValueError):
 
 
 def _parameter_dependencies(block: dict[str, Any], connection: Any) -> set[str]:
-    from jinja2 import Environment, nodes
-
     result: set[str] = set()
     for _key, definition in block_definitions(block):
         if "query" in definition:
-            for statement in connection.extract_statements(definition["query"]):
-                result.update(statement.named_parameters)
+            result.update(_query_parameters(definition["query"], connection))
         elif "bind" in definition:
-            tree = Environment().parse(definition["bind"])
-            for node in tree.find_all((nodes.Getattr, nodes.Getitem)):
-                assert isinstance(node, (nodes.Getattr, nodes.Getitem))
-                if isinstance(node.node, nodes.Name) and node.node.name == "params":
-                    if isinstance(node, nodes.Getattr):
-                        result.add(node.attr)
-                    elif (
-                        isinstance(node, nodes.Getitem)
-                        and isinstance(node.arg, nodes.Const)
-                        and isinstance(node.arg.value, str)
-                    ):
-                        result.add(node.arg.value)
+            result.update(_bind_parameters(definition["bind"]))
+    return result
+
+
+def _query_parameters(sql: str, connection: Any) -> list[str]:
+    return sorted(
+        {
+            name
+            for statement in connection.extract_statements(sql)
+            for name in statement.named_parameters
+        }
+    )
+
+
+def _bind_parameters(bind: str) -> set[str]:
+    from jinja2 import Environment, nodes
+
+    result: set[str] = set()
+    for node in Environment().parse(bind).find_all((nodes.Getattr, nodes.Getitem)):
+        assert isinstance(node, (nodes.Getattr, nodes.Getitem))
+        if isinstance(node.node, nodes.Name) and node.node.name == "params":
+            if isinstance(node, nodes.Getattr):
+                result.add(node.attr)
+            elif (
+                isinstance(node, nodes.Getitem)
+                and isinstance(node.arg, nodes.Const)
+                and isinstance(node.arg.value, str)
+            ):
+                result.add(node.arg.value)
     return result
 
 
@@ -97,46 +112,49 @@ def _sql_connection(sources: dict[str, Any], directory: str) -> Any:
 
     connection = duckdb.connect(config=_connection_config(directory))
     try:
-        if any(source["format"] == "sqlite" for source in sources.values()):
-            connection.execute("LOAD sqlite")
-        for name, source in sources.items():
-            target, path = _quote(name), _literal(source["path"])
-            format = source["format"]
-            readers = {
-                "csv": "read_csv_auto",
-                "json": "read_json_auto",
-                "ndjson": "read_ndjson_auto",
-                "parquet": "read_parquet",
-            }
-            if format in readers:
-                connection.execute(
-                    f"CREATE TABLE {target} AS SELECT * FROM {readers[format]}({path})"
-                )
-            elif format in {"duckdb", "sqlite"}:
-                catalog = _quote("attached_" + name)
-                options = "READ_ONLY, TYPE SQLITE" if format == "sqlite" else "READ_ONLY"
-                connection.execute(f"ATTACH {path} AS {catalog} ({options})")
-                # Views/macros are untrusted definitions, never materialized during setup.
-                tables = connection.execute(
-                    "SELECT table_schema, table_name FROM information_schema.tables "
-                    "WHERE table_catalog = ? AND table_type = 'BASE TABLE'",
-                    ["attached_" + name],
-                ).fetchall()
-                connection.execute(f"CREATE SCHEMA {target}")
-                for schema, table in tables:
-                    connection.execute(
-                        f"CREATE TABLE {target}.{_quote(table)} AS SELECT * FROM "
-                        f"{catalog}.{_quote(schema)}.{_quote(table)}"
-                    )
-                connection.execute(f"DETACH {catalog}")
-            else:
-                raise ValueError("unsupported source format")
+        _load_sources(connection, sources)
         connection.execute("SET enable_external_access=false")
         connection.execute("SET lock_configuration=true")
         return connection
     except BaseException:
         connection.close()
         raise
+
+
+def _load_sources(connection: Any, sources: dict[str, Any]) -> None:
+    """Build the evaluation catalog: a table per file source, a schema per database."""
+    if any(source["format"] == "sqlite" for source in sources.values()):
+        connection.execute("LOAD sqlite")
+    for name, source in sources.items():
+        target, path = _quote(name), _literal(source["path"])
+        format = source["format"]
+        readers = {
+            "csv": "read_csv_auto",
+            "json": "read_json_auto",
+            "ndjson": "read_ndjson_auto",
+            "parquet": "read_parquet",
+        }
+        if format in readers:
+            connection.execute(f"CREATE TABLE {target} AS SELECT * FROM {readers[format]}({path})")
+        elif format in {"duckdb", "sqlite"}:
+            catalog = _quote("attached_" + name)
+            options = "READ_ONLY, TYPE SQLITE" if format == "sqlite" else "READ_ONLY"
+            connection.execute(f"ATTACH {path} AS {catalog} ({options})")
+            # Views/macros are untrusted definitions, never materialized during setup.
+            tables = connection.execute(
+                "SELECT table_schema, table_name FROM information_schema.tables "
+                "WHERE table_catalog = ? AND table_type = 'BASE TABLE'",
+                ["attached_" + name],
+            ).fetchall()
+            connection.execute(f"CREATE SCHEMA {target}")
+            for schema, table in tables:
+                connection.execute(
+                    f"CREATE TABLE {target}.{_quote(table)} AS SELECT * FROM "
+                    f"{catalog}.{_quote(schema)}.{_quote(table)}"
+                )
+            connection.execute(f"DETACH {catalog}")
+        else:
+            raise ValueError("unsupported source format")
 
 
 SOURCE_SAMPLE_ROWS = 20
@@ -193,6 +211,107 @@ def find_strings(job: dict[str, Any]) -> dict[str, Any]:
         return {"found": sorted(found)}
     finally:
         connection.close()
+
+
+LIVE_CATALOG = "catalog.duckdb"
+
+
+def _reads_params(bind: str) -> bool:
+    """Whether a binding mentions `params` at all, also through an alias or a filter."""
+    from jinja2 import Environment, nodes
+
+    return any(node.name == "params" for node in Environment().parse(bind).find_all(nodes.Name))
+
+
+def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
+    """Write the evaluation catalog to a file a live export queries in the browser.
+
+    Also returns what the browser needs besides the payload: each block's query
+    parameters and parameter dependencies, the blocks of each page, the session
+    time zone and the artifact references the data contains. Bindings run only
+    here, so a definition whose bindings read parameters cannot be exported live.
+    """
+    import duckdb
+
+    from cognis.rendering.rich_pages import rich_page_roots
+
+    payload = job["payload"]
+    for definition in payload.get("params", {}).values():
+        for key in ("options", "default"):
+            value = definition.get(key)
+            if isinstance(value, dict) and _reads_params(value["bind"]):
+                raise ValueError(LIVE_EXPORT_BOUND_PARAMETERS)
+    directory = Path(job["directory"])
+    connection = duckdb.connect(
+        str(directory / LIVE_CATALOG), config=_connection_config(job["directory"])
+    )
+    try:
+        _load_sources(connection, job["sources"])
+        blocks: dict[str, Any] = {}
+
+        def visit(items: list[Any], path: str, page: list[str]) -> None:
+            for index, block in enumerate(items):
+                if not isinstance(block, dict):
+                    continue
+                address = f"{path}[{index}]"
+                # Like evaluation: custom blocks show their fallback offline, and neither
+                # they nor live blocks have evaluated children.
+                if block.get("type") == "custom":
+                    continue
+                if any(block_definitions(block)):
+                    if address not in blocks:
+                        queries: dict[str, list[str]] = {}
+                        binds: list[str] = []
+                        for key, definition in block_definitions(block):
+                            if "query" in definition:
+                                queries[key] = _query_parameters(definition["query"], connection)
+                            elif _reads_params(definition["bind"]):
+                                raise ValueError(LIVE_EXPORT_BOUND_PARAMETERS)
+                            else:
+                                binds.append(key)
+                        blocks[address] = {
+                            "queries": queries,
+                            "binds": binds,
+                            "depends": sorted(_parameter_dependencies(block, connection)),
+                        }
+                    page.append(address)
+                if block.get("type") in LIVE_BLOCKS:
+                    continue
+                for key in ("blocks", "children", "items"):
+                    if isinstance(block.get(key), list):
+                        visit(block[key], f"{address}.{key}", page)
+
+        pages: dict[str, list[str]] = {}
+        for page in payload.get("pages") or [{"id": ""}]:
+            paths: list[str] = []
+            for items, root in rich_page_roots(payload, page["id"] or None):
+                visit(items, root, paths)
+            pages[page["id"]] = paths
+        refs: set[str] = set()
+        for schema, table in connection.execute(
+            "SELECT table_schema, table_name FROM information_schema.tables "
+            "WHERE table_catalog = current_database()"
+        ).fetchall():
+            target = _quote(table) if schema == "main" else f"{_quote(schema)}.{_quote(table)}"
+            refs.update(
+                row[0]
+                for row in connection.execute(
+                    "SELECT DISTINCT unnest(regexp_extract_all(CAST(row_value AS VARCHAR), "
+                    f"'art_[0-9a-f]{{32}}')) FROM {target} AS row_value"
+                ).fetchall()
+            )
+        [(timezone,)] = connection.execute("SELECT current_setting('TimeZone')").fetchall()
+        connection.execute("CHECKPOINT")
+    finally:
+        connection.close()
+    return {
+        "catalog": LIVE_CATALOG,
+        "timezone": timezone,
+        "viewer_param": VIEWER_EMAIL_PARAM,
+        "blocks": blocks,
+        "pages": pages if payload.get("pages") else None,
+        "refs": sorted(refs),
+    }
 
 
 def execute_query(connection: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -526,6 +645,8 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
         return data_sql(job)
     if job.get("operation") == "find_strings":
         return find_strings(job)
+    if job.get("operation") == "export_catalog":
+        return export_catalog(job)
     renderer = AnalyticsRenderer(now=job["now"])
     data = {}
     for name, source in job["sources"].items():

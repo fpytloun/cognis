@@ -208,11 +208,14 @@
   }
   let activity = $state<ProjectActivity>({ deliverables: [], artifacts: [] });
   let conversationAgentFilter = $state('');
-  let agentForm = $state<{ agent_id: string; executor_scope: ExecutorScope; is_default: boolean }>({
+  type AgentForm = { agent_id: string; executor_scope: ExecutorScope; is_default: boolean; shared_with_members: boolean };
+  const emptyAgentForm = (): AgentForm => ({
     agent_id: '',
     executor_scope: 'owner_executor',
-    is_default: false
+    is_default: false,
+    shared_with_members: false
   });
+  let agentForm = $state<AgentForm>(emptyAgentForm());
   let savingAgent = $state(false);
   let currentUserEmail = $state<string | null>(null);
 
@@ -384,7 +387,7 @@
     openItem('artifact', artifactId);
   }
 
-  async function saveAgentAssignment(agentId: string, payload: { is_default?: boolean; executor_scope?: ExecutorScope }): Promise<void> {
+  async function saveAgentAssignment(agentId: string, payload: { is_default?: boolean; executor_scope?: ExecutorScope; shared_with_members?: boolean }): Promise<void> {
     if (!project) return;
     savingAgent = true;
     try {
@@ -398,27 +401,35 @@
     }
   }
 
+  async function confirmSharing(executorScope: ExecutorScope): Promise<boolean> {
+    if (activeGrants.length === 0) return true;
+    return confirmAction({
+      title: 'Share this agent with project members?',
+      message: `${activeGrants.length} ${activeGrants.length === 1 ? 'member' : 'members'} can use it inside this project. ${executorScopeLabel(executorScope)}.`,
+      confirmLabel: 'Share agent'
+    });
+  }
+
   async function assignAgent(): Promise<void> {
     if (!agentForm.agent_id) return;
-    const shared = activeGrants.length > 0;
-    if (
-      shared
-      && !(await confirmAction({
-        title: 'Share this agent with the project?',
-        message: `${activeGrants.length + 1} people can use it inside this project. ${executorScopeLabel(agentForm.executor_scope)}.`,
-        confirmLabel: 'Assign agent'
-      }))
-    ) return;
+    if (agentForm.shared_with_members && !(await confirmSharing(agentForm.executor_scope))) return;
     await saveAgentAssignment(agentForm.agent_id, {
       executor_scope: agentForm.executor_scope,
-      is_default: agentForm.is_default
+      is_default: agentForm.is_default,
+      shared_with_members: agentForm.shared_with_members
     });
-    agentForm = { agent_id: '', executor_scope: 'owner_executor', is_default: false };
+    agentForm = emptyAgentForm();
+  }
+
+  async function toggleAgentSharing(agent: ProjectAgent): Promise<void> {
+    const shared = !agent.shared_with_members;
+    if (shared && !(await confirmSharing(agent.executor_scope))) return;
+    await saveAgentAssignment(agent.agent_id, { shared_with_members: shared });
   }
 
   async function removeAgent(agent: ProjectAgent): Promise<void> {
     if (!project) return;
-    if (!(await confirmAction({ title: `Remove ${agent.agent_display_name ?? agent.agent_name}?`, message: 'Project members lose access to this agent inside the project.', confirmLabel: 'Remove' }))) return;
+    if (!(await confirmAction({ title: `Remove ${agent.agent_display_name ?? agent.agent_name}?`, message: agent.shared_with_members ? 'Project members lose access to this agent inside the project.' : 'The agent no longer works with this project.', confirmLabel: 'Remove' }))) return;
     try {
       await api.projects.removeAgent(project.project_id, agent.agent_id);
       await load();
@@ -836,7 +847,7 @@
       {:else if activeTab === 'agents'}
         <Card class="p-4">
           <h2 class="text-lg font-semibold text-strong">Project agents</h2>
-          <p class="mt-1 text-sm text-muted">Assigned agents are available to every member inside this project. A default project classifies the agent's channel and direct chats as project work.</p>
+          <p class="mt-1 text-sm text-muted">Assigned agents work with this project. Members can use an agent only when its owner shares it with them. A default project classifies the agent's channel and direct chats as project work.</p>
           <div class="mt-4 space-y-2">
             {#each projectAgents as agent (agent.agent_id)}
               <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-separator bg-canvas/50 p-3" data-testid="project-agent-row">
@@ -846,18 +857,21 @@
                     <p class="font-medium text-strong">{agent.agent_display_name ?? agent.agent_name}
                       {#if agent.is_default}<span class="ml-2 rounded-full border border-violet-border bg-violet-subtle px-2 py-0.5 text-[11px] text-violet-tone">default project</span>{/if}
                     </p>
-                    <p class="text-xs text-quiet">Owner {authorLabel(agent.agent_owner_email)} · {executorScopeLabel(agent.executor_scope)}</p>
+                    <p class="text-xs text-quiet" data-testid="project-agent-sharing">Owner {authorLabel(agent.agent_owner_email)} · {agent.shared_with_members ? `Shared with members · ${executorScopeLabel(agent.executor_scope)}` : 'Not shared with members'}</p>
                   </div>
                 </div>
-                {#if role !== 'viewer'}
+                {#if role !== 'viewer' && (agent.shared_with_members || agent.is_owned_by_caller)}
                   <Button size="sm" variant="secondary" onclick={() => startChat(agent.agent_id)}>New project chat</Button>
                 {/if}
                 {#if agent.is_owned_by_caller && canManage}
                   <div class="flex flex-wrap items-center gap-2">
-                    <select class="rounded-lg border border-control-border bg-canvas/80 px-2 py-1.5 text-xs text-foreground" value={agent.executor_scope} disabled={savingAgent} onchange={(event) => void saveAgentAssignment(agent.agent_id, { executor_scope: (event.currentTarget as HTMLSelectElement).value as ExecutorScope })} aria-label="Executor">
-                      <option value="owner_executor">Owner's executor</option>
-                      <option value="grantee_executor">Member's own executor</option>
-                    </select>
+                    <label class="flex items-center gap-1.5 text-xs text-secondary"><input type="checkbox" checked={agent.shared_with_members} disabled={savingAgent} onchange={(event) => { event.currentTarget.checked = agent.shared_with_members; void toggleAgentSharing(agent); }} /> Share with members</label>
+                    {#if agent.shared_with_members}
+                      <select class="rounded-lg border border-control-border bg-canvas/80 px-2 py-1.5 text-xs text-foreground" value={agent.executor_scope} disabled={savingAgent} onchange={(event) => void saveAgentAssignment(agent.agent_id, { executor_scope: (event.currentTarget as HTMLSelectElement).value as ExecutorScope })} aria-label="Executor">
+                        <option value="owner_executor">Owner's executor</option>
+                        <option value="grantee_executor">Member's own executor</option>
+                      </select>
+                    {/if}
                     <Button size="sm" variant="secondary" disabled={savingAgent} onclick={() => void saveAgentAssignment(agent.agent_id, { is_default: !agent.is_default })}>{agent.is_default ? 'Unset default' : 'Make default'}</Button>
                     <Button size="sm" variant="danger" onclick={() => void removeAgent(agent)}>Remove</Button>
                   </div>
@@ -869,23 +883,28 @@
             {#if projectAgents.length === 0}<p class="text-sm text-muted">No agents assigned yet.</p>{/if}
           </div>
           {#if canManage}
-            <form class="mt-5 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto_auto] md:items-end" onsubmit={(event) => { event.preventDefault(); void assignAgent(); }} data-testid="project-assign-agent">
+            <form class="mt-5 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto_auto_auto] md:items-end" onsubmit={(event) => { event.preventDefault(); void assignAgent(); }} data-testid="project-assign-agent">
               <label class="block space-y-1"><span class="block text-xs uppercase tracking-widest text-quiet">Your agent</span>
                 <select bind:value={agentForm.agent_id} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
                   <option value="">Select an agent</option>
                   {#each assignableAgents as agent (agent.agent_id)}<option value={agent.agent_id}>{agent.display_name ?? agent.name}</option>{/each}
                 </select>
               </label>
-              <label class="block space-y-1"><span class="block text-xs uppercase tracking-widest text-quiet">Executor for members</span>
-                <select bind:value={agentForm.executor_scope} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
-                  <option value="owner_executor">My executor (shared)</option>
-                  <option value="grantee_executor">Bring your own</option>
-                </select>
-              </label>
+              {#if agentForm.shared_with_members}
+                <label class="block space-y-1"><span class="block text-xs uppercase tracking-widest text-quiet">Executor for members</span>
+                  <select bind:value={agentForm.executor_scope} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
+                    <option value="owner_executor">My executor (shared)</option>
+                    <option value="grantee_executor">Bring your own</option>
+                  </select>
+                </label>
+              {:else}
+                <span></span>
+              {/if}
+              <label class="flex items-center gap-2 pb-2 text-sm text-secondary"><input type="checkbox" bind:checked={agentForm.shared_with_members} /> Share with members</label>
               <label class="flex items-center gap-2 pb-2 text-sm text-secondary"><input type="checkbox" bind:checked={agentForm.is_default} /> Default project</label>
               <Button type="submit" disabled={savingAgent || !agentForm.agent_id}>Assign</Button>
             </form>
-            <p class="mt-2 text-xs text-quiet">Only agents you own can be assigned. Members can use them only inside this project.</p>
+            <p class="mt-2 text-xs text-quiet">Only agents you own can be assigned. Shared agents can be used by members only inside this project.</p>
           {/if}
         </Card>
       {:else if activeTab === 'knowledge'}

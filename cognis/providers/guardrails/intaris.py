@@ -39,9 +39,14 @@ from cognis.models.session import (
 )
 from cognis.models.tool import EscalationRecord, EvaluationResult, ToolResult
 from cognis.ownership import SYSTEM_USER_EMAIL
-from cognis.providers.circuit_breaker import CircuitBreaker
+from cognis.providers.circuit_breaker import CircuitBreaker, CircuitBreakerError
 from cognis.providers.guardrails.conflicts import EvaluationConflict
-from cognis.providers.guardrails.errors import IntarisHTTPError, IntarisTransportError
+from cognis.providers.guardrails.errors import (
+    IntarisCircuitBreakerError,
+    IntarisDependencyError,
+    IntarisHTTPError,
+    IntarisTransportError,
+)
 from cognis.providers.guardrails.event_keys import validate_event_idempotency_key
 from cognis.providers.guardrails.events import (
     EventAppendListener,
@@ -345,6 +350,8 @@ class IntarisProvider:
                         }
                     },
                 )
+            if isinstance(exc, CircuitBreakerError):
+                raise IntarisCircuitBreakerError(exc, operation=metric_operation) from exc
             if isinstance(exc, httpx.HTTPStatusError):
                 raise IntarisHTTPError(exc, operation=metric_operation) from exc
             if isinstance(exc, httpx.RequestError):
@@ -408,6 +415,8 @@ class IntarisProvider:
                 headers={"Authorization": f"Bearer {token}", "X-Agent-Id": agent_id},
             )
             if not response.is_success:
+                if response.status_code == 429 or 500 <= response.status_code < 600:
+                    response.raise_for_status()
                 code = (
                     "workflow_step_conflict"
                     if response.status_code == 409
@@ -433,6 +442,8 @@ class IntarisProvider:
             return await self._call_with_retry(
                 _do, max_retries=0, operation="intaris declare_workflow_step"
             )
+        except IntarisDependencyError:
+            raise
         except httpx.HTTPError as exc:
             raise WorkflowStepDeclarationError(
                 "workflow_step.declaration_transport_failed"
@@ -703,7 +714,9 @@ class IntarisProvider:
         *,
         workflow_binding: WorkflowEvaluationBinding | None = None,
         process_binding: ProcessEvaluationBinding | None = None,
+        logical_call_id: str | None = None,
     ) -> EvaluationResult:
+        """Evaluate one tool call; ``logical_call_id`` names an undeclared admission."""
         logger.debug(
             "intaris: evaluate",
             extra={"extra_data": {"session_id": session_id, "tool_name": tool_name}},
@@ -718,6 +731,9 @@ class IntarisProvider:
             extensions: dict[str, Any] = {}
             if workflow_binding is None:
                 headers = self._headers(user_email=current_user_email.get())
+                if logical_call_id is not None:
+                    # Intaris admits each logical call once.
+                    extensions["logical_call_id"] = logical_call_id
             else:
                 declaration = workflow_binding.declaration
                 if (

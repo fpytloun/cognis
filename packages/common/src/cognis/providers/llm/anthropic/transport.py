@@ -61,6 +61,7 @@ ANTHROPIC_REQUIRED_BETAS = ("oauth-2025-04-20", "interleaved-thinking-2025-05-14
 ANTHROPIC_EXTENDED_CACHE_TTL_BETA = "extended-cache-ttl-2025-04-11"
 # Adds thinking.block_binding and the response's input_transformations array.
 ANTHROPIC_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+ANTHROPIC_PER_MESSAGE_EFFORT_BETA = "mid-conversation-output-config-2026-07-01"
 # Local prefix checks drop every block they can prove changed. Any block the API
 # still rejects is dropped server-side and logged, instead of failing the turn
 # and every retry of the same history with a deterministic 400.
@@ -202,6 +203,11 @@ def _request_headers(
     thinking = (payload or {}).get("thinking")
     if isinstance(thinking, Mapping) and "block_binding" in thinking:
         _add_betas(headers, ANTHROPIC_THINKING_BINDING_BETA)
+    messages = (payload or {}).get("messages")
+    if isinstance(messages, list) and any(
+        isinstance(message, Mapping) and "output_config" in message for message in messages
+    ):
+        _add_betas(headers, ANTHROPIC_PER_MESSAGE_EFFORT_BETA)
     return headers
 
 
@@ -1170,9 +1176,12 @@ class AnthropicMessagesClient:
                 body: dict[str, Any] = {}
                 try:
                     await response.aread()
-                    parsed = response.json()
-                    if isinstance(parsed, dict):
-                        body = parsed
+                    # A gateway may answer with a non-JSON body; the status
+                    # still classifies the error.
+                    with suppress(ValueError):
+                        parsed = response.json()
+                        if isinstance(parsed, dict):
+                            body = parsed
                 finally:
                     await response.aclose()
                     if owned_client is not None:

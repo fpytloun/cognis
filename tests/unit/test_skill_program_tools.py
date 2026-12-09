@@ -240,6 +240,7 @@ def _agent(skill_id: str | None = None) -> AgentDefinition:
 
 def _loop(harness: _Harness, credentials: Any = None) -> AgentLoop:
     loop: Any = object.__new__(AgentLoop)
+    loop._session_factory = None
     loop.tool_router = ToolRouter(
         guardrails=harness.guardrails,
         session_factory=harness.session_factory,

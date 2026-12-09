@@ -85,6 +85,16 @@ describe('rich deliverables', () => {
     expect(safeUrl('https://example.com/a')).toBe('https://example.com/a');
   });
 
+  it('keeps phone and mail links and no other schemes', () => {
+    expect(safeUrl('tel:+420123456789')).toBe('tel:+420123456789');
+    expect(safeUrl('mailto:alice@example.com')).toBe('mailto:alice@example.com');
+    expect(safeUrl('TEL:+420123456789')).toBe('tel:+420123456789');
+    expect(safeUrl('sms:+420123456789')).toBe('');
+    expect(safeUrl('data:text/html,hi')).toBe('');
+    expect(safeUrl('java%73cript:alert(1)')).not.toMatch(/^javascript:/i);
+    expect(safeUrl(' javascript:alert(1)')).toBe('');
+  });
+
   it('preserves absolute publication links and rejects local paths at a file origin', () => {
     vi.stubGlobal('window', { location: { origin: 'null' } });
     try {

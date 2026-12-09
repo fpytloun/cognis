@@ -166,6 +166,35 @@ async def test_collect_adds_items_and_an_unchanged_tick_publishes_nothing(
     ]
 
 
+async def test_retention_keeps_old_notices_of_open_items(store: JournalStore) -> None:
+    # Without its notice an open item would count as new again for that channel.
+    store.sql(
+        [
+            "INSERT INTO j.items SELECT id, 'decision', id, 'lumi', 'agent:lumi', 'chat', NULL, "
+            "NULL, state, 'digest', NULL, NULL, NULL, NULL, NULL, TIMESTAMPTZ '2025-01-01', "
+            "'lumi', TIMESTAMPTZ '2025-01-01', 'lumi', closed FROM (VALUES "
+            "('dec:open', 'open', NULL), ('dec:closed', 'done', now() - INTERVAL 30 DAY)) "
+            "v(id, state, closed)",
+            "INSERT INTO j.notify_log VALUES (now() - INTERVAL 400 DAY, 'dec:open', 'brief', "
+            "'digest', NULL), (now() - INTERVAL 400 DAY, 'dec:closed', 'brief', 'digest', NULL), "
+            "(now() - INTERVAL 400 DAY, NULL, 'brief', 'digest', NULL), "
+            "(now() - INTERVAL 10 DAY, 'dec:closed', 'brief', 'digest', NULL)",
+        ],
+        actor=OWNER_ACTOR,
+        commit="old notices",
+    )
+
+    await collect(store)
+
+    kept = store.query(
+        "SELECT item_id, ts < now() - INTERVAL 1 YEAR AS old FROM j.notify_log ORDER BY ALL"
+    )
+    assert kept == [
+        {"item_id": "dec:closed", "old": False},
+        {"item_id": "dec:open", "old": True},
+    ]
+
+
 async def test_failing_tool_and_bad_transform_affect_only_their_check(
     store: JournalStore,
 ) -> None:

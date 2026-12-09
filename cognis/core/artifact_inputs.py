@@ -175,6 +175,30 @@ async def resolve_outbound_content_refs(
     ]
 
 
+async def authorize_channel_final_deliverable(
+    session: Any,
+    deliverable_id: str,
+    *,
+    user_email: str,
+    conversation_id: str,
+    participant_email: str,
+) -> dict[str, Any]:
+    """Authorize a managed app channel's final document for its bound participant.
+
+    Only the binding-validated managed final delivery calls this; it may send the
+    channel's own (otherwise fenced) output to that participant and nobody else.
+    """
+
+    return await _authorize_outbound_deliverable(
+        session,
+        deliverable_id,
+        user_email=user_email,
+        conversation_id=conversation_id,
+        agent_id=None,
+        channel_participant=participant_email,
+    )
+
+
 async def _authorize_outbound_deliverable(
     session: Any,
     deliverable_id: str,
@@ -182,6 +206,7 @@ async def _authorize_outbound_deliverable(
     user_email: str,
     conversation_id: str,
     agent_id: str | None,
+    channel_participant: str | None = None,
 ) -> dict[str, Any]:
     from cognis.store.queries import get_deliverable
 
@@ -196,6 +221,7 @@ async def _authorize_outbound_deliverable(
         owner_email=user_email,
         accessor_conversation_id=conversation_id,
         accessor_agent_id=resolved_agent_id,
+        channel_participant=channel_participant,
     ):
         raise ValueError(
             f"Deliverable is unavailable: {deliverable_id}. "
@@ -232,12 +258,21 @@ async def _sendable_deliverable(
     owner_email: str,
     accessor_conversation_id: Any,
     accessor_agent_id: Any,
+    channel_participant: str | None = None,
 ) -> bool:
-    """Only the owner re-shares a live, unmanaged document its agent may read."""
+    """Only the owner re-shares a live, unmanaged document its agent may read.
+
+    The one exception is a managed app channel's final delivery
+    (``channel_participant`` set): that channel conversation may send its own
+    output to its bound participant.
+    """
     import sqlalchemy as sa
 
     from cognis.core.content_refs import authorize_deliverable_access
-    from cognis.store.document_visibility import unmanaged_deliverable_clause
+    from cognis.store.document_visibility import (
+        channel_output_clause,
+        unmanaged_deliverable_clause,
+    )
     from cognis.store.models import DELIVERABLE_LIVE_STATUSES
 
     if (
@@ -245,7 +280,12 @@ async def _sendable_deliverable(
         or row.status not in DELIVERABLE_LIVE_STATUSES
         or not isinstance(accessor_conversation_id, str)
         or not isinstance(accessor_agent_id, str)
-        or not await session.scalar(sa.select(unmanaged_deliverable_clause(row)))
+    ):
+        return False
+    if not await session.scalar(sa.select(unmanaged_deliverable_clause(row))) and not (
+        channel_participant is not None
+        and row.conversation_id == accessor_conversation_id
+        and await session.scalar(sa.select(channel_output_clause(row, channel_participant)))
     ):
         return False
     return (
@@ -377,10 +417,13 @@ async def outbound_artifact_grant_is_valid(
     attachment: dict[str, Any],
     artifact: Any | None,
     owner_email: str,
+    channel_participant: str | None = None,
 ) -> bool:
     """Revalidate an attachment against the exact persisted authorization grant.
 
     For a deliverable attachment ``artifact`` is ignored; the document is reloaded.
+    ``channel_participant`` is set only by a binding-validated managed app channel
+    final delivery (see ``authorize_channel_final_deliverable``).
     """
 
     grant = attachment.get(OUTBOUND_ARTIFACT_GRANT_KEY)
@@ -402,6 +445,7 @@ async def outbound_artifact_grant_is_valid(
             owner_email=owner_email,
             accessor_conversation_id=grant.get("accessor_conversation_id"),
             accessor_agent_id=grant.get("accessor_agent_id"),
+            channel_participant=channel_participant,
         )
     if isinstance(grant, dict) and grant.get("version") == 2:
         if artifact is None or grant.get("owner_email") != owner_email:

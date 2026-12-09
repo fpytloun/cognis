@@ -64,7 +64,7 @@
   }
 </script>
 
-<BlockingDialog label={`Delete ${name}`} titleId="delete-resource-title" {onClose}>
+<BlockingDialog label={`Delete ${name}`} titleId="delete-resource-title" {onClose} class="z-[2147483100]">
   {#snippet header()}
     <h2 class="text-lg font-semibold text-strong" id="delete-resource-title">
       {blocked.length ? `${name} is in use` : `Delete ${name}?`}

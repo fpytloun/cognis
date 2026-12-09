@@ -25,7 +25,11 @@ MAX_DOCUMENT_RESULT_BYTES = 8 * MAX_RESULT_BYTES
 INVALID_PARAMETERS = "invalid_parameters"
 # A source the worker cannot rewrite without changing values a statement did not touch.
 SOURCE_REWRITE_UNSUPPORTED = "source_rewrite_unsupported"
-PASSED_ERRORS = frozenset({INVALID_PARAMETERS, SOURCE_REWRITE_UNSUPPORTED})
+# A live export runs bindings once on the server, so they must not read parameters.
+LIVE_EXPORT_BOUND_PARAMETERS = "live_export_bound_parameters"
+PASSED_ERRORS = frozenset(
+    {INVALID_PARAMETERS, SOURCE_REWRITE_UNSUPPORTED, LIVE_EXPORT_BOUND_PARAMETERS}
+)
 
 
 class EvaluationError(ValueError):

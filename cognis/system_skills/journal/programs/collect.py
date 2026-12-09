@@ -214,7 +214,9 @@ HOUSEKEEPING = [
     # Retention: closed items after 180 days, history after 365 days.
     "DELETE FROM j.items WHERE state IN ('done', 'dropped') AND closed_at < now() - INTERVAL 180 DAY",
     "DELETE FROM j.events WHERE ts < now() - INTERVAL 365 DAY",
-    "DELETE FROM j.notify_log WHERE ts < now() - INTERVAL 365 DAY",
+    # An open item keeps its notices: v_notice would show it as new again.
+    "DELETE FROM j.notify_log WHERE ts < now() - INTERVAL 365 DAY AND (item_id IS NULL OR "
+    "item_id NOT IN (SELECT id FROM j.items WHERE state NOT IN ('done', 'dropped')))",
 ]
 
 

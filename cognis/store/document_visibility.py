@@ -8,11 +8,40 @@ import sqlalchemy as sa
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
-from cognis.store.models import DeliverableRow, ManagedConversationLink
+from cognis.store.models import DeliverableRow, ManagedChannelBinding, ManagedConversationLink
 
 
 def _managed_target(conversation_id: Any) -> ColumnElement[bool]:
     return sa.exists().where(ManagedConversationLink.target_conversation_id == conversation_id)
+
+
+def channel_output_clause(model: Any, participant_email: str | None) -> ColumnElement[bool]:
+    """The revision was written in a Cognis app channel whose participant is this person.
+
+    Such a managed output stays fenced everywhere except toward that participant:
+    its own channel may send it to them (``_sendable_deliverable``), and their
+    resulting person grant opens it. Project readers, the owner's later lineage
+    grants to anyone else, and other channels never do. ``None`` matches any
+    participant, for the owner's own view of who holds a grant.
+    """
+    if model.conversation_id is None:
+        return sa.false()
+    return sa.exists().where(
+        ManagedConversationLink.target_conversation_id == model.conversation_id,
+        ManagedChannelBinding.link_id == ManagedConversationLink.link_id,
+        ManagedChannelBinding.channel_type == "web",
+        sa.true()
+        if participant_email is None
+        else ManagedChannelBinding.chat_id == participant_email,
+    )
+
+
+def person_grant_deliverable_clause(model: Any, person_email: str | None) -> ColumnElement[bool]:
+    """Deliverables a person's live grant may open: unmanaged ones and their channel's outputs.
+
+    ``None`` admits any channel participant, for the owner's own grant listing.
+    """
+    return sa.or_(unmanaged_deliverable_clause(model), channel_output_clause(model, person_email))
 
 
 def unmanaged_deliverable_clause(model: Any) -> ColumnElement[bool]:

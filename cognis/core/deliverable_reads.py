@@ -13,7 +13,11 @@ from cognis.core.artifact_access import readable_deliverable_ids
 from cognis.core.content_refs import authorize_deliverable_access
 from cognis.store.content_liveness import deliverable_readable_clause
 from cognis.store.document_people import person_may_read_document
-from cognis.store.document_visibility import published_lineage_clause, unmanaged_deliverable_clause
+from cognis.store.document_visibility import (
+    person_grant_deliverable_clause,
+    published_lineage_clause,
+    unmanaged_deliverable_clause,
+)
 from cognis.store.models import Conversation, DeliverableRow
 from cognis.store.queries import get_conversation
 
@@ -54,14 +58,19 @@ async def readable_deliverables(
     }
     if not rows:
         return {}
-    unmanaged = set(
-        await session.scalars(
-            select(DeliverableRow.deliverable_id).where(
-                DeliverableRow.deliverable_id.in_(rows),
+    # A channel output opens for a person only when they are its participant;
+    # project membership or another lineage grant never admits it.
+    fences = (
+        await session.execute(
+            select(
+                DeliverableRow.deliverable_id,
                 unmanaged_deliverable_clause(DeliverableRow),
-            )
+                person_grant_deliverable_clause(DeliverableRow, caller_email),
+            ).where(DeliverableRow.deliverable_id.in_(rows))
         )
-    )
+    ).all()
+    unmanaged = {id for id, is_unmanaged, _ in fences if is_unmanaged}
+    person_readable = {id for id, _, is_person_readable in fences if is_person_readable}
     directly_owned = set(
         await session.scalars(
             select(DeliverableRow.deliverable_id)
@@ -132,7 +141,7 @@ async def readable_deliverables(
                     project_readable = (
                         allow_project_reader
                         and row.owner_email != caller_email
-                        and id in unmanaged
+                        and id in person_readable
                         and await person_may_read_document(session, row, caller_email)
                     )
                     readable[id] = AuthorizedDeliverableRead(
@@ -142,7 +151,7 @@ async def readable_deliverables(
         if (
             allow_project_reader
             and row.owner_email != caller_email
-            and id in unmanaged
+            and id in person_readable
             and await person_may_read_document(session, row, caller_email)
         ):
             readable[id] = AuthorizedDeliverableRead(row, "project")

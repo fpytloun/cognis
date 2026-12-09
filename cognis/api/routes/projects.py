@@ -119,7 +119,7 @@ async def _project_response(
                 if project.owner_email == user.email
                 else await list_active_project_grants(session, project.project_id)
             )
-        agents = await list_project_agents(session, project.project_id)
+        agents = await list_project_agents(session, project.project_id, viewer_email=user.email)
         disabled = await disabled_user_emails(
             session, [project.owner_email, *(grant.grantee_user_email for grant in grants)]
         )
@@ -459,7 +459,7 @@ async def list_project_agents_route(
     await _require_project(request, project_id, required="view")
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
-        rows = await list_project_agents(session, project_id)
+        rows = await list_project_agents(session, project_id, viewer_email=user.email)
     return [
         project_agent_to_response(assignment, agent, viewer_email=user.email)
         for assignment, agent in rows
@@ -475,9 +475,9 @@ async def upsert_project_agent_route(
 ) -> ProjectAgentResponse:
     """Assign an agent to a project or update its assignment.
 
-    Requires the manager role on the project and ownership of the agent:
-    assigning shares the agent with every project member, so only its owner
-    may decide that, including whose executor it runs on.
+    Requires the manager role on the project and ownership of the agent: only
+    its owner may share it with project members and choose whose executor
+    they use.
     """
 
     forbid_mutation_for_viewer(request)
@@ -500,6 +500,7 @@ async def upsert_project_agent_route(
             added_by=user.email,
             executor_scope=payload.executor_scope,
             is_default=payload.is_default,
+            shared_with_members=payload.shared_with_members,
         )
         await session.commit()
         await session.refresh(assignment)

@@ -60,9 +60,20 @@
       : projects
   );
 
+  // A project chosen only because the agent required it is dropped when the
+  // agent changes to one that works everywhere.
+  let forcedProjectId = '';
   $effect(() => {
-    if (projectOnlyIds.length > 0 && !projectOnlyIds.includes(selectedProjectId)) {
-      selectedProjectId = projectOnlyIds[0] ?? '';
+    if (projectOnlyIds.length > 0) {
+      if (!projectOnlyIds.includes(selectedProjectId)) {
+        selectedProjectId = projectOnlyIds[0] ?? '';
+        forcedProjectId = selectedProjectId;
+      } else if (selectedProjectId !== forcedProjectId) {
+        forcedProjectId = '';
+      }
+    } else {
+      if (forcedProjectId && selectedProjectId === forcedProjectId) selectedProjectId = '';
+      forcedProjectId = '';
     }
   });
 </script>

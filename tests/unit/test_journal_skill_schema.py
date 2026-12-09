@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.unit.journal_skill_support import (
+    CONVERSATION,
     OWNER_ACTOR,
     SKILL_DIR,
     JournalStore,
@@ -33,7 +34,7 @@ def add(
     kind: str = "waiting_for",
     owner: str = OWNER_ACTOR,
     source: str = "chat",
-    ref: str | None = None,
+    ref: str | None = CONVERSATION,
     action: str = "add",
 ) -> None:
     params = {
@@ -163,6 +164,67 @@ def test_guard_rejects_invalid_items(
         add(store, actor="laforge", agent="laforge", **change)  # type: ignore[arg-type]
 
     assert store.query("SELECT count(*) AS n FROM j.items") == [{"n": 0}]
+
+
+@pytest.mark.parametrize(
+    ("ref", "shown"),
+    [(None, "NULL"), ("", "''"), ("ops-room", "'ops-room'"), ("conv_123", "'conv_123'")],
+)
+def test_guard_rejects_a_chat_item_without_its_conversation(
+    store: JournalStore, ref: str | None, shown: str
+) -> None:
+    problem = f"source chat needs source_ref = the conversation ID (conv_...), not {shown}"
+
+    with pytest.raises(SQLFailure, match=re.escape(problem)):
+        add(store, actor="laforge", agent="laforge", ref=ref)
+
+    assert store.query("SELECT count(*) AS n FROM j.items") == [{"n": 0}]
+
+
+def test_guard_accepts_a_chat_item_with_its_conversation(store: JournalStore) -> None:
+    add(store, actor="laforge", agent="laforge", ref=CONVERSATION)
+
+    assert store.query("SELECT source, source_ref FROM j.items") == [
+        {"source": "chat", "source_ref": CONVERSATION}
+    ]
+
+
+def test_older_chat_item_without_its_conversation_keeps_being_updated(
+    store: JournalStore,
+) -> None:
+    # Written before the guard knew the rule.
+    store.sql(
+        [
+            "DROP VIEW j.cognis_guard",
+            ADD_ITEM,
+            LOG,
+        ],
+        {
+            "id": "rem:old",
+            "kind": "reminder",
+            "agent": "laforge",
+            "owner": OWNER_ACTOR,
+            "source": "chat",
+            "ref": None,
+            "action": "add",
+        },
+        actor="laforge",
+        commit="legacy",
+    )
+    store.sql(skill_text("schema/guard.sql"), actor="setup", commit="guard")
+
+    snooze(store, actor="laforge", item_id="rem:old")
+    store.sql(
+        [
+            "UPDATE j.items SET state = 'dropped', closed_at = now(), updated_at = now(), "
+            "updated_by = current_actor() WHERE id = 'rem:old'",
+            "INSERT INTO j.events VALUES (now(), 'rem:old', current_actor(), 'drop', NULL)",
+        ],
+        actor="laforge",
+        commit="drop",
+    )
+
+    assert store.query("SELECT state FROM j.items") == [{"state": "dropped"}]
 
 
 def test_guard_rejects_a_second_open_item_for_the_same_source(store: JournalStore) -> None:

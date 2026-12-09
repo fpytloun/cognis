@@ -55,6 +55,14 @@ closed; it does not create an unrelated authoring conversation.
 
 ## Common workflow patterns
 
+Transient executor, Intaris, and model failures share a 12-hour outage window
+per step, even when the failing dependency changes. Confirmed tool progress, step
+approval, or an owner resume, retry, or revision starts a fresh window. The task summary shows the waiting time;
+interrupted tool work is reconciled before any retry. A retry may run at the
+deadline even if a dependency requested a longer delay. If it is still unavailable,
+interactive tasks retain their existing handling. Unattended tasks fail unless
+their current attempt has unsettled calls, in which case they pause for reconciliation.
+
 For a deterministic `skill_load` whose assets are consumed by later steps, add
 `require_assets_ready: true` to its `tool_call.args` and keep `fail_on_error: true`
 (the default). The engine waits through transient preparation failures on the
@@ -177,7 +185,9 @@ required allowlist of canonical tool IDs (`[]` is valid when the calculation
 needs no nested tools). By default only active tools that Cognis classifies as
 read-only are accepted. Set `allow_side_effects: true` on the program to accept
 write-capable tools from the allowlist too, like `allow_side_effects` on a
-`tool_call` step. Model-backed memory/knowledgebase tools, model-invoking tools,
+`tool_call` step. A deterministic `tool_call` also accepts an MCP tool whose
+current classification is read-only, including an LLM classification, without
+`allow_side_effects`. Model-backed memory/knowledgebase tools, model-invoking tools,
 nested agents and turn-control tools stay excluded either way. Per-program
 `limits` may tighten but never raise the executor's configured ceilings.
 Do not pass credentials or other secrets as inputs; program code can inspect

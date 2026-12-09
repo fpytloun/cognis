@@ -264,7 +264,6 @@ def _executor_config(existing: dict[str, Any] | None = None) -> dict[str, Any]:
             "xvfb_auto": True,
             "engine": "chromium",
             "runtime": "patchright",
-            "channel": "chrome",
             "stealth_enabled": True,
             "realistic_user_agent": True,
             "default_timezone_id": "UTC",

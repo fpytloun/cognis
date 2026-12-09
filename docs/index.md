@@ -10,9 +10,15 @@ hide:
 
 # Cognis
 
-**Cloud-native Agent OS for self-hosted AI agents.** Cognis is not only a place
-to chat with agents. It is a workspace where agents perform, coordinate, and
-expose real work. Use it at your desk, at home, or from your phone.
+**A self-hosted workspace where AI agents do real work.** Think of a private
+ChatGPT or Claude workspace that runs on your own infrastructure with the
+models you choose. Agents research, write code, use a real browser,
+run scheduled workflows and build small apps from your data. You review the
+results from your desk or your phone.
+
+[Live demos](showcase/index.md) ·
+[2-minute video](https://youtu.be/fjPwNEow7h4) ·
+source-available (BSL 1.1, Apache 2.0 from 2030)
 
 <div class="home-actions" markdown="1">
 
@@ -42,29 +48,47 @@ work should happen: on your laptop, in a private network, or in the cloud.
 
 ![Cognis cloud-native Agent OS architecture](assets/images/cognis-cloud-native-agent-os.svg)
 
-Cognis works with companion services for memory and guardrails:
+## What makes it different
 
-- [Intaris](https://github.com/fpytloun/intaris) for guardrails, audit, and session content
-- [Mnemory](https://github.com/fpytloun/mnemory) for persistent memory and recall
+- **Agents build apps, not only answers.** Results are versioned documents:
+  reports, dashboards and micro apps on top of data in object storage and
+  DuckDB, with revisions and comments you send back to the agent. I run my
+  family finance, a car service book, coffee ratings and a family tree this
+  way. Documents export to one HTML file: a static snapshot, or a live app
+  with its data and DuckDB running in the browser. [Open the demos](showcase/index.md).
+- **Workflows that do not waste tokens.** Steps can be deterministic tool
+  calls, Python programs and conditions. Agent steps run only where a step
+  needs judgment, so an unchanged scheduled check finishes without starting
+  an agent.
+- **Open loops do not get lost.** An optional journal tracks commitments,
+  reminders, things you wait for and watches. The agent that owns an item picks
+  it up when it is due.
+- **A crew, not a chatbot.** Agents have their own identity, memory, skills and
+  tool boundaries. They delegate to each other in visible conversations.
+  Projects share agents, documents and knowledge with other people.
+- **Tools run where the work is.** The controller decides, executors do.
+  Executors run shell, a real browser, LSP, MCP servers and optional local
+  inference on your laptop, in a home lab or in a throwaway container. Skills
+  and tools move between them. Agents get references rather than raw secrets,
+  and authorized tools resolve them only when needed.
+- **Your models, costs under control.** OpenAI, Anthropic,
+  OpenAI-compatible APIs, LiteLLM or Ollama, with routing and failover.
+  Cognis also works as an OpenAI-compatible proxy and shows cost down to each
+  task and conversation.
+- **A Python kernel for agents.** Agents run Python with nested tool calls to
+  process large data and many tool results without pushing all of it through
+  the model.
+- **Chat where you are.** Installable web app, a macOS app, and channels such
+  as Signal and iMessage via BlueBubbles. Send long work to background tasks
+  and keep chatting.
 
-## Why Cognis
+Guardrails and memory are separate services: [Intaris](https://github.com/fpytloun/intaris)
+checks tool calls against what you asked for (on by default), asks for approval
+on risky actions and keeps an audit trail. [Mnemory](https://github.com/fpytloun/mnemory)
+gives agents long-term memory.
 
-- **Agent work should not block chat.** Research, coding, browser sessions, and
-  multi-step tasks can run in background workflows while the main conversation
-  stays responsive.
-- **Tools should run near the thing they touch.** A cloud controller can
-  orchestrate an executor in your home lab, a customer VPC, a CI runner, or a
-  disposable container.
-- **Browser use should be real.** Executors can drive Playwright/Patchright
-  browsers, keep persistent local profiles, inspect pages, click, type, submit
-  forms, save screenshots, and behave closer to a human using a site than a
-  simple HTTP scraper.
-- **Memory and safety should be first-class.** Cognis integrates Mnemory for
-  long-term recall and Intaris for guardrails, approvals, audit, and session
-  history.
-- **Work should be structured.** Tasks, workflows, gates, deliverables,
-  revisions, schedules, and project context make agents useful for repeatable
-  operations instead of one-off prompts.
+Cognis is not a minimal single-binary tool. It runs as a few services and is
+built to scale from one person to a team.
 
 ## A look inside
 

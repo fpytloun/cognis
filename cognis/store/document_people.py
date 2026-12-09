@@ -8,7 +8,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.store.content_liveness import artifact_mirror_is_readable
-from cognis.store.document_visibility import unmanaged_deliverable_clause
+from cognis.store.document_visibility import person_grant_deliverable_clause
 from cognis.store.models import ArtifactRecordRow, DeliverableRow, DocumentUserGrant, User
 
 
@@ -24,7 +24,11 @@ def user_grant_clause(model: Any, user_email: str) -> Any:
         DocumentUserGrant.revoked.is_(False),
         sa.exists().where(User.email == user_email, User.is_active.is_(True)),
     )
-    return sa.and_(grant, unmanaged_deliverable_clause(model)) if model is DeliverableRow else grant
+    return (
+        sa.and_(grant, person_grant_deliverable_clause(model, user_email))
+        if model is DeliverableRow
+        else grant
+    )
 
 
 async def direct_grant(db: AsyncSession, row: Any, email: str) -> DocumentUserGrant | None:
@@ -41,7 +45,7 @@ async def direct_grant(db: AsyncSession, row: Any, email: str) -> DocumentUserGr
             DocumentUserGrant.principal_email == email,
             DocumentUserGrant.revoked.is_(False),
             sa.exists().where(User.email == email, User.is_active.is_(True)),
-            unmanaged_deliverable_clause(row) if model is DeliverableRow else sa.true(),
+            person_grant_deliverable_clause(row, email) if model is DeliverableRow else sa.true(),
         )
     )
     return result.one_or_none()

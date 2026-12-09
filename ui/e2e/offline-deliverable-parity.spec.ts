@@ -1,5 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -47,13 +50,14 @@ else:
     media[key] = ResolvedMedia(src="data:image/png;base64,"
         + base64.b64encode(image.getvalue()).decode(), mime_type="image/png")
     payload["media_manifest"] = {key: {"mime_type": "image/png"}}
-    payload["blocks"].append({"type": "figure", "title": "Authorized image",
+    first = payload["pages"][0] if "pages" in payload else payload
+    first["blocks"].append({"type": "figure", "title": "Authorized image",
         "media": {"key": key, "alt": "Publication evidence"}})
 def diagrams(blocks):
     return sum((1 if block.get("type") == "mermaid" else 0)
         + diagrams(block.get("blocks") or block.get("children") or []) for block in blocks)
 print(json.dumps({
-    "diagrams": diagrams(payload["blocks"]),
+    "diagrams": sum(diagrams(root["blocks"]) for root in payload.get("pages", [payload])),
     "media": {key: item.src for key, item in media.items()},
     "hosted": render_standalone_shell(row, media_base="/fixture-media", standalone_url="", pdf_url=""),
     "offline": render_offline_html(row, payload=payload, media_resolver=lambda ref, _: media.get(ref.ref_id)),
@@ -174,3 +178,75 @@ for (const width of [390, 1440]) {
     }
   });
 }
+
+test('offline page navigation works from a file and a static server without network dependencies', async ({ browser }) => {
+  const { offline } = JSON.parse(execFileSync('uv', ['run', 'python', '-c', renderScript], {
+    cwd: '..', encoding: 'utf8', maxBuffer: 40 * 1024 * 1024,
+    env: { ...process.env, COGNIS_PARITY_SOURCE_HTML: '' },
+    input: JSON.stringify({
+      type: 'dashboard',
+      pages: [
+        { id: 'overview', title: 'Overview', blocks: [{ type: 'markdown', content: 'Overview body.' }] },
+        { id: 'details', title: 'Details', blocks: [{ type: 'markdown', content: 'Details body.' }] },
+      ],
+    }),
+  })) as { offline: string };
+  const directory = mkdtempSync(path.join(tmpdir(), 'cognis-offline-pages-'));
+  const filename = path.join(directory, 'publication.html');
+  const pathname = '/showcase/apps/publication.html';
+  writeFileSync(filename, offline);
+  const server = createServer((request, response) => {
+    if (request.url !== pathname) {
+      response.writeHead(404).end();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(readFileSync(filename));
+  });
+  server.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const port = (server.address() as AddressInfo).port;
+    for (const url of [pathToFileURL(filename).href, `http://127.0.0.1:${port}${pathname}`]) {
+      await test.step(new URL(url).protocol, async () => {
+        const context = await browser.newContext({ offline: url.startsWith('file:') });
+        try {
+          const page = await context.newPage();
+          const errors: string[] = [];
+          const requests: string[] = [];
+          await page.addInitScript(() => {
+            document.documentElement?.setAttribute('data-e2e-csp-count', '0');
+            document.addEventListener('securitypolicyviolation', () => {
+              const root = document.documentElement;
+              root.setAttribute('data-e2e-csp-count', String(Number(root.getAttribute('data-e2e-csp-count')) + 1));
+            });
+          });
+          page.on('pageerror', error => errors.push(error.message));
+          await page.route('**/*', route => {
+            if (route.request().isNavigationRequest() && route.request().url() === url) return route.continue();
+            requests.push(route.request().url());
+            return route.abort();
+          });
+          await page.goto(url);
+          const nav = page.getByRole('tablist', { name: 'Document pages' });
+          await expect(nav.getByRole('tab', { name: 'Overview' })).toHaveAttribute('aria-selected', 'true');
+          await expect(page.getByRole('tabpanel', { name: 'Overview' })).toContainText('Overview body.');
+          await expect(page.getByText('Details body.')).toHaveCount(0);
+          await nav.getByRole('tab', { name: 'Details' }).click();
+          await expect(page).toHaveURL(`${url}#details`);
+          await expect(page.getByRole('tabpanel', { name: 'Details' })).toContainText('Details body.');
+          await expect(page.getByText('Overview body.')).toHaveCount(0);
+          await page.goBack();
+          await expect(page.getByRole('tabpanel', { name: 'Overview' })).toContainText('Overview body.');
+          expect(Number(await page.locator('html').getAttribute('data-e2e-csp-count'))).toBe(0);
+          expect(requests).toEqual([]);
+          expect(errors).toEqual([]);
+        } finally {
+          await context.close();
+        }
+      });
+    }
+  } finally {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

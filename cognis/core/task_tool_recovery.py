@@ -7,9 +7,10 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from cognis.core.chat_modes import call_is_read_only
 from cognis.core.harness_guards import tool_call_argument_fingerprint
 from cognis.core.runtime import TransientExecutorUnavailable
-from cognis.core.task_execution import delegation_arguments_binding
+from cognis.core.task_execution import TaskExecutionFence, delegation_arguments_binding
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.tool_result_settlement import (
     CanonicalToolHistoryError,
@@ -117,6 +118,70 @@ async def _recorded_tool_result(
         raise unverifiable
     metadata = {**(result.metadata or {}), "_raw_output": raw_output}
     return result.model_copy(update={"metadata": metadata})
+
+
+async def _resolved_question_answer(
+    loop: AgentLoop, ctx: StepContext, *, call_id: str
+) -> dict[str, Any] | None:
+    """Return the owner's validated answer to an interrupted step question, if any."""
+    from sqlalchemy import select
+
+    from cognis.core.notifications import NotificationType
+    from cognis.core.question_sets import normalize_questions, validate_reply_for_questions
+    from cognis.core.questions import AGENT_QUESTION
+    from cognis.store.models import NotificationRow
+
+    fence = ctx.execution_fence
+    if not isinstance(fence, TaskExecutionFence):
+        return None
+    # Delegated children carry only the effective step run; the fenced claim
+    # names the task for top-level steps and task-owned children alike.
+    task_id = fence.claim.task_id
+    step_run_id = ctx.step_run_id or ctx.deliverable_step_run_id
+    async with loop._session_factory() as db:
+        rows = (
+            (
+                await db.execute(
+                    select(NotificationRow).where(
+                        NotificationRow.task_id == task_id,
+                        NotificationRow.status == "resolved",
+                        NotificationRow.notification_type.in_(
+                            (NotificationType.STEP_QUESTION, AGENT_QUESTION)
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    for row in rows:
+        payload = row.payload or {}
+        resolution = row.resolution or {}
+        if (
+            payload.get("origin_call_id") != call_id
+            or row.step_run_id != step_run_id
+            or row.session_id != ctx.session.session_id
+        ):
+            continue
+        if str(resolution.get("decision") or "").lower() in {
+            "cancel",
+            "deny",
+            "dismissed",
+            "resolved",
+        } or not resolution.get("answers"):
+            # Cancelled, orphaned or timed-out questions carry no owner answer.
+            return None
+        try:
+            return validate_reply_for_questions(
+                {
+                    "answers": resolution.get("answers"),
+                    "mode": resolution.get("mode", "structured"),
+                },
+                normalize_questions(payload.get("questions")),
+            )
+        except ValueError:
+            return None
+    return None
 
 
 async def _recover_reserved_child(
@@ -271,7 +336,10 @@ async def recover_task_tools(
                 call=parent_call["data"],
             )
         batches = await fence.recovery_batches()
-    from cognis.core.agent_loop import _record_tool_call_ledger_events
+    from cognis.core.agent_loop import (
+        _SAME_EXECUTOR_MAX_DISPATCH_ATTEMPTS,
+        _record_tool_call_ledger_events,
+    )
 
     recovered_results: dict[str, ToolResult | None] = {}
     canonical_calls: set[str] = set()
@@ -342,10 +410,26 @@ async def recover_task_tools(
                 continue
             assert call is not None
             data = call["data"]
-            registered = (
-                ctx.tool_registry.get(descriptor["tool_name"]) if ctx.tool_registry else None
+            registry = ctx.tool_registry
+            if registry is not None:
+                registry = registry.with_definition_overrides(
+                    getattr(ctx, "classified_tool_definitions", {})
+                )
+            registered = registry.get(descriptor["tool_name"]) if registry else None
+            if (
+                registered is not None
+                and registered.definition.source.type in {"local_mcp", "intaris_mcp"}
+                and registered.definition.classification_status != "ready"
+            ):
+                registered = ctx.tool_registry.get(descriptor["tool_name"])
+            # step_request_questions is a controller tool outside the registry; the
+            # owner's answer is durable on its question even when recording failed.
+            resolved_answer = (
+                await _resolved_question_answer(loop, ctx, call_id=call_id)
+                if descriptor["tool_name"] == "step_request_questions"
+                else None
             )
-            if registered is None:
+            if registered is None and resolved_answer is None:
                 raise RuntimeError(
                     "Interrupted task tool is no longer available; it was not replayed"
                 )
@@ -401,7 +485,24 @@ async def recover_task_tools(
             )
             executor_id = descriptor.get("executor_id")
             instance_id = descriptor.get("executor_instance_id")
-            if tc.name == "delegate":
+            unsent_unreserved_delegate = (
+                tc.name == "delegate"
+                and "canonical_turn_id" in descriptor
+                and not descriptor.get("child_session_id")
+                and not descriptor.get("child_turn_id")
+            )
+            if resolved_answer is not None:
+                # Only recording the answer's result failed: settle the original
+                # call with it, never ask the owner again.
+                recovered = ToolResult(output=json.dumps(resolved_answer))
+                state, reason = "terminal", "resolved_question"
+            elif descriptor.get("dispatch_state") == "not_sent" and (
+                tc.name != "delegate" or unsent_unreserved_delegate
+            ):
+                # Proven non-delivery precedes delegate reservation as well as
+                # executor dispatch; replay must acquire a new admission.
+                state, recovered, reason = "not_sent", None, "not_sent"
+            elif tc.name == "delegate":
                 reserved = bool(
                     descriptor.get("child_session_id") and descriptor.get("child_turn_id")
                 )
@@ -451,11 +552,7 @@ async def recover_task_tools(
                     }
                 )
                 state, reason = "terminal", "reserved_delegation"
-            elif descriptor.get("dispatch_state") == "not_sent":
-                # Affirmative transport evidence committed by the prior owner,
-                # not an inference from an absent receipt or dispatch identity.
-                state, recovered, reason = "not_sent", None, "not_sent"
-            elif executor_id and instance_id:
+            elif executor_id and instance_id and descriptor.get("dispatch_state") != "pending":
                 state, recovered, reason = await loop._reconcile_accepted_tool_call(
                     ctx,
                     tc=tc,
@@ -493,17 +590,45 @@ async def recover_task_tools(
                 recovered_results[call_id] = None
                 continue
             if state != "terminal":
-                if (
-                    state == "not_sent"
-                    and collect_results
-                    or state != "not_sent"
-                    and await loop._tool_call_can_replay_unknown(ctx, tc, registered)
-                ):
-                    if state != "not_sent" and tc.name == "bash":
-                        tc.runtime_metadata["executor_retry_attempt"] += 1
+                # Only a resolved question answer settles without a registered tool.
+                assert registered is not None
+                step = getattr(ctx, "step_definition", None)
+                tool_config = getattr(step, "tool_call", None) if collect_results else None
+                replay_permitted = (
+                    tool_config is None
+                    or tool_config.allow_side_effects
+                    or call_is_read_only(registered.definition, arguments)
+                )
+                # Every replay reserves its own admission. A run step admits a call
+                # at most as often as the same-executor dispatch budget, whatever
+                # proved each replay safe.
+                replay = replay_permitted and (
+                    collect_results
+                    or descriptor.get("admission_attempt", 0)
+                    < _SAME_EXECUTOR_MAX_DISPATCH_ATTEMPTS - 1
+                )
+                if state == "not_sent":
+                    # Proven never delivered: a run step replays only a classified read.
+                    replay = replay and (
+                        collect_results or loop._tool_safe_for_same_executor_retry(registered)
+                    )
+                else:
+                    replay = replay and await loop._tool_call_can_replay_unknown(
+                        ctx, tc, registered
+                    )
+                if replay:
+                    if state != "not_sent":
+                        tc.runtime_metadata[
+                            "executor_retry_attempt"
+                        ] = await fence.reserve_executor_replay(
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            call_id=call_id,
+                            previous_attempt=tc.runtime_metadata["executor_retry_attempt"],
+                        )
                     await fence.assert_current()
                     recovered = await loop.execute_controller_tool(ctx, tc)
-                elif state == "not_sent":
+                elif state == "not_sent" and not collect_results:
                     recovered = ToolResult(
                         output=(
                             "The interrupted call has no result. It was not replayed. "

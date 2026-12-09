@@ -33,6 +33,18 @@ describe('preferredNewChatAgentId', () => {
     expect(preferredNewChatAgentId([])).toBe('');
   });
 
+  it('defaults to an own agent before shared and project-only agents', () => {
+    const mixed = [
+      { agent_id: 'project-only', agent_type: 'primary', status: 'active', is_shared_with_me: true, shared_via_project_ids: ['proj_a'] },
+      { agent_id: 'shared', agent_type: 'primary', status: 'active', is_shared_with_me: true, shared_via_project_ids: [] },
+      { agent_id: 'own', agent_type: 'primary', status: 'active', is_shared_with_me: false },
+    ] as unknown as Agent[];
+    expect(preferredNewChatAgentId(mixed)).toBe('own');
+    expect(preferredNewChatAgentId(mixed.slice(0, 2))).toBe('shared');
+    expect(preferredNewChatAgentId(mixed.slice(0, 1))).toBe('project-only');
+    expect(preferredNewChatAgentId(mixed, ['project-only'])).toBe('project-only');
+  });
+
   it('works when browser storage is unavailable', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('Storage blocked'); });
     expect(preferredNewChatAgentId(agents)).toBe('first');

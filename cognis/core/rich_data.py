@@ -382,6 +382,52 @@ class RichDataService:
                 await self._release(entries)
                 await asyncio.to_thread(directory.cleanup)
 
+    async def live_catalog(self, row: Any) -> tuple[bytes, dict[str, Any], list[str]]:
+        """Write the document's evaluation catalog for a live export.
+
+        Sources are authorized with the author's authority, like evaluation. Returns
+        the catalog file, what the browser needs to query it (see
+        ``rich_evaluation.export_catalog``) and the source artifacts it contains.
+        """
+        payload = row.rich_payload
+        async with self.session_factory() as session:
+            sources = await resolve_sources(
+                session,
+                payload.get("data_sources", {}),
+                owner_email=row.author_email or row.owner_email,
+                agent_id=row.author_agent_id or row.owner_agent_id,
+                conversation_id=row.conversation_id,
+            )
+        async with self.runtime.admit() as execute:
+            directory = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="cognis-live-")
+            entries: list[_Staged] = []
+            try:
+                staged = {}
+                for name, source in sources.items():
+                    if (source.size_bytes or 0) > 128_000_000:
+                        raise EvaluationError("evaluation_input_limit")
+                    entry, _ = await self._stage(source)
+                    entries.append(entry)
+                    staged[name] = {"path": entry.path, "format": entry.format}
+                if sum(entry.size for entry in entries) > 256_000_000:
+                    raise EvaluationError("evaluation_input_limit")
+                result: dict[str, Any] = await execute(
+                    {
+                        "operation": "export_catalog",
+                        "payload": payload,
+                        "sources": staged,
+                        "directory": directory.name,
+                    },
+                    timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
+                )
+                catalog = await asyncio.to_thread(
+                    (Path(directory.name) / result.pop("catalog")).read_bytes
+                )
+                return catalog, result, [source.artifact_id for source in sources.values()]
+            finally:
+                await self._release(entries)
+                await asyncio.to_thread(directory.cleanup)
+
     async def evaluate(
         self,
         row: Any,
@@ -393,6 +439,7 @@ class RichDataService:
         page: str | None = None,
         timeout: float | None = None,
         viewer_email: str | None = None,
+        last_good: bool = True,
     ) -> DeliverableDataResponse:
         """Caller authorizes the deliverable first; source authority is always fresh.
 
@@ -400,6 +447,8 @@ class RichDataService:
         block a viewer shows above it); ``None`` evaluates the whole document.
         ``timeout`` replaces the runtime's per-job default. ``viewer_email`` is the
         authenticated reader, bound only in family tree ``home`` queries.
+        ``last_good=False`` never shows earlier results in place of a failure: a failed
+        block stays failed and a failed evaluation raises ``EvaluationError``.
         """
         if page is not None:
             from cognis.rendering.rich_pages import rich_page_roots
@@ -418,6 +467,7 @@ class RichDataService:
                 inputs=inputs,
                 page=page,
                 viewer_email=viewer_email,
+                last_good=last_good,
             )
         if action is None:
             response.series_colors = document_series_colors(
@@ -446,6 +496,7 @@ class RichDataService:
         inputs: dict[str, Any] | None = None,
         page: str | None = None,
         viewer_email: str | None = None,
+        last_good: bool = True,
     ) -> DeliverableDataResponse:
         payload = row.rich_payload
         # Only a family tree's home query reads the reader, so only such documents
@@ -570,6 +621,8 @@ class RichDataService:
                 )
                 stage_done("evaluate")
             except EvaluationError as exc:
+                if not last_good:
+                    raise
                 evaluated = {
                     **prepared,
                     "blocks": {
@@ -577,7 +630,7 @@ class RichDataService:
                         for path in _bound_blocks(payload, page)
                     },
                 }
-            previous = self._good.get(good_key)
+            previous = self._good.get(good_key) if last_good else None
             blocks = {}
             for path, result in evaluated["blocks"].items():
                 block = BlockData.model_validate(result)
@@ -625,7 +678,7 @@ class RichDataService:
             self._bound()
             return response
         except EvaluationError as exc:
-            if str(exc) == "invalid_parameters":
+            if str(exc) == "invalid_parameters" or not last_good:
                 raise
             if strict:
                 raise RichPayloadValidationError(
@@ -732,7 +785,9 @@ def _reads_viewer(payload: Any) -> bool:
     )
 
 
-def evaluated_payload(payload: dict[str, Any], response: DeliverableDataResponse) -> dict[str, Any]:
+def evaluated_payload(
+    payload: dict[str, Any], response: DeliverableDataResponse, *, keep_filter_blocks: bool = False
+) -> dict[str, Any]:
     """Apply transient values to a copy for UI/export; definitions remain immutable."""
     result = copy.deepcopy(payload)
     bound = _bound_blocks(result)
@@ -782,8 +837,11 @@ def evaluated_payload(payload: dict[str, Any], response: DeliverableDataResponse
     def snapshot_controls(blocks: list[dict[str, Any]]) -> None:
         for block in blocks:
             if block.get("type") in {"select", "date_range", "toggle", "search", "segmented"}:
-                label = block.get("title") or block["param"]
                 value = response.params.get(block["param"])
+                if keep_filter_blocks:
+                    block["value"] = value
+                    continue
+                label = block.get("title") or block["param"]
                 block.clear()
                 block.update(type="key_value", items=[{"label": label, "value": value}])
             else:

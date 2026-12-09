@@ -39,8 +39,10 @@ def _is_enclosing_code_example(content: str) -> bool:
     return False
 
 
-def markdown_image_artifact_refs(content: str) -> list[str]:
-    """Return bounded, unique image destinations in their first appearance order."""
+def markdown_image_artifact_refs(
+    content: str, *, limit: int | None = _MAX_IMPLICIT_REFS
+) -> list[str]:
+    """Return unique image destinations in their first appearance order, at most `limit`."""
     if "![" not in content or not _IMAGE_REF.search(content) or _is_enclosing_code_example(content):
         return []
     refs: dict[str, None] = {}
@@ -50,6 +52,6 @@ def markdown_image_artifact_refs(content: str) -> list[str]:
                 source = token.attrGet("src")
                 if isinstance(source, str) and _IMAGE_REF.fullmatch(source):
                     refs[source] = None
-                    if len(refs) >= _MAX_IMPLICIT_REFS:
+                    if limit is not None and len(refs) >= limit:
                         return list(refs)
     return list(refs)

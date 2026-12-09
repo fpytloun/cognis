@@ -33,6 +33,8 @@ export interface RichViewerContext {
   mediaRoute: RichMediaUrlFor;
   /** The URL of media the reader may load (in the evaluated manifest), else empty, as blocks receive it. */
   mediaUrl: (mediaKey: string) => string;
+  /** Basemap tile URL template of a live export; otherwise the map uses its document's tile route. */
+  mapTileUrl?: string;
 }
 export function createRichViewerContext(
   exportMode: boolean, currentPage: () => string, revision: () => string = () => '', timezone: () => string = () => 'UTC',

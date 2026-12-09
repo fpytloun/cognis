@@ -1013,6 +1013,7 @@ class ProjectLeaveRequest(BaseModel):
 class ProjectAgentUpsertRequest(BaseModel):
     is_default: bool | None = None
     executor_scope: Literal["owner_executor", "grantee_executor"] | None = None
+    shared_with_members: bool | None = None
 
 
 class ProjectAgentResponse(BaseModel):
@@ -1025,6 +1026,7 @@ class ProjectAgentResponse(BaseModel):
     agent_owner_email: str
     is_default: bool = False
     executor_scope: str = "owner_executor"
+    shared_with_members: bool = False
     added_by: str
     is_owned_by_caller: bool = False
     created_at: datetime | None = None

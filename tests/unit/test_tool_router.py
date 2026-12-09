@@ -2488,6 +2488,46 @@ async def test_tool_router_caches_read_only_approval_across_arguments() -> None:
 
 
 @pytest.mark.asyncio
+async def test_identified_task_calls_are_admitted_by_intaris_under_their_own_identity() -> None:
+    """A task call never borrows a cached approval; a reserved replay takes the call's
+    normal authorization path under its own identity."""
+    identities: list[str | None] = []
+
+    async def evaluate(session_id, tool_name, arguments, context, *, logical_call_id=None):
+        identities.append(logical_call_id)
+        return SimpleNamespace(
+            decision="approve", reasoning=None, risk=None, path=None, latency_ms=0, call_id="eval"
+        )
+
+    router = ToolRouter(guardrails=SimpleNamespace(evaluate=evaluate), non_bypassable_patterns=[])
+    call = ToolCall(call_id="call-1", name="memory_search", arguments={"query": "alpha"})
+    evaluating = _agent({"*": Permission.EVALUATE})
+    unguarded = evaluating.model_copy(
+        update={"capabilities": AgentCapabilities(guardrails_backend="none")}
+    )
+
+    async def decide(agent: AgentDefinition, attempt: int | None, call_id: str = "call-1") -> str:
+        decision = await router.evaluate_tool_call(
+            call.model_copy(update={"call_id": call_id}),
+            agent,
+            _session(),
+            _readonly_registry(),
+            admission_attempt=attempt,
+        )
+        assert decision.decision == "approve"
+        return decision.source
+
+    assert await decide(evaluating, None, "chat-1") == "guardrails"
+    assert await decide(evaluating, None, "chat-2") == "guardrails_cache"
+    assert await decide(evaluating, 0) == "guardrails"
+    assert await decide(evaluating, 1) == "guardrails"
+    # An owner who exempts a call from Intaris exempts its replay too.
+    assert await decide(_agent({"*": Permission.ALLOW}), 2) == "agent"
+    assert await decide(unguarded, 3) == "capability-disabled"
+    assert identities == [None, "call-1", "call-1.a1"]
+
+
+@pytest.mark.asyncio
 async def test_tool_router_does_not_reuse_an_approval_from_another_step_run() -> None:
     """Workflow steps sharing one session (schedule prechecks) are each evaluated."""
 

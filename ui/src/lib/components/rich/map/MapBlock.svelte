@@ -48,7 +48,8 @@
   const canRun = (action: TableRowAction | null): action is TableRowAction =>
     !!action && !!$actionState?.interactive && !!$actionState?.canAct && !!$actionState?.definitions[action.run];
   // Tiles are served for the revision shown, like its photos; a followed head moves them along.
-  const tiles = $derived(tileUrlTemplate(key => viewer?.mediaRoute(key, viewer.revision() || undefined) ?? ''));
+  const tiles = $derived(viewer?.mapTileUrl
+    || tileUrlTemplate(key => viewer?.mediaRoute(key, viewer.revision() || undefined) ?? ''));
 
   let selectedId = $state('');
   const selected = $derived(points.find(point => point.id === selectedId) ?? null);

@@ -60,7 +60,7 @@ from cognis.rendering.value_format import (
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v31"
+RENDERER_VERSION = "standalone-deliverable-v33"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
@@ -164,7 +164,7 @@ _RAW_HTML_TEXT_RE = (
     + r")[\s/>])[a-z][a-z0-9-]*"
     + _HTML_ATTRIBUTES_RE
 )
-_ALLOWED_HREF_PROTOCOLS = ("http://", "https://", "mailto:", "#")
+_ALLOWED_HREF_PROTOCOLS = ("http://", "https://", "mailto:", "tel:", "#")
 _ALLOWED_SRC_PROTOCOLS = ("data:image/",)
 
 _EMOJI_TEXT_SELECTOR = 0xFE0E
@@ -1925,12 +1925,16 @@ def _render_card(
     if not href and variant in {"editorial", "feature", "visual"} and len(resolved_sources) == 1:
         href = _safe_href(_text(resolved_sources[0], "url") or _text(resolved_sources[0], "href"))
     title = _block_title(block)
-    if href and title and html.escape(title) in heading:
+    open_end = heading.find(">") + 1
+    if href and title and html.escape(title) in heading[open_end:]:
         linked_title = (
             f'<a class="card-headline-link" href="{html.escape(href, quote=True)}">'
             f"{html.escape(title)}</a>"
         )
-        heading = heading.replace(html.escape(title), linked_title, 1)
+        # Link the visible title, never a match inside the heading's own id attribute.
+        heading = heading[:open_end] + heading[open_end:].replace(
+            html.escape(title), linked_title, 1
+        )
     citation_token = (
         block["_citation_token"] if isinstance(block.get("_citation_token"), dict) else block
     )
@@ -3219,6 +3223,20 @@ def _markdown_to_html(value: str) -> str:
     return sanitize_html(md.convert(value))
 
 
+def _inline_markdown_to_html(value: object) -> str:
+    """A one-line value as inline Markdown (links, emphasis), like the web viewer's facts."""
+    text = str(value)
+    # A line break could start block syntax that consumes text (a reference
+    # definition), and text without Markdown syntax needs no parser: both stay literal.
+    if "\n" in text or "\r" in text or not re.search(r"[*_`\[<~]", text):
+        return html.escape(text)
+    rendered = _markdown_to_html(text).strip()
+    if rendered.startswith("<p>") and rendered.endswith("</p>") and rendered.count("<p>") == 1:
+        return rendered[3:-4]
+    # Block syntax (a list, a heading) is not inline: keep the text as written.
+    return html.escape(text)
+
+
 def _markdown_with_publication_heading(
     value: str,
     block: dict[str, Any],
@@ -3553,7 +3571,7 @@ def _render_items_as_definitions(block: dict[str, Any], locale: str) -> str:
     items = block.get("items") or block.get("data") or block.get("steps")
     if isinstance(items, dict):
         values = [
-            f"<div><dt>{html.escape(str(label))}</dt><dd>{html.escape(str(value))}</dd></div>"
+            f"<div><dt>{html.escape(str(label))}</dt><dd>{_inline_markdown_to_html(value)}</dd></div>"
             for label, value in items.items()
         ]
         return f"<dl>{''.join(values)}</dl>" if values else ""
@@ -3568,7 +3586,7 @@ def _render_items_as_definitions(block: dict[str, Any], locale: str) -> str:
         tone = _class_token(item.get("tone"), fallback="neutral")
         values.append(
             f'<div class="tone-{tone}"><dt>{html.escape(label)}</dt>'
-            f"<dd>{_tone_marker(tone, locale)}{html.escape(str(value))}</dd></div>"
+            f"<dd>{_tone_marker(tone, locale)}{_inline_markdown_to_html(value)}</dd></div>"
         )
     return f"<dl>{''.join(values)}</dl>" if values else ""
 
@@ -4268,6 +4286,10 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .block-section-header { border-bottom: 1px solid var(--line); padding-bottom: var(--rich-space-3); }
 .block > h2, .block > .grid-preamble > h2 { margin: 0 0 .7rem; font-family: inherit; font-size: var(--rich-fs-2xl); line-height: var(--rich-lh-snug); }
 .block-callout, .block-status { border-left: .25rem solid var(--decorative); background: var(--soft); padding: var(--rich-space-3) var(--rich-space-4); }
+.block-callout.tone-positive, .block-callout.tone-success { --decorative: var(--positive); background: color-mix(in srgb, var(--positive) 12%, var(--surface)); }
+.block-callout.tone-warning { --decorative: var(--warning); background: color-mix(in srgb, var(--warning) 16%, var(--surface)); }
+.block-callout.tone-critical, .block-callout.tone-danger { --decorative: var(--danger); background: color-mix(in srgb, var(--danger) 10%, var(--surface)); }
+.block-callout.tone-info { --decorative: var(--accent); }
 .block-card { position: relative; padding: .35rem 0 .8rem; }
 .block-card.card-variant-editorial, .block-card.card-variant-feature { background: linear-gradient(145deg, var(--surface-accent), var(--surface-raised) 72%); }
 .block-card.card-variant-editorial { border-bottom: 1px solid var(--row-line); background: transparent; }
@@ -4309,9 +4331,12 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .card-dek { margin: -.25rem 0 .7rem; color: var(--muted); font-size: var(--rich-fs-sm-plus); line-height: var(--rich-lh-snug); }
 .card-headline-link { color: inherit; text-decoration: none; }
 .card-headline-link:hover { color: var(--accent); text-decoration: underline; }
-.block-quote { margin-left: 0; border-left: .2rem solid var(--decorative); padding: .2rem 0 .2rem 1.1rem; color: var(--quote); }
-.block-quote p { font-family: inherit; font-size: var(--rich-fs-md); }
-.block-quote footer { color: var(--muted); font-size: var(--rich-fs-sm); }
+.block-card.card-variant-action .card-headline-link { display: inline-block; border: 1px solid var(--accent); border-radius: var(--rich-radius-sm); padding: .35rem .85rem; color: var(--accent); font-size: var(--rich-fs-md); text-decoration: none; }
+.block-card.card-variant-action .card-headline-link::after { content: " →"; }
+.block-card.card-variant-action .card-headline-link:hover { background: var(--surface-accent); text-decoration: none; }
+.block-quote { margin-right: 0; margin-left: 0; border-left: .2rem solid var(--strong-line); background: var(--soft); padding: .75rem 1.1rem; color: var(--text); }
+.block-quote p { margin: 0; font-family: inherit; font-size: var(--rich-fs-md); }
+.block-quote footer { margin-top: .45rem; color: var(--muted); font-size: var(--rich-fs-sm); }
 .block-metric { display: inline-block; min-width: 10rem; margin-right: 1rem; border-top: 2px solid var(--strong-line); padding-top: .55rem; vertical-align: top; }
 .metric-label, .metric-delta { margin: 0; color: var(--subtle); font-size: var(--rich-fs-xs); }
 .metric-delta.typed .metric-delta-change { font-weight: var(--rich-fw-semibold); font-variant-numeric: tabular-nums; }
@@ -4398,7 +4423,9 @@ td.emphasis-muted { color: var(--muted); }
 .accordion-item summary small { margin-top: .15rem; color: var(--subtle); font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-medium); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .accordion-item[open] summary { margin-bottom: .55rem; }
 .block-figure { margin-right: 0; margin-left: 0; }
+.block-figure img { display: block; margin: 0 auto; }
 .block-figure figcaption, caption { margin-top: .45rem; color: var(--muted); font-size: var(--rich-fs-sm); line-height: var(--rich-lh-relaxed); text-align: left; }
+.block-figure figcaption, .block-figure .figure-source { margin-top: .3rem; text-align: center; }
 .block-figure figcaption strong, caption strong { color: var(--heading-detail); }
 .figure-source, .data-source { margin: .35rem 0 0; color: var(--subtle); font-size: var(--rich-fs-2xs); line-height: var(--rich-lh-normal); }
 .chart-description { color: var(--muted); font-size: var(--rich-fs-sm); }
@@ -4679,7 +4706,11 @@ img, svg { max-width: 100%; height: auto; }
   .pdf-mermaid-image { display: block; width: 100%; max-height: 120mm; object-fit: contain; }
   .recommendation { display: block; margin-top: 1.5mm; color: #006649; font-size: 7pt; }
   tr.recommended, .product-table .recommended { background: #eaf7f1; }
-  .block-callout.tone-positive { border-left-color: #007457; background: #edf8f3; }
+  .block-callout.tone-positive, .block-callout.tone-success { border-left-color: #007457; background: #edf8f3; }
+  .block-callout.tone-warning { border-left-color: #b45309; background: #fdf3e6; }
+  .block-callout.tone-critical, .block-callout.tone-danger { border-left-color: #b42318; background: #fbeceb; }
+  .block-quote { border-left-color: #777; background: #f2f2f2; color: #111; }
+  .block-quote footer { color: #444; }
   code, dt, .eyebrow { font-family: "JetBrains Print", monospace; }
   .block-kv[data-variant="summary"] dl { grid-template-columns: repeat(3, minmax(0, 1fr)); break-inside: avoid; }
   .block-timeline li { padding: 2mm 0; break-inside: avoid; }

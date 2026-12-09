@@ -93,6 +93,84 @@ const parityDocument = {
   ] },
 };
 
+for (const width of [390, 1280]) {
+  test.describe(`Rich downloads at ${width}px`, () => {
+    test.use({ viewport: { width, height: width === 390 ? 848 : 800 }, hasTouch: width === 390 });
+
+    test('downloads from the fullscreen reader', async ({ page }) => {
+      const id = 'dlv_0123456789abcdef0123456789abcdef';
+      await installLibraryFixture(page);
+      await installLibraryRoutes(page, [{ ...libraryCatalog[0], id, lineage_id: id, format: 'rich' }]);
+      await page.route(`**/api/v1/library/deliverables/${id}/content`, route => route.fulfill({ json: {
+        ...parityDocument, deliverable_id: id, lineage_id: id, latest_deliverable_id: id,
+        rich_payload: { ...parityDocument.rich_payload, data_sources: { demo: { artifact: 'art_0123456789abcdef0123456789abcdef' } } },
+      } }));
+      await page.route(new RegExp(`/deliverables/${id}/data(?:\\?|$)`), route => route.fulfill({
+        headers: { 'X-Rich-Can-Export-Live': 'true' },
+        json: { deliverable_id: id, blocks: {}, heads: {}, errors: [], params: {} },
+      }));
+      // Native downloads can bypass page.route. Observe the link here; hosted
+      // acceptance verifies the actual downloaded file.
+      await page.addInitScript(() => document.addEventListener('click', event => {
+        const link = event.target;
+        if (!(link instanceof HTMLAnchorElement) || !link.hasAttribute('download')) return;
+        event.preventDefault();
+        document.documentElement.dataset.liveDownload = link.pathname;
+      }));
+      await page.goto(`/library/deliverable/${id}`);
+      const more = page.getByTitle('More document actions');
+      const menu = page.locator('details[open] > .chat-document-menu');
+      const forward = menu.getByRole('button', { name: 'Download', exact: true });
+      const back = menu.getByRole('button', { name: 'Download, back to document actions' });
+      await more.press('Enter');
+      await forward.press('Space');
+      await expect(back).toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(menu.getByRole('link', { name: 'PDF', exact: true })).toBeFocused();
+      await page.keyboard.press('Shift+Tab');
+      await expect(back).toBeFocused();
+      await back.press('Enter');
+      await expect(forward).toBeFocused();
+      await forward.press('Enter');
+      await page.keyboard.press('Escape');
+      await expect(forward).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(more).toBeFocused();
+      await expect(menu).toBeHidden();
+      await more.press('Enter');
+      await forward.press('Enter');
+      await menu.getByRole('link', { name: 'Markdown' }).press('Tab');
+      await expect(menu).toBeHidden();
+      await expect(page.getByRole('button', { name: 'Close', exact: true }).or(page.getByRole('button', { name: 'Show details', exact: true })).and(page.locator(':focus'))).toHaveCount(1);
+      await more.click();
+      await forward.click();
+      const paragraph = page.getByText('The same final paragraph.', { exact: true });
+      await paragraph.click();
+      await expect(menu).toBeHidden();
+      await expect(paragraph.locator('xpath=ancestor::*[@aria-label="Document block"][1]')).toBeFocused();
+      await more.click();
+      if (width === 390) await forward.tap();
+      else await forward.click();
+      await expect(menu.getByRole('link', { name: 'Single HTML (snapshot)' })).toBeVisible();
+      await page.screenshot({ path: test.info().outputPath('downloads.png') });
+      await menu.getByRole('button', { name: 'Live app', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Download live app', exact: true });
+      await dialog.getByRole('button', { name: 'Cancel' }).press('Escape');
+      await expect(more).toBeFocused();
+      await expect(dialog).toHaveCount(0);
+      await more.click();
+      await forward.click();
+      await menu.getByRole('button', { name: 'Live app', exact: true }).click();
+      const confirm = dialog.getByRole('button', { name: 'Download', exact: true });
+      await confirm.click({ trial: true });
+      await page.screenshot({ path: test.info().outputPath('live-app-dialog.png') });
+      await confirm.click();
+      await expect(page.locator('html')).toHaveAttribute('data-live-download', `/api/v1/deliverables/${id}/download-live.html`);
+      await expect(dialog).toHaveCount(0);
+    });
+  });
+}
+
 async function installAudio(page: Page) {
   await page.route('**/api/v1/audio/jobs/source?**', route => {
     expect(new URL(route.request().url()).searchParams.get('content_ref')).toBe('chat-flow-review');

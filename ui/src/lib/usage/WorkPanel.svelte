@@ -47,10 +47,11 @@
   });
 
   const rows = $derived(load.status === 'ready' ? load.rows : []);
-  // Work type split: chat = requests outside any task; scheduled = requests of scheduled
-  // tasks; one-off = the remaining task requests. Both use the exact empty group of a
-  // ranking plus the range total, not a sum of truncated top lists.
-  let split = $state<{ chat: number; scheduled: number; total: number; currency: string } | null>(null);
+  // Work type split: chat = the exact empty group of the task ranking (requests outside
+  // any task); scheduled and one-off = the provider partition filtered by task origin.
+  // Never a sum of truncated top lists, and never derived from the schedule ranking,
+  // which leaves out requests that no schedule fire is linked to.
+  let split = $state<{ chat: number; scheduled: number; oneOff: number; total: number; currency: string } | null>(null);
   $effect(() => {
     void totals;
     const controller = new AbortController();
@@ -59,15 +60,16 @@
     // The range total is the sum of a small complete partition (providers), so it
     // matches the same priced subtotal the task and schedule rankings use.
     Promise.all([source.ranking(query, 'provider', {}, {}, controller.signal), source.ranking(query, 'task', {}, {}, controller.signal),
-      source.ranking(query, 'schedule', {}, {}, controller.signal)])
-      .then(([providers, tasks, schedules]) => {
+      source.ranking(query, 'provider', {}, { task_origin: 'scheduled' }, controller.signal),
+      source.ranking(query, 'provider', {}, { task_origin: 'one_off' }, controller.signal)])
+      .then(([providers, tasks, scheduledProviders, oneOffProviders]) => {
         if (controller.signal.aborted) return;
         const currency = providers.map((group) => priced(group)?.currency).find(Boolean);
-        const sum = providers.reduce((acc, group) => acc + (amount(group) ?? 0), 0);
-        if (!currency || sum <= 0) return;
-        const empty = (groups: UsageGroup[]) => { const group = groups.find((item) => item.id === null); return group ? amount(group) ?? 0 : 0; };
-        const chat = empty(tasks), notScheduled = empty(schedules);
-        split = { chat, scheduled: Math.max(0, sum - notScheduled), total: sum, currency };
+        const sum = (groups: UsageGroup[]) => groups.reduce((acc, group) => acc + (amount(group) ?? 0), 0);
+        const total = sum(providers);
+        if (!currency || total <= 0) return;
+        const empty = tasks.find((item) => item.id === null);
+        split = { chat: empty ? amount(empty) ?? 0 : 0, scheduled: sum(scheduledProviders), oneOff: sum(oneOffProviders), total, currency };
       })
       .catch(() => { split = null; });
     return () => controller.abort();
@@ -77,7 +79,7 @@
   }
   const typeSlices = $derived.by<DonutSlice[]>(() => {
     if (!split) return [];
-    const oneOff = Math.max(0, split.total - split.chat - split.scheduled);
+    const { oneOff } = split;
     return [
       { key: 'chat', label: 'Conversations', value: split.chat, display: format(split.chat, split.currency), color: compositionColors[0] },
       { key: 'schedule', label: 'Scheduled tasks', value: split.scheduled, display: format(split.scheduled, split.currency), color: compositionColors[1] },

@@ -654,6 +654,7 @@ export interface ProjectAgent {
   agent_owner_email: string;
   is_default: boolean;
   executor_scope: ExecutorScope;
+  shared_with_members: boolean;
   added_by: string;
   is_owned_by_caller: boolean;
   created_at: string | null;

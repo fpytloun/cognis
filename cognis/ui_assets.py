@@ -84,13 +84,21 @@ def resolve_standalone_build_dir() -> Path | None:
     return None
 
 
-def resolve_standalone_manifest(*, offline: bool = False) -> StandaloneAssetManifest | None:
-    """Resolve and validate the standalone Vite entry manifest."""
+def resolve_standalone_manifest(
+    *, offline: bool = False, live: bool = False
+) -> StandaloneAssetManifest | None:
+    """Resolve and validate the standalone Vite entry manifest.
+
+    ``offline`` selects the single-file publication build, ``live`` the live app build;
+    both are one script with embedded styles.
+    """
 
     directory = resolve_standalone_build_dir()
     if directory is None:
         return None
-    if offline:
+    if live:
+        directory, offline = directory / "live", True
+    elif offline:
         directory = directory / "offline"
     raw = _load_standalone_manifest(directory)
     if not isinstance(raw, dict):

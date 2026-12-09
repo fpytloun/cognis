@@ -150,11 +150,12 @@ export function startLiveData(options: {
       page = activePage();
       const key = page ?? '';
       const cached = pages.get(key);
-      const url = scoped(`${endpoint}/data`, { params: JSON.stringify(params), ...(page ? { page } : {}), choices: 'shared' });
       let response: Response | undefined;
       let result: RichDataResponse;
       if (options.client) result = resolveDataResponse(await options.client.evaluate(params, page ?? undefined));
       else {
+        // A live app has a data client and may have no origin (file:// in Firefox).
+        const url = scoped(`${endpoint}/data`, { params: JSON.stringify(params), ...(page ? { page } : {}), choices: 'shared' });
         response = await fetch(url, {
           credentials: 'same-origin', signal, headers: cached?.etag ? { 'If-None-Match': cached.etag } : {},
         });
@@ -197,6 +198,7 @@ export function startLiveData(options: {
         applied: degraded ? state.applied : ownLoad, degraded: degraded ? ownLoad : state.degraded,
         defaults: result.default_params,
         canEdit: response?.headers.get('X-Rich-Can-Edit') === 'true',
+        canExportLive: response?.headers.get('X-Rich-Can-Export-Live') === 'true',
       }));
     } catch (error) {
       // The fetch above and a document data client both carry the HTTP status.

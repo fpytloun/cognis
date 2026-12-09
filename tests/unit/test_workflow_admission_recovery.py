@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ from cognis.core.agent_loop import AgentLoop, PauseWaiter, SessionLock
 from cognis.core.canonical_history import CanonicalHistoryUnavailable
 from cognis.core.context import ContextAssembler
 from cognis.core.events import EventBus
+from cognis.core.executor_recovery import ExecutorRecoveryTimeout, ExecutorRecoveryWindow
 from cognis.core.immutable_prefix import (
     ImmutablePrefixEntry,
     build_context_snapshot_event,
@@ -539,6 +541,581 @@ async def test_retry_after_failure_before_any_model_turn_admits_step_instruction
         await db_engine.dispose()
 
 
+class _AskThenUnavailableLLM(_LLM):
+    """Asks the owner a question, then the provider becomes unavailable."""
+
+    def __init__(self) -> None:
+        self.requests = 0
+
+    async def stream_generate(
+        self, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> AsyncIterator[dict[str, Any]]:
+        from cognis.providers.llm.errors import LLMStreamProviderError
+
+        self.requests += 1
+        if self.requests > 1:
+            raise LLMStreamProviderError(
+                "Provider unavailable",
+                payload={"category": "connection", "retry_after_seconds": 300},
+            )
+        arguments = '{"questions":[{"id":"scope","question":"Which scope?"}]}'
+        yield {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "ask-owner",
+                                "function": {
+                                    "name": "step_request_questions",
+                                    "arguments": arguments,
+                                },
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer_flush", ["settled", "circuit_open", "cancel", "deny"])
+async def test_live_step_input_answer_starts_fresh_outage_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer_flush: str
+) -> None:
+    """An owner answer starts a fresh outage window, even if it cannot settle.
+
+    Cancelling or denying the request is no answer and keeps the window.
+    """
+    db_engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/answer.db")
+    factory = create_session_factory(db_engine)
+    guardrails = _SessionEventStore()
+    llm = _AskThenUnavailableLLM()
+    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    cache = SessionCache(guardrails)
+    loop = _replica_loop(factory, providers, cache)
+    _, _, engine, task, _ = await _engine_runtime(
+        tmp_path, agent_loop=loop, database_engine=db_engine
+    )
+    engine._providers = providers
+    engine._session_cache = cache
+    stale_start = int((datetime.now(UTC) - timedelta(hours=13)).timestamp())
+    # An outage before the question started the step's window, now expired.
+    if answer_flush == "circuit_open":
+        from cognis.providers.circuit_breaker import CircuitBreakerError
+        from cognis.providers.guardrails.errors import IntarisCircuitBreakerError
+
+        # The Intaris event circuit is open when the answer is recorded, so the
+        # answered call never settles and no tool progress is stamped.
+        record_events = guardrails.record_events
+
+        async def circuit_open(session_id: str, events: list[SessionEvent], **kwargs: Any) -> Any:
+            if any(
+                event.type == "tool_result" and event.data.get("call_id") == "ask-owner"
+                for event in events
+            ):
+                raise IntarisCircuitBreakerError(CircuitBreakerError(), operation="record_events")
+            return await record_events(session_id, events, **kwargs)
+
+        guardrails.record_events = circuit_open
+    task.workflow_state.loop_iterations["infrastructure_since:execute"] = stale_start
+    task.workflow_state.loop_iterations["infrastructure_started_us:execute"] = (
+        stale_start * 1_000_000
+    )
+    task.interaction_mode_override = "step_requests"
+    answered_at: list[int] = []
+
+    async def owner_answers(*args: Any, **kwargs: Any) -> Any:
+        answered_at.append(int(datetime.now(UTC).timestamp()))
+        if answer_flush in {"cancel", "deny"}:
+            return SimpleNamespace(decision=answer_flush, data={})
+        return SimpleNamespace(
+            decision="continue",
+            data={
+                "mode": "structured",
+                "answers": [{"question_id": "scope", "custom_answer": "Everything"}],
+            },
+        )
+
+    loop.notification_service = SimpleNamespace(
+        create_question=AsyncMock(return_value=SimpleNamespace(notification_type="step_question")),
+        activate_question=AsyncMock(),
+        wait_for_resolution=owner_answers,
+        mark_orphaned=AsyncMock(),
+    )
+    conversation = ConversationModel(
+        conversation_id=uuid4().hex,
+        user_email=task.created_by,
+        agent_id=task.agent_id,
+        context={"type": "web"},
+    )
+    session = SessionModel(
+        session_id=uuid4().hex,
+        intaris_session_id=uuid4().hex,
+        conversation_id=conversation.conversation_id,
+        user_email=task.created_by,
+        agent_id=task.agent_id,
+    )
+    async with factory() as db:
+        await create_conversation(
+            db, task.created_by, task.agent_id, "web", conversation_id=conversation.conversation_id
+        )
+        await create_session(
+            db,
+            conversation.conversation_id,
+            task.created_by,
+            task.agent_id,
+            session_id=session.session_id,
+            intaris_session_id=session.intaris_session_id,
+        )
+        await db.commit()
+    monkeypatch.setattr(
+        engine, "_create_step_session", AsyncMock(return_value=(conversation, session))
+    )
+    agent = AgentDefinition(agent_id=task.agent_id, owner_email=task.created_by, name="Agent")
+    monkeypatch.setattr(engine, "_resolve_step_agents", AsyncMock(return_value=(agent, agent)))
+    monkeypatch.setattr(
+        engine,
+        "_resolve_step_runtime",
+        AsyncMock(
+            return_value=ResolvedStepRuntime(
+                tool_registry=ToolRegistry(),
+                executor_connection=SimpleNamespace(),
+                cleanup=AsyncMock(),
+                executor_environment=None,
+                runtime_info={"runtime_source": "test"},
+            )
+        ),
+    )
+    step = StepDefinition(
+        name="execute",
+        type="run",
+        prompt="Complete the task.",
+        require_deliverable=False,
+        allow_questions=True,
+        input={"type": "null"},
+        completion={"evaluate": False, "max_attempts": 1, "on_exhausted": "fail"},
+    )
+    workflow = Workflow(workflow_id="live-answer", name="Live answer", steps=[step])
+    store = TaskExecutionStore(
+        factory, owner_id=uuid4().hex, max_active_global=1, max_active_per_agent=1
+    )
+    claim = await store.claim_existing(task.task_id, statuses={"running"})
+    assert claim is not None
+    fence = TaskExecutionFence(store, claim, asyncio.Event())
+    token = bind_task_execution_fence(fence)
+    try:
+        result = await engine.execute_workflow(task, workflow)
+
+        assert answered_at, "the step must reach the owner's live answer"
+        if answer_flush in {"cancel", "deny"}:
+            async with factory() as db:
+                row = await get_task(db, task.task_id)
+            assert result.status != TaskStatus.READY
+            assert (
+                row.workflow_state["loop_iterations"]["infrastructure_since:execute"] == stale_start
+            )
+            return
+        # The failure after the answer defers in a fresh window instead of pausing
+        # the task on the window from before the question.
+        assert llm.requests == (2 if answer_flush == "settled" else 1)
+        assert result.status == TaskStatus.READY, result.workflow_state.step_outputs
+        since = result.workflow_state.loop_iterations["infrastructure_since:execute"]
+        assert since >= answered_at[0]
+        async with factory() as db:
+            row = await get_task(db, task.task_id)
+            assert row.workflow_state["loop_iterations"]["infrastructure_since:execute"] == since
+    finally:
+        reset_task_execution_fence(token)
+        await fence.close()
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True])
+async def test_intaris_outage_while_recording_defers_and_resumes_without_duplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    """Intaris down past the in-turn wait defers the task instead of timing out the step."""
+    import cognis.core.agent_loop as agent_loop_module
+
+    db_engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/outage.db")
+    factory = create_session_factory(db_engine)
+    guardrails = _SessionEventStore()
+    llm = _CompletingLLM()
+    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    cache = SessionCache(guardrails)
+    loop = _replica_loop(factory, providers, cache)
+    _, _, engine, task, _ = await _engine_runtime(
+        tmp_path, agent_loop=loop, database_engine=db_engine
+    )
+    engine._providers = providers
+    engine._session_cache = cache
+    monkeypatch.setattr(agent_loop_module, "_INTARIS_MAX_RECOVERY_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(agent_loop_module, "_INTARIS_RETRY_POLL_SECONDS", 0.05)
+    outage = {"down": True}
+    record_events = guardrails.record_events
+    request = httpx.Request("POST", "https://example.org")
+
+    async def flaky_record(session_id: str, events: list[SessionEvent], **kwargs: Any) -> Any:
+        # Intaris goes down when the model's step_complete call is recorded and
+        # stays down for longer than the turn's own recovery wait.
+        if outage["down"] and any(event.type == "tool_call" for event in events):
+            if committed:
+                # The append reached Intaris, but its response was lost.
+                await record_events(session_id, events, **kwargs)
+            raise IntarisHTTPError(
+                httpx.HTTPStatusError(
+                    "unavailable", request=request, response=httpx.Response(503, request=request)
+                ),
+                operation="record_events",
+            )
+        return await record_events(session_id, events, **kwargs)
+
+    async def health() -> SimpleNamespace:
+        return SimpleNamespace(status="unhealthy" if outage["down"] else "healthy")
+
+    guardrails.record_events = flaky_record
+    guardrails.health = health
+    conversation = ConversationModel(
+        conversation_id=uuid4().hex,
+        user_email=task.created_by,
+        agent_id=task.agent_id,
+        context={"type": "web"},
+    )
+    session = SessionModel(
+        session_id=uuid4().hex,
+        intaris_session_id=uuid4().hex,
+        conversation_id=conversation.conversation_id,
+        user_email=task.created_by,
+        agent_id=task.agent_id,
+    )
+    async with factory() as db:
+        await create_conversation(
+            db, task.created_by, task.agent_id, "web", conversation_id=conversation.conversation_id
+        )
+        await create_session(
+            db,
+            conversation.conversation_id,
+            task.created_by,
+            task.agent_id,
+            session_id=session.session_id,
+            intaris_session_id=session.intaris_session_id,
+        )
+        await db.commit()
+    monkeypatch.setattr(
+        engine, "_create_step_session", AsyncMock(return_value=(conversation, session))
+    )
+    agent = AgentDefinition(agent_id=task.agent_id, owner_email=task.created_by, name="Agent")
+    monkeypatch.setattr(engine, "_resolve_step_agents", AsyncMock(return_value=(agent, agent)))
+    monkeypatch.setattr(
+        engine,
+        "_resolve_step_runtime",
+        AsyncMock(
+            return_value=ResolvedStepRuntime(
+                tool_registry=ToolRegistry(),
+                executor_connection=SimpleNamespace(),
+                cleanup=AsyncMock(),
+                executor_environment=None,
+                runtime_info={"runtime_source": "test"},
+            )
+        ),
+    )
+    step = StepDefinition(
+        name="execute",
+        type="run",
+        prompt="Complete the task.",
+        require_deliverable=False,
+        input={"type": "null"},
+        completion={"evaluate": False, "max_attempts": 1, "on_exhausted": "fail"},
+    )
+    workflow = Workflow(workflow_id="recording-outage", name="Recording outage", steps=[step])
+
+    async def run_on(current: Any) -> Any:
+        store = TaskExecutionStore(
+            factory, owner_id=uuid4().hex, max_active_global=1, max_active_per_agent=1
+        )
+        claim = await store.claim_existing(current.task_id, statuses={"running"})
+        assert claim is not None
+        fence = TaskExecutionFence(store, claim, asyncio.Event())
+        token = bind_task_execution_fence(fence)
+        try:
+            return await engine.execute_workflow(current, workflow)
+        finally:
+            reset_task_execution_fence(token)
+            await fence.close()
+
+    try:
+        first = await run_on(task)
+
+        # The step is suspended inside the shared outage window, not timed out.
+        assert first.status == TaskStatus.READY, first.workflow_state.step_outputs
+        assert "infrastructure_since:execute" in first.workflow_state.loop_iterations
+        async with factory() as db:
+            row = await get_task(db, task.task_id)
+            assert row.status == "ready"
+            assert "Intaris" in row.result_summary
+            started = await get_latest_step_run_for_task_step(db, task.task_id, step.name)
+            assert started.status == "running"
+
+        # Intaris recovers and the queue runs the deferred task again.
+        outage["down"] = False
+        async with factory() as db:
+            await update_task_status(db, task.task_id, "running")
+            await db.commit()
+            resumed = _row_to_task_model(await get_task(db, task.task_id))
+        result = await run_on(resumed)
+
+        assert result.status == TaskStatus.COMPLETED, result.workflow_state.step_outputs
+        async with factory() as db:
+            run = await get_latest_step_run_for_task_step(db, task.task_id, step.name)
+        assert run.step_run_id == started.step_run_id
+        stream = guardrails.streams[session.intaris_session_id]
+        assert [
+            event["data"]["turn_id"] for event in stream if event["type"] == "user_message"
+        ] == [run.step_run_id]
+        assert [
+            event["data"]["call_id"]
+            for event in stream
+            if event["type"] == "tool_call" and event["data"].get("call_id") == "complete-step"
+        ] == ["complete-step"]
+    finally:
+        await db_engine.dispose()
+
+
+class _AskThenCompleteLLM(_LLM):
+    """Asks the owner once, then completes; records the answers it was shown."""
+
+    def __init__(self) -> None:
+        self.requests = 0
+        self.answers_seen: list[str] = []
+
+    async def stream_generate(
+        self, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> AsyncIterator[dict[str, Any]]:
+        self.requests += 1
+        self.answers_seen = [
+            str(message.get("content"))
+            for message in messages
+            if message.get("role") == "tool" and message.get("tool_call_id") == "ask-owner"
+        ]
+        call = (
+            ("complete-step", "step_complete", '{"summary":"Done with the answer"}')
+            if self.answers_seen
+            else (
+                "ask-owner",
+                "step_request_questions",
+                '{"questions":[{"id":"scope","question":"Which scope?"}]}',
+            )
+        )
+        yield {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": call[0],
+                                "function": {"name": call[1], "arguments": call[2]},
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+
+@pytest.mark.asyncio
+async def test_answer_recorded_during_intaris_outage_settles_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An owner answer whose result could not be recorded is settled on resume, not lost."""
+    from sqlalchemy import select
+
+    import cognis.core.agent_loop as agent_loop_module
+    from cognis.store.models import NotificationRow
+
+    db_engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/answer-outage.db")
+    factory = create_session_factory(db_engine)
+    guardrails = _SessionEventStore()
+    llm = _AskThenCompleteLLM()
+    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    cache = SessionCache(guardrails)
+    loop = _replica_loop(factory, providers, cache)
+    _, _, engine, task, _ = await _engine_runtime(
+        tmp_path, agent_loop=loop, database_engine=db_engine
+    )
+    engine._providers = providers
+    engine._session_cache = cache
+    task.interaction_mode_override = "step_requests"
+    monkeypatch.setattr(agent_loop_module, "_INTARIS_MAX_RECOVERY_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(agent_loop_module, "_INTARIS_RETRY_POLL_SECONDS", 0.05)
+    outage = {"down": False}
+    record_events = guardrails.record_events
+    request = httpx.Request("POST", "https://example.org")
+
+    async def flaky_record(session_id: str, events: list[SessionEvent], **kwargs: Any) -> Any:
+        if outage["down"]:
+            raise IntarisHTTPError(
+                httpx.HTTPStatusError(
+                    "unavailable", request=request, response=httpx.Response(503, request=request)
+                ),
+                operation="record_events",
+            )
+        return await record_events(session_id, events, **kwargs)
+
+    async def health() -> SimpleNamespace:
+        return SimpleNamespace(status="unhealthy" if outage["down"] else "healthy")
+
+    guardrails.record_events = flaky_record
+    guardrails.health = health
+    reply = {"mode": "structured", "answers": [{"question_id": "scope", "custom_answer": "All"}]}
+
+    async def create_question(*, origin: Any, notification_id: str, payload: dict, **kw: Any):
+        async with factory() as db:
+            db.add(
+                NotificationRow(
+                    notification_id=notification_id,
+                    notification_type="step_question",
+                    user_email=task.created_by,
+                    conversation_id=origin.conversation_id,
+                    task_id=origin.task_id,
+                    step_name=origin.step_name,
+                    step_run_id=origin.step_run_id,
+                    session_id=origin.session_id,
+                    payload=payload,
+                    status="pending",
+                )
+            )
+            await db.commit()
+        return SimpleNamespace(notification_type="step_question")
+
+    async def owner_answers(pause_id: str, **kwargs: Any) -> Any:
+        async with factory() as db:
+            row = await db.get(NotificationRow, pause_id)
+            row.status = "resolved"
+            row.resolution = {"decision": "continue", **reply}
+            await db.commit()
+        # Intaris goes down for longer than the turn's wait while the answer is recorded.
+        outage["down"] = True
+        return SimpleNamespace(decision="continue", data=reply)
+
+    loop.notification_service = SimpleNamespace(
+        create_question=create_question,
+        activate_question=AsyncMock(),
+        wait_for_resolution=owner_answers,
+        mark_orphaned=AsyncMock(),
+    )
+    conversation = ConversationModel(
+        conversation_id=uuid4().hex,
+        user_email=task.created_by,
+        agent_id=task.agent_id,
+        context={"type": "web"},
+    )
+    session = SessionModel(
+        session_id=uuid4().hex,
+        intaris_session_id=uuid4().hex,
+        conversation_id=conversation.conversation_id,
+        user_email=task.created_by,
+        agent_id=task.agent_id,
+    )
+    async with factory() as db:
+        await create_conversation(
+            db, task.created_by, task.agent_id, "web", conversation_id=conversation.conversation_id
+        )
+        await create_session(
+            db,
+            conversation.conversation_id,
+            task.created_by,
+            task.agent_id,
+            session_id=session.session_id,
+            intaris_session_id=session.intaris_session_id,
+        )
+        await db.commit()
+    monkeypatch.setattr(
+        engine, "_create_step_session", AsyncMock(return_value=(conversation, session))
+    )
+    agent = AgentDefinition(agent_id=task.agent_id, owner_email=task.created_by, name="Agent")
+    monkeypatch.setattr(engine, "_resolve_step_agents", AsyncMock(return_value=(agent, agent)))
+    monkeypatch.setattr(
+        engine,
+        "_resolve_step_runtime",
+        AsyncMock(
+            return_value=ResolvedStepRuntime(
+                tool_registry=ToolRegistry(),
+                executor_connection=SimpleNamespace(),
+                cleanup=AsyncMock(),
+                executor_environment=None,
+                runtime_info={"runtime_source": "test"},
+            )
+        ),
+    )
+    step = StepDefinition(
+        name="execute",
+        type="run",
+        prompt="Complete the task.",
+        require_deliverable=False,
+        allow_questions=True,
+        input={"type": "null"},
+        completion={"evaluate": False, "max_attempts": 1, "on_exhausted": "fail"},
+    )
+    workflow = Workflow(workflow_id="answer-outage", name="Answer outage", steps=[step])
+
+    async def run_on(current: Any) -> Any:
+        store = TaskExecutionStore(
+            factory, owner_id=uuid4().hex, max_active_global=1, max_active_per_agent=1
+        )
+        claim = await store.claim_existing(current.task_id, statuses={"running"})
+        assert claim is not None
+        fence = TaskExecutionFence(store, claim, asyncio.Event())
+        token = bind_task_execution_fence(fence)
+        try:
+            return await engine.execute_workflow(current, workflow)
+        finally:
+            reset_task_execution_fence(token)
+            await fence.close()
+
+    try:
+        first = await run_on(task)
+        assert first.status == TaskStatus.READY, first.workflow_state.step_outputs
+        stream = guardrails.streams[session.intaris_session_id]
+        assert not any(
+            event["type"] == "tool_result" and event["data"].get("call_id") == "ask-owner"
+            for event in stream
+        )
+
+        outage["down"] = False
+        async with factory() as db:
+            await update_task_status(db, task.task_id, "running")
+            await db.commit()
+            resumed = _row_to_task_model(await get_task(db, task.task_id))
+        result = await run_on(resumed)
+
+        assert result.status == TaskStatus.COMPLETED, result.workflow_state.step_outputs
+        # The owner's answer settled the original call once and reached the model.
+        answers = [
+            event["data"]["output"]
+            for event in stream
+            if event["type"] == "tool_result" and event["data"].get("call_id") == "ask-owner"
+        ]
+        assert len(answers) == 1 and "All" in answers[0]
+        assert any("All" in seen for seen in llm.answers_seen)
+        async with factory() as db:
+            questions = (
+                (
+                    await db.execute(
+                        select(NotificationRow).where(NotificationRow.task_id == task.task_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(questions) == 1
+    finally:
+        await db_engine.dispose()
+
+
 class _ReconnectingLLM(_LLM):
     """Reads through the executor first, then completes after the executor returns."""
 
@@ -595,8 +1172,14 @@ def _replica_loop(factory: Any, providers: Any, cache: SessionCache) -> AgentLoo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary_row", ["current", "previous_release"])
+@pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.parametrize("recovery_case", ["ordinary", "durable_expired", "expired_offline"])
 async def test_mid_turn_executor_deferral_resumes_on_another_replica(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary_row: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary_row: str,
+    timeout: bool,
+    recovery_case: str,
 ) -> None:
     """An admitted step suspended mid-turn continues on a replica with a cold cache."""
 
@@ -700,14 +1283,44 @@ async def test_mid_turn_executor_deferral_resumes_on_another_replica(
         )
         monkeypatch.setattr(engine, "_resolve_step_agents", AsyncMock(return_value=(agent, agent)))
         monkeypatch.setattr(engine, "_resolve_step_runtime", AsyncMock(side_effect=side_effect))
-    first_loop.execute_controller_tool = AsyncMock(
-        side_effect=TransientExecutorUnavailable(
+    now = datetime.now(UTC)
+    failure = (
+        ExecutorRecoveryTimeout(
+            ExecutorRecoveryWindow("executor-a", now - timedelta(seconds=900), now, 0),
+            phase="tool_replay",
+        )
+        if timeout
+        else TransientExecutorUnavailable(
             "Task is waiting for its assigned executor.",
             executor_id="executor-a",
             retry_after_seconds=1,
         )
     )
+
+    async def accepted_then_unavailable(ctx: Any, call: Any) -> None:
+        session_id = ctx.session.intaris_session_id or ctx.session.session_id
+        await ctx.execution_fence.record_tool_dispatch(
+            session_id=session_id,
+            turn_id=ctx.turn_id,
+            descriptors=[
+                {"call_id": call.call_id, "tool_name": call.name, "dispatch_state": "pending"}
+            ],
+        )
+        await ctx.execution_fence.bind_tool_dispatch(
+            call.call_id,
+            "executor-a",
+            "instance-a",
+            session_id=session_id,
+            turn_id=ctx.turn_id,
+            dispatch_state="sent",
+        )
+        raise failure
+
+    first_loop.execute_controller_tool = AsyncMock(side_effect=accepted_then_unavailable)
     second_loop.execute_controller_tool = AsyncMock(return_value=ToolResult(output="Notes"))
+    second_loop._reconcile_accepted_tool_call = AsyncMock(
+        return_value=("terminal", ToolResult(output="Notes"), "recovered")
+    )
     step = StepDefinition(
         name="execute",
         type="run",
@@ -747,10 +1360,20 @@ async def test_mid_turn_executor_deferral_resumes_on_another_replica(
             run = await get_latest_step_run_for_task_step(db, task.task_id, step.name)
             return run.runtime_info.get("step_event_start_seq")
 
+    async with factory() as db:
+        row = await get_task(db, task.task_id)
+        row.active_executor_id = "executor-a"
+        await db.commit()
+    if recovery_case != "ordinary":
+        task.interaction_mode_override = "none"
+        task.workflow_state.loop_iterations["infrastructure_since:execute"] = int(
+            (now - timedelta(hours=11)).timestamp()
+        )
     try:
         assert (await run_on(first_engine)).status == TaskStatus.READY
         stream = guardrails.streams[session.intaris_session_id]
         async with factory() as db:
+            assert (await get_task(db, task.task_id)).active_executor_id == "executor-a"
             run = await get_latest_step_run_for_task_step(db, task.task_id, step.name)
             step_run_id = run.step_run_id
             assert run.status == "running"
@@ -776,10 +1399,54 @@ async def test_mid_turn_executor_deferral_resumes_on_another_replica(
         assert any(event["type"] == "tool_call" for event in stream)
         expected_boundary = 3 if boundary_row == "current" else instructions[0]["seq"]
 
-        await requeue()
-        assert (await run_on(second_engine)).status == TaskStatus.READY
-        # A lost boundary is never replaced by the retrying replica's cache estimate.
-        assert await requeue() == (3 if boundary_row == "current" else None)
+        if recovery_case != "ordinary":
+            await guardrails.record_events(
+                session.intaris_session_id,
+                [
+                    SessionEvent(
+                        type="tool_result",
+                        data={
+                            "call_id": "read-release",
+                            "name": "read",
+                            "turn_id": step_run_id,
+                            "output": "Notes",
+                            "is_error": False,
+                        },
+                    )
+                ],
+            )
+            async with factory() as db:
+                row = await get_task(db, task.task_id)
+                assert row.result_data["execution_recovery"]
+            import cognis.core.workflow_engine as workflow_engine_module
+
+            class Clock(datetime):
+                @classmethod
+                def now(cls, tz: Any = None) -> datetime:
+                    return now + timedelta(hours=2)
+
+            monkeypatch.setattr(workflow_engine_module, "datetime", Clock)
+            await requeue()
+            if recovery_case == "expired_offline":
+                blocked = await run_on(second_engine)
+                assert blocked.status == TaskStatus.PAUSED
+                assert blocked.workflow_state.resume_failed_step
+                async with factory() as db:
+                    row = await get_task(db, task.task_id)
+                    assert row.status == "paused"
+                    assert row.result_data["recovery_blocked"]
+                    assert row.result_data["execution_recovery"]
+                    assert row.active_executor_id == "executor-a"
+                await requeue()
+            else:
+                monkeypatch.setattr(
+                    second_engine, "_resolve_step_runtime", AsyncMock(return_value=runtime())
+                )
+        else:
+            await requeue()
+            assert (await run_on(second_engine)).status == TaskStatus.READY
+            # A lost boundary is never replaced by the retrying replica's cache estimate.
+            assert await requeue() == (3 if boundary_row == "current" else None)
         result = await run_on(second_engine)
 
         assert result.status == TaskStatus.COMPLETED, result.workflow_state.step_outputs
@@ -789,9 +1456,26 @@ async def test_mid_turn_executor_deferral_resumes_on_another_replica(
         assert [
             event["data"]["turn_id"] for event in stream if event["type"] == "user_message"
         ] == [step_run_id]
+        assert first_loop.execute_controller_tool.await_count == 1
+        second_loop.execute_controller_tool.assert_not_awaited()
+        if recovery_case != "ordinary":
+            second_loop._reconcile_accepted_tool_call.assert_not_awaited()
+            assert (
+                len(
+                    [
+                        event
+                        for event in stream
+                        if event["type"] == "tool_result"
+                        and event["data"].get("call_id") == "read-release"
+                    ]
+                )
+                == 1
+            )
         async with factory() as db:
             run = await get_latest_step_run_for_task_step(db, task.task_id, step.name)
             assert run.runtime_info["step_event_start_seq"] == expected_boundary
+            if recovery_case != "ordinary":
+                assert not (await get_task(db, task.task_id)).result_data.get("execution_recovery")
     finally:
         await db_engine.dispose()
 
@@ -851,6 +1535,10 @@ class _IntarisOutage(_SessionEventStore):
         "full_input",
         "reuse_input",
         "cancelled_run",
+        "intaris_retries_spent",
+        "intaris_retries_spent_unattended",
+        "intaris_seven_hours",
+        "intaris_legacy_counter",
         "rejected_instruction",
         "executor_deferral",
         "routed_back",
@@ -989,6 +1677,30 @@ async def test_step_interrupted_before_admission_starts_normally_on_resume(
             await fence.close()
 
     routed = case.startswith("routed_")
+    if case.startswith("intaris_"):
+        task.workflow_state.current_step_index = 1
+        guardrails.creates = 1
+    if case.startswith("intaris_retries_spent"):
+        task.workflow_state.loop_iterations["infrastructure_since:assess"] = int(
+            (datetime.now(UTC) - timedelta(hours=13)).timestamp()
+        )
+    if case == "intaris_seven_hours":
+        task.workflow_state.loop_iterations["transient_intaris_unavailable"] = 8
+        task.workflow_state.loop_iterations["infrastructure_since:assess"] = int(
+            (datetime.now(UTC) - timedelta(hours=7)).timestamp()
+        )
+    if case == "intaris_legacy_counter":
+        task.workflow_state.current_step_index = 1
+        task.workflow_state.loop_iterations["transient_intaris_unavailable"] = 8
+        guardrails.creates = 1
+    if case == "intaris_retries_spent_unattended":
+        task.interaction_mode_override = "none"
+        task.source_ref = "schedule-outage"
+        async with factory() as db:
+            row = await get_task(db, task.task_id)
+            row.source_ref = task.source_ref
+            row.result_data = {"recovery_blocked": {"reason": "old pause"}}
+            await db.commit()
     try:
         if routed:
             # A forward route skipped the step and a backward route then targeted
@@ -1005,9 +1717,34 @@ async def test_step_interrupted_before_admission_starts_normally_on_resume(
             elif case.endswith("_deferral"):
                 assert first.status == TaskStatus.READY
                 assert started.status == "running"
+            elif case == "intaris_retries_spent_unattended":
+                assert first.status == TaskStatus.FAILED
+                assert "Intaris stayed unavailable" in row.result_summary
+                assert "nothing is waiting for reconciliation" in row.result_summary
+                assert "recovery_blocked" not in (row.result_data or {})
+                from cognis.store.queries import count_active_tasks_for_schedule
+
+                assert await count_active_tasks_for_schedule(db, "schedule-outage") == 0
+                return
+            elif case not in {"rejected_instruction", "intaris_retries_spent"}:
+                # Intaris 503 is transient: the task retries on its own.
+                assert first.status == TaskStatus.READY
+                assert row.scheduled_for is not None
+                assert "recovery_blocked" not in (row.result_data or {})
+                assert first.workflow_state.resume_failed_step
+                assert started is None
+                if case == "intaris_seven_hours":
+                    assert "7 hour" in row.result_summary
+                if case == "intaris_legacy_counter":
+                    assert (
+                        first.workflow_state.loop_iterations["infrastructure_since:assess"]
+                        >= int(datetime.now(UTC).timestamp()) - 10
+                    )
             else:
                 assert first.status == TaskStatus.PAUSED
                 assert row.result_data["recovery_blocked"]["error_type"] == "IntarisHTTPError"
+                # An owner resume starts with a fresh retry budget.
+                assert "transient_intaris_unavailable" not in first.workflow_state.loop_iterations
                 assert first.workflow_state.resume_failed_step
                 assert (started is None) is (case != "rejected_instruction")
             if case == "cancelled_run":
@@ -1026,6 +1763,8 @@ async def test_step_interrupted_before_admission_starts_normally_on_resume(
                 await db.commit()
                 resumed = _row_to_task_model(await get_task(db, task.task_id))
 
+        if case == "intaris_retries_spent":
+            guardrails.failing = None
         result = first if case == "routed_back" else await run_on(second_engine, resumed)
 
         if case == "cancelled_run":
@@ -1033,6 +1772,7 @@ async def test_step_interrupted_before_admission_starts_normally_on_resume(
             assert guardrails.creates == 2
             return
         assert result.status == TaskStatus.COMPLETED, result.workflow_state.step_outputs
+        assert "infrastructure_since:assess" not in result.workflow_state.loop_iterations
         async with factory() as db:
             run = await get_latest_step_run_for_task_step(db, task.task_id, "assess")
             source = await get_latest_step_run_for_task_step(db, task.task_id, "collect")

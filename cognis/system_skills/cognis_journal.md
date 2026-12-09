@@ -28,7 +28,8 @@ Memory adds context; it does not replace the journal.
 
 - someone commits to do something ("I'll send it Friday") → `kind='commitment'`;
 - you wait on someone else (quote, reply, delivery) → `kind='waiting_for'`,
-  `next_at` = when to chase; for email set `source_ref` to the mail thread ID;
+  `next_at` = when to chase; for email set `source='mail'` and `source_ref` to
+  the mail thread ID (the conversation goes in `data.deliver_to`);
 - the person asks for a reminder → `kind='reminder'`, `next_at` = the concrete
   moment, `urgency='immediate'`;
 - the person asks you to act when something happens → a watch (below);
@@ -38,6 +39,14 @@ Memory adds context; it does not replace the journal.
 Do not journal what belongs to one conversation: implementation decisions,
 questions you are asking there, verification of work done there. Ask them in
 that conversation.
+
+An item that continues work begun in a conversation (a "continue later", a
+pending step, the next step of a research) is picked up later by a handler
+or a task that does not have the conversation in context. Before you write
+it, save the state of the work in durable artifacts (a research diary, notes,
+a branch, a ledger) and list them in `data.context`. The conversation
+transcript alone is not the state. Set `data.deliver_to` to that conversation;
+the person expects the result back there unless they said otherwise.
 
 ## Fields
 
@@ -51,7 +60,12 @@ that conversation.
 - `created_by`, `updated_by`: always `current_actor()`. `created_at`,
   `updated_at`: always `now()`.
 - `source`: `chat`, `task`, `mail`, `check:<id>`, ...; `source_ref`: the
-  conversation, thread, event, room or task ID.
+  conversation, thread, event, room or task ID. A new item with
+  `source='chat'` must have `source_ref` = the conversation ID (`conv_...`) it
+  came from; the guard rejects it otherwise.
+- `data.context`: a list of references (`art_...`, `dlv_...`, a file path or
+  branch) that hold the state of unfinished work. `data.deliver_to`: the
+  conversation ID the result goes back to.
 - `state`: `open`, `prepared`, `delivered`, `snoozed`, `done`, `dropped`.
   `urgency`: `immediate`, `digest`, `silent`. Times in UTC.
 - Titles of items owned by the person are short, plain, in the person's
@@ -60,14 +74,16 @@ that conversation.
   `notes`.
 
 Every batch that changes an item also writes one `j.events` row for it with
-`ts = now()` and `actor = current_actor()`.
+`ts = now()` and `actor = current_actor()`. When you only push `next_at` later
+without finishing the item, the action is `snooze` (not `update`); the
+improvement review counts those.
 
 ```sql
 INSERT INTO j.items (id, kind, title, agent_id, owner, source, source_ref, fingerprint,
   state, urgency, due_at, next_at, dlv_id, data, notes,
   created_at, created_by, updated_at, updated_by, closed_at)
 VALUES ($id, 'reminder', $title, $me, (SELECT value FROM j.meta WHERE key = 'owner'),
-  'chat', $conversation, NULL, 'open', 'immediate', NULL, $next_at, NULL, NULL, $notes,
+  'chat', $conversation, NULL, 'open', 'immediate', NULL, $next_at, NULL, $data, $notes,
   now(), current_actor(), now(), current_actor(), NULL);
 INSERT INTO j.events VALUES (now(), $id, current_actor(), 'add', $title);
 ```
@@ -106,13 +122,23 @@ item back.
 - The journal is a pointer, not the truth. Check each item against its source
   (calendar, mail thread, issue, conversation) before acting; close or drop
   what is obsolete with a one-line reason in `notes`.
+- An item with `source='chat'`: before acting, read the end of its
+  conversation with `read_conversation_messages` (`conversation_id` =
+  `source_ref`, `anchor` `{"kind": "latest"}`, `limit` 30, `kinds`
+  `["user_message", "assistant_message"]`), and read every reference in
+  `data.context`. Continue the work from that state, not from the title alone.
+  An older item whose `source_ref` is not a `conv_...` ID has no readable
+  conversation: never call the tool without `conversation_id` (that reads your
+  own task), work from `data.context` and `notes`, and ask the person when they
+  are not enough.
 - Small action within the item's authority (a short reply, a confirmation, a
   calendar entry): do it directly.
 - Real work: create a task with `create_task` that carries the verbatim
-  instruction, the authority and the source references. Deliver to
-  `data.deliver_to` only when set, otherwise the preferred channel. Put the
-  task ID in `data.task_id` and keep the item `open` with a `next_at` to check
-  the task finished.
+  instruction, the authority, `source_ref` and the `data.context` references,
+  so the task can read the conversation and the work state itself. Deliver to
+  `data.deliver_to` when set, otherwise the preferred channel. Put the task ID
+  in `data.task_id` and keep the item `open` with a `next_at` to check the
+  task finished.
 - Anything the person must decide: a `decision` owned by the person, with a
   draft or recommendation.
 - A watch past `due_at` without a hit: a `decision` to extend or drop it.
@@ -200,6 +226,28 @@ One item has one living deliverable; revise it with `supersedes`. Never send a
 behalf (sending, buying, booking) needs approval unless the item holds an
 explicit instruction for exactly that action.
 
+Every output (a brief, a summary, a channel) uses one stable channel name,
+such as `daily_brief` or `evening_summary`, and the view `j.v_notice`: each
+open item with `first_shown` and `last_shown`, maps from channel name to time
+(NULL when no channel showed it yet), `due_today` (`due_at`, else `next_at`,
+before the end of today in the journal's timezone, overdue included) and
+`today_start`. A new channel needs no setup.
+
+```sql
+-- New: open items of these kinds this channel has not shown yet.
+SELECT id, kind, title, owner, due_at, next_at, notes FROM j.v_notice
+WHERE kind IN ('decision', 'deadline', 'waiting_for') AND first_shown[$channel] IS NULL;
+-- Due again: shown before today, due today or overdue.
+SELECT id, kind, title, owner, due_at, next_at, notes FROM j.v_notice
+WHERE kind IN ('decision', 'deadline', 'waiting_for') AND due_today
+  AND last_shown[$channel] < today_start;
+```
+
+After the output went out, log what it showed in one batch with `commit`:
+`INSERT INTO j.notify_log SELECT now(), id, $channel, urgency, $dlv_id FROM
+j.items WHERE list_contains($shown_ids, id)`. Leave `triage` items out of
+outputs; they are the handler's work queue.
+
 ## Read it when
 
 - starting work on a topic: `SELECT * FROM j.items WHERE state NOT IN
@@ -253,6 +301,39 @@ Parse-health guard: with `empty_pattern`, a collect run fails the check with
 is not empty, makes no row and does not match the pattern. Nothing is applied,
 so snapshot items stay. Fix the transform as above.
 
+## Improvement review
+
+With `journal_setup` `review` enabled, the `journal-review` workflow looks
+back over the last 7 days once a week. Its first step reads the journal with
+SQL only: `check_gap` events, checks with failures, enabled checks set up at
+least 7 days ago that made no item in 7 days, open items pushed 3 or more
+times (`snooze` events), `crew_health` items that came back for the same source, and triage
+sources whose items ended in nothing 3 or more times. Without such a signal it
+ends silently, with no LLM. Otherwise the review agent gets the signals and
+the recent proposals and:
+
+- writes at most 3 proposals, each a `decision` with id
+  `dec:improve-<slug>`, `agent_id` = you, `owner` = the journal owner
+  (`j.meta` key `owner`), `source='review'`, `urgency='digest'`, `next_at`
+  NULL, plus its events row. The title says what to change, in the owner's
+  language. `notes` give the evidence (check IDs, counts) in a line or two.
+  `data.proposal` is the concrete change: `{"type": "triage_rule", "text":
+  ...}`, `{"type": "check", "check_id": ..., "recipe": ..., "params": ...}`
+  or `{"type": "check", "check_id": ..., "tool": ..., "args": ...,
+  "transform_sql": ...}`, `{"type": "source_rule", "source": ..., "key":
+  ..., "policy": ...}`, or `{"type": "tool" | "skill", "name": ...,
+  "purpose": ...}`;
+- skips a proposal for a cause that an open `dec:improve-*` item already
+  covers, or that the owner dropped in the last 30 days;
+- changes nothing else: no check, setting, rule or other item.
+
+When the owner approves a proposal in chat, apply it there: a check with
+`journal_add_check` (test it as usual), a triage rule with `journal_setup`
+`triage_rules` (read the current `j.meta` `triage_rules` and pass the whole new
+text), a source rule as a `j.source_rules` row, a tool or skill with the
+owner's go-ahead for that work. Then close the decision `done` with a one-line
+note. A rejected proposal is `dropped` with the reason in `notes`.
+
 ## Setup and maintenance tools
 
 - `journal_setup`: creates or reconciles a journal, its workflows, schedules,
@@ -262,12 +343,14 @@ so snapshot items stay. Fix the transform as above.
   value; give one only to change it. `precheck_bypassed` lists schedules that
   still need a run from the owner's chat. `language` (`en`, `cs`) sets the
   dashboard labels; item titles stay as written. `triage_rules` sets the user's
-  own triage rules.
+  own triage rules. `review` (`enabled`, `cron`, `agent_id`) turns the weekly
+  improvement review on or off. Re-running it also installs newer views and
+  the guard.
 - `journal_migrate`: brings an older journal to the current schema in one
   commit; `dry_run` first, and pass `expected_head`.
 - `journal_add_check`: adds or changes one check.
 - `journal_export`: writes the open journal as Markdown to an export document.
 
-Assets: `schema/` (tables, guard, export view, migrations), `recipes.json`,
+Assets: `schema/` (tables, guard, export and notice views, migrations), `recipes.json`,
 `checks/instantiate.sql`, `programs/collect.py`, `workflows/`,
 `dashboard/` (template and label tables per language).

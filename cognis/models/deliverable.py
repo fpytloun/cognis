@@ -3495,7 +3495,7 @@ def _normalize_block(
         raise RichPayloadValidationError(
             reason="unsafe_rich_url",
             path=_json_path(path, "href"),
-            expected="http(s), mailto, absolute-path, fragment URL, or omitted",
+            expected="http(s), mailto, tel, absolute-path, fragment URL, or omitted",
             received=href,
         )
     icon = normalized.get("icon")
@@ -3935,7 +3935,7 @@ def _safe_rich_url(value: str, *, allow_relative: bool) -> bool:
     if allow_relative and (candidate.startswith("/") or candidate.startswith("#")):
         return not candidate.startswith("//")
     parsed = urlsplit(candidate)
-    allowed_schemes = {"http", "https", "mailto"} if allow_relative else {"http", "https"}
+    allowed_schemes = {"http", "https", "mailto", "tel"} if allow_relative else {"http", "https"}
     scheme = parsed.scheme.lower()
     if scheme not in allowed_schemes:
         return False

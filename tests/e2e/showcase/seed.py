@@ -734,7 +734,12 @@ async def main():
                 },
             )
             await upsert_project_agent(
-                db, project_id=PROJECT, agent_id=AGENT, added_by=OWNER, is_default=False
+                db,
+                project_id=PROJECT,
+                agent_id=AGENT,
+                added_by=OWNER,
+                is_default=False,
+                shared_with_members=True,
             )
             await create_project_grant(
                 db,

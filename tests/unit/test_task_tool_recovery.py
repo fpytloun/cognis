@@ -51,6 +51,9 @@ def _recovery():
         execution_fence=SimpleNamespace(
             assert_current=AsyncMock(),
             complete_tool_dispatch=AsyncMock(return_value=[]),
+            reserve_executor_replay=AsyncMock(
+                side_effect=lambda **kwargs: kwargs["previous_attempt"] + 1
+            ),
         ),
     )
     loop = SimpleNamespace(
@@ -151,6 +154,52 @@ async def test_unreserved_delegate_settlement_defers_to_fresh_continuation(monke
 
 
 @pytest.mark.asyncio
+async def test_not_sent_later_attempt_rechecks_side_effect_authority(monkeypatch):
+    from cognis.core.task_recovery_errors import TaskRecoveryBlocked
+    from cognis.models.tool import ToolDefinition, ToolSource
+    from cognis.tools.classification import stable_tool_id
+
+    loop, ctx, batches, pairs = _recovery()
+    descriptor = next(iter(batches.values()))["tool_calls"][0]
+    tool = ToolDefinition(
+        name="mcp_fixture__lookup",
+        description="Look up an item",
+        parameters={"type": "object"},
+        source=ToolSource(
+            type="local_mcp", server_id="fixture", server_name="fixture", raw_tool_name="lookup"
+        ),
+        read_only=True,
+        classification_status="ready",
+    )
+    ctx.tool_registry.register(RegisteredTool(definition=tool))
+    ctx.classified_tool_definitions = {stable_tool_id(tool): tool}
+    descriptor["tool_name"] = tool.name
+    pairs[descriptor["call_id"]][0]["data"].update(name=tool.name, arguments={})
+    ctx.step_definition = SimpleNamespace(tool_call=SimpleNamespace(allow_side_effects=False))
+    loop._reconcile_accepted_tool_call.return_value = ("unresolved", None, "instance_replaced")
+    loop._tool_safe_for_same_executor_retry.return_value = True
+
+    async def interrupted_before_delivery(_ctx, call):
+        assert call.runtime_metadata["executor_retry_attempt"] == 1
+        descriptor.update(dispatch_state="not_sent", executor_retry_attempt=1)
+        raise RuntimeError("controller stopped after non-delivery")
+
+    loop.execute_controller_tool = AsyncMock(side_effect=interrupted_before_delivery)
+    monkeypatch.setattr(
+        "cognis.core.task_tool_recovery.read_canonical_tool_pairs", AsyncMock(return_value=pairs)
+    )
+    with pytest.raises(RuntimeError, match="controller stopped"):
+        await recover_task_tools(loop, ctx, batches, collect_results=True, record_results=False)
+    ctx.classified_tool_definitions = {
+        stable_tool_id(tool): tool.model_copy(update={"read_only": False})
+    }
+    loop.execute_controller_tool = AsyncMock(return_value=ToolResult(output="unexpected"))
+    with pytest.raises(TaskRecoveryBlocked):
+        await recover_task_tools(loop, ctx, batches, collect_results=True, record_results=False)
+    loop.execute_controller_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_read_replay_uses_normal_authorized_execution(monkeypatch):
     loop, ctx, batches, pairs = _recovery()
     loop._reconcile_accepted_tool_call.return_value = ("unresolved", None, "instance_replaced")
@@ -168,6 +217,107 @@ async def test_read_replay_uses_normal_authorized_execution(monkeypatch):
     await recover_task_tools(loop, ctx, batches)
     loop.execute_controller_tool.assert_awaited_once()
     assert append.await_args.kwargs["event"].data["output"] == "authorized read"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("capability", "attempt"),
+    [("read", 0), ("read", 1), ("read", 2), ("write", 0), (None, 0)],
+)
+async def test_run_step_mcp_recovery_uses_persisted_classification(
+    tmp_path, monkeypatch, capability, attempt
+):
+    from cognis.bootstrap import run_schema_bootstrap
+    from cognis.models.tool import ToolDefinition, ToolSource
+    from cognis.store.database import create_engine, create_session_factory
+    from cognis.store.queries import upsert_tool_classification
+    from cognis.tools.classification import (
+        classify_tool_definition,
+        resolve_tool_classifications,
+        stable_tool_id,
+        tool_fingerprint,
+    )
+
+    tool = ToolDefinition(
+        name="mcp_fixture__lookup",
+        description="Look up an item",
+        parameters={"type": "object", "properties": {"key": {"type": "string"}}},
+        annotations={},
+        source=ToolSource(
+            type="local_mcp", server_id="fixture", server_name="fixture", raw_tool_name="lookup"
+        ),
+    )
+    db_engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/classification.db")
+    await run_schema_bootstrap(db_engine)
+    factory = create_session_factory(db_engine)
+    try:
+        if capability is not None:
+            async with factory() as db:
+                await upsert_tool_classification(
+                    db,
+                    scope_key="__global__",
+                    owner_email=None,
+                    tool_id=stable_tool_id(tool),
+                    source_type=tool.source.type,
+                    fingerprint=tool_fingerprint(classify_tool_definition(tool)),
+                    tool_payload=tool.model_dump(mode="json"),
+                    status="ready",
+                    category="office",
+                    capabilities=[capability],
+                    classification_source="llm",
+                    classification_confidence=0.99,
+                )
+                await db.commit()
+        classified = await resolve_tool_classifications(
+            [tool], session_factory=factory, owner_email=None
+        )
+        loop, ctx, batches, pairs = _recovery()
+        ctx.tool_registry.register(RegisteredTool(definition=tool))
+        ctx.classified_tool_definitions = {stable_tool_id(tool): classified[0]}
+        descriptor = next(iter(batches.values()))["tool_calls"][0]
+        descriptor.update(
+            tool_name=tool.name, dispatch_state="pending", executor_retry_attempt=attempt
+        )
+        if attempt != 1:
+            descriptor.pop("executor_id")
+            descriptor.pop("executor_instance_id")
+        call_id = descriptor["call_id"]
+        pairs[call_id][0]["data"].update(name=tool.name, arguments={"key": "item"})
+        loop._tool_safe_for_same_executor_retry = MethodType(
+            AgentLoop._tool_safe_for_same_executor_retry, loop
+        )
+        loop._tool_call_can_replay_unknown = MethodType(
+            AgentLoop._tool_call_can_replay_unknown, loop
+        )
+        loop.execute_controller_tool = AsyncMock(return_value=ToolResult(output="authorized read"))
+        monkeypatch.setattr(
+            "cognis.core.task_tool_recovery.read_canonical_tool_pairs",
+            AsyncMock(return_value=pairs),
+        )
+
+        async def append(*args, event, **kwargs):
+            return SimpleNamespace(event=event.model_dump(), append_result=object())
+
+        append_result = AsyncMock(side_effect=append)
+        monkeypatch.setattr("cognis.core.task_tool_recovery.append_tool_result_once", append_result)
+        await recover_task_tools(loop, ctx, batches)
+        event = append_result.await_args.kwargs["event"]
+        if capability == "read" and attempt < 2:
+            call = loop.execute_controller_tool.await_args.args[1]
+            assert call.runtime_metadata["admission_replay"] is True
+            assert call.runtime_metadata["executor_retry_attempt"] == attempt + 1
+            loop._reconcile_accepted_tool_call.assert_not_awaited()
+            assert event.data["output"] == "authorized read"
+            assert not event.data["is_error"]
+        else:
+            loop.execute_controller_tool.assert_not_awaited()
+            assert event.data["uncertain"] is True
+            assert (
+                event.data["metadata"]["ambiguity"]["reconcile_outcome"]
+                == "missing_dispatch_identity"
+            )
+    finally:
+        await db_engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -551,7 +701,6 @@ async def test_proven_not_sent_without_instance_recovers_without_receipt_or_repl
     recovered = await recover_task_tools(loop, ctx, batches, collect_results=collect_results)
 
     loop._reconcile_accepted_tool_call.assert_not_awaited()
-    loop._tool_safe_for_same_executor_retry.assert_not_called()
     if collect_results:
         assert recovered.results[call_id] is None
         append.assert_not_awaited()
@@ -598,4 +747,73 @@ async def test_already_settled_result_is_not_duplicated(monkeypatch) -> None:
     await recover_task_tools(loop, ctx, batches)
     loop._reconcile_accepted_tool_call.assert_not_awaited()
     append.assert_not_awaited()
+    ctx.execution_fence.complete_tool_dispatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delegated_child_settles_its_own_resolved_answer(tmp_path, monkeypatch) -> None:
+    """A task-owned child, which carries only the effective step run, gets its own answer."""
+    from cognis.store.models import NotificationRow
+    from tests.unit.test_workflow_deterministic_execution import _engine_runtime
+
+    db_engine, factory, _, task, _ = await _engine_runtime(tmp_path)
+    loop, ctx, batches, pairs = _recovery()
+    call_id = next(iter(pairs))
+    descriptor = next(iter(batches.values()))["tool_calls"][0]
+    descriptor.update(tool_name="step_request_questions", dispatch_state="pending")
+    descriptor.pop("executor_id")
+    descriptor.pop("executor_instance_id")
+    pairs[call_id][0]["data"]["name"] = "step_request_questions"
+    step_run_id = uuid4().hex
+    child_session = ctx.session.session_id
+    # The delegated child's context: no task_id or step_run_id of its own.
+    ctx.task_id = None
+    ctx.step_run_id = None
+    ctx.deliverable_step_run_id = step_run_id
+    ctx.execution_fence = object.__new__(TaskExecutionFence)
+    ctx.execution_fence.claim = SimpleNamespace(task_id=task.task_id)
+    ctx.execution_fence.assert_current = AsyncMock()
+    ctx.execution_fence.complete_tool_dispatch = AsyncMock(return_value=[])
+    # Reloaded batches after child-proof checks; empty once settled.
+    ctx.execution_fence.recovery_batches = AsyncMock(side_effect=[batches, {}])
+    loop._session_factory = factory
+    questions = [{"id": "scope", "question": "Which scope?"}]
+    async with factory() as db:
+        for session_id, answer in ((uuid4().hex, "Sibling"), (child_session, "Mine")):
+            # A sibling child asked with the same call ID in its own session.
+            db.add(
+                NotificationRow(
+                    notification_id=uuid4().hex,
+                    notification_type="step_question",
+                    user_email=task.created_by,
+                    conversation_id=uuid4().hex,
+                    task_id=task.task_id,
+                    step_run_id=step_run_id,
+                    session_id=session_id,
+                    payload={"questions": questions, "origin_call_id": call_id},
+                    status="resolved",
+                    resolution={
+                        "decision": "continue",
+                        "mode": "structured",
+                        "answers": [{"question_id": "scope", "custom_answer": answer}],
+                    },
+                )
+            )
+        await db.commit()
+    monkeypatch.setattr(
+        "cognis.core.task_tool_recovery.read_canonical_tool_pairs", AsyncMock(return_value=pairs)
+    )
+    append = AsyncMock(
+        return_value=SimpleNamespace(
+            event={"type": "tool_result", "data": {}}, append_result=object()
+        )
+    )
+    monkeypatch.setattr("cognis.core.task_tool_recovery.append_tool_result_once", append)
+    try:
+        await recover_task_tools(loop, ctx, batches)
+    finally:
+        await db_engine.dispose()
+
+    output = append.await_args.kwargs["event"].data["output"]
+    assert "Mine" in output and "Sibling" not in output
     ctx.execution_fence.complete_tool_dispatch.assert_awaited_once()

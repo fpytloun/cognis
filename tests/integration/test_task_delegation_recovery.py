@@ -34,8 +34,10 @@ from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.task_tool_recovery import recover_task_tools
 from cognis.core.untrusted_content import unwrap_untrusted_tool_output
 from cognis.models.session import EventAppendResult, EventReadResult, SessionModel
-from cognis.models.tool import ToolCall, ToolResult
+from cognis.models.tool import EvaluationResult, ToolCall, ToolResult
 from cognis.models.workflow import StepOutput
+from cognis.providers.executor.delivery import ExecutorDeliveryError
+from cognis.providers.guardrails.conflicts import EvaluationConflict
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import Agent, Base, CoordinationLeaseRow, Session, Task, User
 from cognis.store.queries import create_conversation, create_task
@@ -1490,3 +1492,339 @@ async def test_restarted_executor_resumes_agent_after_interrupted_result_settlem
                 else "duplicate_tool_call_same_turn_lineage" in str(message.get("content"))
                 for message in llm.calls[1]
             )
+
+
+class _ControllerStopped(BaseException):
+    """The controller process ends; nothing after this point runs in it."""
+
+
+class _AdmissionLedger(_Ledger):
+    """Canonical events plus Intaris' one admission per logical call.
+
+    Intaris answers a second admission of an admitted logical call with
+    ``duplicate_admission`` (``intaris/audit.py``). A call without a logical
+    identity is named by its own audit record and never collides.
+    """
+
+    def __init__(self, *interrupted_sessions: str) -> None:
+        super().__init__(None, None)
+        self.interrupt = set(interrupted_sessions)
+        self.admissions: list[str | None] = []
+        self.conflicts: list[str] = []
+        self._admitted: set[tuple[str, str]] = set()
+
+    async def evaluate(
+        self,
+        session_id,
+        tool_name,
+        arguments,
+        context=None,
+        *,
+        workflow_binding=None,
+        process_binding=None,
+        logical_call_id=None,
+    ):
+        if logical_call_id is not None:
+            if (session_id, logical_call_id) in self._admitted:
+                self.conflicts.append(logical_call_id)
+                raise EvaluationConflict(
+                    "duplicate_admission", "Logical call already admitted; reconcile before retry"
+                )
+            self._admitted.add((session_id, logical_call_id))
+        self.admissions.append(logical_call_id)
+        return EvaluationResult(call_id=uuid4().hex, decision="approve", path="fast")
+
+
+class _Executor:
+    """One executor process: it runs a call once, or the connection drops first."""
+
+    executor_id = "exec-active"
+    executor_type = "websocket"
+
+    def __init__(
+        self,
+        executions: list[str],
+        *,
+        instance: str,
+        drop_before_send: set[str] | frozenset[str] = frozenset(),
+        stop_after_send: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        self.executor_instance_id = instance
+        self.capabilities = SimpleNamespace(durable_tool_receipts=False)
+        self.executions = executions
+        self.drop_before_send = drop_before_send
+        self.stop_after_send = stop_after_send
+
+    async def tool_execute(self, call, *, before_send, on_sent, **_kwargs):
+        if call.call_id in self.drop_before_send:
+            raise ExecutorDeliveryError(
+                "Executor disconnected before send", "not_sent", executor_id=self.executor_id
+            )
+        await before_send(self.executor_id, self.executor_instance_id)
+        self.executions.append(call.executor_call_id)
+        await on_sent(self.executor_id, self.executor_instance_id)
+        if call.call_id in self.stop_after_send:
+            raise _ControllerStopped()
+        return ToolResult(output=f"{call.arguments['file_path']}: checked")
+
+
+def _run_step_controller(database, ledger, executor):
+    """One controller process: real dispatch, router (and its decision cache) and fence."""
+    from cognis.core.tool_router import ToolRouter
+    from tests.unit.test_agent_loop import _step_complete_test_loop, _StepCompleteRetryLLM
+
+    loop = _step_complete_test_loop(
+        _StepCompleteRetryLLM({"summary": "Recovered"}, {"summary": "Recovered"}),
+        session_factory=database,
+    )
+    loop.providers.guardrails = ledger
+    loop.tool_router = ToolRouter(guardrails=ledger, session_factory=database)
+    loop._refresh_orchestration_target_snapshot = AsyncMock()
+    loop._load_session_todos = AsyncMock()
+    loop._recover_pending_managed_join_handoffs = AsyncMock()
+    _connect(loop, executor)
+    return loop
+
+
+def _connect(loop, executor):
+    loop.providers.executor = SimpleNamespace(
+        websocket=SimpleNamespace(
+            get_ready_connection=lambda _executor_id: executor,
+            wait_for_connection=AsyncMock(return_value=executor),
+        )
+    )
+
+
+def _run_step_ctx(ids, fence, executor):
+    from cognis.core.executor_pool import ExecutorPool
+    from cognis.models.agent import AgentDefinition
+    from cognis.models.session import ConversationModel
+    from cognis.models.workflow import StepDefinition
+    from cognis.tools.executor.definitions import executor_tool_definitions
+    from tests.unit.test_agent_loop import _step_complete_test_context
+    from tests.unit.test_target_executor_routing import _target
+
+    task_id, session_id, _, turn_id, conversation_id = ids
+    ctx = _step_complete_test_context(
+        StepDefinition(name="recover", type="run", prompt="", require_deliverable=False)
+    )
+    ctx.session = SessionModel(
+        session_id=session_id,
+        intaris_session_id=session_id,
+        conversation_id=conversation_id,
+        user_email="user@example.com",
+        agent_id="primary",
+    )
+    ctx.conversation = ConversationModel(
+        conversation_id=conversation_id,
+        user_email="user@example.com",
+        agent_id="primary",
+        context={"type": "web"},
+    )
+    ctx.agent = AgentDefinition(agent_id="primary", owner_email="user@example.com", name="Agent")
+    registry = ToolRegistry()
+    for tool in executor_tool_definitions():
+        if tool.name in {"read", "write"}:
+            registry.register(RegisteredTool(definition=tool))
+    ctx.task_id, ctx.turn_id, ctx.execution_fence, ctx.tool_registry = (
+        task_id,
+        turn_id,
+        fence,
+        registry,
+    )
+    ctx.executor_connection = executor
+    ctx.executor_pool = ExecutorPool(primary=[_target(executor.executor_id)])
+    ctx.active_executor_id = executor.executor_id
+    return ctx
+
+
+async def _dispatch(loop, ctx, ledger, call):
+    """Dispatch a model call as the tool loop does, after recording it in Intaris."""
+    events = []
+    _append_tool_call_event(events, call)
+    events[0].data["turn_id"] = ctx.turn_id
+    await ledger.record_events(ctx.session.intaris_session_id, events)
+    return await loop.execute_controller_tool(ctx, call)
+
+
+def _results(ledger, session_id, call_id):
+    return [
+        event["data"]
+        for event in ledger.events.get(session_id, [])
+        if event["type"] == "tool_result" and event["data"]["call_id"] == call_id
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_step_replays_an_undelivered_read_once_under_its_own_admission(database):
+    from cognis.core.runtime import TransientExecutorUnavailable
+
+    ids = await _seed(database)
+    task_id, session_id, call_id, _, _ = ids
+    call = ToolCall(call_id=call_id, name="read", arguments={"file_path": "/notes/item.md"})
+    executions: list[str] = []
+    # The controller stops right after the replay's result is recorded.
+    ledger = _AdmissionLedger(session_id)
+    dropping = _Executor(executions, instance="instance-one", drop_before_send={call_id})
+    controller = _run_step_controller(database, ledger, dropping)
+    fence = await _claim(database, task_id, "controller-one")
+    ctx = _run_step_ctx(ids, fence, dropping)
+    with pytest.raises(TransientExecutorUnavailable):
+        await _dispatch(controller, ctx, ledger, call)
+    assert executions == []
+    assert ledger.admissions == [call_id]
+
+    # The executor is back. Intaris refuses the admitted call when the same
+    # process presents it again without a reserved replay.
+    executor = _Executor(executions, instance="instance-two")
+    _connect(controller, executor)
+    rejected = await controller.execute_controller_tool(ctx, call)
+    assert rejected.is_error
+    assert rejected.metadata["evaluation"]["conflict_code"] == "duplicate_admission"
+    assert executions == []
+    assert ledger.conflicts == [call_id]
+
+    # The same process resumes the task; the replay gets its own admission.
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-one")
+    with pytest.raises(asyncio.CancelledError):
+        await controller.run_step(_run_step_ctx(ids, fence, executor))
+    assert executions == [call_id]
+    assert ledger.admissions == [call_id, f"{call_id}.a1"]
+
+    # Another controller recovers the recorded result without running the read again.
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-two")
+    output = await _run_step_controller(database, ledger, executor).run_step(
+        _run_step_ctx(ids, fence, executor)
+    )
+    assert output is not None and output.summary == "Recovered"
+    assert await fence.recovery_batches() == {}
+    assert executions == [call_id]
+    assert ledger.admissions == [call_id, f"{call_id}.a1"]
+    assert ledger.conflicts == [call_id]
+    (result,) = _results(ledger, session_id, call_id)
+    assert result["is_error"] is False
+    assert unwrap_untrusted_tool_output(result["output"]) == "/notes/item.md: checked"
+
+
+@pytest.mark.asyncio
+async def test_run_step_never_replays_an_undelivered_write_or_an_uncertain_one(database):
+    from cognis.core.runtime import TransientExecutorUnavailable
+
+    ids = await _seed(database)
+    task_id, session_id, read_id, _, _ = ids
+    read = ToolCall(call_id=read_id, name="read", arguments={"file_path": "/notes/item.md"})
+    unsent, uncertain = (
+        ToolCall(
+            call_id=uuid4().hex,
+            name="write",
+            arguments={"file_path": f"/notes/{name}.md", "content": name},
+        )
+        for name in ("unsent", "uncertain")
+    )
+    executions: list[str] = []
+    ledger = _AdmissionLedger()
+    first = _Executor(
+        executions,
+        instance="instance-one",
+        drop_before_send={read.call_id, unsent.call_id},
+        stop_after_send={uncertain.call_id},
+    )
+    controller = _run_step_controller(database, ledger, first)
+    fence = await _claim(database, task_id, "controller-one")
+    ctx = _run_step_ctx(ids, fence, first)
+    # One parallel batch: two calls never reach the executor, the third does
+    # and the controller stops before its result arrives.
+    for call in (read, unsent):
+        with pytest.raises(TransientExecutorUnavailable):
+            await _dispatch(controller, ctx, ledger, call)
+    with pytest.raises(_ControllerStopped):
+        await _dispatch(controller, ctx, ledger, uncertain)
+    assert executions == [uncertain.call_id]
+
+    # The executor restarted too, so the uncertain write's outcome is unknowable.
+    executor = _Executor(executions, instance="instance-two")
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-two")
+    restarted = _run_step_controller(database, ledger, executor)
+    ctx = _run_step_ctx(ids, fence, executor)
+    output = await restarted.run_step(ctx)
+    assert output is not None and output.summary == "Recovered"
+    assert executions == [uncertain.call_id, read.call_id]
+    assert ledger.admissions == [read.call_id, unsent.call_id, uncertain.call_id, f"{read_id}.a1"]
+    (read_result,) = _results(ledger, session_id, read.call_id)
+    assert read_result["is_error"] is False
+    (unsent_result,) = _results(ledger, session_id, unsent.call_id)
+    assert unsent_result["is_error"] is True
+    assert unsent_result["metadata"]["recovery"] == "not_sent"
+    (uncertain_result,) = _results(ledger, session_id, uncertain.call_id)
+    assert uncertain_result["uncertain"] is True
+    assert json.loads(uncertain_result["output"])["safe_to_retry"] is False
+
+    # Re-entering the admitted, uncertain write is refused before it can run twice.
+    rejected = await restarted.execute_controller_tool(ctx, uncertain)
+    assert rejected.metadata["evaluation"]["conflict_code"] == "duplicate_admission"
+    assert executions == [uncertain.call_id, read.call_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_replay", ["undelivered", "uncertain"])
+async def test_undelivered_read_replays_stop_at_the_dispatch_budget(database, last_replay):
+    from cognis.core.runtime import TransientExecutorUnavailable
+
+    ids = await _seed(database)
+    task_id, session_id, call_id, _, _ = ids
+    call = ToolCall(call_id=call_id, name="read", arguments={"file_path": "/notes/item.md"})
+    executions: list[str] = []
+    ledger = _AdmissionLedger()
+    dropping = _Executor(executions, instance="instance-one", drop_before_send={call_id})
+    fence = await _claim(database, task_id, "controller-0")
+    with pytest.raises(TransientExecutorUnavailable):
+        await _dispatch(
+            _run_step_controller(database, ledger, dropping),
+            _run_step_ctx(ids, fence, dropping),
+            ledger,
+            call,
+        )
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-1")
+    with pytest.raises(TransientExecutorUnavailable):
+        await _run_step_controller(database, ledger, dropping).run_step(
+            _run_step_ctx(ids, fence, dropping)
+        )
+    # The second replay is lost before sending too, or it reaches the executor
+    # and the controller stops before the result arrives.
+    last, stops = (
+        (dropping, TransientExecutorUnavailable)
+        if last_replay == "undelivered"
+        else (
+            _Executor(executions, instance="instance-one", stop_after_send={call_id}),
+            _ControllerStopped,
+        )
+    )
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-2")
+    with pytest.raises(stops):
+        await _run_step_controller(database, ledger, last).run_step(_run_step_ctx(ids, fence, last))
+    assert ledger.admissions == [call_id, f"{call_id}.a1", f"{call_id}.a2"]
+
+    # The executor restarted, so no receipt can settle a replay that reached it.
+    executor = _Executor(executions, instance="instance-two")
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-3")
+    output = await _run_step_controller(database, ledger, executor).run_step(
+        _run_step_ctx(ids, fence, executor)
+    )
+    assert output is not None and output.summary == "Recovered"
+    assert await fence.recovery_batches() == {}
+    assert ledger.admissions == [call_id, f"{call_id}.a1", f"{call_id}.a2"]
+    (result,) = _results(ledger, session_id, call_id)
+    assert result["is_error"] is True
+    if last_replay == "undelivered":
+        assert executions == []
+        assert result["metadata"]["recovery"] == "not_sent"
+        assert "not replayed" in result["output"]
+    else:
+        assert executions == [call_id]
+        assert result["uncertain"] is True

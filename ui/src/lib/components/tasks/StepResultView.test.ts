@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 
 import { api } from '$lib/api/client';
+import { CONTENT_IMAGE_RESOLVER_CONTEXT, type ContentImageResolver } from '$lib/content-images';
 import type { Deliverable, StepRun } from '$lib/types/api';
 import StepResultView from './StepResultView.svelte';
 
@@ -193,5 +194,47 @@ describe('StepResultView', () => {
     expect(await screen.findByText('Full deliverable content could not be loaded.')).toBeVisible();
     expect(document.querySelector('.rich-deliverable')).not.toBeInTheDocument();
     view.unmount();
+  });
+
+  describe('an image the step created', () => {
+    const qr = `art_${'e'.repeat(32)}`;
+    const resolve = vi.fn<ContentImageResolver>(async (id: string) => `https://files.example.test/${id}.png`);
+    const context = new Map([[CONTENT_IMAGE_RESOLVER_CONTEXT, resolve]]);
+
+    function runWith(format: 'markdown' | 'html', content: string): StepRun {
+      const deliverable = {
+        deliverable_id: `deliverable-${format}`, step_run_id: 'run-notice', version: 1, content, format,
+        title: 'Záloha po splatnosti', outputs: {}, rich_payload: null, validation_warnings: [], render_metadata: {},
+        export_metadata: {}, status: 'approved', evaluator_feedback: null, created_at: null, updated_at: null,
+      } as unknown as Deliverable;
+      vi.mocked(api.deliverables.getForStepRun).mockResolvedValue(deliverable);
+      return { ...runWithoutDeliverables(), step_run_id: 'run-notice', deliverable_id: deliverable.deliverable_id, deliverables: [deliverable] } as unknown as StepRun;
+    }
+
+    it('shows a Markdown file-ID image inline in the step result', async () => {
+      resolve.mockClear();
+      const view = render(StepResultView, {
+        props: { stepRun: runWith('markdown', `Částka 32 213 Kč.\n\n![QR Platba](${qr})`), visibleStatus: 'completed' },
+        context,
+      });
+
+      const image = await screen.findByRole('img', { name: 'QR Platba' });
+      expect(image).toHaveAttribute('src', `https://files.example.test/${qr}.png`);
+      view.unmount();
+    });
+
+    it('does not load file IDs written into an HTML deliverable', async () => {
+      resolve.mockClear();
+      const html = `<p>Note</p><span data-cognis-content-image="${qr}" data-alt="QR">QR</span>`;
+      const view = render(StepResultView, {
+        props: { stepRun: runWith('html', html), visibleStatus: 'completed' },
+        context,
+      });
+
+      expect(await screen.findByText('Note')).toBeVisible();
+      expect(resolve).not.toHaveBeenCalled();
+      expect(screen.queryByRole('img', { name: 'QR' })).not.toBeInTheDocument();
+      view.unmount();
+    });
   });
 });

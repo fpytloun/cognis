@@ -17,6 +17,8 @@ export interface LiveState {
   /** Latest load that returned stale, failed or unavailable blocks. */
   degraded?: number;
   canEdit?: boolean;
+  /** The reader may download the document as a live app (it may change the document). */
+  canExportLive?: boolean;
   defaults?: Record<string, unknown>;
   savingDefaults?: boolean;
   /**

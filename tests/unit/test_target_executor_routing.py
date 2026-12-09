@@ -1795,7 +1795,11 @@ async def test_target_executor_retry_waits_same_target_not_primary(loop_with_poo
     first_tc = loop_with_pool.tool_router.execute.await_args_list[0].args[0]
     second_tc = second_call.args[0]
     assert first_tc.runtime_metadata["working_directory"] == "/secondary/project"
-    assert second_tc.runtime_metadata == first_tc.runtime_metadata
+    assert second_tc.runtime_metadata == {
+        **first_tc.runtime_metadata,
+        "executor_retry_attempt": 1,
+    }
+    assert second_tc.executor_call_id != first_tc.executor_call_id
 
 
 @pytest.mark.asyncio

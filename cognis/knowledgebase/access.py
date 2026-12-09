@@ -7,11 +7,11 @@ from typing import Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cognis.core.project_access import resolve_agent_use_grant
+from cognis.core.project_access import agent_works_with_project, resolve_agent_use_grant
 from cognis.models.agent import AgentPermissions
 from cognis.store.models import Agent, KnowledgebaseRow
 from cognis.store.project_knowledge import list_project_knowledgebases
-from cognis.store.project_queries import get_project_agent_use_assignment
+from cognis.store.project_queries import get_project_agent_member_assignment
 from cognis.store.queries import (
     get_active_knowledgebase_grant,
     get_agent,
@@ -76,9 +76,9 @@ async def resolve_knowledgebase_access(
             return None
         if context.agent_owner_email and context.agent_owner_email != agent.owner_email:
             return None
-        if context.project_id and await get_project_agent_use_assignment(
+        if context.project_id and await agent_works_with_project(
             session,
-            agent_id=agent.agent_id,
+            agent=agent,
             user_email=context.actor_email,
             project_id=context.project_id,
         ):
@@ -184,7 +184,8 @@ async def list_available_knowledgebases(
         owner_email=agent.owner_email,
         knowledgebase_ids=ids,
     )
-    if context.project_id and await get_project_agent_use_assignment(
+    # The caller's right to run the agent was checked above.
+    if context.project_id and await get_project_agent_member_assignment(
         session,
         agent_id=agent.agent_id,
         user_email=context.actor_email,

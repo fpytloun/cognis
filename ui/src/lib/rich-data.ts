@@ -226,6 +226,44 @@ export function documentSeriesColors(payload: unknown): Record<string, SeriesCol
   return result;
 }
 
+/**
+ * `document_series_colors` with evaluated chart fields by evaluation address: literal keys
+ * share the palette and each key only evaluation produced takes its own slot around them.
+ */
+export function evaluatedSeriesColors(
+  payload: Record<string, unknown>, evaluated: Record<string, Record<string, unknown>>,
+): Record<string, SeriesColorValue> {
+  const literal: string[] = [];
+  const produced: string[] = [];
+  const names = (block: Record<string, unknown>) => {
+    const data = normalizeChartData(block);
+    return (data.chartType === 'donut' ? data.labels : data.series.map((series) => series.label)).map(seriesKey);
+  };
+  const visit = (items: unknown, path: string) => {
+    if (!Array.isArray(items)) return;
+    items.forEach((block, index) => {
+      if (!block || typeof block !== 'object') return;
+      const value = block as Record<string, unknown>;
+      const address = `${path}[${index}]`;
+      if (value.type === 'chart') {
+        literal.push(...names(value));
+        if (evaluated[address]) produced.push(...names({ ...value, ...evaluated[address] }));
+      }
+      for (const key of ['blocks', 'children', 'items']) visit(value[key], `${address}.${key}`);
+    });
+  };
+  if (Array.isArray(payload.pages)) payload.pages.forEach((page, index) => visit((page as Record<string, unknown> | null)?.blocks, `$.pages[${index}].blocks`));
+  else visit(payload.blocks, '$.blocks');
+  const result: Record<string, SeriesColorValue> = { ...colorPins(payload.chart_colors) };
+  const slots = assignSlots(literal.filter((key) => !Object.hasOwn(result, key)));
+  for (const [key, slot] of slots) result[key] = slot;
+  const taken = [...slots.values()];
+  for (const key of produced) {
+    if (!Object.hasOwn(result, key)) result[key] = assignSlots([key], taken).get(key)!;
+  }
+  return result;
+}
+
 function blockType(block: Record<string, unknown>): string {
   return String(block.type ?? 'unknown');
 }

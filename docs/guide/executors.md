@@ -779,9 +779,11 @@ Patchright is most effective with `runtime = "patchright"` + `channel =
 silver bullet for headless Cloudflare; the same operational disclaimer above
 applies.
 
-The default executor image bundles **Chromium** (Playwright build) and
-**Chrome stable**. Firefox and WebKit are *not* pre-installed in the default
-image; they auto-install on first use, or rebuild the image with:
+Published general and development images default to Chrome stable on amd64
+and Patchright's bundled Chromium on arm64. An explicit browser channel
+overrides that default; change a `chrome` pin to `chromium` when moving to
+the arm64 image. Chromium skips the optional Chrome-only profile warm-up.
+Firefox and WebKit are not pre-installed; to add browsers, rebuild with:
 
 ```
 docker build --build-arg COGNIS_EXECUTOR_BROWSERS="chromium chrome firefox webkit" -f Dockerfile.executor .

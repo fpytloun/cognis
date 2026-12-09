@@ -1,6 +1,6 @@
 [
   {"name":"compose","config":"playwright.config.ts","projects":["chromium"]},
-  {"name":"library-reader","config":"playwright.library-reader.config.ts","specs":["library.spec.ts","document-favorites.spec.ts","library-authoring.spec.ts"],"projects":["chromium","webkit","chromium-phone","webkit-phone"]},
+  {"name":"library-reader","config":"playwright.library-reader.config.ts","specs":["library.spec.ts","document-favorites.spec.ts","library-authoring.spec.ts","recordings.spec.ts"],"projects":["chromium","webkit","chromium-phone","webkit-phone"]},
   {"name":"library-listing","config":"playwright.library-listing.config.ts","specs":["library-listing.spec.ts","library-task-runs.spec.ts","library-storage.spec.ts"],"projects":["chromium","webkit","chromium-phone","webkit-phone"]},
   {"name":"step-profiles","config":"playwright.step-profiles.config.ts","specs":["step-profiles-settings.spec.ts"],"projects":["chromium","chromium-phone"]},
   {"name":"library-comments","config":"playwright.library-comments.config.ts","specs":["library-whole-comment.spec.ts","library-lineage-comments.spec.ts","public-guest-comment.spec.ts","document-conversation.spec.ts"],"projects":["chromium","webkit"]},
@@ -15,7 +15,7 @@
   {"name":"doc-window","config":"playwright.doc-window.config.ts","specs":["dashboard-document-window.spec.ts"],"projects":["chromium-1440"]},
   {"name":"selection-copy","config":"playwright.selection-copy.config.ts","specs":["canonical-deliverable-pwa.spec.ts"],"grep":"selection copy preserves","projects":["chromium","webkit-ipad"]},
   {"name":"document-toolbar","config":"playwright.document-toolbar.config.ts","specs":["document-toolbar.spec.ts","rich-header-accent.spec.ts","document-toolbar-shots.spec.ts","export-srcdoc.spec.ts"],"projects":["chromium-390","webkit-iphone-390","chromium-1440","webkit-1440"]},
-  {"name":"rich-viewer","config":"playwright.rich-viewer.config.ts","specs":["rich-viewer-chrome.spec.ts","rich-page-header.spec.ts","rich-links.spec.ts"],"projects":["chromium","webkit"]},
+  {"name":"rich-viewer","config":"playwright.rich-viewer.config.ts","specs":["rich-viewer-chrome.spec.ts","rich-page-header.spec.ts","rich-links.spec.ts","content-images.spec.ts"],"projects":["chromium","webkit"]},
   {"name":"component-runtime","config":"playwright.component-runtime.config.ts","specs":["brand.spec.ts","chat-motion.spec.ts","streaming.spec.ts","scoped-chat-v2.spec.ts","chat-appearance.spec.ts","chat-message-width.spec.ts","scoped-history-anchor.spec.ts","timeline-scroll-stability.spec.ts","session-logs-drawer.spec.ts"],"projects":["chromium"]},
   {"name":"data-table","config":"playwright.data-table.config.ts","specs":["rich-data-table-detail.spec.ts"],"projects":["chromium","webkit"]},
   {"name":"rich-charts","config":"playwright.rich-charts.config.ts","specs":["rich-charts.spec.ts","rich-chart-colors.spec.ts"],"projects":["chromium-390","webkit-iphone-390","chromium-1440"]},

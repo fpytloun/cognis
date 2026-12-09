@@ -5,6 +5,9 @@
   import { provideDocumentChatV2, provideDocumentPeopleLoader } from '$lib/document-sharing-context';
   provideDocumentPeopleLoader(() => import('$lib/components/rich/DocumentPeopleAccess.svelte'));
   provideDocumentChatV2(() => import('$lib/components/rich/document-chat-v2-entry').then(entry => entry.loadDocumentChatV2()));
+  import { provideContentImageResolver } from '$lib/content-images';
+  import { signedContentImageUrl } from '$lib/attachments/content-image-urls';
+  provideContentImageResolver(signedContentImageUrl);
   import { provideConversationChooser } from '$lib/feedback/conversation-chooser';
   provideConversationChooser(() => import('$lib/components/feedback/ConversationChooser.svelte'));
   import CognisLogo from '$lib/components/CognisLogo.svelte';

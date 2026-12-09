@@ -2375,7 +2375,7 @@ export const api = {
       return request<ProjectAgent[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/agents`);
     },
 
-    upsertAgent(projectId: string, agentId: string, payload: { is_default?: boolean; executor_scope?: ExecutorScope }): Promise<ProjectAgent> {
+    upsertAgent(projectId: string, agentId: string, payload: { is_default?: boolean; executor_scope?: ExecutorScope; shared_with_members?: boolean }): Promise<ProjectAgent> {
       return request<ProjectAgent>(`/api/v1/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentId)}`, {
         method: 'PUT',
         body: JSON.stringify(payload)

@@ -59,7 +59,7 @@ from cognis.core.deliverable_pdf import (
     update_deliverable_cache_key,
 )
 from cognis.core.deliverable_reads import readable_deliverables
-from cognis.core.evaluation_runtime import EvaluationError
+from cognis.core.evaluation_runtime import LIVE_EXPORT_BOUND_PARAMETERS, EvaluationError
 from cognis.core.feedback.primitives import Actor
 from cognis.core.image_variants import downscaled_image, pdf_first_page
 from cognis.core.rich_data import (
@@ -399,6 +399,7 @@ async def _data_response(
     row: DeliverableRow,
     *,
     can_edit: bool = False,
+    can_export_live: bool = False,
     viewer_email: str | None = None,
 ) -> Response:
     try:
@@ -418,6 +419,7 @@ async def _data_response(
     etag = '"' + hashlib.sha256(body).hexdigest() + '"'
     headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
     headers["X-Rich-Can-Edit"] = "true" if can_edit else "false"
+    headers["X-Rich-Can-Export-Live"] = "true" if can_export_live else "false"
     fresh = all(block.status in {"fresh", "empty"} for block in result.blocks.values())
     if fresh and request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=headers)
@@ -485,9 +487,17 @@ async def deliverable_data(
         deliverable_id,
         accessor_conversation_id=accessor_conversation_id,
     )
+    from cognis.core.rich_details import person_may_edit
+
     user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        writer = await person_may_edit(session, row, user.email, allow_edit=user.role != "viewer")
     return await _data_response(
-        request, row, can_edit=row.owner_email == user.email, viewer_email=user.email
+        request,
+        row,
+        can_edit=row.owner_email == user.email,
+        can_export_live=writer,
+        viewer_email=user.email,
     )
 
 
@@ -926,6 +936,7 @@ async def deliverable_view(
         if accessor_conversation_id
         else ""
     )
+    query = f"?{media_query}" if media_query else ""
     html_bytes = (
         _try_render_standalone_response(
             row,
@@ -933,10 +944,10 @@ async def deliverable_view(
             media_base=f"/api/v1/deliverables/{quote(row.deliverable_id)}/media",
             share_expired=expired_link,
             standalone_url=f"/api/v1/deliverables/{quote(row.deliverable_id)}/view",
-            pdf_url=f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.pdf",
-            html_url=f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.html",
+            pdf_url=f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.pdf{query}",
+            html_url=f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.html{query}",
             markdown_url=(
-                f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.md"
+                f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.md{query}"
                 if row.format in {"rich", "markdown"}
                 else ""
             ),
@@ -961,10 +972,14 @@ async def deliverable_view(
 
 
 @router.get("/{deliverable_id}/download.pdf")
-async def deliverable_pdf(request: Request, deliverable_id: str) -> Response:
+async def deliverable_pdf(
+    request: Request, deliverable_id: str, accessor_conversation_id: str | None = None
+) -> Response:
     """Return a cached standalone PDF render for a deliverable available to the current user."""
 
-    row = await _authorized_deliverable(request, deliverable_id)
+    row = await _authorized_deliverable(
+        request, deliverable_id, accessor_conversation_id=accessor_conversation_id
+    )
     pdf_bytes = await _cached_pdf(
         request,
         row,
@@ -1005,18 +1020,93 @@ async def deliverable_media(
 
 
 @router.get("/{deliverable_id}/download.html")
-async def deliverable_html_download(request: Request, deliverable_id: str) -> Response:
+async def deliverable_html_download(
+    request: Request, deliverable_id: str, accessor_conversation_id: str | None = None
+) -> Response:
     """Download an offline, self-contained publication."""
 
-    row = await _authorized_deliverable(request, deliverable_id)
+    row = await _authorized_deliverable(
+        request, deliverable_id, accessor_conversation_id=accessor_conversation_id
+    )
     return await _single_html_response(request, row, cache_control="private, no-store")
 
 
+@router.get("/{deliverable_id}/download-live.html")
+async def deliverable_live_download(
+    request: Request,
+    deliverable_id: str,
+    accessor_conversation_id: str | None = None,
+    live_clock: bool = False,
+    basemap: bool = False,
+) -> Response:
+    """Download the document as a live app, for a reader who may change it.
+
+    The file contains all data of the document's sources. ``live_clock`` keeps the clock
+    running instead of the export time; ``basemap`` adds the online map tiles.
+    """
+    from cognis.core.rich_details import person_may_edit
+    from cognis.core.rich_live_export import LiveExportTooLarge, build_live_export
+
+    row = await _authorized_deliverable(
+        request, deliverable_id, accessor_conversation_id=accessor_conversation_id
+    )
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        allowed = await person_may_edit(session, row, user.email, allow_edit=user.role != "viewer")
+    if not allowed:
+        raise api_exception(
+            403, "live_export_denied", "Downloading a live app needs write access to the document"
+        )
+    if row.format != "rich" or not (row.rich_payload or {}).get("data_sources"):
+        raise api_exception(404, "not_found", "Only documents with data sources are live apps")
+    try:
+        document, embedded = await build_live_export(
+            row,
+            session_factory=request.app.state.session_factory,
+            artifact_store=request.app.state.artifact_store,
+            exporter_email=user.email,
+            frozen=not live_clock,
+            basemap=basemap,
+            theme_family=await _publication_theme_family(request, row, use_viewer=True),
+        )
+    except LiveExportTooLarge as exc:
+        raise api_exception(413, "export_too_large", "The live app exceeds 64 MiB") from exc
+    except DeliverableRenderError as exc:
+        raise api_exception(503, "export_unavailable", "Live app assets are unavailable") from exc
+    except EvaluationError as exc:
+        conflicts = {
+            LIVE_EXPORT_BOUND_PARAMETERS: (
+                "A binding of this document reads filter values, which a live app cannot run"
+            ),
+            "live_export_sources_changed": "A data source changed during the export; try again",
+        }
+        if str(exc) in conflicts:
+            raise api_exception(409, str(exc), conflicts[str(exc)]) from exc
+        raise api_exception(
+            503, str(exc), "The document's data cannot be evaluated right now; try again"
+        ) from exc
+    note_contents_access("artifact", embedded, _reader(request))
+    return Response(
+        document,
+        media_type="text/html; charset=utf-8",
+        headers={
+            **_html_headers(row, len(document), cache_control="private, no-store"),
+            "Content-Disposition": (
+                f"attachment; filename*=UTF-8''{quote(_filename(row, '.html'), safe='')}"
+            ),
+        },
+    )
+
+
 @router.get("/{deliverable_id}/download.md")
-async def deliverable_markdown_download(request: Request, deliverable_id: str) -> Response:
+async def deliverable_markdown_download(
+    request: Request, deliverable_id: str, accessor_conversation_id: str | None = None
+) -> Response:
     """Download canonical Markdown or rich fallback content."""
 
-    row = await _authorized_deliverable(request, deliverable_id)
+    row = await _authorized_deliverable(
+        request, deliverable_id, accessor_conversation_id=accessor_conversation_id
+    )
     return _markdown_response(row, cache_control="private, no-store")
 
 
@@ -1244,7 +1334,7 @@ async def _single_html_response(
         )
         embedded.extend(source.artifact_id for source in evaluation.source_vector.values())
         row = copy.copy(row)
-        row.rich_payload = evaluated_payload(definition, evaluation)
+        row.rich_payload = evaluated_payload(definition, evaluation, keep_filter_blocks=True)
     media_resolver = await _embedded_media_resolver(
         request, row, require_all=True, embedded=embedded
     )
@@ -1688,7 +1778,9 @@ async def _is_managed_deliverable(session: Any, row: DeliverableRow) -> bool:
 
 
 async def _cached_html(request: Request, row: DeliverableRow, *, media_query: str = "") -> bytes:
-    download_pdf_url = f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.pdf"
+    download_pdf_url = f"/api/v1/deliverables/{quote(row.deliverable_id)}/download.pdf" + (
+        f"?{media_query}" if media_query else ""
+    )
     media_prefix = f"/api/v1/deliverables/{quote(row.deliverable_id)}/media"
     if (row.rich_payload or {}).get("data_sources"):
         from cognis.core.deliverable_preview import prepare_deliverable_html

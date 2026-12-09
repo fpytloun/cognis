@@ -93,10 +93,11 @@
   $: standaloneUrl = deliverable
     ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/view${accessorConversationId ? `?accessor_conversation_id=${encodeURIComponent(accessorConversationId)}` : ''}`
     : '';
-  $: pdfUrl = deliverable ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/download.pdf` : '';
-  $: htmlUrl = deliverable ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/download.html` : '';
+  $: downloadQuery = accessorConversationId ? `?accessor_conversation_id=${encodeURIComponent(accessorConversationId)}` : '';
+  $: pdfUrl = deliverable ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/download.pdf${downloadQuery}` : '';
+  $: htmlUrl = deliverable ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/download.html${downloadQuery}` : '';
   $: markdownUrl = deliverable && ['rich', 'markdown'].includes(deliverable.format)
-    ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/download.md` : '';
+    ? `/api/v1/deliverables/${encodeURIComponent(deliverable.deliverable_id)}/download.md${downloadQuery}` : '';
   // Every deliverable format renders through RichDeliverable now, giving
   // markdown/plain/html the same unified toolbar (TOC, full-view, share,
   // copy, PDF) and chrome that rich payloads already have -- previously

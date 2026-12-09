@@ -74,6 +74,95 @@ async def _bootstrap_db(tmp_path: object) -> tuple[object, object]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("progress", [None, "2023-11-14T22:13:20+00:00"])
+async def test_task_status_rewrite_preserves_fenced_tool_progress(
+    tmp_path: object, progress: str | None
+) -> None:
+    engine, factory = await _bootstrap_db(tmp_path)
+    try:
+        async with factory() as session:
+            task = await create_task(
+                session,
+                created_by="user@test.com",
+                agent_id="agent-1",
+                title="Progress",
+                status="running",
+                task_id="task-progress",
+            )
+            task.result_data = {"last_tool_progress_at": progress} if progress else {}
+            await session.commit()
+        async with factory() as session:
+            assert await update_task_status(
+                session,
+                "task-progress",
+                "failed",
+                result_data={
+                    "error": "Provider unavailable",
+                    "last_tool_progress_at": "2023-11-14T22:13:19+00:00",
+                },
+            )
+            await session.commit()
+        async with factory() as session:
+            task = await get_task(session, "task-progress")
+            assert task.result_data == {"error": "Provider unavailable"} | (
+                {"last_tool_progress_at": progress} if progress else {}
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_task_status_rewrite_reads_fenced_metadata_after_identity_map_load(
+    tmp_path: object,
+) -> None:
+    engine, factory = await _bootstrap_db(tmp_path)
+    progress = "2023-11-14T22:13:20+00:00"
+    recovery = {
+        "turn-a": {
+            "attempt_number": 1,
+            "tool_calls": [{"call_id": "call-a", "tool_name": "read", "dispatch_state": "sent"}],
+        }
+    }
+    try:
+        async with factory() as session:
+            await create_task(
+                session,
+                created_by="user@test.com",
+                agent_id="agent-1",
+                title="Progress",
+                status="running",
+                task_id="task-stale-progress",
+            )
+            await session.commit()
+        async with factory() as stale:
+            loaded = await get_task(stale, "task-stale-progress")
+            assert not loaded.result_data
+            async with factory() as writer:
+                row = await get_task(writer, "task-stale-progress")
+                row.result_data = {
+                    "last_tool_progress_at": progress,
+                    "execution_recovery": recovery,
+                }
+                await writer.commit()
+            assert await update_task_status(
+                stale,
+                "task-stale-progress",
+                "failed",
+                result_data={"error": "Provider unavailable"},
+            )
+            await stale.commit()
+        async with factory() as session:
+            row = await get_task(session, "task-stale-progress")
+            assert row.result_data == {
+                "error": "Provider unavailable",
+                "last_tool_progress_at": progress,
+                "execution_recovery": recovery,
+            }
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("origin", "creator", "expected"),
     [
@@ -627,6 +716,12 @@ async def test_retry_failed_task_starts_new_attempt_and_clears_stale_result(
     tmp_path: object,
     preserve_context: bool,
 ) -> None:
+    outage_clock = {
+        "infrastructure_since:execute": 1700000000,
+        "infrastructure_started_us:execute": 1700000000000000,
+        "infrastructure_progress:execute": 1699999999000000,
+    }
+    progress = "2023-11-14T22:13:19+00:00"
     engine, factory = await _bootstrap_db(tmp_path)
     try:
         async with factory() as session:
@@ -639,13 +734,13 @@ async def test_retry_failed_task_starts_new_attempt_and_clears_stale_result(
                 workflow_state=WorkflowState(
                     status="failed",
                     current_step="execute",
-                    loop_iterations={"execute": 3},
+                    loop_iterations={"execute": 3, **outage_clock},
                 ).model_dump(mode="json"),
                 task_id="task-retry-history",
             )
             task.completed_at = datetime(2026, 1, 1, tzinfo=UTC)
             task.result_summary = "Original failure"
-            task.result_data = {"error": "Original error"}
+            task.result_data = {"error": "Original error", "last_tool_progress_at": progress}
             await create_step_run(
                 session,
                 task_id=task.task_id,
@@ -702,6 +797,7 @@ async def test_retry_failed_task_starts_new_attempt_and_clears_stale_result(
             assert persisted.completed_at is None
             assert persisted.result_summary is None
             assert persisted.result_data is None
+            # The owner's retry starts a fresh infrastructure outage window.
             assert persisted.workflow_state["loop_iterations"] == {}
             assert original_run is not None
             assert original_run.status == "failed"
@@ -2271,6 +2367,7 @@ async def test_request_revision_reopens_selected_step_and_supersedes_later_runs(
             "build": {"summary": "build"},
             "review": {"summary": "review"},
         },
+        loop_iterations={"infrastructure_since:build": 1700000000},
         effective_workflow_definition=workflow.model_dump(mode="json"),
     )
     try:
@@ -2351,6 +2448,8 @@ async def test_request_revision_reopens_selected_step_and_supersedes_later_runs(
         assert revised.superseded_count == 2
         assert revised.task.workflow_state is not None
         assert revised.task.workflow_state.current_step_index == 1
+        # The owner's revision starts a fresh infrastructure outage window.
+        assert revised.task.workflow_state.loop_iterations == {}
         assert set(revised.task.workflow_state.step_outputs) == {"plan"}
         async with factory() as session:
             rows = {

@@ -212,6 +212,19 @@ def test_patchright_does_not_create_playwright_stealth() -> None:
     assert manager._build_stealth() is None  # noqa: SLF001
 
 
+def test_packaged_browser_channel_is_shared_with_capability_reporting(monkeypatch) -> None:
+    monkeypatch.setenv("COGNIS_EXECUTOR_DEFAULT_BROWSER_CHANNEL", "chromium")
+    assert build_manager_from_config({}).channel == "chromium"
+    assert build_manager_from_config({"browser": {}}).channel == "chromium"
+    channels = collect_runtime_capabilities(browser_config={}).browser.channels
+    assert channels["chromium"].reason_code == "bundled_browser_unprobed"
+
+    chrome = {"channel": "chrome"}
+    assert build_manager_from_config({"browser": chrome}).channel == "chrome"
+    assert "chrome" in collect_runtime_capabilities(browser_config=chrome).browser.channels
+    assert build_manager_from_config({"browser": {"channel": None}}).channel is None
+
+
 @pytest.mark.asyncio
 async def test_runner_configure_and_ready_payloads_include_capabilities() -> None:
     class WebSocket:

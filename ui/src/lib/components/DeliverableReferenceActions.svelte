@@ -23,6 +23,7 @@
   const sharingPermission = getContext<Readable<boolean>>(DELIVERABLE_SHARING_CONTEXT) ?? readable(true);
   $: id = item.deliverable_id;
   $: download = `/api/v1/deliverables/${encodeURIComponent(id)}`;
+  $: downloadQuery = conversationId ? `?accessor_conversation_id=${encodeURIComponent(conversationId)}` : '';
   $: internalUrl = `/library/deliverable/${encodeURIComponent(id)}`;
 
   async function copyDocument() {
@@ -48,9 +49,9 @@
 <DocumentActions
   openFullView={() => { open = true; }}
   {copyDocument} {copied} {internalUrl}
-  pdfUrl={`${download}/download.pdf`}
-  htmlUrl={`${download}/download.html`}
-  markdownUrl={['rich', 'markdown'].includes(item.format ?? '') ? `${download}/download.md` : ''}
+  pdfUrl={`${download}/download.pdf${downloadQuery}`}
+  htmlUrl={`${download}/download.html${downloadQuery}`}
+  markdownUrl={['rich', 'markdown'].includes(item.format ?? '') ? `${download}/download.md${downloadQuery}` : ''}
   createLink={$sharingPermission ? async options => (await api.artifactDocuments.publicLink('deliverable', id, { ...options, mode: options?.mode ?? 'view' })).url : null}
 >
   {#snippet extraActions(showLabel = false)}<DocumentFavoriteButton kind="deliverable" {id} {showLabel} />{/snippet}

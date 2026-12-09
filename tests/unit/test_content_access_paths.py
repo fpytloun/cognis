@@ -61,6 +61,7 @@ RECORDING_ROUTES = {
     "/api/v1/deliverables/{deliverable_id}/download.pdf",
     "/api/v1/deliverables/{deliverable_id}/download.html",
     "/api/v1/deliverables/{deliverable_id}/download.md",
+    "/api/v1/deliverables/{deliverable_id}/download-live.html",
     "/api/v1/deliverables/share/{token}/view",
     "/api/v1/deliverables/share/{token}/details",
     "/api/v1/deliverables/share/{token}/data",

@@ -70,10 +70,16 @@ class NoGuardrailsProvider:
         tool_name: str,
         arguments: dict[str, Any],
         context: dict[str, Any] | None = None,
+        *,
+        logical_call_id: str | None = None,
     ) -> EvaluationResult:
         """Auto-approve all tool calls — no LLM evaluation."""
         if context and context.get("minimum_outcome") is not None:
-            return await self._intaris.evaluate(session_id, tool_name, arguments, context)
+            if logical_call_id is None:
+                return await self._intaris.evaluate(session_id, tool_name, arguments, context)
+            return await self._intaris.evaluate(
+                session_id, tool_name, arguments, context, logical_call_id=logical_call_id
+            )
         logger.debug(
             "guardrails=none: auto-approving tool %s (session=%s)",
             tool_name,

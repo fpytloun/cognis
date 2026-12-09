@@ -20,6 +20,7 @@
   import { derived } from 'svelte/store';
   import { streamReveal } from '$lib/chat-v2/stream-reveal';
   import { mermaidDiagrams } from '$lib/actions/mermaid-diagrams';
+  import { contentImageResolver, contentImages } from '$lib/content-images';
   import { CODE_COPY_FEEDBACK_MS, CODE_COPY_ICON, CODE_COPIED_ICON, CODE_EXPAND_ICON } from '$lib/chat-code-controls';
   import { chatArrivalContext, messageArrival, type ChatArrivalRegistry } from '$lib/chat-v2/motion';
   import { api } from '$lib/api/client';
@@ -105,6 +106,12 @@
   const agentAvatarUrl = $derived(avatarUrl ?? agent?.avatar_url ?? null);
   const failedMessageActions = getContext<FailedUserMessageActions | undefined>(failedUserMessageActionsContext);
   let failedMessageAction = $state<'retry' | 'discard' | 'sendWithoutFailed' | null>(null);
+  const resolveContentImage = contentImageResolver();
+  // An image the message already shows inline (loaded) is not listed again below it.
+  let shownInline = $state(new Set<string>());
+  const listedAttachments = $derived((item.attachments ?? []).filter((attachment: AttachmentRef) => !(
+    shownInline.has(attachment.artifact_id) && attachment.mime_type?.startsWith('image/')
+  )));
   const failedAttachmentCount = $derived((item.attachments ?? []).filter((attachment: AttachmentRef) => (
     Boolean(attachment.local_id) && (attachment.upload_state === 'failed' || attachment.upload_state === 'rejected')
   )).length);
@@ -620,7 +627,7 @@
     <article data-message-role={item.role} class={flat ? `min-w-0 ${sizeClass()} ${searchRingClass()}`
       : `chat-message-bubble overflow-hidden rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
       {#if item.html !== undefined && item.html !== null}
-        <div class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
+        <div class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; } }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
       {:else}
         <p use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
       {/if}
@@ -639,8 +646,8 @@
           {#snippet children(loaded)}<loaded.default replies={item.commentReplies} />{/snippet}
         </DeferredView>
       {/if}
-      {#if item.attachments && item.attachments.length > 0}
-        <MessageAttachments attachments={item.attachments} />
+      {#if listedAttachments.length > 0}
+        <MessageAttachments attachments={listedAttachments} />
       {/if}
 
       {#if !flat}
@@ -752,13 +759,13 @@
       <p class="mb-2 text-xs font-medium opacity-80" data-copy-exclude>Private instruction · Not shared</p>
     {/if}
     {#if item.html}
-      <div use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
+      <div use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; } }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
     {:else}
       <p use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
     {/if}
 
-    {#if item.attachments && item.attachments.length > 0}
-      <MessageAttachments attachments={item.attachments} />
+    {#if listedAttachments.length > 0}
+      <MessageAttachments attachments={listedAttachments} />
     {/if}
     {#if item.messageMetadata?.feedback?.submission_id}
       {@const submissionId = item.messageMetadata.feedback.submission_id}

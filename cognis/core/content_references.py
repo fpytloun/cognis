@@ -1,8 +1,9 @@
 """References that exist only inside stored deliverable payloads.
 
 Rich media, the document icon, custom HTML sources, data sources, purpose
-declarations, artifact and document URLs in markdown, and literal IDs in inline
-action definitions are resolved from a revision's stored payload at view time.
+declarations, artifact and document URLs in markdown, file IDs used as markdown
+image destinations, and literal IDs in inline action definitions are resolved
+from a revision's stored payload at view time.
 They are extracted into ``content_references`` in the transaction that writes the
 revision (:func:`record_deliverable_references`) and, for revisions written
 earlier or by an older extractor, by :func:`index_pending_references`.
@@ -32,6 +33,7 @@ from prometheus_client import Counter
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis import json_codec as json
+from cognis.core.markdown_attachments import markdown_image_artifact_refs
 from cognis.logging import get_logger
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.store.content_trash_schema import CHAT_ATTACHMENTS_BACKFILLED_KEY
@@ -51,7 +53,8 @@ logger = get_logger(__name__)
 
 # Bump when extraction changes; every referrer revision is then indexed again
 # before any delete or purge runs. 2: document API URLs inside markdown and HTML.
-EXTRACTOR_VERSION = 2
+# 3: markdown images whose destination is a bare file ID (``![alt](art_...)``).
+EXTRACTOR_VERSION = 3
 
 # Revisions whose references protect their targets: every live revision, rejected
 # step outputs and replaced drafts (readable history; a replaced draft keeps its
@@ -195,6 +198,19 @@ def _strings(value: Any, key: str | None = None) -> Iterator[tuple[str | None, s
             yield from _strings(child, key)
 
 
+def _markdown_block_texts(value: Any) -> Iterator[str]:
+    """The text of every Rich ``markdown`` block, the only Rich text that shows images."""
+    if isinstance(value, dict):
+        if value.get("type") == "markdown" and isinstance(value.get("content"), str):
+            yield value["content"]
+        for child_key, child in value.items():
+            if child_key not in _SKIPPED_KEYS:
+                yield from _markdown_block_texts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _markdown_block_texts(child)
+
+
 def literal_content_ids(value: Any) -> set[str]:
     """Content-shaped literal IDs anywhere in a JSON value, such as a workflow definition.
 
@@ -234,6 +250,12 @@ def _embed_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _image_id_references(text: str) -> Iterator[PayloadReference]:
+    """Markdown images whose destination is a bare file ID, as the reader renders them."""
+    for ref in markdown_image_artifact_refs(text, limit=None):
+        yield PayloadReference(URL_EMBED, target_id=ref)
+
+
 def _url_references(text: str, key: str | None) -> Iterator[PayloadReference]:
     targets = list(_api_targets(text))
     if not targets:
@@ -255,9 +277,13 @@ def _url_references(text: str, key: str | None) -> Iterator[PayloadReference]:
 
 
 def extract_references(
-    payload: dict[str, Any] | None, content: str | None
+    payload: dict[str, Any] | None, content: str | None, *, markdown: bool = False
 ) -> list[PayloadReference]:
-    """All references of one revision's stored payload and markdown content."""
+    """All references of one revision's stored payload and content.
+
+    ``markdown`` marks content the reader renders as Markdown (a Markdown
+    deliverable), the only content whose images it shows.
+    """
     from cognis.core.deliverable_media import document_purposes, image_purposes
     from cognis.core.rich_custom import custom_source_artifacts
 
@@ -294,8 +320,12 @@ def extract_references(
             found += [PayloadReference(WORKFLOW_ARG, ref) for ref in _ID_RE.findall(text)]
         for key, text in _strings(payload):
             found += list(_url_references(text, key))
+        for text in _markdown_block_texts(payload):
+            found += list(_image_id_references(text))
     if content:
         found += list(_url_references(content, None))
+        if markdown:
+            found += list(_image_id_references(content))
     return list(dict.fromkeys(found))
 
 
@@ -474,7 +504,7 @@ async def record_deliverable_references(
     """
     references = await resolve_references(
         session,
-        extract_references(row.rich_payload, row.content),
+        extract_references(row.rich_payload, row.content, markdown=row.format == "markdown"),
         owner_email=row.owner_email,
     )
     # What the caller authorized for this write must still exist; a reference to
@@ -695,7 +725,7 @@ async def index_pending_references(
                 continue
             else:
                 outcome = "indexed"
-            references = extract_references(payload, content)
+            references = extract_references(payload, content, markdown=row.format == "markdown")
             async with session_factory() as session:
                 current = await session.scalar(
                     sa.select(DeliverableRow)

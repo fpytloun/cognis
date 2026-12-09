@@ -6,7 +6,8 @@ const chat = readFileSync('src/routes/(app)/chat/[conversationId]/+page.svelte',
 const child = readFileSync('src/lib/components/chat-v2/SessionLogHeader.svelte', 'utf8');
 const layout = readFileSync('src/routes/(app)/+layout.svelte', 'utf8');
 const headerClasses = [chat, child, layout].map((text) => {
-  const match = text.match(/class="([^"]*app-keyboard-stable-header[^"]*)"/);
+  // Static class="..." or the static part of a class={`... ${...}`} template.
+  const match = text.match(/class=(?:"|\{`)([^"`$]*app-keyboard-stable-header[^"`$]*)/);
   if (!match) throw new Error('Missing production header classes');
   return match[1];
 });

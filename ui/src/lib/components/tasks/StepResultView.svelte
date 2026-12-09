@@ -3,6 +3,7 @@
 
   import { api } from '$lib/api/client';
   import type { Deliverable, DeliverableRevisionSummary, StepRun, TaskDeliverableFreshness } from '$lib/types/api';
+  import { contentImageResolver, contentImages } from '$lib/content-images';
   import { renderMarkdown, sanitizeHtml } from '$lib/markdown';
   import { deliverableRelationNote } from '$lib/step-output';
   import RichDeliverable from '$lib/components/rich/RichDeliverable.svelte';
@@ -23,6 +24,7 @@
     visibleStatus: string;
   }>();
 
+  const resolveContentImage = contentImageResolver();
   let hydratedDeliverable = $state<Deliverable | null>(null);
   let deliverableLoadError = $state('');
   let loadingDeliverable = $state(false);
@@ -270,7 +272,7 @@
               />
             </div>
           {:else if deliverableHtml}
-            <div class="prose prose-sm prose-invert mt-4 max-w-none text-secondary">{@html deliverableHtml}</div>
+            <div class="prose prose-sm prose-invert mt-4 max-w-none text-secondary" use:contentImages={{ html: deliverableHtml, resolve: latestDeliverableVersion?.format === 'markdown' ? resolveContentImage : undefined }}>{@html deliverableHtml}</div>
           {/if}
           </details>
           {/key}

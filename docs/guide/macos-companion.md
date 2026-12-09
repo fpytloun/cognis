@@ -1,8 +1,8 @@
-# macOS Companion (developer preview)
+# macOS Companion
 
 The companion is a small AppKit host for the **bundled Cognis web UI**, not a
 second chat client. Requires macOS 15+, Xcode/Swift 6 and Node/npm for builds.
-This preview is local-only; development bundles use whole-bundle ad-hoc signing.
+Development bundles use whole-bundle ad-hoc signing.
 Physical GUI and communication-avatar acceptance are separate gates. M2 added build/update foundations, optional
 existing-executor controls, resident native notifications and opt-in login/
 background restore. See [`apps/apple/PLATFORM.md`](../../apps/apple/PLATFORM.md)

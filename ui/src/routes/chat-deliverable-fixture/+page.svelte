@@ -16,15 +16,27 @@
   import { addToast } from '$lib/stores/toasts';
   import Button from '$lib/components/ui/Button.svelte';
   import { provideDocumentChatV2 } from '$lib/document-sharing-context';
+  import { provideContentImageResolver } from '$lib/content-images';
+  import { signedContentImageUrl } from '$lib/attachments/content-image-urls';
   // As the app layout does, which this fixture route sits outside of.
   provideDocumentChatV2(() => import('$lib/components/rich/document-chat-v2-entry').then(entry => entry.loadDocumentChatV2()));
+  provideContentImageResolver(signedContentImageUrl);
 
   let hydrated = $state(false);
   let revealed = $state(false);
   onMount(() => {
     hydrated = true;
-    if (page.url.searchParams.has('favorites')) void auth.bootstrap();
+    if (page.url.searchParams.has('favorites') || contentImage) void auth.bootstrap();
   });
+
+  // ?content-image: a reply and a delivered Markdown task result that show a stored image inline.
+  const contentImage = page.url.searchParams.has('content-image');
+  const qrImage = `art_${'a'.repeat(32)}`;
+  const imageReply = `The deposit is overdue.\n\n![QR payment](${qrImage})\n\nScan it to pay.`;
+  const imageAttachments = [
+    { artifact_id: qrImage, kind: 'image', mime_type: 'image/png', filename: 'qr-payment.png', size_bytes: 512 },
+    { artifact_id: `art_${'b'.repeat(32)}`, kind: 'file', mime_type: 'application/pdf', filename: 'invoice.pdf', size_bytes: 2048 },
+  ];
 
   const taskList = '- [ ] Pending task\n- [x] Completed task\n  - Ordinary child\n  - [ ] Nested task\n- Ordinary parent\n  - [x] Nested completed task\n\n- [ ] Loose task\n\n  Extra paragraph.\n\n- Ordinary loose item';
   const pagesFixture = pagesFixtures[page.url.searchParams.get('fixture') as PagesFixtureName];
@@ -78,11 +90,15 @@
       ...(page.url.searchParams.has('icon') ? { media_manifest: { media_c0ffee000000000000000000: { mime_type: 'image/svg+xml' } } } : {}),
     },
   };
-  const introductionText = page.url.searchParams.has('markdown') ? messageMarkdown : page.url.searchParams.has('tasks') ? taskList : 'The reconnect change is complete. Here is the release assessment and the one remaining check.';
+  if (contentImage) Object.assign(deliverable, {
+    format: 'markdown', rich_payload: null, title: 'Deposit overdue',
+    content: `# Deposit overdue\n\nAmount 32 213 CZK, due 1 December.\n\n![QR payment](${qrImage})\n\nReply by Friday.`,
+  });
+  const introductionText = contentImage ? imageReply : page.url.searchParams.has('markdown') ? messageMarkdown : page.url.searchParams.has('tasks') ? taskList : 'The reconnect change is complete. Here is the release assessment and the one remaining check.';
   const introduction: MessageTimelineItem = {
     id: 'chat-flow-introduction', kind: 'message', role: 'assistant',
     content: introductionText, html: renderMarkdown(introductionText), seq: null,
-    timestamp: '2026-01-01T12:00:00Z', attachments: [],
+    timestamp: '2026-01-01T12:00:00Z', attachments: contentImage ? imageAttachments : [],
     commentReplies: page.url.searchParams.has('comment-replies') ? [
       { callId: 'reply-simplicity', commentId: 'comment-simplicity', body: 'Agreed. Kept the implementation **simple**, using the existing cleanup configuration instead of another refactor.', resolved: true },
       { callId: 'reply-coverage', commentId: 'comment-coverage', body: 'The completed sweep covered files eligible at its cutoff. New files can become eligible afterwards, so scheduled cleanup still matters.', resolved: true },
@@ -115,7 +131,7 @@
       view={page.url.searchParams.has('activity') ? 'all' : 'deliverable'} deliverableCollapsedByDefault={false} />
     {:else}
     <AssistantDeliverableBlock collapsedByDefault={page.url.searchParams.has('work')}
-      item={{ id: 'chat-flow-output', kind: 'assistant_deliverable', deliverableId: deliverable.deliverable_id, format: 'rich', title: deliverable.title,
+      item={{ id: 'chat-flow-output', kind: 'assistant_deliverable', deliverableId: deliverable.deliverable_id, format: deliverable.format, title: deliverable.title,
         deliverable: page.url.searchParams.has('inline') ? deliverable : undefined }}
       loadDeliverable={page.url.searchParams.has('api') || page.url.searchParams.has('inline') ? undefined : async () => deliverable}
     />

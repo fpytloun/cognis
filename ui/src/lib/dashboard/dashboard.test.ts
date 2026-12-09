@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  defaultNewChatAgentId,
   findAgentDirectChat,
   isDashboardConversationActive,
   dashboardConversationWaitingReason,
@@ -439,28 +438,6 @@ describe('findAgentDirectChat', () => {
     ];
     expect(findAgentDirectChat(chats, 'laforge')?.conversation.conversation_id).toBe('direct-1');
     expect(findAgentDirectChat(chats, 'missing')).toBeNull();
-  });
-});
-
-describe('defaultNewChatAgentId', () => {
-  it('prefers an active primary agent over an inactive one', () => {
-    const agents = [
-      agent({ agent_id: 'inactive', agent_type: 'primary', status: 'suspended' }),
-      agent({ agent_id: 'active', agent_type: 'primary', status: 'active' })
-    ];
-    expect(defaultNewChatAgentId(agents)).toBe('active');
-  });
-
-  it('falls back to the first primary agent when none are active', () => {
-    const agents = [
-      agent({ agent_id: 'first', agent_type: 'primary', status: 'suspended', display_name: 'Alpha' }),
-      agent({ agent_id: 'second', agent_type: 'primary', status: 'suspended', display_name: 'Bravo' })
-    ];
-    expect(defaultNewChatAgentId(agents)).toBe('first');
-  });
-
-  it('returns null when there are no eligible primary agents', () => {
-    expect(defaultNewChatAgentId([])).toBeNull();
   });
 });
 

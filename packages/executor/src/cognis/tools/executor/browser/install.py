@@ -31,6 +31,16 @@ from pathlib import Path
 RUNTIME_PLAYWRIGHT = "playwright"
 RUNTIME_PATCHRIGHT = "patchright"
 
+
+def default_browser_channel() -> str:
+    """Return the packaged browser channel when configuration does not select one."""
+    return (
+        "chromium"
+        if os.environ.get("COGNIS_EXECUTOR_DEFAULT_BROWSER_CHANNEL") == "chromium"
+        else "chrome"
+    )
+
+
 # Engines accepted by Playwright/Patchright.
 SUPPORTED_RUNTIMES: tuple[str, ...] = (RUNTIME_PLAYWRIGHT, RUNTIME_PATCHRIGHT)
 SUPPORTED_ENGINES: tuple[str, ...] = ("chromium", "firefox", "webkit")
@@ -216,6 +226,11 @@ async def ensure_browser_runtime(
         return False, _system_browser_unavailable_reason(channel_norm)
 
     # --- Bundled/downloadable binary path ---
+    # The image's bundled Patchright browser lives in a read-only install directory.
+    if runtime_norm == RUNTIME_PATCHRIGHT and (
+        channel_norm == default_browser_channel() == "chromium"
+    ):
+        return True, "available"
     if not auto_install or cache_key in _PREPARED:
         return True, "available"
 

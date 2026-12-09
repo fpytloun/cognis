@@ -151,6 +151,12 @@ def _project_prefix(
     removed = 0
     for message in messages:
         role = message.get("role")
+        if "output_config" in message:
+            # A per-message effort change is part of the prefix that later
+            # thinking was produced after.
+            digest = sha256_fingerprint(
+                [digest, {"role": role, "output_config": message["output_config"]}]
+            )
         # Anthropic merges adjacent equal-role messages. Hash the same logical
         # prefix for pause_turn continuations and after canonical conversion.
         retained: list[Any] = []
@@ -176,7 +182,8 @@ def _project_prefix(
             digest = candidate
             previous_role = role
             retained.append(block)
-        if retained:
+        if retained or "output_config" in message:
+            # An effort-only system message has no blocks but keeps its place.
             projected.append({**message, "content": retained})
     if removed:
         logger.info(

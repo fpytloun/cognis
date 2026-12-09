@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
-const directory = path.resolve('standalone-build/offline');
+// `offline` (default) or `live`: both are one self-contained script with embedded styles.
+const directory = path.resolve(`standalone-build/${process.argv[2] ?? 'offline'}`);
 const manifest = JSON.parse(await readFile(path.join(directory, '.vite/manifest.json'), 'utf8'));
 const entry = manifest['src/standalone.ts'];
 const styles = entry?.css ?? [manifest['style.css']?.file];
@@ -19,7 +20,8 @@ if (script.includes('/api/v1/deliverables/custom-frame') || script.includes('cog
 let bytes = script.byteLength;
 for (const file of styles) {
   const css = await readFile(path.join(directory, file), 'utf8');
-  if ([...css.matchAll(/url\(([^)]+)\)/g)].some(match => !/^['"]?data:/.test(match[1]))) {
+  // A fragment (Leaflet's legacy `url(#default#VML)`) loads nothing.
+  if ([...css.matchAll(/url\(([^)]+)\)/g)].some(match => !/^['"]?(?:data:|#)/.test(match[1]))) {
     throw new Error('Offline publication CSS must embed every font and asset');
   }
   bytes += Buffer.byteLength(css);

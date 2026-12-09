@@ -132,6 +132,7 @@ async def _runtime(tmp_path, monkeypatch, *, require_ready=True, delivery="not_s
 
 def _controller_loop(engine, factory, store, connection):
     loop = AgentLoop.__new__(AgentLoop)
+    loop._session_factory = None
     loop.providers = engine._providers
     loop.providers._session_factory = factory
     loop.providers.executor = SimpleNamespace(
@@ -368,7 +369,7 @@ async def test_controller_recovery_preserves_window_and_does_not_reuse_null(tmp_
 
 
 @pytest.mark.asyncio
-async def test_expired_durable_window_returns_structured_timeout(tmp_path, monkeypatch):
+async def test_expired_executor_window_defers_within_task_outage_window(tmp_path, monkeypatch):
     from cognis.store.queries import get_task
 
     db, factory, engine, task, workflow, loop, calls, _ = await _runtime(tmp_path, monkeypatch)
@@ -378,9 +379,13 @@ async def test_expired_durable_window_returns_structured_timeout(tmp_path, monke
             row.active_executor_unavailable_since = datetime.now(UTC) - timedelta(seconds=901)
             await session.commit()
         result = await engine.execute_workflow(task, workflow)
-        assert result.status.value == "failed"
-        assert result.result_data["code"] == "executor_recovery_timeout"
-        assert result.result_data["phase"] == "skill_assets_prepare"
+        # The expired same-executor window hands over to the task's 12-hour
+        # infrastructure outage window instead of failing the task.
+        assert result.status.value == "ready"
+        assert result.scheduled_for is not None
+        assert result.result_summary.startswith(
+            "Workflow is waiting for the selected executor to become ready."
+        )
         assert len(calls) == 1
         loop.providers.executor.websocket.wait_for_connection.assert_not_awaited()
     finally:

@@ -71,6 +71,7 @@ from cognis.core.skill_program_tools import (
 from cognis.core.skill_tool_credentials import resolve_skill_tool_credentials
 from cognis.core.step_profiles import (
     ResolvedStepProfile,
+    channel_grant_admission,
     step_profile_is_hard,
     step_profile_scope_admits,
 )
@@ -82,6 +83,7 @@ from cognis.core.workflow_step_scope import (
     WorkflowEvaluationBinding,
     WorkflowStepDeclarationError,
     WorkflowStepScope,
+    admission_call_id,
     evaluation_binding,
 )
 from cognis.logging import get_logger
@@ -118,6 +120,7 @@ from cognis.models.tool import (
 from cognis.ownership import is_shared_owner_email
 from cognis.providers.executor.delivery import DeliveryState, ExecutorDeliveryError
 from cognis.providers.guardrails.conflicts import EvaluationConflict
+from cognis.providers.guardrails.errors import IntarisDependencyError
 from cognis.runtime_context import (
     RuntimeAccessContext,
     current_agent_id,
@@ -476,6 +479,9 @@ class ToolScope:
 
         if definition is None:
             return False
+        channel = channel_grant_admission(definition.name, self.profile)
+        if channel is not None:
+            return channel
         judged = self.classified.get(stable_tool_id(definition), definition)
         return step_profile_scope_admits(judged, self.profile)
 
@@ -485,10 +491,14 @@ class ToolScope:
         Inventory and capability controller tools are judged by the profile.
         Execution-contract controller tools (completion, deliverables,
         questions, todo, discovery, profile and executor switching) have no
-        such definition and stay available. A name-routed controller tool
-        without a definition fails closed.
+        such definition and stay available, except in a managed channel, whose
+        creation grant decides them. A name-routed controller tool without a
+        definition fails closed.
         """
 
+        channel = channel_grant_admission(tool_name, self.profile)
+        if channel is not None:
+            return channel
         definition = scoped_tool_definition(tool_name, registry)
         if definition is not None:
             return self.admits(definition)
@@ -889,10 +899,18 @@ class ToolRouter:
         agent: AgentDefinition,
         session: SessionModel,
         registry: ToolRegistry,
+        *,
+        admission_attempt: int | None = None,
     ) -> PermissionDecision:
-        """Resolve authorization, containing admission conflicts at this boundary."""
+        """Resolve authorization, containing admission conflicts at this boundary.
+
+        ``admission_attempt`` names the Intaris admission of an undeclared task
+        call (``admission_call_id``); ``None`` evaluates without a logical call.
+        """
         try:
-            return await self._evaluate_tool_call(tool_call, agent, session, registry)
+            return await self._evaluate_tool_call(
+                tool_call, agent, session, registry, admission_attempt=admission_attempt
+            )
         except EvaluationConflict as conflict:
             return await self._conflict_decision(conflict, tool_call, agent, session, registry)
 
@@ -905,6 +923,7 @@ class ToolRouter:
         context: dict[str, Any],
         workflow_binding: WorkflowEvaluationBinding | None = None,
         process_binding: Any = None,
+        logical_call_id: str | None = None,
     ) -> EvaluationResult:
         """Retry a transient admission race once with identical request inputs."""
         # Retry state lasts for this admission only. No execution side effects
@@ -928,8 +947,16 @@ class ToolRouter:
                             if workflow_binding is not None
                             else {}
                         ),
+                        **(
+                            {"logical_call_id": logical_call_id}
+                            if logical_call_id is not None
+                            else {}
+                        ),
                     ),
                 )
+            except IntarisDependencyError as exc:
+                exc.admission_failure = True
+                raise
             except EvaluationConflict as conflict:
                 if attempt == 0 and conflict.code in {
                     "stale_admission",
@@ -1002,10 +1029,22 @@ class ToolRouter:
         registry: ToolRegistry,
         *,
         workflow_step: bool = False,
+        admission_attempt: int | None = None,
     ) -> PermissionDecision:
-        """Resolve whether a local tool call may execute."""
+        """Resolve whether a local tool call may execute.
+
+        An undeclared task call presents ``admission_call_id`` as its Intaris
+        logical call, so Intaris admits it once; it never uses the decision cache.
+        A reserved replay (attempt > 0) takes the call's normal authorization path
+        under its own identity.
+        """
 
         workflow_step = workflow_step or isinstance(tool_call, DeclaredWorkflowCall)
+        logical_call_id = (
+            admission_call_id(tool_call.call_id, admission_attempt)
+            if admission_attempt is not None
+            else None
+        )
         registered_tool = registry.get(tool_call.name)
         if registered_tool is None:
             return PermissionDecision(decision="deny", reasoning="Unknown tool", source="registry")
@@ -1084,6 +1123,7 @@ class ToolRouter:
                 arguments=tool_call.arguments,
                 context=evaluation_context,
                 workflow_binding=evaluation_binding(tool_call),
+                logical_call_id=logical_call_id,
             )
             return PermissionDecision(
                 decision=evaluation.decision,
@@ -1133,6 +1173,7 @@ class ToolRouter:
                 context=evaluation_context,
                 workflow_binding=evaluation_binding(tool_call),
                 process_binding=process_binding,
+                logical_call_id=logical_call_id,
             )
             return PermissionDecision(
                 decision=evaluation.decision,
@@ -1160,12 +1201,18 @@ class ToolRouter:
         if permission is Permission.ALLOW:
             return PermissionDecision(decision="approve", source="agent")
 
-        cached = self._get_cached_decision(
-            _decision_cache_scope(session.session_id, tool_call),
-            tool_call.name,
-            tool_call.arguments,
-            registered_tool.definition.read_only,
-            context=evaluation_context,
+        # An identified call is admitted once, so a re-entry must reach Intaris:
+        # it neither borrows nor lends a cached approval.
+        cached = (
+            self._get_cached_decision(
+                _decision_cache_scope(session.session_id, tool_call),
+                tool_call.name,
+                tool_call.arguments,
+                registered_tool.definition.read_only,
+                context=evaluation_context,
+            )
+            if logical_call_id is None
+            else None
         )
         if cached is not None:
             TOOL_DECISION_CACHE_HITS.labels(decision=cached.decision).inc()
@@ -1176,6 +1223,7 @@ class ToolRouter:
             tool_name=tool_call.name,
             arguments=tool_call.arguments,
             context=evaluation_context,
+            logical_call_id=logical_call_id,
         )
         decision_result = PermissionDecision(
             decision=evaluation.decision,
@@ -1188,14 +1236,15 @@ class ToolRouter:
             session_status=getattr(evaluation, "session_status", None),
             status_reason=getattr(evaluation, "status_reason", None),
         )
-        self._cache_decision(
-            _decision_cache_scope(session.session_id, tool_call),
-            tool_call.name,
-            tool_call.arguments,
-            registered_tool.definition.read_only,
-            decision_result,
-            context=evaluation_context,
-        )
+        if logical_call_id is None:
+            self._cache_decision(
+                _decision_cache_scope(session.session_id, tool_call),
+                tool_call.name,
+                tool_call.arguments,
+                registered_tool.definition.read_only,
+                decision_result,
+                context=evaluation_context,
+            )
         return decision_result
 
     async def _evaluation_context(
@@ -1548,6 +1597,7 @@ class ToolRouter:
         workflow_step_scope: WorkflowStepScope | None = None,
         workflow_executor_id: str | None = None,
         admission_attempt: int = 0,
+        task_admission: bool = False,
         turn_id: str | None = None,
         transaction_fence: DocumentWriteFence | None = None,
         program_policy: Callable[[Any], Awaitable[bool]] | None = None,
@@ -1559,12 +1609,17 @@ class ToolRouter:
         ``orchestration_handler`` runs an authorized orchestration call that a
         Python program made; the agent loop owns those session operations.
         ``admission_attempt`` names the Intaris admission of a declared workflow
-        call; only a reconciled replay reserves a non-zero attempt.
+        call, or of an undeclared ``task_admission`` call (a task run step);
+        only a reconciled replay reserves a non-zero attempt.
         ``tool_scope`` is the turn's hard step-profile limit: a call outside it
         is rejected here, before evidence collection, Intaris or any route.
         """
 
         cid = tool_call.call_id
+        # A declaration carries the identity of a declared call.
+        undeclared_attempt = (
+            admission_attempt if task_admission and workflow_step_scope is None else None
+        )
         route = self.classify(tool_call.name, registry)
         registered_tool = registry.get(tool_call.name)
         if tool_scope is not None and not tool_scope.admits_call(tool_call.name, registry):
@@ -1751,6 +1806,9 @@ class ToolRouter:
                     await self.guardrails.declare_workflow_step(
                         declaration, user_email=session.user_email, agent_id=agent.agent_id
                     )
+                except IntarisDependencyError as exc:
+                    exc.admission_failure = True
+                    raise
                 except WorkflowStepDeclarationError as exc:
                     if exc.code == "workflow_step_conflict":
                         raise
@@ -1836,7 +1894,11 @@ class ToolRouter:
             route is ToolRoute.ORCHESTRATION and orchestration_handler is not None
         ):
             program_decision = workflow_decision or await self.evaluate_tool_call(
-                guardrails_tool_call, agent, session, registry
+                guardrails_tool_call,
+                agent,
+                session,
+                registry,
+                admission_attempt=undeclared_attempt,
             )
             program_evaluation = {
                 "decision": program_decision.decision,
@@ -2011,7 +2073,9 @@ class ToolRouter:
             decision = (
                 workflow_decision
                 or program_decision
-                or await self.evaluate_tool_call(tool_call, agent, session, registry)
+                or await self.evaluate_tool_call(
+                    tool_call, agent, session, registry, admission_attempt=undeclared_attempt
+                )
             )
             if decision.decision in {"deny", "escalate"}:
                 outcome = "denied" if decision.decision == "deny" else "escalated"
@@ -2207,7 +2271,9 @@ class ToolRouter:
             decision = (
                 workflow_decision
                 or program_decision
-                or await self.evaluate_tool_call(tool_call, agent, session, registry)
+                or await self.evaluate_tool_call(
+                    tool_call, agent, session, registry, admission_attempt=undeclared_attempt
+                )
             )
             eval_meta = {
                 "decision": decision.decision,
@@ -2334,7 +2400,9 @@ class ToolRouter:
                         metadata={"code": "invalid_tool_arguments"},
                     )
                 else:
-                    decision = await self.evaluate_tool_call(tool_call, agent, session, registry)
+                    decision = await self.evaluate_tool_call(
+                        tool_call, agent, session, registry, admission_attempt=undeclared_attempt
+                    )
                     if decision.decision in {"deny", "escalate"}:
                         result = ToolResult(
                             output=decision.reasoning
@@ -2411,7 +2479,7 @@ class ToolRouter:
             # Skill management mutations go through guardrails evaluation
             # (non-bypassable tools are always evaluated).
             decision = workflow_decision or await self.evaluate_tool_call(
-                tool_call, agent, session, registry
+                tool_call, agent, session, registry, admission_attempt=undeclared_attempt
             )
             eval_meta = {
                 "decision": decision.decision,
@@ -2608,7 +2676,13 @@ class ToolRouter:
         decision = (
             workflow_decision
             or program_decision
-            or await self.evaluate_tool_call(guardrails_tool_call, agent, session, registry)
+            or await self.evaluate_tool_call(
+                guardrails_tool_call,
+                agent,
+                session,
+                registry,
+                admission_attempt=undeclared_attempt,
+            )
         )
         eval_meta = _evaluation_metadata(decision)
         if decision.decision == "deny":
@@ -2792,19 +2866,8 @@ class ToolRouter:
             sql_initiated_by = (
                 workflow_step_scope.initiated_by if workflow_step_scope is not None else None
             )
-            packet_write = False
-            if self._feedback_agents is not None and (
-                sql_args.get("commit") or sql_args.get("save_as")
-            ):
-                scope = await self._feedback_agents.scope(session.session_id, turn_id)
-                packet_write = bool(await self._feedback_agents.scope_packets(scope))
             if self._session_factory is None or self.artifact_store is None:
                 result = sql_error("evaluation_unavailable")
-            elif packet_write:
-                result = sql_error(
-                    "update_mode_forbidden",
-                    message="Use the feedback document writer to publish a packet result.",
-                )
             elif executor_sql_required(sql_args):
                 result = await self._execute_sql_on_executor(
                     scoped_tool_call,

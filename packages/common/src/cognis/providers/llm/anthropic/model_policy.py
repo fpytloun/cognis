@@ -12,6 +12,9 @@ Every value follows Anthropic's published per-model tables
   preserved thinking, whose signatures bind ``system``, ``tools`` and every
   earlier message. Only the native Messages transport replays their signed
   blocks, so Cognis requires it for them.
+- ``build-with-claude/effort-per-message#feature-availability``: models that
+  accept an effort change as a ``system`` message, and ``build-with-claude/effort``
+  for each model's default effort.
 
 Which model can read a block is left to the API: it drops unreadable blocks
 without an error or a charge (``preserved-thinking#switching-models``). Blocks
@@ -44,6 +47,11 @@ class AnthropicModelPolicy:
     binds_thinking_to_prefix: bool = False
     # Its thinking blocks are readable only by the account that produced them.
     binds_thinking_to_account: bool = False
+    # Accepts ``output_config.effort`` on a ``system`` message with adaptive
+    # thinking, behind the ``mid-conversation-output-config-2026-07-01`` beta.
+    supports_per_message_effort: bool = False
+    # The effort the API applies when the request names none.
+    default_effort: str = "high"
 
 
 _DEFAULT = AnthropicModelPolicy()
@@ -56,6 +64,7 @@ _PRESERVED = AnthropicModelPolicy(
     supports_manual_thinking=False,
     supports_forced_tools=False,
     binds_thinking_to_prefix=True,
+    supports_per_message_effort=True,
 )
 _PRESERVED_ACCOUNT_BOUND = AnthropicModelPolicy(
     supports_disabled_thinking=False,
@@ -63,9 +72,20 @@ _PRESERVED_ACCOUNT_BOUND = AnthropicModelPolicy(
     supports_forced_tools=False,
     binds_thinking_to_prefix=True,
     binds_thinking_to_account=True,
+    supports_per_message_effort=True,
 )
 _POLICIES: tuple[tuple[str, AnthropicModelPolicy], ...] = (
-    ("opus-5-5", _PRESERVED),
+    (
+        "opus-5-5",
+        AnthropicModelPolicy(
+            supports_disabled_thinking=False,
+            supports_manual_thinking=False,
+            supports_forced_tools=False,
+            binds_thinking_to_prefix=True,
+            supports_per_message_effort=True,
+            default_effort="medium",
+        ),
+    ),
     (
         "sonnet-5-5",
         AnthropicModelPolicy(
@@ -76,6 +96,7 @@ _POLICIES: tuple[tuple[str, AnthropicModelPolicy], ...] = (
             supports_forced_tools=False,
             binds_thinking_to_prefix=True,
             binds_thinking_to_account=True,
+            supports_per_message_effort=True,
         ),
     ),
     (
@@ -85,6 +106,8 @@ _POLICIES: tuple[tuple[str, AnthropicModelPolicy], ...] = (
             supports_manual_thinking=False,
             binds_thinking_to_prefix=True,
             binds_thinking_to_account=True,
+            supports_per_message_effort=True,
+            default_effort="medium",
         ),
     ),
     ("fable-5-2", _PRESERVED_ACCOUNT_BOUND),

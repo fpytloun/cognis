@@ -46,11 +46,13 @@ describe('standalone document audio controls', () => {
     expect(client.create).not.toHaveBeenCalled();
   });
 
-  it('omits generation controls from offline exports', () => {
+  it('renders unpaged offline exports without page navigation or generation controls', async () => {
     render(StandaloneViewer, { viewerProps: {
       surface: 'standalone', exportMode: true, instanceId: 'dlv_11111111111111111111111111111111',
       payload: { blocks: [{ type: 'markdown', content: 'Offline document.' }] }
     } });
+    expect(await screen.findByText('Offline document.')).toBeVisible();
+    expect(screen.queryByRole('tablist', { name: 'Document pages' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Listen to this document' })).not.toBeInTheDocument();
   });
 

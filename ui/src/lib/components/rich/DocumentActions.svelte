@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, type Snippet } from 'svelte';
+  import { onDestroy, tick, type Snippet } from 'svelte';
   import DownloadMenu from './DownloadMenu.svelte';
   import ShareMenu from './ShareMenuLoader.svelte';
   import ViewerIcon from './ViewerIcon.svelte';
@@ -9,6 +9,8 @@
   import Maximize from 'lucide-svelte/icons/maximize';
   import Ellipsis from 'lucide-svelte/icons/ellipsis';
   import Download from 'lucide-svelte/icons/download';
+  import ChevronLeft from 'lucide-svelte/icons/chevron-left';
+  import ChevronRight from 'lucide-svelte/icons/chevron-right';
   import ExternalLink from 'lucide-svelte/icons/external-link';
   import Search from 'lucide-svelte/icons/search';
   import Library from 'lucide-svelte/icons/library';
@@ -29,6 +31,8 @@
   export let pdfUrl = '';
   export let htmlUrl = '';
   export let markdownUrl = '';
+  /** Opens the live app export; only for readers who may change the document. */
+  export let onLiveApp: (() => void) | undefined = undefined;
   export let internalUrl = '';
   export let standaloneUrl = '';
   export let createLink: ((options: ShareLinkOptions) => Promise<string>) | null | undefined = undefined;
@@ -52,9 +56,13 @@
   /** In the floating document toolbar secondary actions always fold into ⋯, as on phones. */
   export let toolbar = false;
   $: compact = toolbar || $isCompactViewport;
+  $: hasDownloads = !!(pdfUrl || htmlUrl || markdownUrl || onLiveApp);
+  let DownloadButton: typeof import('$lib/components/ui/Button.svelte').default;
+  $: if (compact && hasDownloads) void import('$lib/components/ui/Button.svelte').then(module => DownloadButton = module.default);
   // Declared actions, or runs this viewer can already see; inspect permission alone leaves nothing to open.
   $: hasActions = Object.keys($actionState?.definitions ?? {}).length > 0 || ($actionState?.items.length ?? 0) > 0;
   let more: HTMLDetailsElement;
+  let downloadLevel = false;
   let copyError = '';
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   $: canOpenWindow = !$isCompactViewport && canOpenDeliverableWindow() && !!deliverableWindowUrl(internalUrl);
@@ -69,14 +77,21 @@
   }
   onDestroy(() => clearTimeout(copyTimer));
 
-  // Touch browsers can blur the summary before delivering the menu item's
-  // click. Dismiss on outside pointer-down or Escape, not focusout.
   function dismiss(event: PointerEvent) {
-    if (more?.open && event.target instanceof Node && !more.contains(event.target)) more.open = false;
+    if (!more?.open || !(event.target instanceof Node) || more.contains(event.target)) return;
+    const restore = downloadLevel && more.contains(document.activeElement);
+    more.open = false;
+    if (restore) requestAnimationFrame(() => { if (document.activeElement === document.body && !more?.open) more?.querySelector('summary')?.focus(); });
+  }
+  function leaveDownloads(event: FocusEvent) {
+    // Touch can blur without moving focus before it delivers a tap.
+    if (downloadLevel && more?.open && event.relatedTarget instanceof Node && !more.contains(event.relatedTarget)) more.open = false;
   }
   function escape(event: KeyboardEvent) {
     if (event.key !== 'Escape' || !more?.open) return;
+    event.preventDefault();
     event.stopPropagation();
+    if (downloadLevel) { void showDownloads(false); return; }
     more.open = false;
     more.querySelector('summary')?.focus();
   }
@@ -84,6 +99,11 @@
     more.open = false;
     more.querySelector('summary')?.focus();
     action();
+  }
+  async function showDownloads(open: boolean) {
+    downloadLevel = open;
+    await tick();
+    if (more?.open) more.querySelector<HTMLElement>('[data-download-level]')?.focus();
   }
 </script>
 
@@ -122,14 +142,24 @@
   {@render audioControls?.()}
   <!-- On phones download and share move into ⋯ so the title keeps its room. -->
   {#if !compact}
-    {#if pdfUrl || htmlUrl || markdownUrl}<DownloadMenu {pdfUrl} {htmlUrl} {markdownUrl} />{/if}
+    {#if pdfUrl || htmlUrl || markdownUrl}<DownloadMenu {pdfUrl} {htmlUrl} {markdownUrl} {onLiveApp} />{/if}
     {#if internalUrl || createLink}<ShareMenu {internalUrl} {createLink} />{/if}
   {/if}
-  <details class="chat-document-more" bind:this={more}>
+  <details class="chat-document-more" bind:this={more} on:focusout={leaveDownloads} on:toggle={() => { if (!more?.open) downloadLevel = false; }}>
     <summary class="document-icon-action" aria-label="More document actions" title="More document actions">
       <Ellipsis aria-hidden="true" />
     </summary>
     <div class="chat-document-menu" use:anchoredMenu={{ preferredSide: toolbar ? 'below' : 'above' }}>
+      {#if downloadLevel}
+          <svelte:component this={DownloadButton} variant="ghost" size="sm" type="button" data-download-level
+            aria-label="Download, back to document actions" onclick={() => showDownloads(false)}><ChevronLeft aria-hidden="true" />Download</svelte:component>
+          {#if pdfUrl}<a href={pdfUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />PDF</a>{/if}
+          {#if htmlUrl}<a href={htmlUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />Single HTML (snapshot)</a>{/if}
+          {#if onLiveApp}
+            <svelte:component this={DownloadButton} variant="ghost" size="sm" type="button" onclick={() => run(onLiveApp)}><Download aria-hidden="true" />Live app</svelte:component>
+          {/if}
+          {#if markdownUrl}<a href={markdownUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />Markdown</a>{/if}
+      {:else}
       {#if compact}{@render revisionControls?.(true)}{/if}
       {#if actionContext && hasActions}
         {#await import('$lib/components/ui/Button.svelte') then module}
@@ -139,9 +169,10 @@
       {#if onSearch}{@render searchControl(true)}{/if}
       {@render chatItem?.()}
       {#if compact}
-        {#if pdfUrl}<a href={pdfUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />Download PDF</a>{/if}
-        {#if htmlUrl}<a href={htmlUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />Download HTML</a>{/if}
-        {#if markdownUrl}<a href={markdownUrl} download on:click={() => run(() => {})}><Download aria-hidden="true" />Download Markdown</a>{/if}
+        {#if hasDownloads && DownloadButton}
+          <svelte:component this={DownloadButton} variant="ghost" size="sm" type="button" data-download-level
+            onclick={() => showDownloads(true)}><Download aria-hidden="true" />Download <ChevronRight class="ml-auto" aria-hidden="true" /></svelte:component>
+        {/if}
         {#if internalUrl || createLink}<ShareMenu {internalUrl} {createLink} label="Share link" />{/if}
       {/if}
       <button type="button" disabled={copyDisabled} on:click={() => run(copyDocument)}><ViewerIcon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy document'}</button>
@@ -157,6 +188,7 @@
         {#await Promise.all([import('$lib/components/ui/Button.svelte'), import('lucide-svelte/icons/info')]) then [module, icon]}
           <svelte:component this={module.default} variant="ghost" size="sm" type="button" class="details-menu-item" onclick={() => run(onShowDetails)}><svelte:component this={icon.default} aria-hidden="true" />Show details</svelte:component>
         {/await}
+      {/if}
       {/if}
     </div>
   </details>

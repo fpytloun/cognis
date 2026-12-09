@@ -17,12 +17,26 @@ from litellm.litellm_core_utils.prompt_templates import factory as litellm_promp
 from litellm.llms.vertex_ai.gemini.transformation import _gemini_convert_messages_with_history
 from PIL import Image
 
+from cognis.core.agent_loop import CHAT_POLICY, AgentLoop, PauseWaiter, SessionLock, StepContext
 from cognis.core.context import events_to_messages
+from cognis.models.agent import AgentDefinition
 from cognis.models.config import ModelInfo
+from cognis.models.session import SessionEvent
+from cognis.models.tool import ToolCall, ToolResult
+from cognis.models.workflow import StepDefinition
 from cognis.providers.llm.litellm import LiteLLMProvider
 from cognis.store.models import LLMProvider
 from cognis.store.queries import create_artifact_record, create_session
 from cognis.tools.builtin.artifact_tools import handle_artifact_tool
+from tests.unit.test_agent_loop import (
+    _FakeContextAssembler,
+    _NoopEventBus,
+    _NoopRememberQueue,
+    _NoopSessionCache,
+    _NoopSessionManager,
+    _RecordingGuardrails,
+    _SessionStub,
+)
 
 OWNER = "owner@example.com"
 PDF_BYTES = b"%PDF-1.4 inline attachment test"
@@ -37,6 +51,7 @@ MODELS = {
         model_id="claude-opus-5",
         supports_vision=True,
         supports_pdf_input=True,
+        supports_file_input=True,
     ),
 }
 
@@ -123,6 +138,10 @@ async def runtime(
         async def complete(self, context: Any, payload: Any, bundle: Any, **kwargs: Any) -> Any:
             sent.append(deepcopy(payload["messages"]))
             return reply
+
+        async def stream(self, context: Any, payload: Any, bundle: Any, **kwargs: Any) -> Any:
+            sent.append(deepcopy(payload["messages"]))
+            yield {"choices": [{"index": 0, "delta": {"content": "seen"}, "finish_reason": "stop"}]}
 
     monkeypatch.setattr(provider._litellm_transport, "completion", litellm_completion)
     monkeypatch.setattr(
@@ -254,6 +273,161 @@ async def test_streamed_chat_delivers_artifact_image_inline(runtime: SimpleNames
 
     assert len(runtime.sent) == 1
     _assert_inline(runtime.route, runtime.sent[0], image=True, pdf=False)
+
+
+@pytest.mark.parametrize("runtime", ["anthropic"], indirect=True)
+@pytest.mark.parametrize("reported_size", ["accurate", "stale"])
+async def test_published_html_is_bounded_live_and_on_cold_replay(
+    runtime: SimpleNamespace, reported_size: str
+) -> None:
+    large = b"<p>large HTML payload</p>" * 100_000
+    small = b"<p>Small HTML payload</p>"
+    refs = []
+    async with runtime.factory() as db:
+        for filename, content in (("large.html", large), ("small.html", small)):
+            artifact_id = f"art_{uuid.uuid4().hex}"
+            size = 1 if filename == "large.html" and reported_size == "stale" else len(content)
+            await runtime.store.async_save(
+                "attachments", artifact_id, filename, content, "text/html"
+            )
+            await create_artifact_record(
+                db,
+                artifact_id=artifact_id,
+                namespace="attachments",
+                object_id=artifact_id,
+                filename=filename,
+                owner_email=OWNER,
+                conversation_id="conv-owner",
+                session_id=runtime.session.session_id,
+                purpose="artifact_publish",
+                kind="file",
+                mime_type="text/html",
+                size_bytes=size,
+                status="attached",
+            )
+            refs.append(
+                {
+                    "artifact_id": artifact_id,
+                    "filename": filename,
+                    "kind": "file",
+                    "mime_type": "text/html",
+                    "size_bytes": size,
+                    "url": await runtime.store.async_get_public_url(
+                        "attachments", artifact_id, filename
+                    ),
+                }
+            )
+        await db.commit()
+    large_ref = refs[0]
+    guardrails = _RecordingGuardrails()
+    loop = AgentLoop(
+        providers=SimpleNamespace(llm=runtime.provider, guardrails=guardrails),
+        session_manager=_NoopSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id=runtime.session.session_id,
+            intaris_session_id=runtime.session.session_id,
+            user_email=OWNER,
+        ),
+        conversation=SimpleNamespace(conversation_id="conv-owner"),
+        agent=AgentDefinition(agent_id="agent-owner", owner_email=OWNER, name="Agent"),
+        policy=CHAT_POLICY,
+    )
+    ctx.current_model_info = runtime.model_info
+    call_id = "publish-call"
+    events = [
+        SessionEvent(type="user_message", data={"content": "Publish the reports."}),
+        SessionEvent(
+            type="tool_call",
+            data={"name": "artifact_publish", "call_id": call_id, "arguments": {}},
+        ),
+    ]
+    live = events_to_messages(events, model_info=runtime.model_info)
+    await loop._finalize_regular_tool_result(
+        ctx,
+        tc=ToolCall(call_id=call_id, name="artifact_publish", arguments={}),
+        tool_id="builtin:artifact_publish",
+        result=ToolResult(
+            output=json.dumps({"status": "saved"}),
+            attachments=[*refs, runtime.refs["image"]],
+        ),
+        events_to_record=events,
+        messages=live,
+        collected_attachments=[],
+        pending_assistant_attachments=[],
+        promoted_tool_ids=set(),
+        activated_tool_ids=set(),
+        on_token=None,
+        on_tool_result=None,
+    )
+    cold = events_to_messages(
+        [
+            dict(event.model_dump(), seq=index)
+            for index, event in enumerate([*guardrails.recorded_events, *events], 1)
+        ],
+        model_info=runtime.model_info,
+    )
+    for request_number, messages in enumerate((live, cold), 1):
+        attachment_messages = [
+            message for message in messages if message.get("_tool_attachment_context")
+        ]
+        assert len(attachment_messages) == 1
+        assert (large_ref["url"] in json.dumps(attachment_messages)) == (reported_size == "stale")
+        stream = runtime.provider.stream_generate(
+            messages,
+            model=runtime.model_info.model_id,
+            provider_id=runtime.route,
+            acting_user_email=OWNER,
+            cognis_conversation_id="conv-owner",
+            cognis_agent_id="agent-owner",
+            cognis_session_id=runtime.session.session_id,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "artifact_publish",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+        )
+        chunks = [chunk async for chunk in stream]
+        assert all(not chunk.get("error") for chunk in chunks)
+        choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
+        assert choices[-1]["finish_reason"] == "stop"
+        assert len(runtime.sent) == request_number
+        payload = runtime.sent[-1]
+        _no_url(payload)
+        blocks = [block for message in payload for block in message["content"]]
+        assert [block["title"] for block in blocks if block["type"] == "document"] == ["small.html"]
+        assert (
+            next(block for block in blocks if block["type"] == "document")["source"]["data"]
+            == small.decode()
+        )
+        assert any(block["type"] == "image" for block in blocks)
+        assert any(
+            all(
+                value in block.get("text", "")
+                for value in (
+                    "artifact_read",
+                    large_ref["artifact_id"],
+                    "large.html",
+                    "text/html",
+                    str(len(large)),
+                )
+            )
+            for block in blocks
+        )
 
 
 @pytest.mark.parametrize("runtime", ["gemini", "anthropic"], indirect=True)

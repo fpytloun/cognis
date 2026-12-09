@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -301,6 +302,7 @@ async def test_tool_dispatch_boundaries_persist_metadata_before_send(
         async with factory() as db:
             task = await db.get(Task, claim.task_id)
             batches = task.result_data["execution_recovery"]
+            assert "last_tool_progress_at" not in task.result_data
             descriptor = batches["sess-task:turn-task"]["tool_calls"][0]
             assert descriptor == {
                 "call_id": "call-1",
@@ -317,7 +319,63 @@ async def test_tool_dispatch_boundaries_persist_metadata_before_send(
         async with factory() as db:
             task = await db.get(Task, claim.task_id)
             assert task.result_data["execution_recovery"] == {}
+            assert datetime.fromisoformat(
+                task.result_data["last_tool_progress_at"]
+            ).utcoffset() == timedelta(0)
         await fence.close()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unbound_executor_reservation_is_reused(tmp_path: object) -> None:
+    engine, factory = await _database(tmp_path)
+    try:
+        store = TaskExecutionStore(
+            factory, owner_id="controller-a:boot-a", max_active_global=1, max_active_per_agent=1
+        )
+        claim = await store.claim_ready()
+        assert claim is not None
+        fence = TaskExecutionFence(store, claim, asyncio.Event())
+        await fence.record_tool_dispatch(
+            session_id="sess-task",
+            turn_id="turn-task",
+            descriptors=[{"call_id": "call-1", "tool_name": "bash", "dispatch_state": "pending"}],
+        )
+        await fence.bind_tool_dispatch(
+            "call-1",
+            "executor-task",
+            "instance-task",
+            session_id="sess-task",
+            turn_id="turn-task",
+            dispatch_state="sent",
+        )
+        for _ in range(2):
+            assert (
+                await fence.reserve_executor_replay(
+                    session_id="sess-task",
+                    turn_id="turn-task",
+                    call_id="call-1",
+                    previous_attempt=0,
+                )
+                == 1
+            )
+            descriptor = (await fence.recovery_batches())["sess-task:turn-task"]["tool_calls"][0]
+            assert descriptor.get("executor_retry_attempt", 0) == 0
+            assert descriptor["reserved_executor_attempt"] == 1
+            assert descriptor["dispatch_state"] == "sent"
+        await fence.bind_tool_dispatch(
+            "call-1",
+            "executor-task",
+            "instance-task",
+            session_id="sess-task",
+            turn_id="turn-task",
+            dispatch_state="dispatching",
+            executor_retry_attempt=1,
+        )
+        descriptor = (await fence.recovery_batches())["sess-task:turn-task"]["tool_calls"][0]
+        assert descriptor["executor_retry_attempt"] == 1
+        assert "reserved_executor_attempt" not in descriptor
     finally:
         await engine.dispose()
 
@@ -410,8 +468,11 @@ async def test_workflow_provider_deferral_uses_real_task_fence_and_compare_and_s
             row = await session.get(Task, claim.task_id)
             assert row.status == ("cancelled" if cancelled else "ready")
             if not cancelled:
-                assert row.result_summary == failure.error
-                assert row.workflow_state["loop_iterations"] == {"recovery:run": 1}
+                assert row.result_summary == f"{failure.error} Waiting for 0 hours 0 minutes."
+                iterations = row.workflow_state["loop_iterations"]
+                assert iterations["recovery:run"] == 1
+                assert iterations["infrastructure_since:run"] > 0
+                assert iterations["infrastructure_started_us:run"] > 0
                 assert row.scheduled_for is not None
     finally:
         await engine.dispose()

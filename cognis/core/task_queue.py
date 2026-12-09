@@ -33,6 +33,7 @@ from cognis.core.task_execution import (
 )
 from cognis.core.workflow_engine import (
     WorkflowEngine,
+    reset_infrastructure_waits,
     reset_steps_for_reentry,
     task_runtime_context,
 )
@@ -96,11 +97,22 @@ TASK_PICK_DURATION = Histogram(
     "cognis_task_pick_duration_seconds",
     "Time to pick next task",
 )
+RECOVERY_CLASSIFICATIONS = (
+    "recoverable_pending_tool_calls",
+    "safe_before_tool_dispatch",
+    "recoverable_persisted_deterministic_output",
+    "retry_read_only_deterministic_tool",
+    "ambiguous_tool_execution",
+    "infrastructure_wait",
+    "recoverable_completed_tool_calls",
+)
 TASK_RECOVERY_CLASSIFICATIONS = Counter(
     "cognis_task_recovery_classifications_total",
     "Task crash-recovery classifications.",
     labelnames=("classification",),
 )
+for classification in RECOVERY_CLASSIFICATIONS:
+    TASK_RECOVERY_CLASSIFICATIONS.labels(classification=classification)
 
 # Default capacity limits
 DEFAULT_MAX_ACTIVE_STEPS_GLOBAL = 10
@@ -693,6 +705,10 @@ class TaskQueue:
                         db_session, task_id, expected_attempt
                     ):
                         raise ValueError("Task attempt changed; refresh before mutating")
+                    # The run is still exiting after committing its pause; stale-task
+                    # recovery continues from this persisted state.
+                    if (state := await _start_fresh_outage_window(db_session, task_id)) is not None:
+                        task.workflow_state = state
                     if not await update_task_status(db_session, task_id, "running"):
                         raise ValueError("Task could not be resumed")
                     await db_session.commit()
@@ -711,6 +727,8 @@ class TaskQueue:
                 ):
                     await self._execution_store.release(claim)
                     raise ValueError("Task attempt changed; refresh before mutating")
+                if (state := await _start_fresh_outage_window(db_session, task_id)) is not None:
+                    task.workflow_state = state
                 ok = await update_task_status(db_session, task_id, "running")
                 if not ok:
                     await self._execution_store.release(claim)
@@ -1050,6 +1068,7 @@ class TaskQueue:
             state.pending_pause_payload = None
             state.last_operator_instruction = instruction
             state.last_revision_context = instruction
+            reset_infrastructure_waits(state)
             for step_name in step_names[target_index:]:
                 state.step_outputs.pop(step_name, None)
             superseded_count = await supersede_step_runs_for_revision(
@@ -2153,6 +2172,21 @@ class TaskQueue:
         """Return True when the task currently has a running coroutine."""
         run_task = self._active_runs.get(task_id)
         return run_task is not None and not run_task.done()
+
+
+async def _start_fresh_outage_window(db_session: Any, task_id: str) -> WorkflowState | None:
+    """Persist a fresh infrastructure outage window for an owner resume."""
+    task_row = await get_task(db_session, task_id)
+    if task_row is None or not task_row.workflow_state:
+        return None
+    state = WorkflowState.model_validate(task_row.workflow_state)
+    reset_infrastructure_waits(state)
+    # A still-exiting run persists its snapshot through the version CAS in
+    # _persist_workflow_state; the bump makes that stale write fail instead of
+    # restoring the old window.
+    state.version += 1
+    task_row.workflow_state = state.model_dump(mode="json")
+    return state
 
 
 def _tool_run_reentry_safe(latest: Any | None) -> bool:

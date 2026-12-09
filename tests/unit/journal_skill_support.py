@@ -27,6 +27,8 @@ import duckdb
 SKILL_DIR = Path(__file__).resolve().parents[2] / "cognis" / "system_skills" / "journal"
 OWNER = "alice@example.org"
 OWNER_ACTOR = f"user:{OWNER}"
+# The conversation a chat item came from (source='chat').
+CONVERSATION = "conv_" + "c" * 32
 # Intaris rejects a tool call whose serialized arguments exceed 65536 characters.
 GUARDRAIL_ARGS_LIMIT = 65536
 
@@ -161,6 +163,7 @@ def create_journal(
         qualified_schema(),
         skill_text("schema/guard.sql"),
         skill_text("schema/export.sql"),
+        skill_text("schema/notice.sql"),
         "INSERT INTO j.meta VALUES " + ", ".join(rows),
     ]
     run_batch(path, batch, params, f"agent:{collector}")

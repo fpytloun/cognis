@@ -28,11 +28,17 @@ again. A mutation with an unknown outcome is never replayed automatically;
 inspect its external effects before explicitly retrying it. Cancelling a task
 remains distinct from controller shutdown.
 
-Intaris admits each logical tool call once. When reconciliation shows that an
-interrupted deterministic step may run again (the call was never delivered, or
-the tool is read-only), the replay asks Intaris for a new admission under its
-own identity (`<call>.a1`, `.a2`, ...) instead of presenting the admitted call
-again. Events and executor receipts keep the original call ID.
+With hybrid evaluation, Intaris admits each logical tool call of a task once.
+When reconciliation shows that an interrupted deterministic step may run again
+(the call was never delivered, or the tool is read-only), the replay asks Intaris
+for a new admission under its own identity (`<call>.a1`, `.a2`, ...) instead of
+presenting the admitted call again. Events and executor receipts keep the
+original call ID. An agent step replays a call that never reached the executor
+the same way, but only a classified read and at most twice. A replay is
+authorized like the call itself: a tool the agent's rules allow without
+evaluation, or an agent without guardrails, does not involve Intaris. Any other
+undelivered call is reported to the agent as not run, so it can decide whether
+to issue it again.
 
 Task delegation reserves its child session and turn before creation. Recovery
 rejoins that child under its own configuration and tool scope; it does not launch

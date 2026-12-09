@@ -204,7 +204,7 @@ export function safeUrl(value: unknown): string {
     // Absolute links remain usable; relative links must not resolve to local files.
     const base = origin === 'null' ? undefined : origin;
     const url = new URL(value, base);
-    return ['http:', 'https:', 'mailto:'].includes(url.protocol) ? url.href : '';
+    return ['http:', 'https:', 'mailto:', 'tel:'].includes(url.protocol) ? url.href : '';
   } catch {
     return '';
   }
@@ -413,6 +413,13 @@ export function richUsesCustomSourceArtifact(payload: unknown): boolean {
   const normalized = normalizeRichDeliverable(payload);
   const visit = (block: RichBlock): boolean =>
     (block.type === 'custom' && typeof block.source_artifact === 'string') || blockChildren(block).some(visit);
+  return [...normalized.blocks, ...(normalized.pages ?? []).flatMap(page => page.blocks)].some(visit);
+}
+
+/** Whether any page of the document has a block of this type. */
+export function richHasBlock(payload: unknown, type: string): boolean {
+  const normalized = normalizeRichDeliverable(payload);
+  const visit = (block: RichBlock): boolean => block.type === type || blockChildren(block).some(visit);
   return [...normalized.blocks, ...(normalized.pages ?? []).flatMap(page => page.blocks)].some(visit);
 }
 

@@ -290,6 +290,9 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         from cognis.store.content_lifecycle_rules_schema import ensure_content_lifecycle_rules
 
         await conn.run_sync(ensure_content_lifecycle_rules)
+        from cognis.store.project_agent_sharing_schema import ensure_project_agent_sharing
+
+        await conn.run_sync(ensure_project_agent_sharing)
         from cognis.store.palette_indexes import (
             ensure_palette_indexes,
             ensure_palette_task_run_index,

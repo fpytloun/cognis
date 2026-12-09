@@ -17,6 +17,22 @@ from cognis.store.models import DeliverableRow
 from cognis.store.queries import get_artifact_record
 
 
+async def person_may_edit(
+    session: AsyncSession, row: DeliverableRow, email: str | None, *, allow_edit: bool = True
+) -> bool:
+    """Whether a reader may change the document: its owner or a writer of its project."""
+    return (
+        allow_edit
+        and email is not None
+        and (
+            row.owner_email == email
+            or await human_may_access_project_content(
+                session, project_id=row.project_id, user_email=email, access="write"
+            )
+        )
+    )
+
+
 async def rich_details(
     session: AsyncSession,
     row: DeliverableRow,
@@ -69,16 +85,7 @@ async def rich_details(
     for index, entry in enumerate(payload.get("media_manifest", {}).values()):
         if isinstance(entry, dict) and isinstance(entry.get("artifact_ref"), str):
             media.append(await artifact(f"Image {index + 1}", entry["artifact_ref"]))
-    can_edit = (
-        allow_edit
-        and viewer_email is not None
-        and (
-            row.owner_email == viewer_email
-            or await human_may_access_project_content(
-                session, project_id=row.project_id, user_email=viewer_email, access="write"
-            )
-        )
-    )
+    can_edit = await person_may_edit(session, row, viewer_email, allow_edit=allow_edit)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     source = None
     if include_source and can_edit:

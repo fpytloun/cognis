@@ -4,6 +4,49 @@ All notable changes to this project will be documented in this file.
 
 <!-- towncrier release notes start -->
 
+## [0.22.0] - 2026-12-09
+
+### Added
+
+- Published Cognis controller and executor Docker images now run natively on amd64 and arm64. The Docker Compose quick start selects the host architecture automatically.
+- The documentation now has a public website at https://fpytloun.github.io/cognis/ with the user guides and a showcase of live demo documents exported from Cognis.
+- The Cognis Journal skill adds an optional weekly improvement review and a shared way for briefs and other outputs to show an item once when it is new and again when it is due. `journal_setup` takes `review: {enabled, cron, agent_id}`: the review reads the last 7 days of check gaps, failing or quiet checks, repeatedly postponed items, recurring health problems and noisy triage sources without an LLM, and only when it finds some does the agent propose at most three concrete changes as decision items; it changes nothing until you approve. The new `v_notice` view gives every open item the times each output channel first and last showed it. Re-run `journal_setup` on an existing journal to install the view.
+- Rich documents with data sources can be downloaded as a live app: one HTML file that works offline and on static hosting, with working pages, filters, search, charts, tables, maps, calendars and family trees, evaluated in the browser by DuckDB-WASM. Only readers who may change the document can download it, because the file contains all data of its sources; downloads are recorded in the audit log.
+### Changed
+
+- Cognis Journal items from a chat must name their conversation in `source_ref`, and the journal guard rejects one that does not. Items that continue work begun in a conversation list the artifacts holding the work state in `data.context`, and the handler reads the end of the source conversation and those artifacts before it acts, so a handler or task can continue the work and deliver the result back. Re-run `journal_setup` on an existing journal to install the new guard and handler instructions.
+- Switching between runtime profiles that use the same Claude model but a different reasoning effort no longer rewrites the cached conversation history on models with per-message effort (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable and Mythos 5.1 and later). The new effort is sent at the point of the switch while the request's top-level effort stays at the session's first value, so the next request reads the whole history from the prompt cache. Other models, executor-routed providers and accounts that reject the change keep changing the top-level effort as before.
+- Assigning an agent to a project no longer shares it with the project's members. Each assignment has its own **Share with members** option, off by default; the executor choice applies only to shared agents, and members see and use only shared agents.
+- Agents now write short actionable task outputs (notices, reminders, decisions, briefs) as Rich notice cards instead of Markdown: status and lead, key facts with the related image beside them, invoice items for payments, one warning callout, a neutral draft reply, phone and e-mail links, and for decisions one button per option with the recommended one primary. The journal handler uses this composition after its setup is rerun.
+### Fixed
+
+- Keep oversized text attachments out of model requests and let `artifact_read` continue within long lines such as minified HTML.
+- Deterministic workflow steps now retry transient Intaris outages without losing their recovery state. Unattended tasks fail after retries are exhausted when no calls need reconciliation, allowing later scheduled runs to proceed.
+- Allow data SQL writes when a message includes comments.
+- An image an agent references by its file ID in Markdown (`![QR Platba](art_…)`) now shows inline where the text places it, in chat replies, in Markdown deliverables and in delivered task results, instead of as alt text with the image only in the attachment list. A chat reply no longer lists that image a second time among its attachments, and a deliverable that shows a task's temporary output image keeps that image from expiring. Readers who cannot open the file still see the alt text.
+- Managed channel conversations can now be granted `write_deliverable` and `attach_artifact`, and `agent_conversation_create_channel` accepts a `step_profile_id` whose tool rules are resolved once into the channel's immutable allowlist, alone or together with `allowed_tools`. Granted tools are shown directly to the channel agent, and only tools both the creating turn and the channel agent may call can be granted. A document the channel agent ends its turn with now reaches the participant: Cognis app participants receive it as a shared document, external channels as the usual document message.
+- Downloading PDF, single HTML or Markdown now works for documents written by an agent in a managed work conversation: the download links carry the same chat scope as the document view, so the owner no longer gets "Deliverable not found".
+- New chats no longer default to an agent shared through a project, or to the project selected in the chat list filter. Without an explicit choice they start with your own agent and only its default project; switching away from a project-only agent also clears the project it required.
+- Downloaded HTML dashboards preserve document tabs so readers can switch pages offline.
+- Keep the Rich document's live app export dialog above the fullscreen reader, and group document download formats under More → Download.
+- Key-value facts in exported HTML and PDF Rich deliverables now render their inline Markdown, including `tel:` and `mailto:` links and bold text, as the web viewer does, instead of showing the raw syntax.
+- Rich metric and stat cards in the same row now match the height of the tallest card, without changing how their content wraps.
+- Rich deliverables render quoted and drafted text as neutral quotes instead of an accent-tinted box that read as a warning in the Paper and dark themes. Callouts in exported HTML and PDF now show their warning, critical and positive tones, link actions look like buttons, and figure captions sit centred directly under the image. Phone numbers and e-mail addresses written as `tel:` and `mailto:` links stay clickable in Rich documents and chat; other link schemes are still removed.
+- Single HTML exports show the selected filters in a compact snapshot summary. Showcase Snapshot and Live app links open in a new tab.
+- Bound infrastructure retries across changing dependencies while preserving tool recovery and confirmed-progress resets.
+- Keep tasks waiting through transient executor, Intaris, and model outages for up to 12 hours without replaying uncertain work.
+- Pause expired unattended tasks for reconciliation when their current attempt has unsettled tool calls.
+- A task step whose events could not be recorded because Intaris stayed unavailable for more than a minute now waits in the step's infrastructure outage window and resumes automatically, instead of being treated as a step timeout.
+- Interrupted task steps can recover classified read-only MCP calls safely, and MCP calls on receipt-capable WebSocket executors now retain dispatch identity for receipt reconciliation.
+- A task step that compacted its conversation and was then interrupted with tool calls still pending now resumes in the compacted session and settles those calls there, instead of stopping with "Interrupted child execution lacks a consistent same-turn task/attempt/StepRun delegation proof". A task that a temporary Intaris outage (HTTP 429/5xx or a connection error) used to pause now retries on its own with backoff for about 50 minutes, and pauses for the owner only if the outage lasts longer.
+- Initialize task crash-recovery classification metrics at zero so Prometheus can observe subsequent increases.
+- Resuming a task while its paused run was still shutting down, or answering a step question, credential or sign-in request while the step waits, now also gives the next infrastructure outage a fresh 12-hour window. Cancelling or denying such a request keeps the existing window.
+- Task steps interrupted after conversation compaction now retry in the current compacted session instead of creating a resume copy that can lose the step instruction.
+- Task agent steps now resume a read-only tool call that never reached the executor by running it again under a fresh Intaris admission, instead of asking the agent to repeat it. Writes and calls with an unknown outcome are still never replayed, and a repeated call that Intaris already admitted is refused.
+- The Usage "Cost by work type" chart no longer reports the whole range as scheduled tasks; scheduled and one-off task costs are now measured directly.
+### Upgrade notes
+
+- The upgrade keeps project agents shared in projects that have active members, and leaves the other assignments unshared, so adding a member later does not hand them the agent. Review the Agents tab of shared projects and turn sharing off where members should not use an agent.
 ## [0.21.0] - 2026-12-06
 
 ### Added

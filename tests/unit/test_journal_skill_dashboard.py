@@ -53,10 +53,10 @@ def store(tmp_path: Path) -> JournalStore:
     journal.sql(
         [
             "INSERT INTO j.items VALUES "
-            f"('rem:1', 'reminder', 'Call the bank', 'riker', '{OWNER_ACTOR}', 'chat', NULL, NULL, "
+            f"('rem:1', 'reminder', 'Call the bank', 'riker', '{OWNER_ACTOR}', 'task', NULL, NULL, "
             "'open', 'digest', NULL, now(), NULL, NULL, NULL, now(), current_actor(), now(), "
             "current_actor(), NULL), "
-            "('wait:1', 'waiting_for', 'Quote', 'riker', 'ext:Plumber', 'chat', NULL, NULL, "
+            "('wait:1', 'waiting_for', 'Quote', 'riker', 'ext:Plumber', 'task', NULL, NULL, "
             "'open', 'digest', NULL, NULL, NULL, NULL, NULL, now(), current_actor(), now(), "
             "current_actor(), NULL)",
             "INSERT INTO j.events SELECT now(), id, current_actor(), 'add', NULL FROM j.items",

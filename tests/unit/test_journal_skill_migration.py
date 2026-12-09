@@ -23,6 +23,7 @@ ASSETS = [
     "schema/v2.sql",
     "schema/guard.sql",
     "schema/export.sql",
+    "schema/notice.sql",
     "schema/migrations/1_to_2.sql",
 ]
 
@@ -183,6 +184,7 @@ async def test_migration_keeps_items_and_maps_owners(tmp_path: Path, chat: bool)
         "notify_log",
         "source_rules",
         "v_export_markdown",
+        "v_notice",
     ]
     meta = {row["key"]: row["value"] for row in store.query("SELECT key, value FROM j.meta")}
     assert meta["schema_version"] == "2"

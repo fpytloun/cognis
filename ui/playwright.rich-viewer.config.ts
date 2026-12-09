@@ -3,7 +3,7 @@ import base from './playwright.config';
 
 export default defineConfig({
   ...base,
-  testMatch: ['rich-viewer-chrome.spec.ts', 'rich-page-header.spec.ts', 'rich-links.spec.ts'],
+  testMatch: ['rich-viewer-chrome.spec.ts', 'rich-page-header.spec.ts', 'rich-links.spec.ts', 'content-images.spec.ts'],
   testIgnore: [],
   grepInvert: undefined,
   retries: 0,
