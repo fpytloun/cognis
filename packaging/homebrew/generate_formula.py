@@ -75,7 +75,7 @@ def generate_formula(
     version_line = f"\n  version {_ruby(version)}" if development else ""
     return f"""class CognisExecutor < Formula
   desc "Standalone remote executor for Cognis"
-  homepage "https://github.com/fpytloun/cognis"{version_line}{head}
+  homepage "https://github.com/cognisrun/cognis"{version_line}{head}
   if Hardware::CPU.arm?
     url {_ruby(arm64_url)}
     sha256 {_ruby(arm64_sha256)}

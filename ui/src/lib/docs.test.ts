@@ -92,7 +92,7 @@ describe('embedded docs registry', () => {
 
     const providers = await getEmbeddedDoc('configuring-providers');
     expect(providers?.content).toContain(
-      '](https://github.com/fpytloun/cognis/blob/main/docs/guide/model-support-preflight.md)'
+      '](https://github.com/cognisrun/cognis/blob/main/docs/guide/model-support-preflight.md)'
     );
     expect(await getEmbeddedDoc('model-support-preflight')).toBeNull();
   });

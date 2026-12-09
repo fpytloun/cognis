@@ -14,7 +14,7 @@ Start a fresh local installation with Git and Docker Compose. Compose pulls
 the release in `COGNIS_IMAGE_TAG` from `.env.local`.
 
 ```bash
-git clone https://github.com/fpytloun/cognis.git && cd cognis
+git clone https://github.com/cognisrun/cognis.git && cd cognis
 cp .env.local.example .env.local
 docker compose --env-file .env.local -f compose.local.yml -f compose.published.yml up -d --no-build --pull always --wait cognis mnemory intaris qdrant
 docker compose --env-file .env.local -f compose.local.yml logs cognis

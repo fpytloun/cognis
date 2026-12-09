@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.repository == 'fpytloun/cognis'
+    if: github.repository == 'fpytloun/cognis' || github.repository == 'cognisrun/cognis'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +63,7 @@ jobs:
           path: _site/
 
   deploy:
-    if: github.repository == 'fpytloun/cognis'
+    if: github.repository == 'fpytloun/cognis' || github.repository == 'cognisrun/cognis'
     needs: build
     runs-on: ubuntu-latest
     permissions:

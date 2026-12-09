@@ -1,8 +1,8 @@
 site_name: Cognis
 site_description: Cloud-native Agent OS for self-hosted AI agents.
 site_url: https://docs.cognis.run/
-repo_url: https://github.com/fpytloun/cognis
-repo_name: fpytloun/cognis
+repo_url: https://github.com/cognisrun/cognis
+repo_name: cognisrun/cognis
 edit_uri: edit/main/docs/
 copyright: Business Source License 1.1
 
@@ -157,4 +157,4 @@ nav:
       - guide/high-availability.md
       - guide/troubleshooting.md
   - Showcase: showcase/index.md
-  - Changelog: https://github.com/fpytloun/cognis/blob/main/CHANGELOG.md
+  - Changelog: https://github.com/cognisrun/cognis/blob/main/CHANGELOG.md

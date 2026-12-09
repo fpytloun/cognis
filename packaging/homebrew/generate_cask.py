@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from urllib.request import urlopen
 
-REPOSITORY = "fpytloun/cognis"
+REPOSITORY = "cognisrun/cognis"
 
 
 def digest(path: Path) -> str:

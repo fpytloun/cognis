@@ -9,7 +9,7 @@ bundle Chromium.
 ## Public Homebrew installation
 
 Homebrew is the recommended installation method for macOS. The public tap is
-available at [fpytloun/homebrew-tap](https://github.com/fpytloun/homebrew-tap).
+available at [cognisrun/homebrew-tap](https://github.com/cognisrun/homebrew-tap).
 The `cognis-executor` formula installs from published, immutable macOS assets:
 
 ```bash
@@ -104,7 +104,7 @@ also intend to remove enrollment, workspaces, browser profiles, and logs.
 For development, clone the public repository:
 
 ```bash
-git clone https://github.com/fpytloun/cognis.git
+git clone https://github.com/cognisrun/cognis.git
 cd cognis
 uv sync --all-extras
 uv run cognis-executor doctor
@@ -141,7 +141,7 @@ public repository URL:
 
 ```bash
 python3 packaging/homebrew/generate_formula.py --development \
-  --head-url https://github.com/fpytloun/cognis.git \
+  --head-url https://github.com/cognisrun/cognis.git \
   --version 0.17.1 \
   --arm64-asset "$PWD/cognis-executor-0.17.1-macos-arm64.tar.gz" \
   --arm64-sha256 "$arm_sha" \
@@ -175,6 +175,6 @@ After release assets and their SHA-256 files are verified:
 4. Run `brew audit --new` and install/test it on both Apple Silicon and
    Intel macOS.
 5. Commit and push `Formula/cognis-executor.rb` to
-   `fpytloun/homebrew-tap`.
+   `cognisrun/homebrew-tap`.
 6. Confirm that `brew update && brew upgrade cognis-executor` installs the new
    version.

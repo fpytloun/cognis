@@ -25,7 +25,7 @@ from mkdocs.structure.files import File, Files
 from mkdocs.structure.pages import Page
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
-GITHUB_URL = "https://github.com/fpytloun/cognis"
+GITHUB_URL = "https://github.com/cognisrun/cognis"
 BRAND_MARK = "brand/cognis-mark-color.svg"
 READER_FONTS = "lib/components/rich/fonts"
 FONT_ASSETS = ("archivo.woff2", "jetbrains-mono.woff2", "Archivo-OFL.txt", "JetBrainsMono-OFL.txt")

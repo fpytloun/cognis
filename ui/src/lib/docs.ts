@@ -100,7 +100,7 @@ const EMBEDDED_DOC_ROUTE_BY_SOURCE_PATH: Record<string, string> = {
   'docs/guide/troubleshooting.md': '/docs/troubleshooting'
 };
 
-const GITHUB_REPO_URL = 'https://github.com/fpytloun/cognis';
+const GITHUB_REPO_URL = 'https://github.com/cognisrun/cognis';
 const DOC_REPO_URLS = new Set([
   'compose.local.yml',
   'docs/guide/model-support-preflight.md',

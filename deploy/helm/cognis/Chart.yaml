@@ -4,6 +4,6 @@ description: Cognis controller deployment for simple, production, and HA modes
 type: application
 version: 0.1.0
 appVersion: "v0.17.1"
-home: https://github.com/fpytloun/cognis
+home: https://github.com/cognisrun/cognis
 sources:
-  - https://github.com/fpytloun/cognis
+  - https://github.com/cognisrun/cognis

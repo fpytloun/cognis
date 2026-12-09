@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository == 'fpytloun/cognis'
+    if: github.repository == 'fpytloun/cognis' || github.repository == 'cognisrun/cognis'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
@@ -61,7 +61,7 @@ jobs:
           PY
   build:
     needs: plan
-    if: github.repository == 'fpytloun/cognis'
+    if: github.repository == 'fpytloun/cognis' || github.repository == 'cognisrun/cognis'
     environment: ${{ needs.plan.outputs.mode == 'release' && 'macos-release' || 'macos-adhoc' }}
     strategy:
       fail-fast: false
@@ -199,7 +199,7 @@ jobs:
           if-no-files-found: error
 
   attach:
-    if: github.repository == 'fpytloun/cognis'
+    if: github.repository == 'fpytloun/cognis' || github.repository == 'cognisrun/cognis'
     needs: [plan, build]
     runs-on: ubuntu-latest
     environment: macos-attachments
