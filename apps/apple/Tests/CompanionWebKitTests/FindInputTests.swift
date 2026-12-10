@@ -71,7 +71,7 @@ final class FindInputTests: XCTestCase {
         };
         """
 
-    private func open(_ path: String) throws -> (BundleWebView, NSWindow) {
+    private func open(_ path: String) async throws -> (BundleWebView, NSWindow) {
         let root = try XCTUnwrap(ProcessInfo.processInfo.environment["COGNIS_FIND_WEB_ROOT"])
         let profile = try ServerProfile("https://find.acceptance.invalid",
             storageNamespace: "cz.fpy.cognis.tests.find." + UUID().uuidString)
@@ -83,8 +83,7 @@ final class FindInputTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host.web
         host.start(path: path)
-        window.makeKeyAndOrderFront(nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        try await waitForTestWindow(window)
         return (host, window)
     }
 
@@ -156,7 +155,7 @@ final class FindInputTests: XCTestCase {
         let app = NSApplication.shared, previous = NSApp.mainMenu
         app.mainMenu = applicationMenu(application: NSMenu(title: "Cognis Acceptance"))
         defer { app.mainMenu = previous }
-        let (host, window) = try open("/chat/conv-find")
+        let (host, window) = try await open("/chat/conv-find")
         defer { close(host, window) }
         try await wait(host, "document.querySelector('button[aria-label=\"Search conversation\"]')?.disabled===false && !!document.querySelector('textarea')")
         let preKeyEnabled = try await host.web.evaluateJavaScript(
@@ -168,6 +167,9 @@ final class FindInputTests: XCTestCase {
             draft.dispatchEvent(new Event('input',{bubbles:true}));draft.focus();return true;})()
             """)
         XCTAssertTrue(window.makeFirstResponder(host.web))
+        // The chat records its initial open asynchronously; compare all
+        // writes across Cmd-F only after this startup write has arrived.
+        try await wait(host, "window.findEvidence.writes.includes('POST /api/v1/conversations/conv-find/opened')")
         let beforeFirst = try await chatPreservation(host)
         try key(window)
         try await wait(host, "document.activeElement?.placeholder==='Search this conversation' && window.findEvidence.completed===1 && window.findEvidence.prevented")
@@ -191,7 +193,7 @@ final class FindInputTests: XCTestCase {
         let app = NSApplication.shared, previous = NSApp.mainMenu
         app.mainMenu = applicationMenu(application: NSMenu(title: "Cognis Acceptance"))
         defer { app.mainMenu = previous }
-        let (host, window) = try open("/library")
+        let (host, window) = try await open("/library")
         defer { close(host, window) }
         try await wait(host, "!![...document.querySelectorAll('button')].find(x=>x.textContent.includes('New artifact'))")
         _ = try await host.web.evaluateJavaScript("[...document.querySelectorAll('button')].find(x=>x.textContent.includes('New artifact')).click();true")
@@ -215,10 +217,10 @@ final class FindInputTests: XCTestCase {
         let app = NSApplication.shared, previous = NSApp.mainMenu
         app.mainMenu = applicationMenu(application: NSMenu(title: "Cognis Acceptance"))
         defer { app.mainMenu = previous }
-        let (first, firstWindow) = try open("/library")
+        let (first, firstWindow) = try await open("/library")
         defer { close(first, firstWindow) }
         try await wait(first, "!!document.querySelector('input[type=search]')")
-        let (second, secondWindow) = try open("/library")
+        let (second, secondWindow) = try await open("/library")
         defer { close(second, secondWindow) }
         try await wait(second, "!!document.querySelector('input[type=search]')")
         let before = try await state(first)
@@ -227,7 +229,7 @@ final class FindInputTests: XCTestCase {
             firstWindow.orderFront(nil)
             if mode == "hidden" { firstWindow.orderOut(nil) }
             if mode == "minimized" { firstWindow.miniaturize(nil) }
-            secondWindow.makeKeyAndOrderFront(nil)
+            try await waitForTestWindow(secondWindow, requireKey: true)
             XCTAssertTrue(secondWindow.makeFirstResponder(second.web))
             let count = try await second.web.evaluateJavaScript("window.findEvidence.keys") as? Int ?? 0
             try key(secondWindow)
@@ -244,7 +246,7 @@ final class FindInputTests: XCTestCase {
         let app = NSApplication.shared, previous = NSApp.mainMenu
         app.mainMenu = applicationMenu(application: NSMenu(title: "Cognis Acceptance"))
         defer { app.mainMenu = previous }
-        let (host, window) = try open("/")
+        let (host, window) = try await open("/")
         defer { close(host, window) }
         try await wait(host, "!!document.querySelector('[data-testid=\"dashboard-conversation-row-conv-find\"]')")
         _ = try await host.web.evaluateJavaScript("document.querySelector('[data-testid=\"dashboard-conversation-row-conv-find\"]').click();true")
@@ -306,8 +308,7 @@ final class FindInputTests: XCTestCase {
         window.contentView = host.web
         defer { host.web.stopLoading(); window.contentView = nil; window.close() }
         host.start(path: "/library")
-        window.makeKeyAndOrderFront(nil)
-        app.activate(ignoringOtherApps: true)
+        try await waitForTestWindow(window)
         var ready = false
         for _ in 0..<150 {
             ready = (try? await host.web.evaluateJavaScript(

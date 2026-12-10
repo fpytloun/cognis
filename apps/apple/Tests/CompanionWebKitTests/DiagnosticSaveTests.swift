@@ -15,9 +15,6 @@ final class DiagnosticSaveTests: XCTestCase {
         surface: String = "main",
         destination: @escaping @MainActor (NSWindow, String, @escaping @MainActor (URL?) -> Void) -> Void
     ) async throws -> (BundleWebView, NSWindow, URL) {
-        _ = NSApplication.shared
-        NSApp.setActivationPolicy(.regular)
-        NSApp.unhide(nil)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cognis-diagnostic-save-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try """
@@ -33,14 +30,7 @@ final class DiagnosticSaveTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 400),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host.web
-        let keyReady = expectation(description: "Native test window became key")
-        let token = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
-                                                           object: window, queue: .main) { _ in keyReady.fulfill() }
-        window.makeKeyAndOrderFront(nil)
-        // XCTest starts in the background; the cooperative API cannot acquire focus.
-        NSApp.activate(ignoringOtherApps: true)
-        await fulfillment(of: [keyReady], timeout: 5)
-        NotificationCenter.default.removeObserver(token)
+        try await waitForTestWindow(window, requireKey: true)
         let ready = expectation(description: "Trusted synthetic document loaded")
         host.onReady = { ready.fulfill() }
         host.start(path: "/login")

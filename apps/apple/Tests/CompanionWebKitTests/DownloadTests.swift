@@ -11,9 +11,6 @@ final class DownloadTests: XCTestCase {
         compiled: Bool = false,
         destination: @escaping DownloadCoordinator.Destination = DownloadCoordinator.chooseDestination
     ) async throws -> (BundleWebView, NSWindow, URL) {
-        _ = NSApplication.shared
-        NSApp.setActivationPolicy(.regular)
-        NSApp.unhide(nil)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cognis-download-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var origin = "https://downloads.cognis.test"
@@ -33,10 +30,7 @@ final class DownloadTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host.web
-        window.makeKeyAndOrderFront(nil)
-        // XCTest starts in the background; preserve real key-window assertions.
-        NSApp.activate(ignoringOtherApps: true)
-        try await wait { window.isKeyWindow }
+        try await waitForTestWindow(window, requireKey: true)
         let ready = expectation(description: "Trusted bundled document loaded")
         host.onReady = { ready.fulfill() }
         host.start(path: "/login")
