@@ -19,6 +19,31 @@ def embedded_python(name: str) -> str:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_companion_release_version_is_independent_of_web_packages(self):
+        import subprocess
+        import textwrap
+
+        workflow = (ROOT / ".github/workflows/macos-release.yml").read_text()
+        step = workflow.split("- name: Validate canonical versions", 1)[1]
+        source = textwrap.dedent(step.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        version = (ROOT / "apps/apple/VERSION").read_text().strip()
+        for tag, valid in ((f"macos-v{version}", True), (f"v{version}", False)):
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / "env"
+                result = subprocess.run(
+                    ["python3", "-c", source],
+                    cwd=ROOT,
+                    env={**os.environ, "RELEASE_TAG": tag, "GITHUB_ENV": str(output)},
+                    capture_output=True,
+                    text=True,
+                )
+                if valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), f"COGNIS_APP_VERSION={version}\n")
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+
     def test_all_embedded_python_blocks_compile_with_actual_yaml_indentation(self):
         for name, expected in (("macos-release.yml", 4), ("project-release-gate.yml", 1)):
             text = (ROOT / ".github/workflows" / name).read_text()

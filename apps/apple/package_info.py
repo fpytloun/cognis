@@ -52,8 +52,10 @@ def identity() -> dict[str, object]:
         path = ROOT / name
         digest.update(name.encode() + b"\0")
         digest.update(path.read_bytes() if path.is_file() else b"<missing>")
-    version = os.environ.get(
-        "COGNIS_APP_VERSION", json.loads((ROOT / "ui/package.json").read_text())["version"]
+    web_version = json.loads((ROOT / "ui/package.json").read_text())["version"]
+    companion_version = ROOT / "apps/apple/VERSION"
+    version = os.environ.get("COGNIS_APP_VERSION") or (
+        companion_version.read_text().strip() if companion_version.exists() else web_version
     )
     build = os.environ.get("COGNIS_APP_BUILD", git("rev-list", "--count", "HEAD"))
     if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not re.fullmatch(r"[1-9]\d{0,8}", build):
@@ -75,7 +77,7 @@ def identity() -> dict[str, object]:
         "sourceDigest": digest.hexdigest(),
         "version": version,
         "build": build,
-        "webVersion": json.loads((ROOT / "ui/package.json").read_text())["version"],
+        "webVersion": web_version,
         "bridge": 1,
         "distribution": distribution,
         "flavor": package_flavor(),

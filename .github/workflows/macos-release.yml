@@ -98,12 +98,15 @@ jobs:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, tomllib
-          version = json.loads(pathlib.Path("ui/package.json").read_text())["version"]
+          import json, os, pathlib, re, tomllib
+          web_version = json.loads(pathlib.Path("ui/package.json").read_text())["version"]
+          companion_version = pathlib.Path("apps/apple/VERSION")
+          version = companion_version.read_text().strip() if companion_version.exists() else web_version
+          assert re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version)
           if os.environ["RELEASE_TAG"]:
               for name in ("pyproject.toml", "packages/common/pyproject.toml", "packages/executor/pyproject.toml"):
-                  assert tomllib.loads(pathlib.Path(name).read_text())["project"]["version"] == version
-              assert os.environ["RELEASE_TAG"] == f"macos-v{version}", "Tag and canonical package versions differ"
+                  assert tomllib.loads(pathlib.Path(name).read_text())["project"]["version"] == web_version
+              assert os.environ["RELEASE_TAG"] == f"macos-v{version}", "Tag and companion version differ"
           with open(os.environ["GITHUB_ENV"], "a") as stream:
               stream.write(f"COGNIS_APP_VERSION={version}\n")
           PY
