@@ -22,9 +22,9 @@ in the sealed build identity. DMGs are not byte-reproducible.
 
 ## Publisher-owned gates
 
-1. Integrate reviewed UX and tooling slices, then select the next minor canonical
-   version. Align UI/controller/common/executor and lockfiles. Do not reuse an old
-   project release or attach Mac assets to `v0.17.1`.
+1. Integrate reviewed changes, then set the next companion version in
+   `apps/apple/VERSION`. Keep the UI, controller, common, and executor versions
+   aligned with each other. Do not attach Mac assets to a project release.
 2. Complete release-wide qualification, including isolated compatibility E2E
    against the supported public controller. Version equality alone is not proof
    of API compatibility; optional attention actions must degrade safely.
@@ -55,11 +55,13 @@ From downloaded, published arm64 and x86_64 DMGs and their manifests:
 
 ```sh
 python3 packaging/homebrew/generate_cask.py --assets dist \
-  --release-tag "macos-v${VERSION}" --allow-adhoc --verify-downloads \
+  --release-tag "macos-v${VERSION}" --web-version "$WEB_VERSION" \
+  --allow-adhoc --verify-downloads \
   --output /path/to/task-owned-tap-worktree/Casks/cognis.rb
 ```
 
-`VERSION` must be the frozen canonical version. There is no fabricated cask in
+Read `VERSION` from `apps/apple/VERSION` and `WEB_VERSION` from `ui/package.json`
+at the release tag, not from the downloaded manifests. There is no fabricated cask in
 source. The generator checks actual local hashes, matching provenance and
 truthful no-team/no-notary metadata, then downloads both exact public Mac-tag
 URLs and checks their bytes. Default generation still requires notarized assets.

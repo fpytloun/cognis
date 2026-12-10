@@ -26,20 +26,31 @@ class WorkflowTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/macos-release.yml").read_text()
         step = workflow.split("- name: Validate canonical versions", 1)[1]
         source = textwrap.dedent(step.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
-        version = (ROOT / "apps/apple/VERSION").read_text().strip()
-        for tag, valid in ((f"macos-v{version}", True), (f"v{version}", False)):
+        for tag, valid in (("macos-v0.22.4", True), ("macos-v0.22.2", False)):
             with self.subTest(tag=tag), tempfile.TemporaryDirectory() as temporary:
-                output = Path(temporary) / "env"
+                root = Path(temporary)
+                for name, value in {
+                    "ui/package.json": '{"version":"0.22.2"}',
+                    "apps/apple/VERSION": "0.22.4\n",
+                    "pyproject.toml": '[project]\nversion = "0.22.2"\n',
+                    "packages/common/pyproject.toml": '[project]\nversion = "0.22.2"\n',
+                    "packages/executor/pyproject.toml": '[project]\nversion = "0.22.2"\n',
+                }.items():
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                output = root / "env"
                 result = subprocess.run(
                     ["python3", "-c", source],
-                    cwd=ROOT,
+                    cwd=root,
                     env={**os.environ, "RELEASE_TAG": tag, "GITHUB_ENV": str(output)},
                     capture_output=True,
                     text=True,
+                    check=False,
                 )
                 if valid:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output.read_text(), f"COGNIS_APP_VERSION={version}\n")
+                    self.assertEqual(output.read_text(), "COGNIS_APP_VERSION=0.22.4\n")
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(output.exists())

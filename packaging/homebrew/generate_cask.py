@@ -18,7 +18,11 @@ def digest(path: Path) -> str:
 
 
 def metadata(
-    directory: Path, *, allow_adhoc: bool = False, release_tag: str | None = None
+    directory: Path,
+    *,
+    allow_adhoc: bool = False,
+    release_tag: str | None = None,
+    web_version: str | None = None,
 ) -> dict[str, dict]:
     records: dict[str, dict] = {}
     for path in directory.glob("cognis-*.manifest.json"):
@@ -63,7 +67,7 @@ def metadata(
             or identity["flavor"] != "standard"
             or identity["dirty"] is not False
             or identity["distribution"] != "homebrew"
-            or identity["webVersion"] != version
+            or identity["webVersion"] != (web_version or version)
             or not re.fullmatch(r"[a-f0-9]{64}", value["sha256"])
             or digest(directory / expected) != value["sha256"]
         ):
@@ -136,8 +140,14 @@ if __name__ == "__main__":
     parser.add_argument("--verify-downloads", action="store_true")
     parser.add_argument("--allow-adhoc", action="store_true")
     parser.add_argument("--release-tag")
+    parser.add_argument("--web-version", help="Web package version from the tagged source")
     args = parser.parse_args()
-    records = metadata(args.assets, allow_adhoc=args.allow_adhoc, release_tag=args.release_tag)
+    records = metadata(
+        args.assets,
+        allow_adhoc=args.allow_adhoc,
+        release_tag=args.release_tag,
+        web_version=args.web_version,
+    )
     if not args.verify_downloads:
         parser.error("Cask output requires --verify-downloads after public release")
     verify_downloads(records)

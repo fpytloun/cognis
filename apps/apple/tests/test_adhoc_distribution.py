@@ -206,6 +206,16 @@ class AdhocSigningTests(unittest.TestCase):
                     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(broken))
                     with self.assertRaises(ValueError):
                         package_dmg.inspect(app, "arm64", "adhoc", "")
+                independent = copy.deepcopy(info)
+                independent["CognisBuildIdentity"]["webVersion"] = "0.17.0"
+                independent["CognisWebVersion"] = "0.17.0"
+                (app / "Contents/Info.plist").write_bytes(plistlib.dumps(independent))
+                with self.assertRaises(ValueError):
+                    package_dmg.inspect(app, "arm64", "adhoc", "")
+                self.assertEqual(
+                    package_dmg.inspect(app, "arm64", "adhoc", "", web_version="0.17.0"),
+                    independent["CognisBuildIdentity"],
+                )
             with (
                 patch.object(package_dmg, "inspect", return_value=IDENTITY),
                 self.assertRaises(ValueError),
@@ -218,6 +228,20 @@ class AdhocSigningTests(unittest.TestCase):
 class AdhocCaskTests(unittest.TestCase):
     def read(self, root: Path):
         return cask.metadata(root, allow_adhoc=True, release_tag="macos-v0.17.1")
+
+    def test_independent_web_version_must_match_tagged_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for path in fixtures(root):
+                data = json.loads(path.read_text())
+                data["identity"]["webVersion"] = "0.17.0"
+                path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                self.read(root)
+            records = cask.metadata(
+                root, allow_adhoc=True, release_tag="macos-v0.17.1", web_version="0.17.0"
+            )
+            self.assertEqual(set(records), {"arm64", "x86_64"})
 
     def test_opt_in_urls_hashes_and_downloads(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -225,11 +225,13 @@ jobs:
         run: |
           (cd dist && shasum -a 256 -c ./*.sha256)
           python3 - <<'PY'
-          import os, subprocess, sys
+          import json, os, subprocess, sys
           from pathlib import Path
           sys.path.insert(0, "packaging/homebrew")
           from generate_cask import metadata
-          records = metadata(Path("dist"), allow_adhoc=os.environ["MODE"] == "adhoc", release_tag=os.environ["RELEASE_TAG"])
+          web_version = json.loads(Path("ui/package.json").read_text())["version"]
+          records = metadata(Path("dist"), allow_adhoc=os.environ["MODE"] == "adhoc",
+                             release_tag=os.environ["RELEASE_TAG"], web_version=web_version)
           source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           assert all(record["signing"] == os.environ["MODE"] and record["identity"]["source"] == source for record in records.values())
           PY

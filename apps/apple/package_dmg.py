@@ -11,6 +11,7 @@ import re
 import tempfile
 from pathlib import Path
 
+from package_info import ROOT
 from sign_bundle import configuration, run, verify_signature
 from verify_package import verify_package
 
@@ -43,7 +44,9 @@ def notarize(path: Path, profile: str) -> None:
         raise ValueError("Apple notarization was not Accepted")
 
 
-def inspect(app: Path, architecture: str, mode: str, team: str) -> dict:
+def inspect(
+    app: Path, architecture: str, mode: str, team: str, *, web_version: str | None = None
+) -> dict:
     verify_package(app, mach_o=True)
     verify_signature(app, mode, team)
     actual = run("/usr/bin/lipo", "-archs", str(app / "Contents/MacOS/Cognis")).strip()
@@ -54,7 +57,7 @@ def inspect(app: Path, architecture: str, mode: str, team: str) -> dict:
     if mode in {"release", "adhoc"} and (
         identity["dirty"] is not False
         or identity["flavor"] != "standard"
-        or identity["version"] != identity["webVersion"]
+        or identity["webVersion"] != (web_version or identity["version"])
         or not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", identity["version"])
         or not re.fullmatch(r"[a-f0-9]{40}", identity["source"])
         or not re.fullmatch(r"[a-f0-9]{64}", identity["sourceDigest"])
@@ -63,7 +66,7 @@ def inspect(app: Path, architecture: str, mode: str, team: str) -> dict:
         or info["CognisSourceCommit"] != identity["source"]
         or info["CognisWebVersion"] != identity["webVersion"]
     ):
-        raise ValueError("Release requires clean standard app and matching app/web versions")
+        raise ValueError("Release requires a clean standard app with the expected bundle versions")
     return identity
 
 
@@ -71,7 +74,8 @@ def package(app: Path, output: Path, architecture: str, env: dict[str, str]) -> 
     if architecture not in {"arm64", "x86_64"}:
         raise ValueError("Unsupported architecture")
     mode, identity, team = configuration(env)
-    built = inspect(app, architecture, mode, team)
+    web_version = json.loads((ROOT / "ui/package.json").read_text())["version"]
+    built = inspect(app, architecture, mode, team, web_version=web_version)
     tag = env.get("COGNIS_MACOS_RELEASE_TAG")
     if (mode == "adhoc" or tag is not None) and tag != f"macos-v{built['version']}":
         raise ValueError("Mac distribution requires matching macos-v<canonical version> tag")
@@ -147,7 +151,7 @@ def package(app: Path, output: Path, architecture: str, env: dict[str, str]) -> 
         )
         try:
             mounted = mount / app.name
-            if inspect(mounted, architecture, mode, team) != built:
+            if inspect(mounted, architecture, mode, team, web_version=web_version) != built:
                 raise ValueError("Mounted app identity differs from build")
             if (
                 not (mount / "Applications").is_symlink()
