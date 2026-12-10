@@ -287,13 +287,19 @@ async def test_queued_coalesced_fetch_retains_remaining_waiter() -> None:
 async def test_total_deadline_includes_queue_and_does_not_cache_failure(monkeypatch) -> None:
     monkeypatch.setattr("cognis.providers.map_tiles._FETCH_DEADLINE", 0.02)
     calls: list[str] = []
-    ready = asyncio.Event()
+    ready, release = asyncio.Event(), asyncio.Event()
 
     async def upstream(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
         if len(calls) == 2:
             ready.set()
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Keep the occupied slots until the queued deadline has expired,
+            # irrespective of which timeout the event loop delivers first.
+            await release.wait()
+            raise
         return httpx.Response(200)
 
     service = MapTileService(TEMPLATE, transport=httpx.MockTransport(upstream))
@@ -302,10 +308,12 @@ async def test_total_deadline_includes_queue_and_does_not_cache_failure(monkeypa
         await ready.wait()
         assert (await service.get(2, 0, 2)).status == 504
         assert "/2/0/2.png" not in calls
+        release.set()
         assert [tile.status for tile in await asyncio.gather(*blockers)] == [504, 504]
         assert (await service.get(2, 0, 2)).status == 504
         assert "/2/0/2.png" in calls
     finally:
+        release.set()
         await service.close()
 
 

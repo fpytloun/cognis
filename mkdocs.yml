@@ -110,6 +110,7 @@ nav:
   - Home: index.md
   - Getting started:
       - guide/getting-started.md
+      - guide/install-script.md
       - guide/local-compose.md
       - guide/architecture.md
       - guide/configuring-providers.md

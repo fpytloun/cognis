@@ -10,8 +10,15 @@ Use [Deployment](deployment.md) for production or [Local Compose](local-compose.
 for Cognis, Mnemory, Intaris, Qdrant, and an executor. The controller includes the
 UI but cannot execute host tools.
 
-Start a fresh local installation with Git and Docker Compose. Compose pulls
-the release in `COGNIS_IMAGE_TAG` from `.env.local`.
+The [install script](install-script.md) does steps 1, 2 and 4 on one Linux or
+macOS machine, natively or with Docker:
+
+```bash
+curl -fsSL https://cognis.run/install.sh | sh
+```
+
+To do it by hand, start a fresh local installation with Git and Docker
+Compose. Compose pulls the release in `COGNIS_IMAGE_TAG` from `.env.local`.
 
 ```bash
 git clone https://github.com/cognisrun/cognis.git && cd cognis

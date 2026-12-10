@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-executor"
-version = "0.22.1"
+version = "0.22.2"
 description = "Standalone remote executor for Cognis"
 readme = "README.md"
 license = { text = "BUSL-1.1" }
@@ -17,7 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "cognis-common==0.22.1",
+    "cognis-common==0.22.2",
     "duckdb==1.4.3",
     # DuckDB's Python UDFs (data_sql error()) require numpy; duckdb does not declare it.
     "numpy>=2.0",

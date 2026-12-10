@@ -322,6 +322,118 @@ async def test_cancellation_before_handoff_kills_foreground_process(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("long_line", [False, True])
+async def test_handoff_preserves_lines_split_between_reads(tmp_path: Path, long_line: bool) -> None:
+    release = tmp_path / "release"
+    shared: dict[str, Any] = {}
+    control = ToolBackgroundControl()
+    chunks: list[str] = []
+    ctx = _context(control, shared=shared, chunks=chunks)
+    first = "x" * 4096 if long_line else "first half"
+    command = (
+        f"printf '{first}'; "
+        + ("" if long_line else "printf 'stderr ready\\n' >&2; ")
+        + f"while [ ! -f '{release}' ]; do sleep 0.01; done; "
+        "printf ' second half\\n'; printf 'stderr tail\\n' >&2"
+    )
+    task = asyncio.create_task(handle_bash({"command": command}, ctx))
+    try:
+        await _wait_until(
+            lambda: (
+                control.supported
+                and first in "".join(chunks)
+                and (long_line or "stderr ready\n" in "".join(chunks))
+            )
+        )
+        control.request()
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result.metadata is not None
+        shell_id = result.metadata["shell_id"]
+        release.touch()
+        async with asyncio.timeout(5):
+            while True:
+                result = await handle_bash_output({"shell_id": shell_id}, ctx)
+                if (result.metadata or {}).get("status") == "completed":
+                    break
+                await asyncio.sleep(0.01)
+        assert first + " second half" in result.output.splitlines()
+        if not long_line:
+            assert "stderr ready" in result.output.splitlines()
+        assert "stderr tail" in result.output.splitlines()
+    finally:
+        release.touch(exist_ok=True)
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_background_read_exposes_pending_output_before_exit(
+    tmp_path: Path, repeat: bool
+) -> None:
+    release = tmp_path / "release"
+    ctx = _context(None, shared={})
+    result = await handle_bash(
+        {
+            "command": (
+                "printf 'ready without newline'; "
+                f"while [ ! -f '{release}' ]; do "
+                + ("printf '.'; " if repeat else "")
+                + "sleep 0.04; done"
+            ),
+            "run_in_background": True,
+            "timeout": 1,
+        },
+        ctx,
+    )
+    assert result.metadata is not None
+    shell_id = result.metadata["shell_id"]
+    try:
+        output = await handle_bash_output({"shell_id": shell_id}, ctx)
+        assert output.output.startswith("ready without newline")
+        assert (output.metadata or {}).get("status") == "running"
+    finally:
+        release.touch()
+        await handle_bash_kill({"shell_id": shell_id}, ctx)
+
+
+@pytest.mark.asyncio
+async def test_background_read_keeps_next_stream_line_separate_after_partial_flush(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    ctx = _context(None, shared={})
+    result = await handle_bash(
+        {
+            "command": (
+                "printf warning >&2; "
+                f"while [ ! -f '{release}' ]; do sleep 0.04; done; printf 'READY\\n'"
+            ),
+            "run_in_background": True,
+            "timeout": 1,
+        },
+        ctx,
+    )
+    assert result.metadata is not None
+    shell_id = result.metadata["shell_id"]
+    try:
+        output = await handle_bash_output({"shell_id": shell_id}, ctx)
+        assert output.output.endswith("warning")
+        release.touch()
+        async with asyncio.timeout(5):
+            while True:
+                output = await handle_bash_output(
+                    {"shell_id": shell_id, "filter_regex": "^READY$"}, ctx
+                )
+                if (output.metadata or {}).get("status") == "completed":
+                    break
+                await asyncio.sleep(0.01)
+        assert output.output == "READY"
+    finally:
+        release.touch(exist_ok=True)
+        await handle_bash_kill({"shell_id": shell_id}, ctx)
+
+
+@pytest.mark.asyncio
 async def test_handoff_under_sustained_stdout_and_stderr_keeps_every_line(
     tmp_path: Path,
 ) -> None:

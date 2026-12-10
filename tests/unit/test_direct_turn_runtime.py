@@ -1352,14 +1352,12 @@ async def test_stale_model_response_reconciles_without_rerun(
     )
     try:
         await runtime.start()
-        deadline = asyncio.get_running_loop().time() + 1
-        while True:
-            row = await store.get(admitted.request.request_id)
-            if row is not None and row.status == DirectTurnStatus.COMPLETED.value:
-                break
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AssertionError("model response was not reconciled")
-            await asyncio.sleep(0.01)
+        # Await the real reconciliation pass rather than racing the worker
+        # against a wall-clock deadline while other test workers run.
+        await runtime.run_once()
+        row = await store.get(admitted.request.request_id)
+        assert row is not None
+        assert row.status == DirectTurnStatus.COMPLETED.value
         assert row.outcome == {"phase": "reconciled_terminal_assistant"}
         assert executed is False
     finally:

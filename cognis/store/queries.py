@@ -789,7 +789,7 @@ async def rotate_native_session(
     current_auth_version = (
         select(User.auth_version).where(User.email == NativeSession.user_email).scalar_subquery()
     )
-    result = await session.execute(
+    consumed_id = await session.scalar(
         update(NativeSession)
         .where(
             NativeSession.token_hash == token_hash,
@@ -798,14 +798,11 @@ async def rotate_native_session(
             NativeSession.auth_version == current_auth_version,
         )
         .values(revoked_at=consumed_at)
-        .returning(
-            NativeSession.user_email,
-            NativeSession.family_id,
-            NativeSession.auth_version,
-        )
+        # ORM synchronization also requests the primary key. Mixing its
+        # implicit RETURNING columns with explicit ones can mis-map the row.
+        .returning(NativeSession.session_id)
     )
-    consumed = result.one_or_none()
-    if consumed is None:
+    if consumed_id is None:
         known = (
             await session.execute(
                 select(
@@ -842,6 +839,13 @@ async def rotate_native_session(
             )
             return NativeSessionRotation(status="replay")
         return NativeSessionRotation(status="invalid")
+    consumed = (
+        await session.execute(
+            select(
+                NativeSession.user_email, NativeSession.family_id, NativeSession.auth_version
+            ).where(NativeSession.session_id == consumed_id)
+        )
+    ).one()
     replacement, raw_token = await create_native_session(
         session,
         user_email=consumed.user_email,

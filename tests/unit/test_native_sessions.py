@@ -29,19 +29,21 @@ async def test_concurrent_rotation_replay_revokes_winning_successor(tmp_path: Pa
     await run_schema_bootstrap(engine)
     expires_at = datetime.now(UTC) + timedelta(days=1)
     async with factory() as session:
-        await create_user(
+        user = await create_user(
             session,
             email="native@example.com",
             name="Native",
             password_hash="hash",
             role="user",
         )
-        _, refresh_token = await create_native_session(
+        user.auth_version = 7
+        original, refresh_token = await create_native_session(
             session,
             user_email="native@example.com",
             expires_at=expires_at,
-            auth_version=0,
+            auth_version=7,
         )
+        original_family = original.family_id
         await session.commit()
 
     async def rotate() -> NativeSessionRotation:
@@ -59,6 +61,10 @@ async def test_concurrent_rotation_replay_revokes_winning_successor(tmp_path: Pa
     assert winner.status == "rotated"
     assert {first.status, second.status} == {"rotated", "replay"}
     assert winner.refresh_token is not None
+    assert winner.session is not None
+    assert winner.session.user_email == "native@example.com"
+    assert winner.session.auth_version == 7
+    assert winner.session.family_id == original_family
 
     async with factory() as session:
         rows = (await session.execute(select(NativeSession))).scalars().all()

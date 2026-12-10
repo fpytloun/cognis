@@ -30,6 +30,8 @@ _FOREGROUND_OUTPUT_TAIL_CHARS = 300_000
 _SHELL_OVERRIDE_ENV = "COGNIS_EXECUTOR_SHELL"
 SHELL_MANAGER_KEY = "shell_session_manager"
 _MAX_BACKGROUND_OUTPUT_CHARS = 200_000
+_SHELL_READ_CHUNK = 4096
+_PARTIAL_OUTPUT_MAX_WAIT_SECONDS = 0.2
 _MOVED_TO_BACKGROUND_PREVIEW_CHARS = 8_000
 # Hard blocks are reserved for clearly unsafe shell patterns. Source-file rewrite
 # shortcuts are advisory so intentional commands can still run.
@@ -71,20 +73,43 @@ BackgroundShellCompletionCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 @dataclass(slots=True)
+class _OutputLines:
+    pending: str = ""
+
+    def take(self, text: str, *, final: bool = False) -> str:
+        # A pipe read can split a line; only merge complete lines from the two
+        # pipes. Cap carry-over so a producer without newlines still streams.
+        text = self.pending + text
+        boundary = len(text) if final else text.rfind("\n") + 1
+        if len(text) - boundary >= _SHELL_READ_CHUNK:
+            boundary = len(text)
+        self.pending = text[boundary:]
+        return text[:boundary]
+
+
+@dataclass(slots=True)
 class _ForegroundOutputBuffer:
     head_limit: int = _FOREGROUND_OUTPUT_HEAD_CHARS
     tail_limit: int = _FOREGROUND_OUTPUT_TAIL_CHARS
     head: str = ""
     tail: str = ""
     total_chars: int = 0
+    tail_stream: str | None = None
 
     @property
     def truncated(self) -> bool:
         return self.total_chars > len(self.head) + len(self.tail)
 
-    def append(self, text: str) -> None:
+    def append(self, text: str, *, stream_name: str | None = None) -> None:
         if not text:
             return
+        if (
+            stream_name is not None
+            and self.tail_stream not in (None, stream_name)
+            and not (self.tail or self.head).endswith("\n")
+        ):
+            text = "\n" + text
+        self.tail_stream = stream_name
         self.total_chars += len(text)
         remaining_head = self.head_limit - len(self.head)
         if remaining_head > 0:
@@ -130,6 +155,7 @@ class _BackgroundShellSession:
     created_at: float = field(default_factory=time)
     last_activity_at: float = field(default_factory=time)
     output: str = ""
+    tail_stream: str | None = None
     base_offset: int = 0
     exit_code: int | None = None
     completion_reason: str | None = None
@@ -141,17 +167,30 @@ class _BackgroundShellSession:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     readers: list[asyncio.Task[Any]] = field(default_factory=list)
+    output_lines: tuple[_OutputLines, _OutputLines] = field(
+        default_factory=lambda: (_OutputLines(), _OutputLines())
+    )
 
-    async def append(self, text: str) -> None:
+    async def append(self, text: str, *, stream_name: str | None = None) -> None:
         if not text:
             return
         async with self.lock:
-            self.output += text
-            self.last_activity_at = time()
-            overflow = len(self.output) - _MAX_BACKGROUND_OUTPUT_CHARS
-            if overflow > 0:
-                self.output = self.output[overflow:]
-                self.base_offset += overflow
+            self._append_locked(text, stream_name=stream_name)
+
+    def _append_locked(self, text: str, *, stream_name: str | None = None) -> None:
+        if stream_name is not None:
+            continued = bool(self.output and not self.output.endswith("\n"))
+            if continued and self.tail_stream != stream_name:
+                text = "\n" + ("STDERR:\n" if stream_name == "stderr" else "") + text
+            elif not continued and stream_name == "stderr":
+                text = "STDERR:\n" + text
+        self.tail_stream = stream_name
+        self.output += text
+        self.last_activity_at = time()
+        overflow = len(self.output) - _MAX_BACKGROUND_OUTPUT_CHARS
+        if overflow > 0:
+            self.output = self.output[overflow:]
+            self.base_offset += overflow
 
     async def snapshot(self, cursor: int) -> tuple[str, int, bool, int | None, bool]:
         async with self.lock:
@@ -236,7 +275,8 @@ class _BackgroundShellManager:
         execution_scope: str | None = None,
         advisory: str | None = None,
         completion_callback: BackgroundShellCompletionCallback | None = None,
-        initial_output: str = "",
+        initial_output: _ForegroundOutputBuffer | None = None,
+        output_lines: tuple[_OutputLines, _OutputLines] | None = None,
         created_at: float | None = None,
         initiator: str = "agent",
     ) -> _BackgroundShellSession:
@@ -268,10 +308,19 @@ class _BackgroundShellManager:
         # buffer cut is longer than this ring (its tail alone is), so the omitted
         # middle always lies before the earliest cursor and reads report it as
         # trimmed output.
-        await session.append(initial_output)
+        if initial_output is not None:
+            await session.append(initial_output.render())
+            session.tail_stream = initial_output.tail_stream
+        if output_lines is not None:
+            session.output_lines = output_lines
+        stdout_lines, stderr_lines = session.output_lines
         session.readers = [
-            asyncio.create_task(self._consume_stream(session, process.stdout, prefix="")),
-            asyncio.create_task(self._consume_stream(session, process.stderr, prefix="STDERR:\n")),
+            asyncio.create_task(
+                self._consume_stream(session, process.stdout, stdout_lines, stream_name="stdout")
+            ),
+            asyncio.create_task(
+                self._consume_stream(session, process.stderr, stderr_lines, stream_name="stderr")
+            ),
             asyncio.create_task(self._wait_for_exit(session)),
         ]
         self._sessions[shell_id] = session
@@ -384,20 +433,34 @@ class _BackgroundShellManager:
         self,
         session: _BackgroundShellSession,
         stream: asyncio.StreamReader | None,
+        lines: _OutputLines,
         *,
-        prefix: str,
+        stream_name: str,
     ) -> None:
         if stream is None:
             return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PARTIAL_OUTPUT_MAX_WAIT_SECONDS if lines.pending else None
         try:
             while True:
-                chunk = await stream.read(4096)
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        chunk = await stream.read(_SHELL_READ_CHUNK)
+                except TimeoutError:
+                    text = lines.take("", final=True)
+                    if text:
+                        await session.append(text, stream_name=stream_name)
+                    deadline = None
+                    continue
+                text = lines.take(chunk.decode("utf-8", errors="replace"), final=not chunk)
+                if text:
+                    await session.append(text, stream_name=stream_name)
                 if not chunk:
                     return
-                text = chunk.decode("utf-8", errors="replace")
-                if prefix:
-                    text = prefix + text
-                await session.append(text)
+                if not lines.pending:
+                    deadline = None
+                elif text or deadline is None:
+                    deadline = loop.time() + _PARTIAL_OUTPUT_MAX_WAIT_SECONDS
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -412,11 +475,15 @@ class _BackgroundShellManager:
     async def _finalize_session(
         self, session: _BackgroundShellSession, *, reason: str = "completed"
     ) -> None:
-        if session.done.is_set():
-            return
-        session.exit_code = session.process.returncode
-        session.completion_reason = "killed" if session.stop_requested else reason
-        session.done.set()
+        async with session.lock:
+            if session.done.is_set():
+                return
+            for lines, stream_name in zip(session.output_lines, ("stdout", "stderr"), strict=True):
+                if lines.pending:
+                    session._append_locked(lines.take("", final=True), stream_name=stream_name)
+            session.exit_code = session.process.returncode
+            session.completion_reason = "killed" if session.stop_requested else reason
+            session.done.set()
         await self._notify_completion(session)
 
     async def _notify_completion(self, session: _BackgroundShellSession) -> None:
@@ -675,17 +742,18 @@ async def _read_process_stream(
     *,
     stream_name: str,
     chunks: _ForegroundOutputBuffer,
+    lines: _OutputLines,
     context: ToolExecutionContext,
     mirror_chunks: _ForegroundOutputBuffer | None = None,
 ) -> None:
     if stream is None:
         return
     while True:
-        data = await stream.read(4096)
+        data = await stream.read(_SHELL_READ_CHUNK)
+        text = data.decode("utf-8", errors="replace")
+        chunks.append(lines.take(text, final=not data), stream_name=stream_name)
         if not data:
             return
-        text = data.decode("utf-8", errors="replace")
-        chunks.append(text)
         if mirror_chunks is not None:
             mirror_chunks.append(text)
         if context.output_chunk_callback is not None:
@@ -698,6 +766,7 @@ async def _wait_foreground_or_background_request(
     context: ToolExecutionContext,
     output_chunks: _ForegroundOutputBuffer,
     stderr_chunks: _ForegroundOutputBuffer,
+    output_lines: tuple[_OutputLines, _OutputLines],
     timeout_seconds: int,
 ) -> bool:
     """Wait for a foreground command or a user request to move it to the background.
@@ -715,12 +784,14 @@ async def _wait_foreground_or_background_request(
                 process.stdout,
                 stream_name="stdout",
                 chunks=output_chunks,
+                lines=output_lines[0],
                 context=context,
             ),
             _read_process_stream(
                 process.stderr,
                 stream_name="stderr",
                 chunks=output_chunks,
+                lines=output_lines[1],
                 context=context,
                 mirror_chunks=stderr_chunks,
             ),
@@ -773,7 +844,8 @@ async def _start_background_session(
     cwd: str,
     process: asyncio.subprocess.Process,
     advisory: str | None,
-    initial_output: str = "",
+    initial_output: _ForegroundOutputBuffer | None = None,
+    output_lines: tuple[_OutputLines, _OutputLines] | None = None,
     created_at: float | None = None,
     initiator: str = "agent",
 ) -> _BackgroundShellSession:
@@ -813,6 +885,7 @@ async def _start_background_session(
         advisory=advisory,
         completion_callback=callback,
         initial_output=initial_output,
+        output_lines=output_lines,
         created_at=created_at,
         initiator=initiator,
     )
@@ -964,11 +1037,13 @@ async def handle_bash(arguments: dict[str, Any], context: ToolExecutionContext) 
             output_chunks.append(stderr_text)
             stderr_chunks.append(stderr_text)
         else:
+            output_lines = (_OutputLines(), _OutputLines())
             moved = await _wait_foreground_or_background_request(
                 process,
                 context=context,
                 output_chunks=output_chunks,
                 stderr_chunks=stderr_chunks,
+                output_lines=output_lines,
                 timeout_seconds=timeout_seconds,
             )
             if moved:
@@ -979,7 +1054,8 @@ async def handle_bash(arguments: dict[str, Any], context: ToolExecutionContext) 
                     cwd=resolved_cwd,
                     process=process,
                     advisory=advisory,
-                    initial_output=output_chunks.render(),
+                    initial_output=output_chunks,
+                    output_lines=output_lines,
                     created_at=started_at,
                     initiator="user",
                 )

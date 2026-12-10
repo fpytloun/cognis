@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 <!-- towncrier release notes start -->
 
-## [0.22.1] - 2026-12-10
+## [0.22.2] - 2026-12-10
 
 ### Added
 
@@ -22,6 +22,8 @@ All notable changes to this project will be documented in this file.
 - Executor code intelligence for TypeScript and JavaScript now uses TypeScript 7's native language server, and `.vue` files use Vue language tools 3 together with a TypeScript plugin server, giving template and script hover and definitions. A `tsc` older than the pinned version on PATH is no longer started; the executor uses its pinned install instead.
 ### Fixed
 
+- Background shell output preserves lines split across reads when moving a running command to the background, without withholding live progress that has no newline.
+- Native refresh-token rotation preserves the account, session family, and authentication version when it creates a successor session.
 - Conversations with another user's agent now show when the agent is working, like any other chat: the composer and avatar spin, the running turn shows its tool groups without their contents, and replies sent meanwhile wait in the normal queue, where they can be deleted. Updates arrive live instead of being polled every five seconds.
 - Headed browser sessions in persistent site profiles now pass Cloudflare security checks instead of reloading the challenge forever. The browser locale and Accept-Language are applied as Chrome language settings rather than per-page emulation, and the browser keeps the host time zone unless one is configured. The bundled Patchright runtime is updated to 1.64.4.
 - Public comment links no longer fail with "Public capability origin is not allowed" when Cognis runs behind a TLS-terminating reverse proxy.
