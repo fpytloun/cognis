@@ -7,23 +7,16 @@ not expose raw OfficeCLI shell execution.
 
 ## Certified runtime
 
-OfficeCLI is an executor-local capability. Cognis currently certifies
-`v1.0.102` only. Unknown versions do not expose Office tools. Runtime
-executor configuration appends the `office_*` tools only after the executor has
-resolved a certified, checksum-verified OfficeCLI runtime. Static API discovery
-may list the curated Office tool schemas for management/documentation, but that
-does not bypass per-executor runtime gating.
-
-Certified assets:
-
-- Linux x64: `officecli-linux-x64`,
-  `d58438a2d701ec68685bb04bb043b546696b1620f141e670eaf438dae5898a66`
-- Linux arm64: `officecli-linux-arm64`,
-  `dedca5682cad211df9c75886936b441475cf7840a8bd6974dcbd2278c7f1d1a1`
-- macOS arm64: `officecli-mac-arm64`,
-  `964b23466549681f5283c922cc535d8914d8d089d453bb5d0a100cec6c5fe206`
-- macOS x64: `officecli-mac-x64`,
-  `99be36950b43782cc0e02ba6be4afe5db3d6b4788f0fb32853f4d3ead5950b78`
+OfficeCLI is an executor-local capability. Cognis certifies exactly one
+release, `OFFICECLI_CERTIFIED_VERSION` in
+`packages/executor/src/cognis/tools/executor/officecli/manifest.py`, together
+with the SHA256 of its Linux and macOS (x64, arm64) assets. Unknown versions do
+not expose Office tools. Runtime executor configuration appends the `office_*`
+tools only after the executor has resolved a certified, checksum-verified
+OfficeCLI runtime. Static API discovery may list the curated Office tool
+schemas for management/documentation, but that does not bypass per-executor
+runtime gating. `Dockerfile.executor` installs the same release and Linux
+checksums into the general executor image.
 
 The runtime resolver checks the platform, version, and SHA256 hash. If the
 certified binary is missing and auto-install is enabled, it downloads only the
@@ -47,11 +40,30 @@ than returning a deleted temporary path. Use `expected_sha256` or
 `expected_base_sha256` to reject stale inputs; hashes are computed over the
 exact materialized bytes.
 
-## Version bump checklist
+## Version bumps
 
-1. Update `OFFICECLI_CERTIFIED_VERSION` and asset checksums in
-   `cognis/tools/executor/officecli/manifest.py`.
-2. Update Docker build checksums in `Dockerfile.executor`.
-3. Re-run installer/manifest/handler tests.
-4. Run gated golden OfficeCLI tests against DOCX/XLSX/PPTX when available.
-5. Document any command-shape or output differences.
+Renovate (`.renovaterc.json`) proposes each new OfficeCLI release as one PR
+that updates the version and every checksum in `manifest.py` and
+`Dockerfile.executor`, using the `# renovate:` annotations next to the pins, and
+merges it on its own once the required checks on `main` pass.
+
+The `OfficeCLI qualification` workflow
+(`.gitea/workflows/officecli-qualification.yml`) is one of those required
+checks. It runs on PRs that touch the pins or the Office tool code, and Gitea
+counts it as passed on PRs it skips. With `COGNIS_OFFICECLI_QUALIFICATION=1` it
+runs `tests/unit/test_officecli_tools.py` and
+`tests/integration/test_officecli_golden.py`, which:
+
+- download the pinned release through the executor installer and check the
+  version, checksum and capability report;
+- drive every Office tool handler against the real binary for DOCX, XLSX and
+  PPTX (create, every read view, get, query, validate, patch with set, add and
+  remove, every render mode) and check the parsed results;
+- download the release asset of every platform in the manifest, macOS
+  included, and compare it with the pinned SHA256;
+- check that `Dockerfile.executor` pins the same version and that its amd64
+  and arm64 checksums match the downloaded release assets.
+
+An unavailable runtime fails the workflow instead of skipping. Merge a bump only
+after the workflow passes; document any command-shape or output differences in
+the PR.

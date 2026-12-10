@@ -64,6 +64,7 @@ from cognis.api.serializers import (
     conversation_to_response,
     session_to_response,
 )
+from cognis.channels.app_contact import working_contact_conversation_ids
 from cognis.core.agent_profiles import resolve_agent_profile
 from cognis.core.app_contact_access import app_contact_binding_id
 from cognis.core.attachment_utils import hydrate_attachment_ref_groups
@@ -646,6 +647,8 @@ async def _conversation_response(
         active_turn_state is not None if has_active_turn is None else has_active_turn
     )
     async with request.app.state.session_factory() as session:
+        if not resolved_has_active_turn:
+            resolved_has_active_turn = bool(await working_contact_conversation_ids(session, [row]))
         if getattr(row, "active_session_id", None):
             active_session = await get_session_row(session, row.active_session_id)
         row_platform_data = getattr(row, "context_data", None) or {}

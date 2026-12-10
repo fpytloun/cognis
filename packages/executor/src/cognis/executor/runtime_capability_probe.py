@@ -59,6 +59,9 @@ _COMMANDS: dict[str, tuple[str, ...]] = {
     "uv": ("uv",),
     "officecli": ("officecli",),
 }
+# OfficeCLI checks for updates on every run unless told not to; a version probe
+# must stay offline like every other OfficeCLI invocation.
+_COMMAND_ENV: dict[str, dict[str, str]] = {"officecli": {"OFFICECLI_SKIP_UPDATE": "1"}}
 
 
 def _status(
@@ -112,6 +115,7 @@ def _command_status(name: str) -> CapabilityStatus:
     try:
         result = subprocess.run(
             (candidates[0], "--version"),
+            env={**os.environ, **_COMMAND_ENV.get(name, {})},
             capture_output=True,
             text=True,
             timeout=0.75,

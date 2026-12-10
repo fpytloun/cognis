@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// Write .br and .gz sidecars next to compressible build outputs so the Python
-// SPA middleware can serve compressed bytes without runtime CPU cost.
+// Write a .br sidecar next to each compressible build output so the Python SPA
+// middleware (cognis/ui_assets.py) serves Brotli without runtime CPU cost.
+// Clients without Brotli get gzip compressed while streaming, so no .gz copy
+// ships in the wheel.
 import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { brotliCompress, constants, gzip } from 'node:zlib';
+import { brotliCompress, constants } from 'node:zlib';
 import { promisify } from 'node:util';
 
 const brotli = promisify(brotliCompress);
-const gz = promisify(gzip);
 
 const COMPRESSIBLE = /\.(?:js|mjs|css|html|json|svg|webmanifest|txt|map|xml|bcmap|wasm)$/i;
 const MIN_BYTES = 1024;
@@ -23,25 +24,15 @@ async function* walk(dir) {
 async function compressFile(path) {
   const source = await readFile(path);
   if (source.length < MIN_BYTES) return [0, 0];
-  const [br, gzipped] = await Promise.all([
-    brotli(source, {
-      params: {
-        [constants.BROTLI_PARAM_QUALITY]: 11,
-        [constants.BROTLI_PARAM_SIZE_HINT]: source.length
-      }
-    }),
-    gz(source, { level: 9 })
-  ]);
-  let written = 0;
-  if (br.length < source.length * 0.95) {
-    await writeFile(`${path}.br`, br);
-    written += 1;
-  }
-  if (gzipped.length < source.length * 0.95) {
-    await writeFile(`${path}.gz`, gzipped);
-    written += 1;
-  }
-  return [source.length, br.length < source.length ? br.length : source.length, written];
+  const br = await brotli(source, {
+    params: {
+      [constants.BROTLI_PARAM_QUALITY]: 11,
+      [constants.BROTLI_PARAM_SIZE_HINT]: source.length
+    }
+  });
+  if (br.length >= source.length * 0.95) return [source.length, source.length, 0];
+  await writeFile(`${path}.br`, br);
+  return [source.length, br.length, 1];
 }
 
 async function main() {

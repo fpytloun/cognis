@@ -2131,7 +2131,9 @@ def create_app(
             managed_channels=managed_channel_service,
             turn_scheduler=turn_scheduler,
             session_cache=session_cache,
+            cluster_signals=cluster_signals,
         )
+        managed_channel_service.set_participant_notifier(app_contact_service.schedule_change)
         channel_delivery.set_app_contact_service(app_contact_service)
         app.state.app_contact_service = app_contact_service
         turn_scheduler.set_channel_delivery_service(channel_delivery)
@@ -2358,6 +2360,7 @@ def create_app(
         await content_lifecycle_rules.stop()
         await content_lifecycle.stop()
         await channel_delivery.stop()
+        await app_contact_service.stop()
         await mcp_oauth_service.shutdown()
         await channel_manager.stop_all()
         await task_queue.stop()
@@ -2517,6 +2520,9 @@ def create_app(
     app.include_router(feedback_router)
     app.include_router(feedback_public_router)
     app.add_exception_handler(FeedbackError, feedback_error_response)
+    from cognis.api.routes.short_links import router as short_links_router
+
+    app.include_router(short_links_router)
     from cognis.api.routes.transfers import router as transfers_router
 
     app.include_router(transfers_router)
@@ -2635,7 +2641,8 @@ def create_app(
                 "Database connection pool exhausted",
                 extra={
                     "extra_data": {
-                        "path": request.url.path,
+                        # The route template: some paths carry bearer link tokens.
+                        "path": getattr(request.scope.get("route"), "path", None),
                         **(pool_snapshot(engine) if engine is not None else {}),
                     }
                 },

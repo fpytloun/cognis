@@ -95,12 +95,18 @@ RUN python -c "import duckdb; c=duckdb.connect(config={'extension_directory':'/o
 
 # The controller must never download runtime assets. Tokenizer data ships in
 # the LiteLLM wheel; the LiteLLM cost map uses its bundled copy; the
-# Hugging Face Hub is disabled. The build fails if bundled encodings are absent.
+# Hugging Face Hub is disabled. The build fails if bundled encodings are absent
+# or if starting the application tries to reach the network (see the script).
 ENV TIKTOKEN_CACHE_DIR=/opt/venv/lib/python3.12/site-packages/litellm/litellm_core_utils/tokenizers \
     CUSTOM_TIKTOKEN_CACHE_DIR=/opt/venv/lib/python3.12/site-packages/litellm/litellm_core_utils/tokenizers \
     LITELLM_LOCAL_MODEL_COST_MAP=True \
     HF_HUB_OFFLINE=1
-RUN python -c "from cognis.offline_runtime import preload_bundled_encodings; preload_bundled_encodings(strict=True)" \
+RUN --network=none \
+    --mount=type=bind,source=docker/check-offline-startup.py,target=/tmp/check-offline-startup.py \
+    mkdir -p /tmp/offline-check/data \
+    && HOME=/tmp/offline-check COGNIS_DATA_DIR=/tmp/offline-check/data PYTHONDONTWRITEBYTECODE=1 \
+        timeout -k 10 600 python /tmp/check-offline-startup.py controller \
+    && rm -rf /tmp/offline-check \
     && find /opt/venv -type d -name __pycache__ -prune -exec rm -rf '{}' +
 
 EXPOSE 8080

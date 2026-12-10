@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { documentLink } from '$lib/share-links';
   import FeedbackHost from '$lib/components/feedback/FeedbackHost.svelte';
   import FeedbackContinuity from '$lib/components/feedback/FeedbackContinuity.svelte';
   import FeedbackIndicator from '$lib/components/feedback/FeedbackIndicator.svelte';
@@ -266,7 +267,7 @@
         {#if canEdit}<Button variant="ghost" size="inline" disabled={busy || loading} onclick={startEdit}><Pencil size={18} />Edit</Button>{/if}
         <DocumentFavoriteButton kind={item.kind} id={item.id} initial={item} showLabel />
         <AttachmentSaveButton filename={item.title || 'artifact'} resolveUrl={async () => (await api.artifacts.signedUrl(item.id, 3600, 'download')).url} class="" label="Download" />
-        <DocumentLinkActions internalUrl={libraryHref(item)} createLink={canMutate ? createPublicLink : undefined} defaultMode={viewEligible(item.format, item.title ?? '') ? 'view' : 'download'} shareLabel="Share link" />
+        <DocumentLinkActions internalUrl={documentLink(item.id)} createLink={canMutate ? createPublicLink : undefined} defaultMode={viewEligible(item.format, item.title ?? '') ? 'view' : 'download'} shareLabel="Share link" />
         {#if !inWindow}<span class="contents" data-menu-close><Button variant="ghost" size="inline" aria-pressed={detailsOpen} onclick={toggleDetails}><Info size={18} />{detailsOpen ? 'Hide details' : 'Show details'}</Button></span>{/if}
         {@render deleteActions('inline')}
       {/snippet}
@@ -340,7 +341,7 @@
           fullscreenOnly={fullscreen || $isRichPhoneViewport}
           onCloseFullscreen={onClose ?? (() => { void goto('/library'); })}
           onCloseViewer={onClose ?? (() => { void goto('/library'); })}
-          internalUrl={libraryHref(item)}
+          internalUrl={documentLink(item.id)}
           standaloneUrl={`${downloadBase}/view${accessorConversationId ? `?${new URLSearchParams({ accessor_conversation_id: accessorConversationId })}` : ''}`}
           pdfUrl={`${downloadBase}/download.pdf${downloadQuery}`} htmlUrl={`${downloadBase}/download.html${downloadQuery}`}
           markdownUrl={['rich', 'markdown'].includes(item.format) ? `${downloadBase}/download.md${downloadQuery}` : ''}

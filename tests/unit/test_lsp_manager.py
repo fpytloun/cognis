@@ -124,7 +124,7 @@ class TestLSPManagerBasic:
     async def test_spawn_cancelled_during_start_closes_unregistered_client(
         self, tmp_path: Path
     ) -> None:
-        """A caller deadline during the handshake must not leak the server."""
+        """A caller cancellation leaves cleanup to the manager, which reaps the server."""
         project = tmp_path / "cancel"
         project.mkdir()
         target = project / "module.py"
@@ -159,6 +159,8 @@ class TestLSPManagerBasic:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+            assert mock_client.close.await_count == 0
+            await manager.cleanup()
 
         assert mock_client.close.await_count >= 1
         assert manager._clients == {}
@@ -299,6 +301,7 @@ class TestLSPManagerBasic:
         server_def = MagicMock()
         server_def.server_id = "ruff"
         server_def.root_markers = ()
+        server_def.tsserver_peer = None
         server_def.language_id.return_value = "python"
         with (
             patch(
@@ -417,6 +420,7 @@ class TestLSPManagerBasic:
         with patch("cognis.tools.executor.lsp.manager.get_servers_for_extension") as mock_servers:
             mock_server = MagicMock()
             mock_server.server_id = "new-server"
+            mock_server.tsserver_peer = None
             mock_server.root_markers = ()
             mock_server.language_id.return_value = "test"
             mock_server.extensions = frozenset({".test"})
@@ -439,6 +443,7 @@ class TestBrokenRetry:
         with patch("cognis.tools.executor.lsp.manager.get_servers_for_extension") as mock_servers:
             mock_server = MagicMock()
             mock_server.server_id = "pyright"
+            mock_server.tsserver_peer = None
             mock_server.root_markers = ()
             mock_servers.return_value = [mock_server]
 
@@ -488,6 +493,7 @@ class TestFirstTouchWait:
         with patch("cognis.tools.executor.lsp.manager.get_servers_for_extension") as mock_servers:
             mock_server = MagicMock()
             mock_server.server_id = "pyright"
+            mock_server.tsserver_peer = None
             mock_server.root_markers = ("pyproject.toml",)
             mock_server.language_id.return_value = "python"
             mock_servers.return_value = [mock_server]
@@ -553,6 +559,7 @@ class TestPrepareAndQuery:
         ):
             mock_server = MagicMock()
             mock_server.server_id = "pyright"
+            mock_server.tsserver_peer = None
             mock_server.root_markers = ()
             mock_server.language_id.return_value = "python"
             mock_servers.return_value = [mock_server]
@@ -605,6 +612,7 @@ class TestPrepareAndQuery:
         ):
             mock_server = MagicMock()
             mock_server.server_id = "pyright"
+            mock_server.tsserver_peer = None
             mock_server.root_markers = ()
             mock_server.language_id.return_value = "python"
             mock_servers.return_value = [mock_server]
@@ -628,9 +636,9 @@ class TestPrepareAndQuery:
         assert manager._cold_clients == set()
 
     @pytest.mark.asyncio()
-    @pytest.mark.parametrize("server_id", ["typescript", "pyright"])
+    @pytest.mark.parametrize("server_id", ["vue-typescript", "typescript", "pyright"])
     @pytest.mark.parametrize("diagnostics_timeout", [False, True])
-    async def test_cold_typescript_waits_for_project_diagnostics_only_once(
+    async def test_cold_tsserver_waits_for_project_diagnostics_only_once(
         self, server_id: str, diagnostics_timeout: bool
     ) -> None:
         manager = LSPManager(enabled=True)
@@ -644,7 +652,7 @@ class TestPrepareAndQuery:
         ):
             assert await manager.prepare_file("/project/a.ts") == [entry]
             assert await manager.prepare_file("/project/a.ts") == [entry]
-        if server_id == "typescript":
+        if server_id == "vue-typescript":
             diagnostics.assert_awaited_once_with(client, entry.uri, entry.version)
         else:
             diagnostics.assert_not_awaited()
@@ -802,6 +810,7 @@ class TestPrepareAndQuery:
         ):
             mock_server = MagicMock()
             mock_server.server_id = "pyright"
+            mock_server.tsserver_peer = None
             mock_server.root_markers = ()
             mock_server.language_id.return_value = "python"
             mock_servers.return_value = [mock_server]

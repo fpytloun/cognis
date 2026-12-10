@@ -73,6 +73,7 @@ RECORDING_ROUTES = {
     "/api/v1/deliverables/share/{token}/download.pdf",
     "/api/v1/deliverables/share/{token}/download.html",
     "/api/v1/deliverables/share/{token}/download.md",
+    "/api/v1/deliverables/share/{token}/download",
     "/api/v1/public/feedback/definition",
     "/api/v1/public/feedback/details",
     "/api/v1/public/feedback/data",
@@ -479,7 +480,7 @@ async def test_library_deliverable_content_counts_for_the_person(content_env):
     assert await _access(factory, recorder) == {("deliverable", deliverable): "person"}
 
 
-@pytest.mark.parametrize("path", ["download.md", "view", "details"])
+@pytest.mark.parametrize("path", ["download.md", "download", "view", "details"])
 async def test_share_link_reads_count_for_link_holders(content_env, path):
     factory, store, http, recorder = content_env
     deliverable = await _deliverable(factory, store)

@@ -347,7 +347,8 @@ async def artifact_revisions(request: Request, artifact_id: str) -> ArtifactRevi
                 is_latest=item.artifact_id == summary.latest_artifact_id,
             )
             for item in await list_artifact_lineage(session, summary.lineage_id)
-            if await _person_may_read_artifact(session, item, user.email)
+            # The same rule as opening one revision: expired revisions cannot be opened.
+            if not _is_expired(item) and await _person_may_read_artifact(session, item, user.email)
         ]
         disabled = await disabled_user_emails(session, (item.author_email for item in revisions))
     for revision in revisions:

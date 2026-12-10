@@ -66,6 +66,27 @@ def test_probes_are_allowlisted_bounded_and_non_mutating(monkeypatch) -> None:
     assert "rm" not in commands
 
 
+def test_officecli_version_probe_skips_its_update_check(monkeypatch, tmp_path: Path) -> None:
+    # OfficeCLI contacts its update server on every run unless OFFICECLI_SKIP_UPDATE=1;
+    # the startup probe runs before configure and must not reach outside services.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "update-checked"
+    fake = bin_dir / "officecli"
+    fake.write_text(
+        '#!/bin/sh\n[ "$OFFICECLI_SKIP_UPDATE" = "1" ] || touch "$UPDATE_MARKER"\necho 1.0.102\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("UPDATE_MARKER", str(marker))
+    monkeypatch.delenv("OFFICECLI_SKIP_UPDATE", raising=False)
+
+    report = collect_runtime_capabilities()
+
+    assert report.officecli.version == "1.0.102"
+    assert not marker.exists()
+
+
 def test_missing_optional_packages_are_installable_or_unavailable(monkeypatch) -> None:
     monkeypatch.setattr(
         "cognis.executor.runtime_capability_probe.importlib.util.find_spec",

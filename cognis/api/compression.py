@@ -2,8 +2,9 @@
 
 Only complete single-message bodies are compressed. Streaming responses
 (SSE, NDJSON, file downloads, proxied streams) pass through untouched so
-compression never delays incremental delivery. Static UI assets are served
-with build-time sidecar encodings by ``cognis.ui_assets.SPAMiddleware``.
+compression never delays incremental delivery. ``cognis.ui_assets.SPAMiddleware``
+sits outside this middleware and encodes static UI assets itself (Brotli
+sidecars, streamed gzip).
 """
 
 from __future__ import annotations

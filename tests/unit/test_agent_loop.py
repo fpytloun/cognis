@@ -16182,6 +16182,8 @@ class _LookupToolRouter:
 
 
 class _ExecutorDispatchingLookupToolRouter:
+    classify = ToolRouter.classify
+
     async def execute(self, *_: object, **kwargs: object) -> ToolResult:
         before_send = kwargs["before_executor_send"]
         after_send = kwargs["after_executor_send"]

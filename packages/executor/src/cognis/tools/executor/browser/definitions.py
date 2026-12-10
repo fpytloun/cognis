@@ -17,6 +17,9 @@ def browser_tool_definitions() -> list[ToolDefinition]:
                 "Use profile_mode='default' unless you specifically need a fresh one-off session. "
                 "When persistent_local mode is used, you may omit profile_id and Cognis will derive a stable site profile automatically. "
                 "For sites that reject headless automation or return a WAF/vendor block, close the blocked session and retry with headless=false when headed mode is available. "
+                "When the site answers with a Cloudflare security check, the call waits for it to clear; "
+                "if the result's challenge.state is 'interactive', click the checkbox once with browser_pointer using challenge.click. "
+                "Sites configured for pacing are browsed at a human pace; an error with site_pacing means stop or wait as it says, never retry through another session. "
                 "Use browser_settings to override per-session behavior such as auto_consent='off' for fragile SSO/login flows."
             ),
             parameters={
@@ -68,12 +71,13 @@ def browser_tool_definitions() -> list[ToolDefinition]:
             source=_SOURCE,
             category="browser",
             read_only=True,
-            timeout_seconds=90,
+            timeout_seconds=150,
         ),
         ToolDefinition(
             name="browser_snapshot",
             description=(
-                "Return a compact structured snapshot of the current browser page, including visibility and editability metadata for interactive elements."
+                "Return a compact structured snapshot of the current browser page, including visibility and editability metadata for interactive elements, "
+                "and the visible child frames with their boxes for browser_pointer frame_index."
             ),
             parameters={
                 "type": "object",
@@ -281,7 +285,11 @@ def browser_tool_definitions() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="browser_click",
-            description="Click an element by exact ref or by selector. Selector mode fails if multiple viable candidates match.",
+            description=(
+                "Click an element by exact ref or by CSS selector. A selector may name any visible element, "
+                "including icon buttons without a button role; it fails if multiple visible elements match. "
+                "For canvas viewers, cross-origin frames or exact positions use browser_pointer."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -610,6 +618,61 @@ def browser_tool_definitions() -> list[ToolDefinition]:
             timeout_seconds=60,
         ),
         ToolDefinition(
+            name="browser_pointer",
+            description=(
+                "Use the mouse like a person: move, click, double_click, right_click, wheel or drag "
+                "with a human-like path. Coordinates are CSS pixels relative to the target's top-left "
+                "corner when ref, selector or frame_index is given (frame_index from browser_snapshot "
+                "frames, which reaches cross-origin frames such as a security-check widget), otherwise "
+                "relative to the viewport. Without x/y the target's center is used. Use wheel to zoom "
+                "and drag to pan image viewers."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "move",
+                            "click",
+                            "double_click",
+                            "right_click",
+                            "wheel",
+                            "drag",
+                        ],
+                    },
+                    "ref": {"type": "string"},
+                    "selector": {"type": "string"},
+                    "frame_index": {"type": "integer"},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "to_x": {"type": "number", "description": "Drag end, same origin as x."},
+                    "to_y": {"type": "number", "description": "Drag end, same origin as y."},
+                    "delta_x": {"type": "number", "description": "Wheel pixels."},
+                    "delta_y": {
+                        "type": "number",
+                        "description": "Wheel pixels; negative scrolls up, which zooms in most viewers.",
+                    },
+                    "intensity": {
+                        "type": "string",
+                        "enum": ["off", "low", "medium", "high"],
+                        "description": "Movement humanization intensity; defaults to the executor setting.",
+                    },
+                    "wait_after_ms": {
+                        "type": "integer",
+                        "description": "Optional delay after the action, in milliseconds.",
+                    },
+                },
+                "required": ["session_id", "action"],
+            },
+            source=_SOURCE,
+            category="browser",
+            read_only=False,
+            non_bypassable=True,
+            timeout_seconds=90,
+        ),
+        ToolDefinition(
             name="browser_press",
             description="Press a keyboard key or type text/value_ref into the currently focused element or frame.",
             parameters={
@@ -669,10 +732,36 @@ def browser_tool_definitions() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="browser_screenshot",
-            description="Capture a screenshot of the current page as an attachment artifact.",
+            description=(
+                "Capture the visible page, one element, a clip region or the full page. "
+                "By default the image is attached to this conversation. output='file' saves it on the "
+                "executor and returns only its path and size, so a scan region can be handed to a worker "
+                "to read without spending this conversation's image budget."
+            ),
             parameters={
                 "type": "object",
-                "properties": {"session_id": {"type": "string"}},
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "ref": {"type": "string", "description": "Capture this element."},
+                    "selector": {"type": "string", "description": "Capture this element."},
+                    "clip": {
+                        "type": "object",
+                        "description": "Viewport region in CSS pixels.",
+                        "properties": {
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                            "width": {"type": "number"},
+                            "height": {"type": "number"},
+                        },
+                        "required": ["x", "y", "width", "height"],
+                    },
+                    "full_page": {"type": "boolean"},
+                    "output": {
+                        "type": "string",
+                        "enum": ["attachment", "file"],
+                        "description": "attachment (default) or file.",
+                    },
+                },
                 "required": ["session_id"],
             },
             source=_SOURCE,

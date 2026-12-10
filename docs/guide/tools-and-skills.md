@@ -128,7 +128,8 @@ ordinary Intaris evaluation/approval context. Intaris may allow, escalate, or
 deny the call under its normal policy; the tool does not grant itself approval.
 
 The optional limits are clamped to executor bounds: `wall_seconds` defaults to
-120 seconds and has a 300-second maximum; `max_calls` defaults to 50 and is
+300 seconds and has a 3600-second maximum, the same as a foreground `bash`
+command; `max_calls` defaults to 50 and is
 capped at 200 (executors built before this change cap it at 50); `concurrency` defaults to and is capped at 4; and `output_bytes` defaults
 to and is capped at 1 MiB. `max_calls` and `concurrency` bound nested calls; the
 wall-time budget pauses while a nested call awaits approval. When the effective
@@ -295,8 +296,9 @@ Orchestration tools with a `wait` argument (`delegate`, `agent_conversation_*`)
 run joined from Python: an omitted `wait` means `wait=true`, and `wait=false`
 fails with `program_async_orchestration_unavailable` because an asynchronous
 spawn would have to end the parent turn while the cell is still running. A
-joined child counts against the cell's active-time budget (300 seconds at
-most), so start long delegations directly rather than from Python. Task and
+joined child counts against the cell's active-time budget (`wall_seconds`)
+and each nested call has its own 300-second deadline, so start long
+delegations directly rather than from Python. Task and
 workflow tools such as `create_task` queue background work and return its ID,
 exactly as they do when called directly.
 
@@ -686,7 +688,7 @@ The `cognis-tool` block is TOML; unknown keys are rejected:
 | `parameters`, `output_schema` | JSON Schema 2020-12 as TOML tables. Arguments are validated before dispatch; the single emitted value is validated against `output_schema`. |
 | `tools` | Nested tools the program may call: canonical IDs (`builtin:data_sql`) or MCP selectors `{ mcp_tool, server }` with a server-name glob, bound to the calling user's MCP tool at call time. A selector that matches two servers fails the call. Skill tools cannot be nested. |
 | `assets` | Text assets of the skill passed to the program as `inputs["_assets"][<filename>]`. |
-| `limits` | `wall_seconds` (≤ 300), `max_calls` (≤ 200), `concurrency` (≤ 4), `output_bytes` (≤ 1 MiB). |
+| `limits` | `wall_seconds` (≤ 3600, default 120), `max_calls` (≤ 200), `concurrency` (≤ 4), `output_bytes` (≤ 1 MiB). |
 | `credentials` | `{ env, id, field }`: the credential `id` from the user's credential store, its payload `field`, and the environment variable the code reads. |
 | `network` | Hosts the code contacts. Shown to Intaris with the outer call; not enforced. |
 

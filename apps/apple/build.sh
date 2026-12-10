@@ -40,7 +40,24 @@ test -d "$FRAMEWORK"
 rsync -a --delete "$FRAMEWORK/" "$APP/Contents/Frameworks/Sparkle.framework/"
 mkdir -p "$APP/Contents/Resources/Licenses"
 cp "$ROOT/apps/apple/.build/artifacts/sparkle/Sparkle/LICENSE" "$APP/Contents/Resources/Licenses/Sparkle.txt"
-cp "$BIN/CognisCompanion" "$APP/Contents/MacOS/Cognis"
+EXECUTABLE="$APP/Contents/MacOS/Cognis"
+cp "$BIN/CognisCompanion" "$EXECUTABLE"
+# SwiftPM can add its build toolchain to LC_RPATH ahead of the bundled Sparkle.
+SWIFT_BIN="$(xcrun --find swift)"
+TOOLCHAIN_RPATHS="$(otool -l "$EXECUTABLE" | awk -v prefix="${SWIFT_BIN%/bin/swift}/lib/swift" '
+  $1 == "cmd" { runpath = ($2 == "LC_RPATH") }
+  runpath && $1 == "path" {
+    sub(/^[[:space:]]*path /, "")
+    sub(/ \(offset [0-9]+\)$/, "")
+    if (index($0, prefix) == 1 && /\/macosx$/) print
+    runpath = 0
+  }
+' | sort -u)"
+while IFS= read -r runpath; do
+  if [[ -n "$runpath" ]]; then
+    install_name_tool -delete_rpath "$runpath" "$EXECUTABLE"
+  fi
+done <<< "$TOOLCHAIN_RPATHS"
 # Delete stale resources only within this generated bundle.
 rsync -a --delete ui/build-apple/ "$APP/Contents/Resources/Web/"
 python3 apps/apple/verify_web.py "$APP/Contents/Resources/Web" "$APP/Contents/Resources/WebAssets.json"

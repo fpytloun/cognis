@@ -197,6 +197,48 @@ def test_deliverable_private_and_signed_short_links_follow_real_auth_middleware(
         assert client.get(public_path).status_code == 200
 
 
+def test_signed_artifact_document_link_opens_without_a_session(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    import dataclasses
+
+    from cognis.store.models import ArtifactRecordRow
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+        store = app.state.artifact_store
+        store._config = dataclasses.replace(store._config, base_url="http://testserver")  # noqa: SLF001
+        artifact_id = "art_" + "5" * 32
+
+        async def _seed() -> None:
+            await store.async_save("artifacts", artifact_id, "notes.txt", b"shared", "text/plain")
+            async with app.state.session_factory() as session:
+                await create_user(
+                    session, email="owner@example.com", name="Owner", password_hash="!"
+                )
+                session.add(
+                    ArtifactRecordRow(
+                        artifact_id=artifact_id,
+                        namespace="artifacts",
+                        object_id=artifact_id,
+                        filename="notes.txt",
+                        owner_email="owner@example.com",
+                        mime_type="text/plain",
+                        size_bytes=6,
+                        status="attached",
+                        lineage_id=artifact_id,
+                    )
+                )
+                await session.commit()
+
+        client.portal.call(_seed)
+        url = store.get_document_link_url(artifact_id, ttl_seconds=600, mode="download")
+        response = client.get(urlsplit(url).path)
+        assert response.status_code == 200, response.text
+        assert response.content == b"shared"
+        assert client.get("/api/v1/artifacts/latest/" + artifact_id + "/view").status_code != 401
+
+
 @pytest.mark.parametrize(
     "path",
     [

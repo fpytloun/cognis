@@ -1312,6 +1312,16 @@ async def public_deliverable_markdown_download(request: Request, token: str) -> 
     return _markdown_response(row, cache_control="no-store")
 
 
+@router.get("/share/{token}/download")
+async def public_deliverable_download(request: Request, token: str) -> Response:
+    """Download a shared deliverable in its own format: Markdown or an offline page."""
+
+    row = await _shared_deliverable(request, token)
+    if row.format == "markdown":
+        return _markdown_response(row, cache_control="no-store")
+    return await _single_html_response(request, row, cache_control="no-store")
+
+
 async def _shared_deliverable(request: Request, token: str) -> DeliverableRow:
     try:
         deliverable_id, _expires_at = verify_deliverable_share_token(

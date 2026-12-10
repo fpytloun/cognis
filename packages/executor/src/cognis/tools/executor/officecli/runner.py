@@ -24,6 +24,7 @@ class OfficeCliCommandResult:
     json_data: Any | None = None
     json_error: str | None = None
     timed_out: bool = False
+    stdout_truncated: bool = False
 
 
 async def run_officecli(
@@ -70,6 +71,7 @@ async def run_officecli(
         if cleanup is not None:
             cleanup.cleanup()
     stdout = _decode(stdout_b)
+    stdout_truncated = len(stdout_b) > _MAX_OUTPUT_BYTES
     stderr = _truncate(_decode(stderr_b))
     json_data = None
     json_error = None
@@ -85,6 +87,7 @@ async def run_officecli(
         stderr=stderr,
         json_data=json_data,
         json_error=json_error,
+        stdout_truncated=stdout_truncated,
     )
 
 

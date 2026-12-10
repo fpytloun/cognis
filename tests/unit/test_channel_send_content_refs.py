@@ -745,7 +745,7 @@ async def test_external_receipt_lists_only_files_the_recipient_received(env, mon
     assert receipt["attachments_delivered"] is True
     assert [item["artifact_id"] for item in receipt["attachments"]] == [pdf.deliverable_id]
     # The fallback is a link in the text the recipient received.
-    assert "As link: https://cognis.test/api/v1/deliverables/s/" in receipt["content"]
+    assert "As link: https://cognis.test/s/" in receipt["content"]
 
 
 async def test_repeated_deliverable_ref_is_refused_before_enqueue(env):
@@ -806,7 +806,7 @@ async def test_external_deliverable_falls_back_to_a_signed_view_link(env, monkey
     assert message.media == []
     text, link = message.content.split("\n\nProduct comparison: ")
     assert text == "Here it is"
-    assert link.startswith("https://cognis.test/api/v1/deliverables/s/")
+    assert link.startswith("https://cognis.test/s/")
     assert ".md" not in message.content
 
 

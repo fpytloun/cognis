@@ -502,6 +502,21 @@ Queries do not wait for diagnostics. A freshly spawned server is given a
 bounded wait for its project-loading progress so the first query is not
 answered from a partial program.
 
+TypeScript and JavaScript files use TypeScript 7's own language server
+(`tsc --lsp --stdio`). A `tsc` on PATH is used only when it reports the pinned
+TypeScript version; otherwise the executor runs its pinned install, and when
+that is missing and automatic install is off it logs that TypeScript is
+unavailable. TypeScript 7 reports diagnostics only on request, so the executor
+pulls them (`textDocument/diagnostic`) for servers that advertise it.
+
+`.vue` files use two servers, as the Vue language tools document for editors
+other than VS Code: `@vue/language-server` for templates and Vue structure, and
+typescript-language-server with TypeScript 6 and `@vue/typescript-plugin` for
+script and template TypeScript. The executor forwards the Vue server's
+`tsserver/request` notifications to that tsserver and returns the replies as
+`tsserver/response`. Both run only from their pinned installs, because
+TypeScript 7 has no tsserver plugins and no library API.
+
 ### Metrics
 
 Executors have no metrics endpoint. LSP facts travel as bounded fields in
@@ -519,8 +534,32 @@ Label values are validated against fixed enums; paths, symbols, queries, URIs,
 server identifiers, and error text never become labels.
 
 Real-server smoke tests live in `tests/integration/test_lsp_real_servers.py`
-(`-m lsp_real`). They use pyright, typescript-language-server, and gopls from
-PATH or the LSP cache and skip per server when unavailable.
+(`-m lsp_real`). They use pyright, TypeScript, the Vue servers, gopls and
+yaml-language-server from PATH or the LSP cache and skip per server when
+unavailable. With
+`COGNIS_LSP_QUALIFICATION=1`, as in the `LSP qualification` workflow, they
+install every pinned server through the executor installer into an empty
+cache, check the installed versions and that the development image pins the
+same versions of the servers it preinstalls, and fail instead of skipping.
+Only pyright, TypeScript (including JavaScript files), Vue, gopls and
+yaml-language-server get behavioral smoke tests; the other servers are checked for a successful install at the
+pinned version only. The workflow is a required check for PR merges into
+`main`; it runs on PRs that change the pins or the LSP code, and Gitea counts
+it as passed on PRs it skips. yaml-language-server 2 needs Node.js
+22.13 or newer on executors that install it themselves.
+
+Renovate proposes pin updates in grouped PRs and merges them on its own once
+the required checks pass: minor and patch updates of every server, and major
+updates of the servers with behavioral smoke tests. Other majors wait for a
+manual merge. Renovate holds only the TypeScript behind the Vue servers
+(`typescript-tsserver` in `servers.py`) below 7, for the reason above. The
+development image ships both pinned Vue servers, including when a volume
+is mounted over the executor home. Other images install them into the LSP
+cache on first use if automatic installation is enabled. The LSP cache is
+keyed by every pinned spec, so an
+executor installs a changed pin afresh. An executor with automatic install
+disabled does not use an install cached for an earlier pin; provide the server
+on PATH or let it install once with network access.
 `tests/benchmarks/lsp_navigation/run_benchmark.py` measures compact output
 versus raw protocol JSON and cold/warm latency for a fixed set of navigation
 tasks on this repository; the last stored report sits next to it.
@@ -621,12 +660,42 @@ In `Settings -> Executors`, the browser section stores executor config like:
     "wait_until": "domcontentloaded",
     "network_idle_after_dom_seconds": 3,
     "stealth_enabled": false,
-    "realistic_user_agent": true,
-    "default_timezone_id": "UTC",
-    "default_accept_language": "en-US,en;q=0.9"
+    "realistic_user_agent": true
   }
 }
 ```
+
+The browser uses the host's language and time zone by default, which keeps
+them consistent with the executor's IP address. `locale` and
+`default_accept_language` (for example `cs-CZ` and `cs-CZ,cs,en`) become Chrome's
+own language settings; Cognis does not emulate a locale per page, because
+Cloudflare rejects challenges solved under locale emulation in persistent
+profiles. `timezone_id` (or `default_timezone_id` with stealth enabled)
+emulates a time zone; pick one that matches the egress IP, because a mismatch
+turns silent Cloudflare checks into interactive ones.
+
+`extra_args` adds Chrome switches to every browser launch on that executor. Use
+it for host-specific settings such as GPU acceleration. Under Xvfb, Chrome
+falls back to software rendering, so WebGL is unavailable (or reports a
+software renderer such as SwiftShader or llvmpipe). A desktop browser without
+hardware WebGL is unusual. On a Linux host with an Intel or AMD GPU and Mesa
+Vulkan drivers, the executor user needs access to the render node (for example
+membership in the `render` group, which takes effect only for processes started
+after it was granted), and Chrome needs ANGLE on Vulkan:
+
+```json
+{
+  "browser": {
+    "extra_args": [
+      "--use-angle=vulkan",
+      "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"
+    ]
+  }
+}
+```
+
+Check the result on `chrome://gpu` or with the `WEBGL_debug_renderer_info`
+extension: the WebGL renderer should name the GPU (`ANGLE (Intel, Vulkan ...)`).
 
 The recommended human-like setup for a sticky local executor is:
 
@@ -639,6 +708,70 @@ The recommended human-like setup for a sticky local executor is:
 This recommended setup keeps cookies, local storage, and other profile state in a local browser
 user data directory on that executor. It is best for sites that are hostile to
 clean ephemeral contexts, but it is explicitly executor-local.
+
+### Security checks and viewers
+
+When a page answers with a Cloudflare security check, `browser_open` waits up
+to 20 seconds for it to clear on its own. If the check asks for the
+human-verification checkbox, the result's `challenge.state` is `interactive`
+and `challenge.click` holds `browser_pointer` arguments for it; the clearance
+cookie then stays in the persistent site profile.
+
+`browser_pointer` moves, clicks, double-clicks, scrolls the wheel and drags at
+viewport coordinates or relative to an element or a frame from
+`browser_snapshot.frames` (which includes cross-origin frames). Use it to zoom
+and pan canvas image viewers. `browser_screenshot` captures an element or a
+`clip` region; `output = "file"` saves the PNG under `browser-captures/` next
+to the profile directory and returns only its path, so a coordinator can hand
+the capture to a worker without the image entering its own conversation.
+
+### Site pacing
+
+Sites that throttle or block heavy use, such as digital archive reading rooms,
+can be browsed at a human pace. List them in `site_pacing`:
+
+```json
+{
+  "browser": {
+    "site_pacing": {
+      "defaults": {"min_action_interval_seconds": 8},
+      "sites": {
+        "archive.example.org": {},
+        "images.example.net": {"daily_image_mb": 80}
+      }
+    }
+  }
+}
+```
+
+A site key matches the host and its subdomains. Each site has one active
+browser session at a time across all agents. Once a session has opened or
+acted on a paced site, its later navigations into that site are admitted by
+the same rules. Settings and defaults:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `min_action_interval_seconds` | 8 | Minimum time between navigations, clicks, key presses, scrolls and pointer actions on the site |
+| `max_wait_seconds` | 30 | Longer waits are returned as `site_paced` with `retry_after_seconds` instead of sleeping |
+| `image_mb_per_minute` | 2 | Sustained image download rate; image requests wait above it |
+| `image_burst_mb` | 6 | Images that can load at once, for example one page of tiles |
+| `daily_image_mb` | 150 | Image bytes per day; no new image request starts once it is reached (a file already downloading may finish above it; cached images do not count) |
+| `daily_page_loads` | 300 | Page loads per day |
+| `block_cooldown_minutes` | 1440 | Pause after HTTP 403 for a page or image |
+| `rate_limit_cooldown_minutes` | 30 | Pause after HTTP 429 or 503 without `Retry-After` |
+| `overload_cooldown_minutes` | 360 | Pause after the page shows an overload notice |
+| `overload_patterns` | Czech and English notices about mass downloading and blocking | Case-insensitive regular expressions matched against page text |
+| `image_cache` | true | Serve images already loaded in the same persistent profile from a local cache (not for ephemeral sessions or responses marked `no-store`/`no-cache`) |
+| `image_cache_mb` | 500 | Cache size per site; cached images expire after 30 days |
+
+Refusals are tool errors with a `site_pacing` object (`site_paced`,
+`site_busy`, `site_backoff_active`, `site_daily_limit_reached`). Daily budgets
+reset at local midnight. Cooldowns and counters are kept in
+`browser-sites/site-state.json` next to the profile directory; delete a site's
+entry there to lift a cooldown by hand. Only sessions that work on a paced
+site route their requests; Chrome skips its HTTP cache in those sessions (as
+it already does whenever Patchright injects the cookie-consent or hardening
+scripts), and sessions on other sites are not affected.
 
 Browser fetches use short-lived ephemeral sessions and separate web settings:
 `web.browser_fetch.session_idle_seconds`, `navigation_timeout_seconds`,
@@ -703,9 +836,8 @@ context also gets:
   and host platform; configured browser channels retain the selected browser's
   native coherent UA (turn the bundled-browser override off with
   `realistic_user_agent = false`)
-- `Accept-Language: en-US,en;q=0.9` (override via `default_accept_language`)
-- `timezone_id = "UTC"` when no `timezone_id` is configured (override via
-  `default_timezone_id`)
+- `default_timezone_id` emulation when it is set and no `timezone_id` is
+  configured; otherwise the host time zone
 
 Honest disclaimer: stealth helps against the JavaScript-detection layer
 (`navigator.webdriver`, plugin/codec lists, WebGL vendor, canvas, etc.) but
@@ -739,7 +871,7 @@ navigation links such as privacy, terms, cookie-policy, documentation, and
 "learn more" links.
 
 **Input humanizer** (`humanize_input`, `humanize_intensity`). `browser_click`,
-`browser_fill`, and `browser_type` move the mouse along Bezier paths and
+`browser_pointer`, `browser_fill`, and `browser_type` move the mouse along Bezier paths and
 emit per-key delays sampled from a normal distribution, defeating naive
 trajectory-based bot detection. Default intensity is `"low"` (~150 ms
 overhead). Each call may override with an `intensity` argument: `off`, `low`,
@@ -998,12 +1130,12 @@ before it accepts tool calls.
 
 ## Running as a Docker container
 
-The published executor image is `ghcr.io/fpytloun/cognis-executor`.
+The published executor image is `ghcr.io/cognisrun/cognis-executor`.
 
 | Tag | Use |
 |---|---|
 | `latest`, `general` | Recommended normal image. Includes Patchright with Chrome, document tools, MCP prerequisites, Git, `uvx`, `npx`, and common shell utilities. |
-| `minimal` | Reduced system image for constrained deployments. It does not include browser, document, Git, Node, or `uvx` system tooling. |
+| `minimal` | Reduced system image for constrained deployments. It includes `uv` and `uvx`, but no browser, document, Git, or Node tooling. |
 | `development` | The general image plus preinstalled language servers, Ruff, Prettier, Clangd, and ShellCheck. |
 
 Release tags follow the same pattern: `<version>`, `<version>-minimal`,
@@ -1026,7 +1158,7 @@ docker run -d \
   -v cognis-executor-home:/home/cognis \
   -e COGNIS_CONTROLLER_URL=ws://localhost:8080/api/executor/ws \
   -e COGNIS_EXECUTOR_TOKEN=eyJ... \
-  ghcr.io/fpytloun/cognis-executor:latest
+  ghcr.io/cognisrun/cognis-executor:latest
 ```
 
 For production or any non-local controller, use `wss://`:
@@ -1037,10 +1169,16 @@ docker run -d \
   -v cognis-executor-home:/home/cognis \
   -e COGNIS_CONTROLLER_URL=wss://cognis.example.com/api/executor/ws \
   -e COGNIS_EXECUTOR_TOKEN=eyJ... \
-  ghcr.io/fpytloun/cognis-executor:latest
+  ghcr.io/cognisrun/cognis-executor:latest
 ```
 
 The image starts through `tini`, so Kubernetes and Docker `SIGTERM` shutdowns are forwarded correctly and orphaned browser, LSP, MCP, and shell subprocesses are reaped.
+
+The images start and register without downloading anything. Language servers,
+OfficeCLI, browsers, MCP server packages and Python dependencies of skills are
+downloaded only when the executor configuration allows it. See
+[Network access of the production images](deployment.md#executor-images) for
+the setting that controls each download and its default in every image variant.
 
 ### Persistent home directory
 
@@ -1062,7 +1200,7 @@ docker run \
   --user 0:0 \
   -e COGNIS_EXECUTOR_ENABLE_SUDO=1 \
   ...
-  ghcr.io/fpytloun/cognis-executor:latest
+  ghcr.io/cognisrun/cognis-executor:latest
 ```
 
 Both settings are required. The entrypoint validates a temporary sudoers
@@ -1093,7 +1231,7 @@ Minimal Kubernetes container example:
 ```yaml
 containers:
   - name: executor
-    image: ghcr.io/fpytloun/cognis-executor:latest
+    image: ghcr.io/cognisrun/cognis-executor:latest
     env:
       - name: COGNIS_CONTROLLER_URL
         value: wss://cognis.example.com/api/executor/ws

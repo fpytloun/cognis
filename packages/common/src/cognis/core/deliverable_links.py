@@ -60,7 +60,8 @@ def signed_deliverable_view_link(
     if expires_at < now:
         raise DeliverableShareUnavailable("share link has expired")
     token = _sign_share_token(secret, deliverable_id, expires_at)
-    short_url = f"{resolved_base_url}/api/v1/deliverables/s/{quote(token, safe='')}"
+    # Every public link starts with /s/; /api/v1/deliverables/s/ keeps serving older links.
+    short_url = f"{resolved_base_url}/s/{quote(token, safe='')}"
     return DeliverableViewLink(
         url=short_url,
         expires_at=datetime.fromtimestamp(expires_at, tz=UTC),

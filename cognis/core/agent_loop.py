@@ -22098,6 +22098,7 @@ class AgentLoop:
                 )
             managed_channel_service = None
             managed_channel_observer = None
+            channel_binding_id: str | None = None
             held_context_token = None
             held_context_messages: list[dict[str, Any]] = []
             if link.kind == "channel":
@@ -22139,6 +22140,7 @@ class AgentLoop:
                         is_error=True,
                     )
                 binding_id, binding_version = prepared
+                channel_binding_id = binding_id
                 managed_channel_observer = managed_channel_service.observer(
                     binding_id=binding_id,
                     binding_version=binding_version,
@@ -22208,6 +22210,9 @@ class AgentLoop:
                 if wait:
                     _register_managed_join_handoff(link, admitted_turn_id)
                 await _publish_managed_conversation_progress(link)
+                if managed_channel_service is not None and channel_binding_id is not None:
+                    # The channel participant sees the agent start answering.
+                    managed_channel_service.notify_participant(channel_binding_id)
 
             durable_admission_guard = None
             if waiting_signal is not None and resume_request_id is not None:
@@ -27627,6 +27632,7 @@ class AgentLoop:
                         "call_id": tc.call_id,
                         "tool_name": tc.name,
                         "dispatch_state": "pending",
+                        **({"send_fence": True} if self._dispatch_send_fenced(ctx, tc) else {}),
                     }
                 ],
             )
@@ -29347,6 +29353,27 @@ class AgentLoop:
                 if not future.done():
                     future.set_result(value)
         return value.model_dump(mode="json")
+
+    def _dispatch_send_fenced(self, ctx: StepContext, tc: ToolCall) -> bool:
+        """Whether this call can run only after its dispatch binding commits.
+
+        Only the router's remote path for executor-native tools passes the
+        dispatch fence to the transport on every attempt. Local handlers,
+        name-routed controller tools and controller-side OAuth MCP calls run
+        without it. A target executor or a refreshed active connection is
+        always a WebSocket transport, so the step's own connection decides.
+        """
+        from cognis.core.tool_router import ToolRoute
+
+        registry = self._get_classified_tool_registry(ctx, self._get_tool_registry(ctx))
+        registered = registry.get(tc.name) if registry is not None else None
+        return (
+            registered is not None
+            and registered.handler is None
+            and registered.definition.source.type == "executor"
+            and self.tool_router.classify(tc.name, registry) is ToolRoute.LOCAL
+            and getattr(self._get_executor(ctx), "binds_dispatch_before_send", False) is True
+        )
 
     @staticmethod
     async def _bind_tool_dispatch_fence(

@@ -36,7 +36,7 @@ def test_chart_defaults_to_explicit_controller_image_tag() -> None:
     values = yaml.safe_load((root / "deploy/helm/cognis/values.yaml").read_text(encoding="utf-8"))
     # A Mac-only version advance does not publish a new controller image.
     assert chart["appVersion"] == f"v{Version(chart['appVersion'].removeprefix('v'))}"
-    assert values["image"]["repository"] == "ghcr.io/fpytloun/cognis"
+    assert values["image"]["repository"] == "ghcr.io/cognisrun/cognis"
     assert values["image"]["tag"] == ""
     helpers = (root / "deploy/helm/cognis/templates/_helpers.tpl").read_text(encoding="utf-8")
     image_helper = helpers.split('{{- define "cognis.image" -}}', 1)[1].split("{{- end }}", 1)[0]

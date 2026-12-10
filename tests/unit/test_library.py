@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from cognis.api.authentication import AuthenticatedUser
 from cognis.api.routes.deliverables import router as deliverables_router
 from cognis.api.routes.library import router
+from cognis.api.routes.short_links import router as short_links_router
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.store.content_trash_schema import mark_chat_attachments_backfilled_if_new
 from cognis.store.database import create_engine, create_session_factory
@@ -124,6 +125,7 @@ async def library_app(tmp_path: Path):
     app.state.ids = ids
     app.include_router(router)
     app.include_router(deliverables_router)
+    app.include_router(short_links_router)
 
     @app.middleware("http")
     async def identity(request: Request, call_next):

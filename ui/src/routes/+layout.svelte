@@ -33,7 +33,7 @@
     const unwatch = wsClient.watchDocument(viewId, id, mode, accessorConversationId);
     return () => { unwatch(); unsubscribe(); };
   });
-  const publicFeedback = $derived($page.url.pathname === '/feedback');
+  const publicFeedback = $derived($page.url.pathname === '/feedback' || $page.url.pathname.startsWith('/s/'));
   let mounted = $state(false);
   onMount(() => { mounted = true; });
   beforeNavigate((navigation) => {

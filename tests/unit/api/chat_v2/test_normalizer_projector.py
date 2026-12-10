@@ -998,6 +998,56 @@ def test_turn_initiated_system_notice_precedes_follow_up_activity_in_canonical_h
     assert projection.timeline.items[0].sort_key < projection.timeline.items[1].sort_key
 
 
+def test_goal_notices_project_their_goal_details() -> None:
+    turn_goal = {
+        "condition": "all tests pass",
+        "status": "active",
+        "turn": 2,
+        "max_turns": 5,
+        "decision": "revise",
+        "feedback": "Fix test_b, then rerun the suite.",
+    }
+    outcome_goal = {**turn_goal, "status": "met", "decision": "approved", "feedback": None}
+    raw_events = [
+        RawSessionEvent(
+            store_id="intaris",
+            session_id="sess_goal",
+            seq=1,
+            type="system_message",
+            data={
+                "notice_id": "turn-init:fup_goal",
+                "kind": "turn_initiated",
+                "scope": "turn",
+                "turn_id": "turn_goal",
+                "content": "Turn initiated by goal: all tests pass",
+                "goal": turn_goal,
+            },
+        ),
+        RawSessionEvent(
+            store_id="intaris",
+            session_id="sess_goal",
+            seq=2,
+            type="lifecycle",
+            data={
+                "event": "system_notice",
+                "message": "Goal met: all tests pass",
+                "content": "Goal met: all tests pass",
+                "kind": "goal",
+                "notice_id": "goal:met:turn_goal",
+                "goal_status": "met",
+                "goal": outcome_goal,
+            },
+        ),
+    ]
+
+    projection = project_timeline(normalize_session_events(raw_events).events)
+
+    assert [item.model_dump(mode="json")["goal"] for item in projection.timeline.items] == [
+        turn_goal,
+        outcome_goal,
+    ]
+
+
 def test_turn_initiated_system_notice_precedes_follow_up_failure() -> None:
     raw_events = [
         RawSessionEvent(

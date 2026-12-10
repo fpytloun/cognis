@@ -93,6 +93,41 @@ describe('ChatV2TimelineItemRenderer shared presentation boundary', () => {
     expect(screen.queryByTestId('task-outcome-card')).toBeNull();
   });
 
+  it('renders a goal turn as a Goal card whose summary and details show the evaluator feedback', async () => {
+    const feedback = 'Open image 308 via the finding aid, then check the parish index for siblings.';
+    render(ChatV2TimelineItemRenderer, {
+      item: { ...message('system', 'Turn initiated by goal: research the line [truncated]'),
+        notice_kind: 'turn_initiated',
+        goal: { condition: 'Research the line and its siblings until you are blocked.', status: 'active',
+          turn: 3, max_turns: 5, decision: 'revise', feedback } },
+      scope,
+    });
+    const card = screen.getByRole('region', { name: 'Goal' });
+    expect(card.textContent).toContain('turn 3/5');
+    expect(screen.getByRole('status').textContent?.trim()).toBe('Not met yet');
+    expect(card.textContent).toContain(feedback);
+    expect(card.textContent).not.toContain('[truncated]');
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand' }));
+    expect(screen.getByText('Evaluator feedback')).toBeTruthy();
+    expect(screen.getByText('Research the line and its siblings until you are blocked.')).toBeTruthy();
+  });
+
+  it('renders a goal outcome with what happened and the last feedback in its details', async () => {
+    render(ChatV2TimelineItemRenderer, {
+      item: { ...message('system', 'Goal paused because the turn was stopped. Use /goal resume to continue.'),
+        notice_kind: 'goal',
+        goal: { condition: 'All tests pass.', status: 'paused', turn: 2, max_turns: 5,
+          decision: 'revise', feedback: 'Fix test_b.' } },
+      scope,
+    });
+    expect(screen.getByRole('status').textContent?.trim()).toBe('Paused');
+    const card = screen.getByRole('region', { name: 'Goal' });
+    expect(card.textContent).toContain('Goal paused because the turn was stopped.');
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand' }));
+    expect(screen.getByText('Last evaluator feedback')).toBeTruthy();
+    expect(screen.getByText('Fix test_b.')).toBeTruthy();
+  });
+
   it('renders task handling as a clickable row, without a generic boundary or card', () => {
     render(ChatV2TimelineItemRenderer, {
       item: { ...message('system', 'Handling task: Daily brief (failed)'),

@@ -6,8 +6,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_IMAGES = {
-    "mnemory": "ghcr.io/fpytloun/mnemory:latest",
-    "intaris": "ghcr.io/fpytloun/intaris:latest",
+    "mnemory": "ghcr.io/cognisrun/mnemory:latest",
+    "intaris": "ghcr.io/cognisrun/intaris:latest",
 }
 RELEVANT_DOCS = (
     ROOT / "README.md",
@@ -37,7 +37,7 @@ def test_published_compose_uses_the_same_release_tag_and_native_platform() -> No
     compose = yaml.safe_load((ROOT / "compose.published.yml").read_text(encoding="utf-8"))
     for service in ("cognis", "cognis-executor"):
         config = compose["services"][service]
-        assert config["image"].startswith(f"ghcr.io/fpytloun/{service}:${{COGNIS_IMAGE_TAG:")
+        assert config["image"].startswith(f"ghcr.io/cognisrun/{service}:${{COGNIS_IMAGE_TAG:")
         assert "platform" not in config
 
 
@@ -45,7 +45,7 @@ def test_local_compose_docs_use_only_the_public_ghcr_image_references() -> None:
     documents = "\n".join(path.read_text(encoding="utf-8") for path in _markdown_files())
     for service, image in EXPECTED_IMAGES.items():
         assert image in documents
-        assert f"ghcr.io/fpytloun/{service}:<tag>" in documents
+        assert f"ghcr.io/cognisrun/{service}:<tag>" in documents
         assert f"genunix/{service}" not in documents
         assert f"docker.io/{service}" not in documents
 
@@ -53,7 +53,7 @@ def test_local_compose_docs_use_only_the_public_ghcr_image_references() -> None:
         assert f"genunix/{image_name}" not in documents
         assert f"docker.io/{image_name}" not in documents
 
-    assert "ghcr.io/fpytloun/mnemory" in documents
-    assert "ghcr.io/fpytloun/intaris" in documents
-    assert "ghcr.io/fpytloun/cognis" in documents
-    assert "ghcr.io/fpytloun/cognis-executor" in documents
+    assert "ghcr.io/cognisrun/mnemory" in documents
+    assert "ghcr.io/cognisrun/intaris" in documents
+    assert "ghcr.io/cognisrun/cognis" in documents
+    assert "ghcr.io/cognisrun/cognis-executor" in documents

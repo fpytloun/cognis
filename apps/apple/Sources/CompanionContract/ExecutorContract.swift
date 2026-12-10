@@ -1,11 +1,17 @@
 import Foundation
 
+public enum ExecutorTap: String, Sendable {
+    case current = "cognisrun/tap"
+    case legacy = "fpytloun/tap"
+}
+
 public enum ExecutorAction: String, CaseIterable, Sendable {
     case status, start, stop, restart, logs
-    public var arguments: [String] {
+    public func arguments(tap: ExecutorTap) -> [String] {
+        let formula = tap.rawValue + "/cognis-executor"
         switch self {
-        case .status, .logs: ["services", "info", "--json", "fpytloun/tap/cognis-executor"]
-        case .start, .stop, .restart: ["services", rawValue, "fpytloun/tap/cognis-executor"]
+        case .status, .logs: return ["services", "info", "--json", formula]
+        case .start, .stop, .restart: return ["services", rawValue, formula]
         }
     }
 }

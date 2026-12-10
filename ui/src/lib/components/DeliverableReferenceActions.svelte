@@ -2,6 +2,7 @@
   import { getContext, onDestroy } from 'svelte';
   import { readable, type Readable } from 'svelte/store';
   import { api } from '$lib/api/client';
+  import { documentLink } from '$lib/share-links';
   import type { AssistantDeliverableTimelineItem } from '$lib/chat-v2/types';
   import { loadConversationDeliverable } from '$lib/conversation-deliverables';
   import { DELIVERABLE_SHARING_CONTEXT } from '$lib/deliverable-permissions';
@@ -24,7 +25,7 @@
   $: id = item.deliverable_id;
   $: download = `/api/v1/deliverables/${encodeURIComponent(id)}`;
   $: downloadQuery = conversationId ? `?accessor_conversation_id=${encodeURIComponent(conversationId)}` : '';
-  $: internalUrl = `/library/deliverable/${encodeURIComponent(id)}`;
+  $: internalUrl = documentLink(id);
 
   async function copyDocument() {
     error = '';

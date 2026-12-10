@@ -412,6 +412,7 @@ def _message_item(event: NormalizedChatEvent, *, role: str) -> MessageTimelineIt
         content=str(content or ""),
         message_id=message_id,
         task_outcome=data.get("task_outcome"),
+        goal=data.get("goal") if role == "system" else None,
         client_message_id=_str_or_none(data.get("client_message_id")),
         message_metadata=project_message_metadata(data),
         client_txn_id=_str_or_none(data.get("client_txn_id")),

@@ -79,7 +79,7 @@ def test_handler_due_query_renders_and_runs(tmp_path: Path, state: str) -> None:
     assert row["due"] == (0 if quiet else 1)
     assert row["next_wake_at"] != ""
     other = due(store, {**args, "params": {**args["params"], "agent": "laforge"}})
-    assert other == {"due": 0, "next_wake_at": "", "triage_rules": ""}
+    assert other == {"due": 0, "decisions_only": True, "next_wake_at": "", "triage_rules": ""}
 
 
 def due(store: JournalStore, args: dict[str, Any]) -> dict[str, Any]:
@@ -104,7 +104,7 @@ def test_handler_prompt_names_the_handler_and_journal() -> None:
         {
             "vars": {"journal": JOURNAL},
             "task": {"agent_id": "lumi"},
-            "steps": {"due": {"outputs": {"due": 1, "triage_rules": ""}}},
+            "steps": {"due": {"outputs": {"due": 1, "decisions_only": False, "triage_rules": ""}}},
         },
     )
 

@@ -15,8 +15,13 @@ from typing import Any, Literal
 from cognis.tools.executor.lsp.install import (
     InstallStrategy,
     NpmInstall,
+    PathLookup,
     ToolchainInstall,
 )
+
+#: Placeholder in ``args`` and ``init_options`` for the directory of the
+#: server's pinned npm install (the one holding ``node_modules``).
+INSTALL_DIR_PLACEHOLDER = "{install_dir}"
 
 # Note: GitHubBinaryInstall is available but not used in the initial
 # server set because SHA-256 digests need to be maintained per-release.
@@ -74,9 +79,30 @@ class LSPServerDefinition:
     project dependencies instead of the system interpreter's site-packages.
     """
 
+    path_lookup: PathLookup = "any"
+    """How a ``command`` found on PATH is used; see :data:`PathLookup`."""
+
+    ready_after_first_diagnostics: bool = False
+    """Wait once after spawn for the first diagnostics before the first query.
+
+    tsserver answers from an inferred single-file project, without reporting
+    progress, until its first diagnostics establish the configured project.
+    """
+
+    tsserver_peer: str | None = None
+    """Server ID whose client for the same root answers ``tsserver/request``.
+
+    The Vue language server asks the client to run its TypeScript requests
+    on a tsserver that loads ``@vue/typescript-plugin``.
+    """
+
     def language_id(self, extension: str) -> str:
         """Return the LSP language ID for a file extension."""
         return self.language_id_map.get(extension, self.server_id)
+
+    def args_for(self, install_dir: Path | None) -> list[str]:
+        """Return command-line arguments for a spawn from ``install_dir``."""
+        return _expand_install_dir(list(self.args), install_dir, self.server_id)
 
     def workspace_configuration_for(self, root_path: str) -> dict[str, Any] | None:
         """Return default workspace config unless native project config exists.
@@ -89,9 +115,11 @@ class LSPServerDefinition:
         )
         return self._with_python_path(defaults, root_path)
 
-    def initialization_options_for(self, root_path: str) -> dict[str, Any] | None:
+    def initialization_options_for(
+        self, root_path: str, install_dir: Path | None = None
+    ) -> dict[str, Any] | None:
         """Return init options merged with defaults unless native config exists."""
-        options = dict(self.init_options or {})
+        options = _expand_install_dir(dict(self.init_options or {}), install_dir, self.server_id)
         defaults = (
             None if self._has_native_project_config(root_path) else self.initialization_settings
         )
@@ -146,6 +174,23 @@ class LSPServerDefinition:
         return bool(self.pyproject_config_sections) and _pyproject_has_any_section(
             root / "pyproject.toml", self.pyproject_config_sections
         )
+
+
+def _expand_install_dir[T](value: T, install_dir: Path | None, server_id: str) -> T:
+    """Replace :data:`INSTALL_DIR_PLACEHOLDER` in strings nested in ``value``."""
+    if isinstance(value, str):
+        if INSTALL_DIR_PLACEHOLDER not in value:
+            return value
+        if install_dir is None:
+            raise ValueError(f"{server_id}: {value!r} needs the pinned install directory")
+        return value.replace(INSTALL_DIR_PLACEHOLDER, str(install_dir))  # type: ignore[return-value]
+    if isinstance(value, dict):
+        return {  # type: ignore[return-value]
+            key: _expand_install_dir(item, install_dir, server_id) for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_expand_install_dir(item, install_dir, server_id) for item in value]  # type: ignore[return-value]
+    return value
 
 
 def _pyproject_has_any_section(path: Path, sections: tuple[str, ...]) -> bool:
@@ -242,7 +287,8 @@ PYRIGHT = LSPServerDefinition(
     language_id_map={".py": "python", ".pyi": "python"},
     install_strategy=NpmInstall(
         package="pyright",
-        version="1.1.390",
+        # renovate: datasource=npm depName=pyright
+        version="1.1.414",
         entry_point="node_modules/pyright/dist/pyright-langserver.js",
     ),
     workspace_configuration={
@@ -277,8 +323,9 @@ RUFF_LSP = LSPServerDefinition(
 TYPESCRIPT = LSPServerDefinition(
     server_id="typescript",
     extensions=frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}),
-    command="typescript-language-server",
-    args=("--stdio",),
+    # TypeScript 7's own language server; it also serves JavaScript.
+    command="tsc",
+    args=("--lsp", "--stdio"),
     root_markers=(
         "tsconfig.json",
         "jsconfig.json",
@@ -296,12 +343,14 @@ TYPESCRIPT = LSPServerDefinition(
         ".cts": "typescript",
     },
     install_strategy=NpmInstall(
-        package="typescript-language-server",
-        version="4.3.3",
-        entry_point="node_modules/typescript-language-server/lib/cli.mjs",
-        extra_packages=("typescript",),
+        package="typescript",
+        # renovate: datasource=npm depName=typescript
+        version="7.0.2",
+        entry_point="node_modules/typescript/lib/tsc.js",
     ),
     npm_run=True,
+    # A `tsc` before TypeScript 7 has no `--lsp`.
+    path_lookup="pinned",
 )
 
 GOPLS = LSPServerDefinition(
@@ -312,7 +361,8 @@ GOPLS = LSPServerDefinition(
     root_markers=("go.work", "go.mod", "go.sum"),
     language_id_map={".go": "go"},
     install_strategy=ToolchainInstall(
-        command=["go", "install", "golang.org/x/tools/gopls@v0.17.1"],
+        # renovate: datasource=go depName=golang.org/x/tools/gopls
+        command=["go", "install", "golang.org/x/tools/gopls@v0.24.0"],
         binary_name="gopls",
         env_overrides={"GOBIN": "{cache_dir}"},
     ),
@@ -374,7 +424,8 @@ BASH_LS = LSPServerDefinition(
     },
     install_strategy=NpmInstall(
         package="bash-language-server",
-        version="5.4.2",
+        # renovate: datasource=npm depName=bash-language-server
+        version="5.8.1",
         entry_point="node_modules/bash-language-server/out/cli.js",
     ),
     npm_run=True,
@@ -393,8 +444,10 @@ YAML_LS = LSPServerDefinition(
     language_id_map={".yaml": "yaml", ".yml": "yaml"},
     install_strategy=NpmInstall(
         package="yaml-language-server",
-        version="1.15.0",
-        entry_point="node_modules/yaml-language-server/out/server/src/server.js",
+        # renovate: datasource=npm depName=yaml-language-server
+        version="2.0.0",
+        # The package's own launcher; 2.x moved the server module out of out/server/.
+        entry_point="node_modules/yaml-language-server/bin/yaml-language-server",
     ),
     npm_run=True,
 )
@@ -408,6 +461,7 @@ JSON_LS = LSPServerDefinition(
     language_id_map={".json": "json", ".jsonc": "jsonc"},
     install_strategy=NpmInstall(
         package="vscode-langservers-extracted",
+        # renovate: datasource=npm depName=vscode-langservers-extracted
         version="4.10.0",
         entry_point="node_modules/vscode-langservers-extracted/bin/vscode-json-language-server",
     ),
@@ -423,6 +477,7 @@ CSS_LS = LSPServerDefinition(
     language_id_map={".css": "css", ".scss": "scss", ".less": "less"},
     install_strategy=NpmInstall(
         package="vscode-langservers-extracted",
+        # renovate: datasource=npm depName=vscode-langservers-extracted
         version="4.10.0",
         entry_point="node_modules/vscode-langservers-extracted/bin/vscode-css-language-server",
     ),
@@ -438,6 +493,7 @@ HTML_LS = LSPServerDefinition(
     language_id_map={".html": "html", ".htm": "html"},
     install_strategy=NpmInstall(
         package="vscode-langservers-extracted",
+        # renovate: datasource=npm depName=vscode-langservers-extracted
         version="4.10.0",
         entry_point="node_modules/vscode-langservers-extracted/bin/vscode-html-language-server",
     ),
@@ -453,25 +509,76 @@ SVELTE = LSPServerDefinition(
     language_id_map={".svelte": "svelte"},
     install_strategy=NpmInstall(
         package="svelte-language-server",
-        version="0.17.8",
+        # renovate: datasource=npm depName=svelte-language-server
+        version="0.18.8",
         entry_point="node_modules/svelte-language-server/bin/server.js",
     ),
     npm_run=True,
 )
 
+_VUE_ROOT_MARKERS = ("vue.config.js", "nuxt.config.ts", "package.json")
+
+# The Vue language server answers template, style and Vue structure requests.
+# Script and template TypeScript comes from a tsserver that loads
+# @vue/typescript-plugin (VUE_TYPESCRIPT below); the Vue server also sends its
+# own TypeScript requests there through the client (`tsserver/request`).
+# Both run from their pinned installs only: TypeScript 7 has neither the
+# library API the Vue server loads nor tsserver plugins.
 VUE = LSPServerDefinition(
     server_id="vue",
     extensions=frozenset({".vue"}),
     command="vue-language-server",
-    args=("--stdio",),
-    root_markers=("vue.config.js", "nuxt.config.ts", "package.json"),
+    args=("--stdio", f"--tsdk={INSTALL_DIR_PLACEHOLDER}/node_modules/typescript/lib"),
+    root_markers=_VUE_ROOT_MARKERS,
     language_id_map={".vue": "vue"},
     install_strategy=NpmInstall(
         package="@vue/language-server",
-        version="2.2.8",
+        # renovate: datasource=npm depName=@vue/language-server
+        version="3.4.1",
         entry_point="node_modules/@vue/language-server/bin/vue-language-server.js",
+        extra_packages=(
+            # renovate: datasource=npm depName=typescript-tsserver packageName=typescript
+            "typescript@6.0.3",
+        ),
     ),
     npm_run=True,
+    path_lookup="never",
+    tsserver_peer="vue-typescript",
+)
+
+VUE_TYPESCRIPT = LSPServerDefinition(
+    server_id="vue-typescript",
+    extensions=frozenset({".vue"}),
+    command="typescript-language-server",
+    args=("--stdio",),
+    root_markers=_VUE_ROOT_MARKERS,
+    language_id_map={".vue": "vue"},
+    install_strategy=NpmInstall(
+        package="typescript-language-server",
+        # renovate: datasource=npm depName=typescript-language-server
+        version="6.1.0",
+        entry_point="node_modules/typescript-language-server/lib/cli.mjs",
+        extra_packages=(
+            # renovate: datasource=npm depName=typescript-tsserver packageName=typescript
+            "typescript@6.0.3",
+            # Released together with @vue/language-server; keep the same version.
+            # renovate: datasource=npm depName=@vue/typescript-plugin
+            "@vue/typescript-plugin@3.4.1",
+        ),
+    ),
+    init_options={
+        "plugins": [
+            {
+                "name": "@vue/typescript-plugin",
+                "location": INSTALL_DIR_PLACEHOLDER,
+                "languages": ["vue"],
+            }
+        ],
+        "tsserver": {"path": f"{INSTALL_DIR_PLACEHOLDER}/node_modules/typescript/lib"},
+    },
+    npm_run=True,
+    path_lookup="never",
+    ready_after_first_diagnostics=True,
 )
 
 DOCKERFILE = LSPServerDefinition(
@@ -483,7 +590,8 @@ DOCKERFILE = LSPServerDefinition(
     language_id_map={".dockerfile": "dockerfile"},
     install_strategy=NpmInstall(
         package="dockerfile-language-server-nodejs",
-        version="0.13.0",
+        # renovate: datasource=npm depName=dockerfile-language-server-nodejs
+        version="0.15.0",
         entry_point="node_modules/dockerfile-language-server-nodejs/lib/server.js",
     ),
     npm_run=True,
@@ -589,6 +697,7 @@ BUILTIN_SERVERS: list[LSPServerDefinition] = [
     HTML_LS,
     SVELTE,
     VUE,
+    VUE_TYPESCRIPT,
     DOCKERFILE,
     TERRAFORM,
     TOML_LS,

@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
 
   mnemory:
-    image: ${MNEMORY_IMAGE:-ghcr.io/fpytloun/mnemory:latest}
+    image: ${MNEMORY_IMAGE:-ghcr.io/cognisrun/mnemory:latest}
     depends_on:
       qdrant:
         condition: service_started
@@ -44,7 +44,7 @@ services:
     restart: unless-stopped
 
   intaris:
-    image: ${INTARIS_IMAGE:-ghcr.io/fpytloun/intaris:latest}
+    image: ${INTARIS_IMAGE:-ghcr.io/cognisrun/intaris:latest}
     depends_on:
       qdrant:
         condition: service_started

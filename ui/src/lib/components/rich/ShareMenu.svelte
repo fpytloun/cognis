@@ -4,6 +4,7 @@
   import Button from '$lib/components/ui/Button.svelte';
   import type { ShareLinkOptions } from './share-options';
   import { getFeedbackSurface } from '$lib/feedback/context';
+  import { publicCommentLink } from '$lib/share-links';
   import { captureSharingLease, getDocumentSharing } from '$lib/document-sharing-context';
   const sharing = getDocumentSharing();
   const feedback = getFeedbackSurface();
@@ -66,7 +67,7 @@
     }
     if (!share.share_token) throw new Error('The public link could not be confirmed. Check existing links before creating another.');
     const page = viewer?.currentPage();
-    return `${location.origin}/feedback#${encodeURIComponent(share.share_token)}${page ? `/${page}` : ''}`;
+    return publicCommentLink(location.origin, share.share_token, page ?? '');
   }
 </script>
 

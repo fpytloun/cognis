@@ -2,6 +2,7 @@
   import { captureSharingLease, getDocumentSharing, notifyDocumentAccessChanged } from '$lib/document-sharing-context';
   import type { FeedbackShare, ResolvedFeedbackSource } from '$lib/feedback/types';
   import { feedbackApi } from '$lib/feedback/api';
+  import { publicCommentLink } from '$lib/share-links';
   import Button from '$lib/components/ui/Button.svelte';
   import Copy from 'lucide-svelte/icons/copy';
   import Check from 'lucide-svelte/icons/check';
@@ -53,7 +54,7 @@
       await guard.validate();
       if (current !== epoch) return;
       if (!result.share_token) throw new Error('Link unavailable');
-      recoveredUrl = `${location.origin}/feedback#${encodeURIComponent(result.share_token)}`;
+      recoveredUrl = publicCommentLink(location.origin, result.share_token);
       try { await navigator.clipboard.writeText(recoveredUrl); copied = share.share_id; }
       catch { error = 'Select the link below and copy it manually.'; }
     } catch { if (current === epoch) error = 'This link could not be recovered. Reload links; no replacement was created.'; }

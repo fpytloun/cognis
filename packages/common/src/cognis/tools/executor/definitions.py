@@ -682,7 +682,10 @@ WEB_RESEARCH_TOOL = ToolDefinition(
 
 # Program cells use an active-time budget; controller approval waits do not
 # consume it. The runtime, not a transport watchdog, owns this deadline.
-PYTHON_EXECUTE_ACTIVE_TIMEOUT_SECONDS = 330
+# The maximum matches the bash foreground limit.
+PYTHON_EXECUTE_DEFAULT_WALL_SECONDS = 300
+PYTHON_EXECUTE_MAX_WALL_SECONDS = 3600
+PYTHON_EXECUTE_ACTIVE_TIMEOUT_SECONDS = PYTHON_EXECUTE_MAX_WALL_SECONDS + 30
 
 PYTHON_EXECUTE_TOOL = ToolDefinition(
     name="python_execute",
@@ -722,7 +725,17 @@ PYTHON_EXECUTE_TOOL = ToolDefinition(
             "limits": {
                 "type": "object",
                 "properties": {
-                    "wall_seconds": {"type": "integer", "minimum": 1},
+                    "wall_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": (
+                            "Run-time limit in seconds, including nested tool calls; "
+                            "approval waits do not count. Defaults to "
+                            f"{PYTHON_EXECUTE_DEFAULT_WALL_SECONDS} and may run up to "
+                            f"{PYTHON_EXECUTE_MAX_WALL_SECONDS}. Set it higher for long "
+                            "programs; a timeout discards the kernel."
+                        ),
+                    },
                     "max_calls": {"type": "integer", "minimum": 1},
                     "concurrency": {"type": "integer", "minimum": 1},
                     "output_bytes": {"type": "integer", "minimum": 1},

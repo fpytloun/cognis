@@ -35,13 +35,14 @@ from cognis.models.skill import (
     SkillToolRecipe,
     SkillToolSpec,
 )
+from cognis.tools.executor.definitions import PYTHON_EXECUTE_MAX_WALL_SECONDS
 
 TOOL_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_TOOL_FILE_BYTES = 256 * 1024
 MAX_MODULE_BYTES = 1024 * 1024
 MAX_ASSET_BYTES = 1024 * 1024
 # The program runtime's own ceilings; a header may lower them, never raise them.
-MAX_WALL_SECONDS = 300
+MAX_WALL_SECONDS = PYTHON_EXECUTE_MAX_WALL_SECONDS
 MAX_CALLS = 200
 MAX_CONCURRENCY = 4
 MAX_OUTPUT_BYTES = 1024 * 1024

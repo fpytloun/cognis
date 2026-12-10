@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,6 +30,22 @@ def encode(value: Any) -> bytes:
 
 def digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+# 22 base62 digits hold 128 bits; a share link carries nothing else.
+SHORT_SHARE_TOKEN_LENGTH = 22
+SHORT_SHARE_TOKEN_PATTERN = re.compile(r"[0-9A-Za-z]{22}")
+
+
+def base62(value: int, width: int) -> str:
+    digits = []
+    for _ in range(width):
+        value, remainder = divmod(value, 62)
+        digits.append(_BASE62[remainder])
+    if value:
+        raise ValueError("Value does not fit the requested width")
+    return "".join(reversed(digits))
 
 
 def aware(value: datetime) -> datetime:
@@ -91,6 +108,12 @@ class Tokens:
         """Recover new link secrets without storing bearer tokens or reusing seal payloads."""
         body = b"feedback-public-share-v1\0" + share_id.encode("ascii")
         return hmac.new(self._secret, body, hashlib.sha256).hexdigest()
+
+    def public_share_short_token(self, share_id: str) -> str:
+        """A recoverable 128-bit link token; the link carries it alone, not the share ID."""
+        body = b"feedback-public-share-v2\0" + share_id.encode("ascii")
+        value = int.from_bytes(hmac.new(self._secret, body, hashlib.sha256).digest()[:16])
+        return base62(value, SHORT_SHARE_TOKEN_LENGTH)
 
     def open(self, value: str, *, kind: str, actor: str) -> dict[str, Any]:
         try:

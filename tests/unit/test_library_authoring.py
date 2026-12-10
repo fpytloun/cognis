@@ -228,7 +228,7 @@ async def test_binary_upload_revision_keeps_lineage_and_enforces_owner_cas(
     assert [agent["agent_id"] for agent in access["agents"] if agent["explicit"]] == (
         ["library-recipient"] if agent_ids is None else []
     )
-    assert (await client.get(link.json()["url"])).content == b"\x02\x03"
+    assert (await client.get(link.json()["url"], follow_redirects=True)).content == b"\x02\x03"
     stale = await client.post(
         "/api/v1/library/artifacts/upload",
         headers=owner,
@@ -236,7 +236,7 @@ async def test_binary_upload_revision_keeps_lineage_and_enforces_owner_cas(
         data=target,
     )
     assert stale.status_code == 409
-    assert (await client.get(link.json()["url"])).content == b"\x02\x03"
+    assert (await client.get(link.json()["url"], follow_redirects=True)).content == b"\x02\x03"
 
 
 @pytest.mark.parametrize("kind", ["artifact", "deliverable"])
@@ -264,12 +264,23 @@ async def test_public_view_download_and_expiration_options(
     )
     assert response.status_code == 200, response.text
     assert "attachment" not in response.headers.get("content-disposition", "")
+    # A signed-in reader of the document opens their own view; anyone else the public one.
+    assert link.path.startswith("/s/")
+    resolve = "/api/v1/links/" + link.path.removeprefix("/s/")
+    own = (await client.get(resolve, headers=owner)).json()
+    assert own["ref"] == ref
+    other = (await client.get(resolve, headers={"x-library-user": OUTSIDER})).json()
+    assert other["ref"] is None
+    assert other["public_url"] == own["public_url"]
+    assert (await client.get(other["public_url"])).status_code == 200
     downloaded = (
         await client.post(base, headers=owner, json={"mode": "download", "ttl_seconds": 60})
     ).json()
     assert downloaded["mode"] == "download"
     link = urlsplit(downloaded["url"])
-    response = await client.get(link.path + ("?" + link.query if link.query else ""))
+    response = await client.get(
+        link.path + ("?" + link.query if link.query else ""), follow_redirects=True
+    )
     assert response.status_code == 200
     assert "attachment" in response.headers.get("content-disposition", "")
     assert (await client.post(base, headers=owner, json={"ttl_seconds": 0})).status_code == 422
@@ -299,9 +310,15 @@ async def test_artifact_public_link_follows_the_latest_revision(authoring_app, m
         json={"mode": mode, "ttl_seconds": 600},
     )
     assert created.status_code == 200, created.text
-    link = urlsplit(created.json()["url"])
+    short = urlsplit(created.json()["url"]).path
+    assert short.startswith("/s/")
+    redirected = await client.get(short)
+    assert redirected.status_code == 307
+    link = urlsplit(redirected.headers["location"])
     assert link.path.startswith("/api/v1/artifacts/latest/")
     url = f"{link.path}?{link.query}"
+    tampered = short[:-2] + ("AA" if short[-2:] != "AA" else "BB")
+    assert (await client.get(tampered, follow_redirects=True)).status_code == 404
 
     revised = await client.post(
         f"/api/v1/library/artifacts/{first['id']}/revisions",

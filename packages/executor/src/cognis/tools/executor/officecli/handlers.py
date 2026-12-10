@@ -28,6 +28,8 @@ _OFFICE_MIME_TYPES = {
     ".png": "image/png",
     ".svg": "image/svg+xml",
 }
+# OfficeCLI writes these render modes to stdout and ignores -o.
+_STDOUT_RENDERS = frozenset({"html", "svg", "forms"})
 
 
 async def handle_office_read(
@@ -95,13 +97,21 @@ async def handle_office_render(
         filename = _safe_filename(arguments.get("output_filename"), f"{source.path.stem}.{suffix}")
         output_path = tmp_path / filename
         args = [str(source.path), render]
-        if render != "html":
+        if render in _STDOUT_RENDERS:
+            if render == "forms":
+                args.append("--json")
+        else:
             args.extend(["-o", str(output_path)])
         _add_view_options(args, arguments)
         result = await _run(context, "view", args, arguments, parse_json=False)
         if result.exit_code != 0 or result.timed_out:
             return _command_tool_result(result, source.metadata)
-        if render == "html" and not output_path.exists() and result.stdout:
+        if render in _STDOUT_RENDERS and not output_path.exists() and result.stdout:
+            if result.stdout_truncated:
+                return ToolResult(
+                    output=f"OfficeCLI {render} render exceeds the output size limit.",
+                    is_error=True,
+                )
             output_path.write_text(result.stdout, encoding="utf-8")
         if not output_path.exists():
             return ToolResult(

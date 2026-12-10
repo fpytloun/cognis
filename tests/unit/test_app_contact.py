@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,7 @@ from cognis.store.models import (
     Conversation,
     InboxNotificationRow,
     ManagedChannelBinding,
+    ManagedConversationLink,
 )
 
 OWNER = "sender@example.com"
@@ -72,7 +74,12 @@ async def contact_env(tmp_path):
             user_email=OWNER,
         )
         await db.commit()
-    scheduler = SimpleNamespace(submit_turn=AsyncMock(return_value=None), cancel_turn=AsyncMock())
+    scheduler = SimpleNamespace(
+        submit_turn=AsyncMock(return_value=None),
+        cancel_turn=AsyncMock(),
+        has_active_turn=lambda _conversation_id: False,
+        wait_until_turn_released=AsyncMock(),
+    )
     bus = EventBus()
     managed = ManagedChannelService(session_factory=factory, turn_scheduler=scheduler)
     manager = SimpleNamespace(
@@ -1015,3 +1022,269 @@ async def test_managed_channel_final_deliverable_reaches_the_app_participant(con
         await db.flush()
         assert not await person_may_read_document(db, stored, project_reader)
         assert not await readable_deliverables(db, [stored.deliverable_id], project_reader)
+
+
+async def _start_answering(env, binding_id: str) -> None:
+    async with env.factory() as db:
+        binding = await db.get(ManagedChannelBinding, binding_id)
+        binding.state = "processing"
+        await db.commit()
+
+
+async def test_reply_during_a_running_turn_is_queued_and_can_be_withdrawn(contact_env):
+    env = contact_env
+    outbox, binding = await enqueue(env, managed=True)
+    await env.service.deliver(outbox.delivery_id)
+    assert (await env.service.view(binding.binding_id, RECIPIENT)).working is False
+    await _start_answering(env, binding.binding_id)
+    await env.service.reply(binding.binding_id, RECIPIENT, "Or Wednesday?", "reply-q1")
+    await env.service.reply(binding.binding_id, RECIPIENT, "Morning is best", "reply-q2")
+
+    view = await env.service.view(binding.binding_id, RECIPIENT)
+    assert view.working is True
+    assert [message.content for message in view.messages] == ["Would Tuesday work?"]
+    assert [message.content for message in view.queued] == ["Or Wednesday?", "Morning is best"]
+    env.scheduler.submit_turn.assert_not_called()
+
+    withdrawn = view.queued[0].id
+    for email in (OWNER, "other@example.com"):
+        with pytest.raises(LookupError):
+            await env.service.withdraw_queued(binding.binding_id, email, withdrawn)
+    await env.service.withdraw_queued(binding.binding_id, RECIPIENT, withdrawn)
+    view = await env.service.view(binding.binding_id, RECIPIENT)
+    assert [message.content for message in view.queued] == ["Morning is best"]
+    assert [message.content for message in view.messages] == ["Would Tuesday work?"]
+    with pytest.raises(ValueError, match="already received"):
+        await env.service.withdraw_queued(binding.binding_id, RECIPIENT, withdrawn)
+    # Still answering: withdrawing never admits the next reply into the running turn.
+    env.scheduler.submit_turn.assert_not_called()
+
+
+# A turn with nothing to deliver settles to waiting_external, a delivered reply to
+# delivery_sent; held replies must drain in order from both.
+@pytest.mark.parametrize("settled", ["delivery_sent", "waiting_external"])
+async def test_withdrawing_after_the_turn_settles_admits_the_remaining_reply(contact_env, settled):
+    env = contact_env
+    outbox, binding = await enqueue(env, managed=True)
+    await env.service.deliver(outbox.delivery_id)
+    await _start_answering(env, binding.binding_id)
+    await env.service.reply(binding.binding_id, RECIPIENT, "Never mind", "reply-w1")
+    await env.service.reply(binding.binding_id, RECIPIENT, "Thursday then", "reply-w2")
+    async with env.factory() as db:
+        answered = await db.get(ManagedChannelBinding, binding.binding_id)
+        answered.state = settled
+        await db.commit()
+
+    async def admit(conversation_id, content, **kwargs):
+        async with env.factory() as db:
+            request = SimpleNamespace(turn_id=kwargs["turn_id"])
+            await kwargs["admission_transaction_participant"](db, request, True)
+            await db.commit()
+
+    env.scheduler.submit_turn.side_effect = admit
+    first = (await env.service.view(binding.binding_id, RECIPIENT)).queued[0]
+    await env.service.withdraw_queued(binding.binding_id, RECIPIENT, first.id)
+    args, kwargs = env.scheduler.submit_turn.call_args
+    assert args[1] == "Thursday then"
+    assert kwargs["user_email"] == OWNER
+    view = await env.service.view(binding.binding_id, RECIPIENT)
+    assert view.queued == []
+    assert view.working is True
+    assert [message.content for message in view.messages] == [
+        "Would Tuesday work?",
+        "Thursday then",
+    ]
+
+
+async def test_exchange_changes_reach_only_the_participants_contact_conversation(contact_env):
+    from cognis.core.events import EventType
+
+    env = contact_env
+    updates = []
+    published = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+
+    async def capture(event):
+        updates.append(event.data)
+        published[len(updates) - 1].set()
+        # A slow subscriber must never hold up the turn that reported the change.
+        await release.wait()
+
+    outbox, binding = await enqueue(env, managed=True)
+    await env.service.deliver(outbox.delivery_id)
+    contact_conversation = (await env.service.view(binding.binding_id, RECIPIENT)).conversation_id
+    env.bus.subscribe(EventType.CONVERSATION_UPDATED, capture)
+    env.managed.set_participant_notifier(env.service.schedule_change)
+    observer = env.managed.observer(
+        binding_id=binding.binding_id, binding_version=binding.version, owner_epoch=1
+    )
+
+    async def tool_call(call_id):
+        async with asyncio.timeout(0.5):
+            await observer.on_tool_call(
+                "conv_target", "sess_target", call_id, "web_search", {"query": "private"}, "t1"
+            )
+
+    for call_id in ("call_1", "call_2", "call_3"):
+        await tool_call(call_id)
+    async with asyncio.timeout(5):
+        await published[0].wait()
+    # Calls while a signal is in flight coalesce into exactly one more signal.
+    await tool_call("call_4")
+    await tool_call("call_5")
+    release.set()
+    async with asyncio.timeout(5):
+        await published[1].wait()
+    await env.service.stop()
+    assert updates == [{"conversation_id": contact_conversation, "user_email": RECIPIENT}] * 2
+    assert "private" not in repr(updates)
+
+
+async def test_contact_row_is_active_only_while_its_exchange_answers(contact_env):
+    from cognis.channels.app_contact import working_contact_conversation_ids
+
+    env = contact_env
+    outbox, binding = await enqueue(env, managed=True)
+    await env.service.deliver(outbox.delivery_id)
+    async with env.factory() as db:
+        contact = (
+            await db.execute(
+                select(Conversation).where(Conversation.context_ref == binding.binding_id)
+            )
+        ).scalar_one()
+        assert await working_contact_conversation_ids(db, [contact]) == set()
+    for state, expected in (
+        ("processing", {contact.conversation_id}),
+        ("delivery_pending", {contact.conversation_id}),
+        ("waiting_controller", set()),
+    ):
+        async with env.factory() as db:
+            row = await db.get(ManagedChannelBinding, binding.binding_id)
+            row.state = state
+            await db.commit()
+        async with env.factory() as db:
+            assert await working_contact_conversation_ids(db, [contact]) == expected
+    async with env.factory() as db:
+        # Another user's row pointing at the same binding is never the participant's.
+        foreign = await queries.create_conversation(
+            db,
+            "other@example.com",
+            "contact-agent",
+            "web",
+            context_data={"app_contact_binding_id": binding.binding_id},
+        )
+        await db.commit()
+    async with env.factory() as db:
+        row = await db.get(ManagedChannelBinding, binding.binding_id)
+        row.state = "processing"
+        await db.commit()
+        assert await working_contact_conversation_ids(db, [foreign]) == set()
+
+
+async def test_participant_activity_names_tools_of_the_running_turn_only(monkeypatch):
+    from cognis.api.chat_v2 import participant_activity
+    from cognis.api.chat_v2.schemas import ToolCallTimelineItem
+
+    def tool(call_id, turn_id, sort_key, **content):
+        return ToolCallTimelineItem(
+            id=f"tool:{call_id}",
+            sort_key=sort_key,
+            call_id=call_id,
+            tool_name="web_search",
+            turn_id=turn_id,
+            status="complete",
+            **content,
+        )
+
+    canonical = tool(
+        "call_b",
+        "turn_live",
+        "0002",
+        arguments={"query": "salary of Alice"},
+        arguments_preview='{"query": "salary of Alice"}',
+        result_preview="Alice earns",
+    )
+    snapshot = SimpleNamespace(
+        runtime=SimpleNamespace(
+            active_turn=SimpleNamespace(turn_id="turn_live"),
+            volatile_items=[
+                tool("call_a", "turn_live", "0001", streamed_output="partial secret"),
+                tool("call_old", "turn_previous", "0000", result_preview="old"),
+            ],
+        ),
+        timeline=SimpleNamespace(items=[canonical]),
+    )
+    loaded = []
+
+    async def load(app, *, user_email, conversation_id):
+        loaded.append((user_email, conversation_id))
+        return "context"
+
+    async def build(app, context):
+        return snapshot
+
+    monkeypatch.setattr(participant_activity, "load_conversation_snapshot_context", load)
+    monkeypatch.setattr(participant_activity, "build_chat_snapshot_coordinated", build)
+
+    calls = await participant_activity.participant_tool_activity(
+        object(), owner_email=OWNER, conversation_id="conv_sender"
+    )
+    assert loaded == [(OWNER, "conv_sender")]
+    assert [call.call_id for call in calls] == ["call_a", "call_b"]
+    rendered = repr([call.model_dump() for call in calls])
+    for secret in ("salary", "Alice", "partial secret"):
+        assert secret not in rendered
+    snapshot.runtime.active_turn = None
+    assert (
+        await participant_activity.participant_tool_activity(
+            object(), owner_email=OWNER, conversation_id="conv_sender"
+        )
+        == []
+    )
+
+
+async def test_recipient_api_serves_activity_and_queue_only_to_the_participant(
+    contact_env, recipient_app, monkeypatch
+):
+    import httpx
+
+    from cognis.api.chat_v2.participant_activity import ParticipantToolCall
+    from cognis.api.routes import app_contacts
+
+    env = contact_env
+    recipient_app.state.app_contact_service = env.service
+    outbox, binding = await enqueue(env, managed=True)
+    await env.service.deliver(outbox.delivery_id)
+    await _start_answering(env, binding.binding_id)
+    await env.service.reply(binding.binding_id, RECIPIENT, "Or Wednesday?", "reply-h1")
+    async with env.factory() as db:
+        link = await db.get(ManagedConversationLink, binding.link_id)
+        target = link.target_conversation_id
+    requested = []
+
+    async def activity(app, *, owner_email, conversation_id):
+        requested.append((owner_email, conversation_id))
+        return [
+            ParticipantToolCall(
+                id="tool:call_1", sort_key="0001", call_id="call_1", tool_name="web_search"
+            )
+        ]
+
+    monkeypatch.setattr(app_contacts, "participant_tool_activity", activity)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=recipient_app), base_url="http://test"
+    ) as client:
+        url = f"/api/v1/app-contacts/{binding.binding_id}"
+        for other in (OWNER, "other@example.com"):
+            assert (await client.get(url, headers={"X-User": other})).status_code == 404
+        assert requested == []
+        body = (await client.get(url)).json()
+        assert body["working"] is True
+        assert [call["tool_name"] for call in body["activity"]] == ["web_search"]
+        assert requested == [(OWNER, target)]
+        held = body["queued"][0]["id"]
+        delete = f"{url}/queued/{held}"
+        assert (await client.delete(delete, headers={"X-User": OWNER})).status_code == 404
+        assert (await client.delete(delete)).status_code == 200
+        assert (await client.delete(delete)).status_code == 409
+        assert (await client.get(url)).json()["queued"] == []

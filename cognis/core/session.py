@@ -301,6 +301,7 @@ def _intaris_session_policy(
     agent: AgentDefinition | None = None,
     conversation_data: dict[str, Any] | None = None,
     inherited_evaluation: str | None = None,
+    delegation_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build the ``policy`` payload for ``guardrails.create_session``.
 
@@ -392,6 +393,11 @@ def _intaris_session_policy(
         policy["maximum_outcome"] = maximum
     if agent is not None and agent.capabilities.minimum_outcome is not None:
         policy["minimum_outcome"] = agent.capabilities.minimum_outcome
+    if delegation_mode == "hook":
+        # A hook runs its own configured task after the source turn; Intaris
+        # must not judge its intention against the source's. Inherited policy
+        # restrictions still bind it.
+        policy["parent_alignment"] = "independent"
     return policy
 
 
@@ -620,6 +626,7 @@ class SessionManager:
             agent=agent,
             conversation_data=conversation.context_data if conversation is not None else None,
             inherited_evaluation=inherited_evaluation,
+            delegation_mode=session.delegation_mode,
         )
         # Evaluation profiles and outcome bounds are policy even without
         # filesystem access or an interaction-mode override.
@@ -1751,6 +1758,7 @@ class SessionManager:
                     project_paths=project_paths,
                     agent=child_agent,
                     inherited_evaluation=inherited_evaluation,
+                    delegation_mode=mode,
                     conversation_data=conversation.context_data
                     if conversation is not None
                     else None,
@@ -2282,6 +2290,7 @@ class SessionManager:
                             conversation_data=conversation.context_data
                             if conversation is not None
                             else None,
+                            delegation_mode=current_session.delegation_mode,
                         ),
                     )
 

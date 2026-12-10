@@ -11,6 +11,7 @@ from starlette.testclient import TestClient
 
 from cognis.api.authentication import AuthenticatedUser
 from cognis.api.routes import artifacts, deliverables
+from cognis.api.routes.short_links import router as short_links_router
 from cognis.core.content_refs import get_deliverable_ref_unscoped
 from cognis.core.deliverable_links import (
     DeliverableShareUnavailable,
@@ -25,6 +26,7 @@ def _client(factory, email: str | None = None, role: str = "user") -> TestClient
     app = FastAPI()
     app.include_router(artifacts.router)
     app.include_router(deliverables.router)
+    app.include_router(short_links_router)
     app.state.session_factory = factory
     app.state.artifact_store = factory.artifact_store
     if email:
@@ -60,7 +62,7 @@ async def test_virtual_view_redirects_to_original_document_without_renewal(
     assert redirect.headers["cache-control"] == "no-store"
     token = redirect.headers["location"].rsplit("/", 1)[1]
     assert verify_deliverable_share_token(store, token) == ("dlv_owner", original_exp)
-    page = client.get(redirect.headers["location"])
+    page = client.get(redirect.headers["location"], follow_redirects=True)
     assert page.status_code == 200
     assert ref.deliverable.title in page.text
     assert ref.filename not in BeautifulSoup(page.text, "html.parser").title.get_text()

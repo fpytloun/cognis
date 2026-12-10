@@ -401,8 +401,11 @@ _AUTH_CACHES: weakref.WeakSet[_AuthLookupCache] = weakref.WeakSet()
 _AUTH_CACHE_INVALIDATOR_REGISTERED = False
 _PUBLIC_DELIVERABLE_SHARE_PATH = re.compile(
     r"/api/v1/deliverables/(?:s/[A-Za-z0-9_-]+|share/[A-Za-z0-9_-]+/"
-    r"(?:view|data|download\.(?:pdf|html|md)|media/media_(?:[0-9a-f]{24}|[0-9a-f]{32})"
+    r"(?:view|data|download|download\.(?:pdf|html|md)|media/media_(?:[0-9a-f]{24}|[0-9a-f]{32})"
     r"|map-tiles/[0-9]+/[0-9]+/[0-9]+\.png))"
+)
+_PUBLIC_DOCUMENT_LINK_PATH = re.compile(
+    r"/api/v1/artifacts/latest/[a-z]{2,12}_[A-Za-z0-9_]+/(?:view|download)"
 )
 _MAP_TILE_PATH = re.compile(r"/api/v1/deliverables/[^/]+/map-tiles/[0-9]+/[0-9]+/[0-9]+\.png")
 _PUBLIC_STANDALONE_ASSET_PATH = re.compile(
@@ -605,6 +608,12 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         if request.method.upper() == "GET" and request.url.path.startswith(
             "/api/v1/artifacts/virtual/deliverables/"
         ):
+            return await call_next(request)
+        if (
+            request.method.upper() == "GET"
+            and _PUBLIC_DOCUMENT_LINK_PATH.fullmatch(request.url.path) is not None
+        ):
+            # The route verifies the link signature itself.
             return await call_next(request)
 
         app_state = request.app.state

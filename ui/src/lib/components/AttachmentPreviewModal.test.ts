@@ -131,7 +131,7 @@ describe('AttachmentPreviewModal', () => {
     const dialog = within(await screen.findByRole('dialog', { name: 'Share document' }));
     expect(dialog.getByLabelText('Link access and expiration')).toHaveValue('private');
     await fireEvent.click(dialog.getByRole('button', { name: 'Copy private link' }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/library/artifact/att_preview`));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/d/att_preview`));
     expect(mocks.publicLink).not.toHaveBeenCalled();
   });
 

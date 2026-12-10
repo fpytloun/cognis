@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import functools
+import math
 import mimetypes
 import re
+import struct
 import tempfile
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -27,6 +33,7 @@ from cognis.tools.executor.browser.manager import (
     BrowserSession,
     BrowserSessionOwner,
 )
+from cognis.tools.executor.browser.site_policy import SitePacingError
 from cognis.tools.executor.paths import resolve_path
 from cognis.tools.registry import ToolExecutionContext
 
@@ -190,20 +197,29 @@ _CANDIDATE_DISCOVERY_SCRIPT = r"""
     return score;
   };
 
+  const clickableRoles = ['button', 'link', 'tab', 'checkbox', 'radio', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'switch', 'treeitem'];
+  // Icon buttons in viewers are often plain elements with a listener and a
+  // pointer cursor; count the outermost pointer element, not its children.
+  const hasOwnPointerCursor = (el) => {
+    if (window.getComputedStyle(el).cursor !== 'pointer') return false;
+    const parent = el.parentElement;
+    return !parent || window.getComputedStyle(parent).cursor !== 'pointer';
+  };
   const collectCandidates = [];
   for (const root of roots) {
     const elements = root.querySelectorAll ? root.querySelectorAll('*') : [];
     for (const el of elements) {
-      if (!(el instanceof HTMLElement)) continue;
+      if (!(el instanceof HTMLElement || el instanceof SVGElement)) continue;
       if (!matchesSelector(el)) continue;
       const tag = el.tagName.toLowerCase();
       const role = el.getAttribute('role') || '';
       const type = el.getAttribute('type') || '';
       const isFillable = ['input', 'textarea', 'select'].includes(tag) || el.isContentEditable || ['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(role);
-      const isClickable = ['a', 'button'].includes(tag) || ['button', 'link', 'tab', 'checkbox', 'radio'].includes(role) || el.onclick != null;
+      const isClickable = ['a', 'button', 'summary'].includes(tag) || clickableRoles.includes(role) || el.onclick != null || el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.tabIndex >= 0) || (el instanceof HTMLElement && !isFillable && hasOwnPointerCursor(el));
+      // An explicit selector names the target; only fill targets must be fillable.
       if (mode === 'fillable' && !isFillable) continue;
-      if (mode === 'clickable' && !isClickable) continue;
-      if (mode === 'actionable' && !isFillable && !isClickable) continue;
+      if (!selector && mode === 'clickable' && !isClickable) continue;
+      if (!selector && mode === 'actionable' && !isFillable && !isClickable) continue;
       const visible = isVisible(el);
       const enabled = !(el).disabled;
       const editable = isFillable && enabled && !(el).readOnly && type !== 'hidden';
@@ -312,17 +328,15 @@ def _browser_config(runtime_metadata: dict[str, Any]) -> dict[str, Any]:
         "profile_base_dir": runtime_metadata.get("browser_profile_base_dir"),
         "realistic_launch": runtime_metadata.get("browser_realistic_launch", True),
         "xvfb_auto": runtime_metadata.get("browser_xvfb_auto", True),
-        "locale": runtime_metadata.get("browser_locale", "en-US"),
+        "locale": runtime_metadata.get("browser_locale"),
         "timezone_id": runtime_metadata.get("browser_timezone_id"),
         "viewport_width": runtime_metadata.get("browser_viewport_width", 1365),
         "viewport_height": runtime_metadata.get("browser_viewport_height", 900),
         "stealth_enabled": runtime_metadata.get("browser_stealth_enabled"),
         "stealth_evasions": runtime_metadata.get("browser_stealth_evasions"),
         "realistic_user_agent": runtime_metadata.get("browser_realistic_user_agent", True),
-        "default_timezone_id": runtime_metadata.get("browser_default_timezone_id", "UTC"),
-        "default_accept_language": runtime_metadata.get(
-            "browser_default_accept_language", "en-US,en;q=0.9"
-        ),
+        "default_timezone_id": runtime_metadata.get("browser_default_timezone_id"),
+        "default_accept_language": runtime_metadata.get("browser_default_accept_language"),
         "auto_consent": runtime_metadata.get("browser_auto_consent"),
         "auto_consent_disabled_domains": runtime_metadata.get(
             "browser_auto_consent_disabled_domains"
@@ -396,7 +410,7 @@ def build_manager_from_config(runtime_metadata: dict[str, Any]) -> BrowserManage
         ),
         realistic_launch=bool(cfg.get("realistic_launch", True)),
         xvfb_auto=bool(cfg.get("xvfb_auto", True)),
-        locale=str(cfg.get("locale", "en-US")),
+        locale=(str(cfg.get("locale")) if cfg.get("locale") else None),
         timezone_id=(str(cfg.get("timezone_id")) if cfg.get("timezone_id") else None),
         viewport_width=int(cfg.get("viewport_width", 1365)),
         viewport_height=int(cfg.get("viewport_height", 900)),
@@ -406,7 +420,9 @@ def build_manager_from_config(runtime_metadata: dict[str, Any]) -> BrowserManage
         default_timezone_id=(
             str(cfg.get("default_timezone_id")) if cfg.get("default_timezone_id") else None
         ),
-        default_accept_language=str(cfg.get("default_accept_language") or "en-US,en;q=0.9"),
+        default_accept_language=(
+            str(cfg.get("default_accept_language")) if cfg.get("default_accept_language") else None
+        ),
         auto_consent=auto_consent,
         auto_consent_disabled_domains=auto_consent_disabled_domains,
         auto_consent_delay_ms=int(cfg.get("auto_consent_delay_ms") or 800),
@@ -418,6 +434,8 @@ def build_manager_from_config(runtime_metadata: dict[str, Any]) -> BrowserManage
         network_idle_after_dom_seconds=int(cfg.get("network_idle_after_dom_seconds") or 3),
         native_bootstrap_enabled=bool(cfg.get("native_bootstrap_enabled", True)),
         native_bootstrap_seconds=int(cfg.get("native_bootstrap_seconds") or 15),
+        site_pacing=cfg.get("site_pacing"),
+        extra_args=cfg.get("extra_args"),
     )
 
 
@@ -501,6 +519,191 @@ def _lifecycle_error_result(exc: BrowserLifecycleError) -> ToolResult:
         is_error=True,
         metadata={"browser_lifecycle_error": exc.code},
     )
+
+
+def _site_pacing_result(exc: SitePacingError) -> ToolResult:
+    return ToolResult(
+        output=json.dumps({"site_pacing": exc.as_dict()}, ensure_ascii=False),
+        is_error=True,
+        metadata={"site_pacing": exc.as_dict()},
+    )
+
+
+async def _site_problem_after_action(
+    manager: BrowserManager, session: Any
+) -> SitePacingError | None:
+    """Return why the site must not be used further after an action, if it must not.
+
+    Covers a navigation the site route refused, an overload notice on the
+    page, and a cooldown or daily limit that the action's responses started.
+    """
+    guard = manager.site_guard
+    refusal = guard.take_refusal(session.session_id)
+    if refusal is not None:
+        return refusal
+    url = str(getattr(session.page, "url", "") or "")
+    if guard.match(url) is None:
+        return None
+    try:
+        text = await session.page.evaluate("() => (document.body?.innerText || '').slice(0, 20000)")
+    except Exception:
+        # The page navigated or closed; the next action checks again.
+        text = ""
+    return guard.observe_text(url, str(text or "")) or guard.blocked(url)
+
+
+_ToolHandler = Callable[[dict[str, Any], ToolExecutionContext], Awaitable[ToolResult]]
+
+
+def _site_paced(handler: _ToolHandler) -> _ToolHandler:
+    """Apply per-site pacing around a browser action on an existing session."""
+
+    @functools.wraps(handler)
+    async def wrapper(arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
+        manager = _get_manager(context)
+        if not manager.site_guard.enabled:
+            return await handler(arguments, context)
+        session = await _get_owned_session(manager, context, str(arguments.get("session_id", "")))
+        url = str(getattr(session.page, "url", "") or "")
+        try:
+            await manager.site_guard.before_action(
+                url=url,
+                session_id=session.session_id,
+                holder_active=manager.session_active_on_site,
+            )
+        except SitePacingError as exc:
+            return _site_pacing_result(exc)
+        # A session that reached a paced site through a link is routed from now on.
+        await manager.ensure_site_route(session, url)
+        result = await handler(arguments, context)
+        problem = await _site_problem_after_action(manager, session)
+        if problem is None:
+            return result
+        return ToolResult(
+            output=json.dumps(
+                {"action_result": result.output, "site_pacing": problem.as_dict()},
+                ensure_ascii=False,
+            ),
+            is_error=True,
+            metadata={**(result.metadata or {}), "site_pacing": problem.as_dict()},
+        )
+
+    return wrapper
+
+
+_CLOUDFLARE_CHALLENGE_HOST = "challenges.cloudflare.com"
+_CHALLENGE_WAIT_SECONDS = 20.0
+_CHALLENGE_INTERACTIVE_AFTER_SECONDS = 3.0
+
+
+def _public_frame_url(url: str) -> str:
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return url[:80]
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"[:160]
+
+
+async def _frame_box(frame: Any) -> dict[str, float] | None:
+    try:
+        element = await frame.frame_element()
+        box = await element.bounding_box()
+    except Exception:
+        # Detached or still-loading frames have no box.
+        return None
+    if not box or box["width"] <= 0 or box["height"] <= 0:
+        return None
+    return {key: round(float(box[key]), 1) for key in ("x", "y", "width", "height")}
+
+
+async def _frame_summaries(session: Any) -> list[dict[str, Any]]:
+    summaries: list[dict[str, Any]] = []
+    for frame_index, frame in enumerate(_session_frames(session)):
+        if frame_index == 0:
+            continue
+        box = await _frame_box(frame)
+        if box is None:
+            continue
+        summaries.append(
+            {
+                "frame_index": frame_index,
+                "url": _public_frame_url(_frame_url(frame)),
+                "name": _frame_name(frame),
+                "box": box,
+            }
+        )
+    return summaries
+
+
+async def _turnstile_widget(session: Any) -> dict[str, Any] | None:
+    """Locate a visible Cloudflare Turnstile widget and its checkbox."""
+    for frame_index, frame in enumerate(_session_frames(session)):
+        if frame_index == 0 or urlparse(_frame_url(frame)).hostname != _CLOUDFLARE_CHALLENGE_HOST:
+            continue
+        box = await _frame_box(frame)
+        if box is None or box["width"] < 50:
+            continue
+        checkbox: dict[str, float] | None = None
+        with contextlib.suppress(Exception):
+            locator = frame.locator("input[type=checkbox]")
+            if await locator.count() == 1 and await locator.is_visible():
+                found = await locator.bounding_box()
+                if found:
+                    checkbox = {
+                        "x": round(found["x"] + found["width"] / 2 - box["x"], 1),
+                        "y": round(found["y"] + found["height"] / 2 - box["y"], 1),
+                    }
+        return {"frame_index": frame_index, "box": box, "checkbox": checkbox}
+    return None
+
+
+async def _await_challenge(
+    session: Any,
+    *,
+    timeout_seconds: float,
+    interactive_after_seconds: float = _CHALLENGE_INTERACTIVE_AFTER_SECONDS,
+) -> dict[str, Any]:
+    """Wait for a Cloudflare challenge page to clear on its own.
+
+    Returns early with the widget location once the challenge asks for the
+    checkbox, so the agent can click it with ``browser_pointer``.
+    """
+    started = time.monotonic()
+    widget: dict[str, Any] | None = None
+    while True:
+        elapsed = time.monotonic() - started
+        if not getattr(session, "document_challenge", False):
+            return {"provider": "cloudflare", "state": "passed", "waited_seconds": round(elapsed)}
+        widget = await _turnstile_widget(session)
+        if (
+            widget is not None
+            and widget["checkbox"] is not None
+            and elapsed >= interactive_after_seconds
+        ):
+            break
+        if elapsed >= timeout_seconds:
+            break
+        await asyncio.sleep(0.5)
+    if widget is None:
+        return {
+            "provider": "cloudflare",
+            "state": "pending",
+            "hint": "The security check is still running; wait and inspect the page again.",
+        }
+    interactive = widget["checkbox"] is not None
+    point = widget["checkbox"] or {"x": 28.0, "y": round(widget["box"]["height"] / 2, 1)}
+    return {
+        "provider": "cloudflare",
+        "state": "interactive" if interactive else "verifying",
+        "widget": widget,
+        "click": {"action": "click", "frame_index": widget["frame_index"], **point},
+        "hint": (
+            "The site asks for the human-verification checkbox. Click it once with "
+            "browser_pointer using the 'click' arguments, then check the result."
+            if interactive
+            else "The security check is running. Wait a few seconds; if a checkbox appears, "
+            "click it once with browser_pointer using the 'click' arguments."
+        ),
+    }
 
 
 def _site_attribution_url(*candidates: str) -> str:
@@ -1054,6 +1257,8 @@ async def handle_browser_open(
         )
     except BrowserLifecycleError as exc:
         return _lifecycle_error_result(exc)
+    except SitePacingError as exc:
+        return _site_pacing_result(exc)
     except Exception as exc:
         message = _sanitize_navigation_error(exc)
         if not _looks_like_navigation_failure(exc):
@@ -1080,6 +1285,11 @@ async def handle_browser_open(
         )
     session_settings = getattr(session, "browser_settings", None)
     resolved_settings = session_settings.as_dict() if session_settings is not None else None
+    challenge = (
+        await _await_challenge(session, timeout_seconds=_CHALLENGE_WAIT_SECONDS)
+        if getattr(session, "document_challenge", False)
+        else None
+    )
     title = await session.page.title()
     diagnostic = await _browser_block_diagnostic(
         session,
@@ -1105,6 +1315,22 @@ async def handle_browser_open(
         "browser_settings": resolved_settings,
         "diagnostic": diagnostic,
     }
+    if challenge is not None:
+        payload["challenge"] = challenge
+    site_status = manager.site_guard.status(str(session.page.url))
+    if site_status is not None:
+        payload["site_pacing"] = site_status
+    problem = (
+        await _site_problem_after_action(manager, session) if manager.site_guard.enabled else None
+    )
+    if problem is not None:
+        payload["site_pacing"] = problem.as_dict()
+        payload["hint"] = "Stop using this site now: close this session and follow site_pacing."
+        return ToolResult(
+            output=json.dumps(payload),
+            is_error=True,
+            metadata={"site_pacing": problem.as_dict()},
+        )
     return ToolResult(
         output=json.dumps(payload),
         is_error=diagnostic is not None,
@@ -1268,16 +1494,17 @@ async def handle_browser_snapshot(
     )
     _store_ref_maps(session, elements)
     title = await session.page.title()
-    return ToolResult(
-        output=json.dumps(
-            {
-                "url": session.page.url,
-                "title": title,
-                "elements": elements,
-            },
-            ensure_ascii=False,
+    payload: dict[str, Any] = {
+        "url": session.page.url,
+        "title": title,
+        "elements": elements,
+        "frames": await _frame_summaries(session),
+    }
+    if getattr(session, "document_challenge", False):
+        payload["challenge"] = await _await_challenge(
+            session, timeout_seconds=0, interactive_after_seconds=0
         )
-    )
+    return ToolResult(output=json.dumps(payload, ensure_ascii=False))
 
 
 async def handle_browser_get_text(
@@ -1323,6 +1550,7 @@ async def handle_browser_get_focus(
     )
 
 
+@_site_paced
 async def handle_browser_click(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -1459,6 +1687,7 @@ async def handle_browser_type(
     )
 
 
+@_site_paced
 async def handle_browser_submit_form(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -1714,6 +1943,7 @@ async def handle_browser_download_wait(
     )
 
 
+@_site_paced
 async def handle_browser_scroll(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -1795,6 +2025,7 @@ async def _resolve_drag_endpoint(
     raise ValueError(f"Provide either {name}_ref or {name}_selector")
 
 
+@_site_paced
 async def handle_browser_drag_drop(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -1828,6 +2059,175 @@ async def handle_browser_drag_drop(
     )
 
 
+_POINTER_ACTIONS = ("move", "click", "double_click", "right_click", "wheel", "drag")
+_POINTER_CHALLENGE_WAIT_SECONDS = 12.0
+_WHEEL_NOTCH_PIXELS = 100.0
+
+
+def _optional_number(arguments: dict[str, Any], key: str) -> float | None:
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError(f"browser_pointer {key} must be a number")
+    return float(value)
+
+
+async def _pointer_base(
+    session: Any, arguments: dict[str, Any]
+) -> tuple[dict[str, float] | None, dict[str, Any] | None]:
+    """Return the box that relative coordinates refer to, and its summary."""
+    ref = arguments.get("ref")
+    selector = arguments.get("selector")
+    frame_index = arguments.get("frame_index")
+    given = [
+        name
+        for name, value in (("ref", ref), ("selector", selector), ("frame_index", frame_index))
+        if value not in (None, "")
+    ]
+    if len(given) > 1:
+        raise ValueError("browser_pointer accepts only one of ref, selector or frame_index")
+    if frame_index not in (None, ""):
+        index = _coerce_frame_index(frame_index)
+        if index is None:
+            raise ValueError("browser_pointer frame_index must be an integer")
+        frame = _frame_at(session, index)
+        if index == 0:
+            return None, {"frame_index": 0}
+        frame_box = await _frame_box(frame)
+        if frame_box is None:
+            raise ValueError(
+                "The frame has no visible box; refresh browser_snapshot and pick a frame again"
+            )
+        return frame_box, {"frame_index": index, "frame_url": _public_frame_url(_frame_url(frame))}
+    if isinstance(ref, str) and ref:
+        locator, info = await _resolve_ref_target(session, ref=ref, require_editable=False)
+    elif isinstance(selector, str) and selector:
+        locator, info = await _resolve_selector_target(session, selector=selector, mode="clickable")
+    else:
+        return None, None
+    with contextlib.suppress(Exception):
+        await locator.scroll_into_view_if_needed(timeout=5000)
+    box = await locator.bounding_box()
+    if not box:
+        raise ValueError("The pointer target has no visible box")
+    return {key: float(box[key]) for key in ("x", "y", "width", "height")}, _candidate_summary(info)
+
+
+def _pointer_point(
+    base: dict[str, float] | None, x: float | None, y: float | None, *, names: str
+) -> tuple[float, float]:
+    if x is None and y is None:
+        if base is None:
+            raise ValueError(f"browser_pointer needs {names} or a ref, selector or frame_index")
+        return base["x"] + base["width"] / 2, base["y"] + base["height"] / 2
+    if x is None or y is None:
+        raise ValueError(f"browser_pointer needs both {names}")
+    if base is None:
+        return x, y
+    return base["x"] + x, base["y"] + y
+
+
+async def _require_in_viewport(page: Any, point: tuple[float, float]) -> None:
+    width, height = await page.evaluate("() => [window.innerWidth, window.innerHeight]")
+    if not (0 <= point[0] <= float(width) and 0 <= point[1] <= float(height)):
+        raise ValueError(
+            f"Point ({point[0]:.0f}, {point[1]:.0f}) is outside the visible viewport "
+            f"({width}x{height}); scroll first"
+        )
+
+
+@contextlib.asynccontextmanager
+async def _mouse_button_held(
+    page: Any, *, button: str = "left", click_count: int = 1
+) -> AsyncIterator[None]:
+    """Press a mouse button and always release it, also on failure or cancellation."""
+    await page.mouse.down(button=button, click_count=click_count)
+    try:
+        yield
+    finally:
+        await page.mouse.up(button=button, click_count=click_count)
+
+
+async def _pointer_press(
+    page: Any, intensity: str, *, button: str = "left", click_count: int = 1
+) -> None:
+    await humanizer.humanize_pause(intensity)
+    async with _mouse_button_held(page, button=button, click_count=click_count):
+        await humanizer.humanize_pause(intensity)
+
+
+@_site_paced
+async def handle_browser_pointer(
+    arguments: dict[str, Any], context: ToolExecutionContext
+) -> ToolResult:
+    """Move, click, scroll the wheel or drag at viewport, element or frame coordinates."""
+    manager = _get_manager(context)
+    session = await _get_owned_session(manager, context, str(arguments.get("session_id", "")))
+    action = str(arguments.get("action") or "")
+    if action not in _POINTER_ACTIONS:
+        raise ValueError(f"browser_pointer action must be one of {', '.join(_POINTER_ACTIONS)}")
+    page = session.page
+    base, target = await _pointer_base(session, arguments)
+    point = _pointer_point(
+        base, _optional_number(arguments, "x"), _optional_number(arguments, "y"), names="x and y"
+    )
+    await _require_in_viewport(page, point)
+    end: tuple[float, float] | None = None
+    if action == "drag":
+        to_x = _optional_number(arguments, "to_x")
+        to_y = _optional_number(arguments, "to_y")
+        if to_x is None or to_y is None:
+            raise ValueError("browser_pointer drag needs to_x and to_y")
+        end = _pointer_point(base, to_x, to_y, names="to_x and to_y")
+        await _require_in_viewport(page, end)
+    delta_x = _optional_number(arguments, "delta_x") or 0.0
+    delta_y = _optional_number(arguments, "delta_y") or 0.0
+    if action == "wheel" and not (delta_x or delta_y):
+        raise ValueError("browser_pointer wheel needs delta_x or delta_y")
+
+    intensity = _resolve_intensity(arguments, manager, session)
+    # One gesture at a time per session, so parallel calls cannot interleave.
+    async with session.input_lock:
+        await humanizer.humanize_move(page, session.pointer_position, point, intensity=intensity)
+        session.pointer_position = point
+        if action == "click":
+            await _pointer_press(page, intensity)
+        elif action == "right_click":
+            await _pointer_press(page, intensity, button="right")
+        elif action == "double_click":
+            await _pointer_press(page, intensity)
+            await _pointer_press(page, intensity, click_count=2)
+        elif action == "wheel":
+            notches = max(1, math.ceil(max(abs(delta_x), abs(delta_y)) / _WHEEL_NOTCH_PIXELS))
+            for _ in range(notches):
+                await page.mouse.wheel(delta_x / notches, delta_y / notches)
+                await humanizer.humanize_pause(intensity)
+        elif action == "drag" and end is not None:
+            await humanizer.humanize_pause(intensity)
+            async with _mouse_button_held(page):
+                await humanizer.humanize_move(page, point, end, intensity=intensity)
+                session.pointer_position = end
+                await humanizer.humanize_pause(intensity)
+    await _wait_after(page, arguments)
+
+    payload: dict[str, Any] = {
+        "action": action,
+        "x": round(point[0], 1),
+        "y": round(point[1], 1),
+        "intensity": intensity,
+        "target": target,
+    }
+    if end is not None:
+        payload.update({"to_x": round(end[0], 1), "to_y": round(end[1], 1)})
+    if action in ("click", "double_click") and getattr(session, "document_challenge", False):
+        payload["challenge"] = await _await_challenge(
+            session, timeout_seconds=_POINTER_CHALLENGE_WAIT_SECONDS
+        )
+    return ToolResult(output=json.dumps(payload, ensure_ascii=False))
+
+
+@_site_paced
 async def handle_browser_press(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -1896,12 +2296,66 @@ async def _frame_wait_for_selector(frame: Any, selector: str, timeout_ms: int, s
         await frame.wait_for_selector(selector, timeout=timeout_ms)
 
 
+def _png_size(content: bytes) -> tuple[int, int] | None:
+    if len(content) < 24 or content[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    width, height = struct.unpack(">II", content[16:24])
+    return int(width), int(height)
+
+
+def _clip_argument(value: Any) -> dict[str, float] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("browser_screenshot clip must be an object with x, y, width and height")
+    clip: dict[str, float] = {}
+    for key in ("x", "y", "width", "height"):
+        raw = value.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, int | float) or not math.isfinite(raw):
+            raise ValueError(f"browser_screenshot clip.{key} must be a number")
+        clip[key] = float(raw)
+    if clip["width"] <= 0 or clip["height"] <= 0:
+        raise ValueError("browser_screenshot clip width and height must be positive")
+    return clip
+
+
 async def handle_browser_screenshot(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
     manager = _get_manager(context)
     session = await _get_owned_session(manager, context, str(arguments.get("session_id", "")))
-    content = await session.page.screenshot(type="png")
+    clip = _clip_argument(arguments.get("clip"))
+    full_page = bool(arguments.get("full_page", False))
+    ref = arguments.get("ref")
+    selector = arguments.get("selector")
+    element = (isinstance(ref, str) and ref) or (isinstance(selector, str) and selector)
+    if sum(bool(item) for item in (clip, full_page, element)) > 1:
+        raise ValueError("browser_screenshot accepts only one of clip, full_page, ref or selector")
+    if isinstance(ref, str) and ref:
+        locator, _info = await _resolve_ref_target(session, ref=ref, require_editable=False)
+        content = await locator.screenshot(type="png")
+    elif isinstance(selector, str) and selector:
+        locator, _info = await _resolve_selector_target(
+            session, selector=selector, mode="clickable"
+        )
+        content = await locator.screenshot(type="png")
+    elif clip is not None:
+        content = await session.page.screenshot(type="png", clip=clip)
+    else:
+        content = await session.page.screenshot(type="png", full_page=full_page)
+    size = _png_size(content)
+    if arguments.get("output") == "file":
+        path = await asyncio.to_thread(manager.save_capture, session.session_id, content)
+        return ToolResult(
+            output=json.dumps(
+                {
+                    "path": str(path),
+                    "width": size[0] if size else None,
+                    "height": size[1] if size else None,
+                    "bytes": len(content),
+                }
+            )
+        )
     return ToolResult(
         output="Captured screenshot.",
         attachments=[

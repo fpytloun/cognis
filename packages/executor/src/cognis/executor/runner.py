@@ -465,12 +465,16 @@ def _build_browser_manager(browser_config: dict[str, Any]) -> BrowserManager | N
     """Build a BrowserManager from the browser config block.
 
     Returns ``None`` when browser is disabled so callers can skip the
-    BROWSER_MANAGER_KEY assignment gracefully.
+    BROWSER_MANAGER_KEY assignment gracefully. An invalid browser setting
+    (``ValueError``) fails the configure, which keeps the previous runtime and
+    reports the error, instead of silently leaving the executor without a browser.
     """
     try:
         if not browser_config.get("enabled", True):
             return None
         return build_manager_from_config({"browser": browser_config})
+    except ValueError:
+        raise
     except Exception as exc:
         logger.warning("executor: failed to build BrowserManager: %s", exc)
         return None

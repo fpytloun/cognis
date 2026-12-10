@@ -51,11 +51,13 @@ from cognis.models.program import (
     ProgramToolValue,
     encode_program_value,
 )
+from cognis.tools.executor.definitions import (
+    PYTHON_EXECUTE_DEFAULT_WALL_SECONDS,
+    PYTHON_EXECUTE_MAX_WALL_SECONDS,
+)
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_WALL_SECONDS = 120
-_MAX_WALL_SECONDS = 300
 _DEFAULT_CALLS = 50
 _MAX_CALLS = 200
 _DEFAULT_CONCURRENCY = 4
@@ -633,7 +635,11 @@ class ProgramRuntime:
             output_callback = redacted_output
         started = time.monotonic()
         limits = request.limits
-        wall_seconds = _bounded_limit(limits.wall_seconds, _DEFAULT_WALL_SECONDS, _MAX_WALL_SECONDS)
+        wall_seconds = _bounded_limit(
+            limits.wall_seconds,
+            PYTHON_EXECUTE_DEFAULT_WALL_SECONDS,
+            PYTHON_EXECUTE_MAX_WALL_SECONDS,
+        )
         output_budget = _bounded_limit(
             limits.output_bytes, _DEFAULT_OUTPUT_BYTES, _MAX_OUTPUT_BYTES
         )
@@ -794,7 +800,17 @@ class ProgramRuntime:
         except TimeoutError:
             status = "timed_out"
             error_code = "program_timeout"
-            error_message = "Program execution exceeded its wall-time limit."
+            if not program_started:
+                error_message = "Program kernel setup timed out."
+            else:
+                error_message = (
+                    f"Program execution exceeded its wall-time limit of {wall_seconds} seconds."
+                )
+            if program_started and wall_seconds < PYTHON_EXECUTE_MAX_WALL_SECONDS:
+                error_message += (
+                    " Rerun with a higher limits.wall_seconds (up to "
+                    f"{PYTHON_EXECUTE_MAX_WALL_SECONDS})."
+                )
             error_certainty = "unknown" if program_started else "known"
             if session is not None:
                 state_lost_reason = "timeout"

@@ -214,6 +214,39 @@ async def humanize_click(
         await locator.click(button=button, click_count=click_count)
 
 
+async def humanize_move(
+    page: Any,
+    start: tuple[float, float] | None,
+    end: tuple[float, float],
+    *,
+    intensity: str = "low",
+    rng: random.Random | None = None,
+) -> None:
+    """Move the mouse from ``start`` to ``end`` along a curved, uneven path.
+
+    Longer moves get more intermediate points, like a hand covering more
+    distance. Without a known start the pointer enters at ``end`` directly.
+    """
+    profile = PROFILES[normalize_intensity(intensity)]
+    if profile.waypoints <= 0 or start is None:
+        await page.mouse.move(end[0], end[1])
+        return
+    rng = rng or random.Random()
+    distance = ((end[0] - start[0]) ** 2 + (end[1] - start[1]) ** 2) ** 0.5
+    waypoints = min(profile.waypoints + int(distance // 150), 12)
+    path = _bezier_path(rng=rng, start=start, end=end, waypoints=waypoints)
+    for px, py in path[1:-1]:
+        await page.mouse.move(px, py)
+        await _sleep_ms(_jitter(rng, profile.move_segment_ms / 2))
+    await page.mouse.move(end[0], end[1])
+
+
+async def humanize_pause(intensity: str, rng: random.Random | None = None) -> None:
+    """Sleep for one dwell interval of ``intensity`` (no-op when off)."""
+    profile = PROFILES[normalize_intensity(intensity)]
+    await _sleep_ms(_jitter(rng or random.Random(), profile.dwell_ms * 2))
+
+
 async def humanize_type(
     page: Any,
     locator: Any,

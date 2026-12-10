@@ -554,6 +554,7 @@ Initial executor-native browser tools:
 - `browser_scroll`
 - `browser_hover`
 - `browser_drag_drop`
+- `browser_pointer`
 - `browser_screenshot`
 - `browser_close`
 - `browser_save_auth_state`
@@ -580,6 +581,59 @@ Likely follow-ups:
 - rejects attempts to reuse an existing session with conflicting
   `browser_settings`; callers must use a new session or close/reopen
 - must fail if the selected executor does not support the requested mode
+- when the main document is a Cloudflare challenge (`cf-mitigated: challenge`),
+  waits up to 20 seconds for it to clear and reports `challenge.state`
+  (`passed`, `interactive`, `verifying` or `pending`); an interactive result
+  carries the widget's `frame_index`, box and a `browser_pointer` click point
+- on sites listed in `browser.site_pacing`, applies the site pacing gate before
+  navigating and reports the site's remaining daily budget
+
+### Site pacing
+
+- configured per executor in `browser.site_pacing` (`defaults` plus `sites`,
+  keyed by host; subdomains match); unlisted sites are unaffected
+- the gate runs before `browser_open` navigation and before `browser_click`,
+  `browser_submit_form`, `browser_press`, `browser_scroll`,
+  `browser_drag_drop` and `browser_pointer`; it enforces a minimum interval
+  between actions (sleeping up to `max_wait_seconds`, otherwise returning
+  `site_paced` with `retry_after_seconds`) and one active session per site
+  across all owners (`site_busy`)
+- a context that opened or acted on a paced site gets a route (contexts that
+  only visit unlisted sites are never routed, keeping Chrome's HTTP cache);
+  the route admits main-frame navigations into paced sites from links,
+  redirects or popups, refusing them during a cooldown, after the daily page
+  budget, or while another session holds the site or is still loading a page
+  there, and the next tool result reports the refusal
+- image, fetch and XHR requests to paced sites pass a byte token bucket; image
+  bytes count against a daily byte budget that is a soft limit: a request
+  starts only while downloaded bytes plus in-flight estimates fit, and a file
+  already downloading may finish above the budget (the network layer cannot
+  stop a transfer it has handed to Chrome)
+- a local image cache serves images already loaded in the same persistent
+  profile without contacting the site; it is partitioned by profile, unused
+  for ephemeral sessions, keeps entries only for their remaining HTTP
+  freshness (max-age minus Age, or Expires minus Date; 30 days at most when
+  the response has none), and skips responses that are `private`,
+  `no-store`, `no-cache`, already stale, set cookies, or vary by request
+  headers other than `Accept-Encoding`
+- HTTP 429/503 (honouring `Retry-After`), 403 for documents and images (but
+  not Cloudflare challenges) and overload notices matching
+  `overload_patterns` start a site cooldown (`site_backoff_active`); daily
+  budgets end with `site_daily_limit_reached` until local midnight
+- cooldowns and daily counters persist in `browser-sites/site-state.json`
+  next to the profile directory; refusals are tool errors with a
+  `site_pacing` object, never silent retries; cooldown reasons name the
+  status or pattern number, never page text
+
+### `browser_pointer`
+
+- moves the mouse along a humanized path from its last position and performs
+  `move`, `click`, `double_click`, `right_click`, `wheel` or `drag`
+- coordinates are relative to a `ref`/`selector` element or a `frame_index`
+  frame box (from `browser_snapshot.frames`, including out-of-process
+  frames), or to the viewport; points outside the viewport fail
+- a click on a page that is still a challenge waits briefly and reports the
+  new `challenge` state
 
 ### Browser lifecycle inspection and release
 
@@ -667,12 +721,21 @@ Likely follow-ups:
 - returns a size-bounded representation of the current page
 - may include URL, title, visible text summary, and selector/locator hints
 - includes frame metadata for every returned interactive element
+- lists visible child frames (`frame_index`, URL without query, name and box)
+- counts elements with their own pointer cursor, `tabindex` or `onclick` as
+  clickable; an explicit selector in action tools may target any visible
+  element
 - must avoid dumping raw page content without bounds
 
 ### `browser_screenshot`
 
-- stores the image as an artifact
-- returns an artifact reference only
+- captures the viewport, one element (`ref`/`selector`), a `clip` region or
+  the full page
+- by default stores the image as an attachment artifact and returns an
+  artifact reference only
+- with `output="file"` writes the PNG to `browser-captures/` next to the
+  profile directory (pruned after seven days) and returns only its path and
+  size, so the image never enters the calling conversation
 - must not inline raw image bytes into prompt content
 
 ### `browser_save_auth_state`

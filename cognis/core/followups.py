@@ -488,6 +488,24 @@ def render_follow_up_turn_notice(follow_up: FollowUpMetadata) -> str:
     return " ".join(parts)
 
 
+def goal_turn_notice_details(follow_up: FollowUpMetadata) -> dict[str, Any] | None:
+    """Structured goal state for the notice of a goal turn, or None for other turns."""
+    if not (
+        isinstance(follow_up, ContinuationFollowUp) and follow_up.reason == GOAL_NOT_MET_REASON
+    ):
+        return None
+    return {
+        "condition": follow_up.condition or "",
+        "status": "active",
+        "turn": follow_up.attempt,
+        "max_turns": follow_up.max_attempts,
+        # The follow-up does not record which verdict produced its feedback
+        # (a resumed goal carries the verdict that paused it).
+        "decision": None,
+        "feedback": follow_up.feedback,
+    }
+
+
 def render_follow_up_block(follow_up: FollowUpMetadata) -> str:
     attrs = (
         f'mode="{follow_up.mode.value}" '

@@ -260,6 +260,10 @@ def _bridge_url(internal_url: str) -> str:
 class ForwardedExecutorConnection:
     """High-level executor connection proxied through the physical owner controller."""
 
+    # The owner dispatches only after the dispatching frame, which is written only
+    # after before_send returned, so no call runs before its binding is committed.
+    binds_dispatch_before_send = True
+
     def __init__(
         self,
         *,

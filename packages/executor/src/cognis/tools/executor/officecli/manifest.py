@@ -6,7 +6,9 @@ import platform
 from dataclasses import dataclass
 from typing import Any
 
-OFFICECLI_CERTIFIED_VERSION = "v1.0.102"
+# Renovate updates the version and every asset digest below in one PR.
+# renovate: datasource=github-release-attachments depName=iOfficeAI/OfficeCLI
+OFFICECLI_CERTIFIED_VERSION = "v1.0.164"
 OFFICECLI_RELEASE_BASE = (
     "https://github.com/iOfficeAI/OfficeCLI/releases/download/" + OFFICECLI_CERTIFIED_VERSION
 )
@@ -24,25 +26,29 @@ OFFICECLI_ASSETS: dict[str, OfficeCliAsset] = {
     "linux-x64": OfficeCliAsset(
         platform_key="linux-x64",
         filename="officecli-linux-x64",
-        sha256="d58438a2d701ec68685bb04bb043b546696b1620f141e670eaf438dae5898a66",
+        # renovate: datasource=github-release-attachments depName=iOfficeAI/OfficeCLI digestVersion=v1.0.164
+        sha256="5454cafbe0b923c20f2869e72ec8a01783f523e697e73726bf9f61b1a039fdcd",
         url=f"{OFFICECLI_RELEASE_BASE}/officecli-linux-x64",
     ),
     "linux-arm64": OfficeCliAsset(
         platform_key="linux-arm64",
         filename="officecli-linux-arm64",
-        sha256="dedca5682cad211df9c75886936b441475cf7840a8bd6974dcbd2278c7f1d1a1",
+        # renovate: datasource=github-release-attachments depName=iOfficeAI/OfficeCLI digestVersion=v1.0.164
+        sha256="842e35581e9e5936e23e4f0bb5f458c4a92afe84d2a37462d536d5f75ea06c2a",
         url=f"{OFFICECLI_RELEASE_BASE}/officecli-linux-arm64",
     ),
     "darwin-arm64": OfficeCliAsset(
         platform_key="darwin-arm64",
         filename="officecli-mac-arm64",
-        sha256="964b23466549681f5283c922cc535d8914d8d089d453bb5d0a100cec6c5fe206",
+        # renovate: datasource=github-release-attachments depName=iOfficeAI/OfficeCLI digestVersion=v1.0.164
+        sha256="b4d2c7d9c331d898a9bc49e25e74d793862f24a8f863f9c5f4675e4c7592fce5",
         url=f"{OFFICECLI_RELEASE_BASE}/officecli-mac-arm64",
     ),
     "darwin-x64": OfficeCliAsset(
         platform_key="darwin-x64",
         filename="officecli-mac-x64",
-        sha256="99be36950b43782cc0e02ba6be4afe5db3d6b4788f0fb32853f4d3ead5950b78",
+        # renovate: datasource=github-release-attachments depName=iOfficeAI/OfficeCLI digestVersion=v1.0.164
+        sha256="1a48d9e3cc666a0650bb321acb158187054dc38377e2cb7262ae87656b85cf77",
         url=f"{OFFICECLI_RELEASE_BASE}/officecli-mac-x64",
     ),
 }

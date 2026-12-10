@@ -16,6 +16,7 @@ from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse
 
 from cognis.api.common import require_current_user
+from cognis.api.proxy import trusted_request_scheme
 from cognis.api.user_preferences import theme_family_for_user
 from cognis.core.audio_context import document_audio_context
 from cognis.core.audio_jobs import AudioJobService
@@ -312,14 +313,24 @@ def signed(request: Request) -> Actor:
     return Actor.user(user.email)
 
 
+def _same_origin(request: Request, origin: str) -> bool:
+    """Match the browser origin against this deployment's public or proxied origin."""
+    parts = urlsplit(origin)
+    candidate = (parts.scheme, parts.netloc)
+    if candidate == (trusted_request_scheme(request), request.url.netloc):
+        return True
+    config = getattr(request.app.state, "config", None)
+    public_base_url = str(getattr(config, "public_base_url", "") or "")
+    if not public_base_url:
+        return False
+    public = urlsplit(public_base_url)
+    return candidate == (public.scheme, public.netloc)
+
+
 async def link_identity(request: Request) -> str | None:
     """Attach explicit bearer or same-origin browser identity, never ambient cookies."""
     origin = request.headers.get("origin")
-    if origin == "null" or (
-        origin
-        and (urlsplit(origin).scheme, urlsplit(origin).netloc)
-        != (request.url.scheme, request.url.netloc)
-    ):
+    if origin == "null" or (origin and not _same_origin(request, origin)):
         raise FeedbackError(403, "origin_forbidden", "Public capability origin is not allowed")
     authorization = request.headers.get("authorization")
     if authorization is None:

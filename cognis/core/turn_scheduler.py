@@ -100,6 +100,7 @@ from cognis.core.followups import (
     build_automatic_continuation_follow_up,
     build_follow_up_id,
     follow_up_origin_kind,
+    goal_turn_notice_details,
     is_hook_follow_up,
     loop_iteration_identity,
     parse_follow_up_metadata,
@@ -1145,6 +1146,7 @@ class TurnObserver(Protocol):
         retry_source_turn_id: str | None = None,
         attempt: int | None = None,
         task_outcome: dict[str, Any] | None = None,
+        goal: dict[str, Any] | None = None,
     ) -> None: ...
 
     async def on_queued(self, conversation_id: str, queued_count: int) -> None: ...
@@ -2687,6 +2689,9 @@ class TurnScheduler:
                 "status": follow_up.status.value,
                 "attempt_number": follow_up.outcome_context.get("attempt_number", 1),
             }
+        goal = goal_turn_notice_details(follow_up)
+        if goal is not None:
+            data["goal"] = goal
 
         try:
             event = SessionEvent(type="system_message", data=data)
@@ -2716,6 +2721,7 @@ class TurnScheduler:
                 turn_id=turn_id,
                 turn_observers=turn_observers,
                 task_outcome=data.get("task_outcome"),
+                goal=goal,
             )
         except Exception:
             logger.warning(
@@ -6594,6 +6600,18 @@ class TurnScheduler:
         finally:
             with contextlib.suppress(ValueError):
                 self._turn_waiters[conversation_id].remove(future)
+
+    async def wait_until_turn_released(self, conversation_id: str) -> None:
+        """Wait until this replica's running turn has ended, durable settlement included.
+
+        ``wait_for_turn`` resolves when observers see the result, before the turn
+        releases its durable request; a successor admitted with ``allow_queue=False``
+        must wait for this instead. Never await it from inside the turn itself.
+        """
+
+        task = self._active_turns.get(conversation_id)
+        if task is not None:
+            await asyncio.wait({task})
 
     def turn_scope_change_generation(self, conversation_id: str) -> int:
         """Return the local generation for durable turn-state invalidations."""
@@ -12488,6 +12506,7 @@ class TurnScheduler:
         retry_source_turn_id: str | None = None,
         attempt: int | None = None,
         task_outcome: dict[str, Any] | None = None,
+        goal: dict[str, Any] | None = None,
         turn_observers: list[TurnObserver] | tuple[TurnObserver, ...] | None = None,
     ) -> None:
         """Send a system message to all observers."""
@@ -12504,6 +12523,7 @@ class TurnScheduler:
             retry_source_turn_id,
             attempt,
             task_outcome,
+            goal,
             turn_observers=turn_observers,
         )
 

@@ -13,18 +13,22 @@ don't require a full cache wipe.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import platform
 import shutil
+import signal
 import stat
 import tarfile
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from time import perf_counter
-from typing import Protocol
+from typing import Literal, Protocol
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -64,6 +68,25 @@ class InstallStrategy(Protocol):
         ...
 
 
+_VERSION_PROBE_TIMEOUT_S = 5.0
+_NPM_INSTALL_TIMEOUT_S = 120.0
+_NPM_CACHE_LOCKS: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
+
+PathLookup = Literal["any", "pinned", "never"]
+"""How a server command found on PATH is used.
+
+``any`` uses it as is.  ``pinned`` uses it only when ``--version`` reports the
+pinned version of the npm install strategy, so an older build without the
+needed mode is never started.  ``never`` always runs the pinned install, for
+servers whose arguments point into their own install directory.
+"""
+
+
+def _cache_key(*specs: str) -> str:
+    """One path component naming the pinned specs of an install."""
+    return "+".join(specs).replace("/", "_")
+
+
 @dataclass(frozen=True)
 class NpmInstall:
     """Install an npm package into the cache directory.
@@ -84,18 +107,36 @@ class NpmInstall:
     extra_packages: tuple[str, ...] = ()
     """Additional package specs installed alongside the main package."""
 
+    def install_dir(self, server_id: str, cache_dir: Path) -> Path:
+        """Return the directory holding ``node_modules`` of this pinned install."""
+        # Every pinned spec is part of the cache key, so changing any pin
+        # (including an extra package) installs afresh instead of reusing
+        # the previous install.
+        return cache_dir / server_id / _cache_key(self.version, *self.extra_packages)
+
     async def detect(self, server_id: str, cache_dir: Path) -> Path | None:
         """Check if the npm package is already installed."""
-        server_dir = cache_dir / server_id / self.version
-        entry = server_dir / self.entry_point
+        entry = self.install_dir(server_id, cache_dir) / self.entry_point
         if entry.is_file():
             return entry
         return None
 
     async def install(self, server_id: str, cache_dir: Path) -> Path | None:
-        """Install the npm package into the server-versioned cache dir."""
-        server_dir = cache_dir / server_id / self.version
-        server_dir.mkdir(parents=True, exist_ok=True)
+        """Install the npm package into the pin-keyed cache dir."""
+        server_dir = self.install_dir(server_id, cache_dir)
+        server_dir.parent.mkdir(parents=True, exist_ok=True)
+        # A killed install may have already written its launcher. Publish the
+        # cache entry only on success, never while npm is still writing it.
+        with tempfile.TemporaryDirectory(prefix=".install-", dir=server_dir.parent) as stage:
+            staging_dir = Path(stage)
+            if not await self._install_into(server_id, staging_dir):
+                return None
+            if server_dir.is_dir():
+                shutil.rmtree(server_dir)
+            staging_dir.rename(server_dir)
+        return server_dir / self.entry_point
+
+    async def _install_into(self, server_id: str, server_dir: Path) -> Path | None:
 
         # Find npm or npx
         npm = await asyncio.to_thread(shutil.which, "npm")
@@ -136,13 +177,33 @@ class NpmInstall:
                     "--ignore-scripts",
                     *packages,
                 ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(server_dir),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            launch = asyncio.create_task(
+                asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(server_dir),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
             )
-            await asyncio.wait_for(proc.communicate(), timeout=120.0)
+            try:
+                proc = await asyncio.shield(launch)
+                # Keep the cache reservation until the cancelled installer is reaped.
+                async with asyncio.timeout(_NPM_INSTALL_TIMEOUT_S):
+                    await proc.communicate()
+            except (TimeoutError, asyncio.CancelledError):
+                # Cancellation may arrive before asyncio hands back the process handle.
+                await _join_npm_cleanup(launch)
+                if launch.exception() is not None:
+                    raise
+                proc = launch.result()
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                reap = asyncio.create_task(proc.wait())
+                if await _join_npm_cleanup(reap):
+                    raise asyncio.CancelledError from None
+                reap.result()
+                raise
             if proc.returncode != 0:
                 logger.warning(
                     "lsp: npm install failed",
@@ -195,6 +256,17 @@ class NpmInstall:
         return entry
 
 
+async def _join_npm_cleanup(task: asyncio.Task[object]) -> bool:
+    """Wait for a subprocess transition without releasing its cache reservation."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
 @dataclass(frozen=True)
 class ToolchainInstall:
     """Install via a language toolchain command.
@@ -212,17 +284,21 @@ class ToolchainInstall:
     env_overrides: dict[str, str]
     """Environment variable overrides.  ``{cache_dir}`` is substituted."""
 
+    def _server_dir(self, server_id: str, cache_dir: Path) -> Path:
+        # The install target (e.g. ``gopls@v0.24.0``) keys the cache, so a
+        # changed pin installs afresh instead of reusing the previous binary.
+        return cache_dir / server_id / _cache_key(self.command[-1])
+
     async def detect(self, server_id: str, cache_dir: Path) -> Path | None:
         """Check if the binary exists in the cache."""
-        server_dir = cache_dir / server_id
-        binary = server_dir / self.binary_name
+        binary = self._server_dir(server_id, cache_dir) / self.binary_name
         if binary.is_file():
             return binary
         return None
 
     async def install(self, server_id: str, cache_dir: Path) -> Path | None:
         """Run the toolchain install command."""
-        server_dir = cache_dir / server_id
+        server_dir = self._server_dir(server_id, cache_dir)
         server_dir.mkdir(parents=True, exist_ok=True)
 
         # Check that the base command exists
@@ -496,6 +572,7 @@ async def resolve_command(
     *,
     auto_install: bool = True,
     cache_dir: Path | None = None,
+    path_lookup: PathLookup = "any",
 ) -> str | None:
     """Resolve a server command: check PATH, then cache, then auto-install.
 
@@ -504,14 +581,92 @@ async def resolve_command(
     effective_cache = cache_dir or get_cache_dir()
 
     # 1. System PATH
-    system_path = await asyncio.to_thread(shutil.which, command)
-    if system_path is not None:
-        logger.debug(
-            "lsp: server found on PATH",
-            extra={"extra_data": {"server_id": server_id, "path": system_path}},
-        )
-        return system_path
+    rejected_path: str | None = None
+    if path_lookup != "never":
+        system_path = await asyncio.to_thread(shutil.which, command)
+        if (
+            system_path is not None
+            and path_lookup == "pinned"
+            and not await _reports_pinned_version(system_path, server_id, install_strategy)
+        ):
+            rejected_path, system_path = system_path, None
+        if system_path is not None:
+            logger.debug(
+                "lsp: server found on PATH",
+                extra={"extra_data": {"server_id": server_id, "path": system_path}},
+            )
+            return system_path
 
+    resolved = await _resolve_pinned(
+        command,
+        server_id,
+        install_strategy,
+        auto_install=auto_install,
+        cache_dir=effective_cache,
+    )
+    if resolved is None and rejected_path is not None:
+        logger.warning(
+            f"lsp: {server_id} is unavailable: {rejected_path} is not the pinned version "
+            "and the pinned install is missing with auto-install disabled or failing",
+            extra={"extra_data": {"server_id": server_id, "path": rejected_path}},
+        )
+    return resolved
+
+
+async def _reports_pinned_version(
+    path: str, server_id: str, install_strategy: InstallStrategy | None
+) -> bool:
+    """Return whether ``path --version`` reports the npm strategy's pinned version."""
+    if not isinstance(install_strategy, NpmInstall):
+        raise ValueError(f"{server_id}: pinned PATH lookup needs an npm install strategy")
+    proc: asyncio.subprocess.Process | None = None
+    finished = False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            path,
+            "--version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            # Its own process group, so a shim's children die with it and
+            # release stdout.
+            start_new_session=True,
+        )
+        # Short, so a hung PATH shim leaves the spawn time to use the pinned install.
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=_VERSION_PROBE_TIMEOUT_S)
+        finished = True
+    except (TimeoutError, OSError) as exc:
+        logger.warning(
+            f"lsp: cannot read the version of {path}; using the pinned {server_id} install",
+            extra={"extra_data": {"server_id": server_id, "error": type(exc).__name__}},
+        )
+        return False
+    finally:
+        if proc is not None and not finished:
+            # Timed out or cancelled: the shim or a child holding stdout still runs.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=1.0)
+    reported = stdout.decode("utf-8", "replace").strip()
+    if proc.returncode == 0 and install_strategy.version in reported.split():
+        return True
+    logger.warning(
+        f"lsp: {path} did not report the required version; {server_id} needs "
+        f"{install_strategy.package} {install_strategy.version}; using the pinned install",
+        extra={"extra_data": {"server_id": server_id, "path": path}},
+    )
+    return False
+
+
+async def _resolve_pinned(
+    command: str,
+    server_id: str,
+    install_strategy: InstallStrategy | None,
+    *,
+    auto_install: bool,
+    cache_dir: Path,
+) -> str | None:
+    """Resolve the pinned install: cache, then auto-install."""
     if install_strategy is None:
         logger.debug(
             "lsp: server not found and no install strategy",
@@ -519,8 +674,24 @@ async def resolve_command(
         )
         return None
 
+    if isinstance(install_strategy, NpmInstall):
+        bundled = os.environ.get("COGNIS_LSP_BUNDLED_CACHE_DIR")
+        if bundled and (entry := await install_strategy.detect(server_id, Path(bundled))):
+            return str(entry)
+        # Different project roots share the same pinned install.
+        key = install_strategy.install_dir(server_id, cache_dir).resolve()
+        lock = _NPM_CACHE_LOCKS.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await _resolve_cached(server_id, install_strategy, auto_install, cache_dir)
+
+    return await _resolve_cached(server_id, install_strategy, auto_install, cache_dir)
+
+
+async def _resolve_cached(
+    server_id: str, install_strategy: InstallStrategy, auto_install: bool, cache_dir: Path
+) -> str | None:
     # 2. Check cache
-    cached = await install_strategy.detect(server_id, effective_cache)
+    cached = await install_strategy.detect(server_id, cache_dir)
     if cached is not None:
         logger.debug(
             "lsp: server found in cache",
@@ -536,7 +707,7 @@ async def resolve_command(
         )
         return None
 
-    installed = await install_strategy.install(server_id, effective_cache)
+    installed = await install_strategy.install(server_id, cache_dir)
     if installed is not None:
         return str(installed)
 

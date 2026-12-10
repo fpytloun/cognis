@@ -42,9 +42,13 @@ from cognis.tools.executor.lsp.hierarchy import (
     HierarchyResult,
     traverse_call_hierarchy,
 )
-from cognis.tools.executor.lsp.install import get_cache_dir, resolve_command
+from cognis.tools.executor.lsp.install import NpmInstall, get_cache_dir, resolve_command
 from cognis.tools.executor.lsp.query import QueryOutcome, QueryStatus
-from cognis.tools.executor.lsp.servers import LSPServerDefinition, get_servers_for_extension
+from cognis.tools.executor.lsp.servers import (
+    LSPServerDefinition,
+    get_server_by_id,
+    get_servers_for_extension,
+)
 from cognis.tools.executor.lsp.types import (
     Diagnostic,
     DiagnosticCollection,
@@ -96,6 +100,7 @@ _IDLE_CHECK_INTERVAL = 60.0
 
 # Retry-after for broken servers (5 minutes)
 _BROKEN_RETRY_SECONDS = 300.0
+_SPAWN_WAIT_TIMEOUT_S = 15.0
 
 # Heavy workspace analyzers are useful for project files but pathological for
 # temporary scratch copies because every unique temp directory becomes a new root.
@@ -238,8 +243,9 @@ class LSPManager:
 
         Spawns or reuses every semantic server for the file extension, waits
         for initialization, and synchronizes the current document text.
-        Diagnostics are not normally awaited. A cold TypeScript server needs
-        one bounded project-ready barrier before semantic navigation.
+        Diagnostics are not normally awaited. A cold server marked
+        ``ready_after_first_diagnostics`` needs one bounded project-ready
+        barrier before semantic navigation.
         """
         if not self.enabled:
             return []
@@ -250,17 +256,18 @@ class LSPManager:
         for entry in prepared:
             if entry.client_key not in self._cold_clients:
                 continue
-            if entry.client.server_id == "typescript":
-                # tsserver can answer from an inferred single-file project
-                # before it reports any work-done progress. A first diagnostic
-                # publication establishes the configured project's imports.
+            server_def = get_server_by_id(entry.client.server_id)
+            if server_def is not None and server_def.ready_after_first_diagnostics:
                 try:
                     await asyncio.wait_for(
                         self._wait_client_diagnostics(entry.client, entry.uri, entry.version),
                         timeout=_COLD_START_PROGRESS_TIMEOUT_S,
                     )
                 except TimeoutError:
-                    logger.info("lsp: TypeScript project-ready diagnostics wait timed out")
+                    logger.info(
+                        "lsp: project-ready diagnostics wait timed out",
+                        extra={"extra_data": {"server_id": entry.client.server_id}},
+                    )
             # Concurrent first queries all wait; the key is released afterwards.
             idle = await entry.client.wait_for_progress_idle(
                 grace_s=_COLD_START_PROGRESS_GRACE_S, timeout_s=_COLD_START_PROGRESS_TIMEOUT_S
@@ -352,6 +359,25 @@ class LSPManager:
                 await self._remove_client(client_key)
                 client = None
 
+            # A server that forwards to a tsserver peer cannot answer without it:
+            # it runs only while the peer runs or starts, and starts together
+            # with it, so it never holds the slot its peer needs to recover.
+            peer_state, peer = self._tsserver_peer_state(server_def, abs_path)
+            if peer is not None and peer[2] in self._clients:
+                await self._remove_client(peer[2])  # its process died
+            if client is not None and peer_state != "present":
+                await self._remove_client(client_key)
+            # Removals await, so other requests may have changed the clients:
+            # read the state again; nothing below awaits before reserving.
+            client = self._clients.get(client_key)
+            peer_state, peer = self._tsserver_peer_state(server_def, abs_path)
+            if client is not None and not client.is_alive:
+                continue
+            if peer is not None and peer[2] in self._clients:
+                continue
+            if client is not None and peer_state != "present":
+                continue
+
             if client is None:
                 # Dedup concurrent spawns
                 if client_key in self._spawning:
@@ -361,9 +387,12 @@ class LSPManager:
                         extra={"extra_data": {"client_key": client_key}},
                     )
                 else:
+                    if peer_state == "broken":
+                        continue
                     # Reserve starts before their first await; reuse needs no new slot.
                     occupied_slots = len(self._clients.keys() | self._spawning.keys())
-                    if occupied_slots >= self.max_concurrent_servers:
+                    needed_slots = 1 if peer is None else 2
+                    if occupied_slots + needed_slots > self.max_concurrent_servers:
                         logger.debug(
                             "lsp: concurrent server limit reached",
                             extra={
@@ -381,10 +410,18 @@ class LSPManager:
                         self._spawn_client(server_def, root_path, client_key)
                     )
                     self._spawning[client_key] = spawn_task
+                    if peer is not None:
+                        peer_def, peer_root, peer_key = peer
+                        self._spawning[peer_key] = asyncio.create_task(
+                            self._spawn_client(peer_def, peer_root, peer_key)
+                        )
 
                 if wait_spawn:
                     try:
-                        client = await asyncio.wait_for(spawn_task, timeout=15.0)
+                        # The manager owns the shared spawn, not the first waiting request.
+                        client = await asyncio.wait_for(
+                            asyncio.shield(spawn_task), timeout=_SPAWN_WAIT_TIMEOUT_S
+                        )
                     except (TimeoutError, Exception):
                         LSP_ERRORS_TOTAL.labels(error_type="spawn_wait").inc()
                         continue
@@ -644,20 +681,22 @@ class LSPManager:
     async def available_servers(self) -> list[dict[str, Any]]:
         """Detect which language servers are available on the system.
 
-        Checks PATH and cache for each built-in server definition.
-        Returns a list of dicts with server info and detection status.
+        Checks PATH and cache for each built-in server definition the way a
+        spawn would, without installing.  Returns a list of dicts with server
+        info and detection status.
         """
         from cognis.tools.executor.lsp.servers import BUILTIN_SERVERS
 
         results: list[dict[str, Any]] = []
         for server_def in BUILTIN_SERVERS:
-            path = await asyncio.to_thread(shutil.which, server_def.command)
-            if path is None and server_def.install_strategy is not None:
-                cached = await server_def.install_strategy.detect(
-                    server_def.server_id, self.cache_dir
-                )
-                if cached is not None:
-                    path = str(cached)
+            path = await resolve_command(
+                server_def.command,
+                server_def.server_id,
+                server_def.install_strategy,
+                auto_install=False,
+                cache_dir=self.cache_dir,
+                path_lookup=server_def.path_lookup,
+            )
 
             # Summarise extensions
             exts = sorted(server_def.extensions)
@@ -950,9 +989,12 @@ class LSPManager:
                 await self._idle_check_task
 
         # Cancel pending spawns
-        for task in self._spawning.values():
+        spawning = tuple(self._spawning.values())
+        for task in spawning:
             if not task.done():
                 task.cancel()
+        if spawning:
+            await asyncio.gather(*spawning, return_exceptions=True)
 
         # Close all clients
         client_count = len(self._clients)
@@ -1013,6 +1055,7 @@ class LSPManager:
                 server_def.install_strategy,
                 auto_install=self.auto_install,
                 cache_dir=self.cache_dir,
+                path_lookup=server_def.path_lookup,
             )
 
             if resolved is None:
@@ -1043,10 +1086,24 @@ class LSPManager:
                     self._mark_broken(client_key)
                     return None
                 command = node
-                args = [resolved, *server_def.args]
+                args = [resolved]
             else:
                 command = resolved
-                args = list(server_def.args)
+                args = []
+            strategy = server_def.install_strategy
+            install_dir = (
+                Path(resolved).parents[len(Path(strategy.entry_point).parts) - 1]
+                if isinstance(strategy, NpmInstall) and server_def.path_lookup == "never"
+                else None
+            )
+            args.extend(server_def.args_for(install_dir))
+
+            tsserver_handler = None
+            if server_def.tsserver_peer is not None:
+                peer_key = f"{server_def.tsserver_peer}:{root_path}"
+
+                async def tsserver_handler(command: str, arguments: Any) -> Any:
+                    return await self._run_on_tsserver_peer(peer_key, command, arguments)
 
             root_uri = file_uri(root_path)
             client = LSPClient(
@@ -1054,8 +1111,9 @@ class LSPManager:
                 command=command,
                 args=args,
                 root_uri=root_uri,
-                init_options=server_def.initialization_options_for(root_path),
+                init_options=server_def.initialization_options_for(root_path, install_dir),
                 workspace_configuration=server_def.workspace_configuration_for(root_path),
+                tsserver_request_handler=tsserver_handler,
             )
             try:
                 await client.start()
@@ -1115,6 +1173,48 @@ class LSPManager:
         finally:
             self._spawning.pop(client_key, None)
 
+    def _tsserver_peer_state(
+        self, server_def: LSPServerDefinition, abs_path: str
+    ) -> tuple[str, tuple[LSPServerDefinition, str, str] | None]:
+        """Return the state of a server's tsserver peer for a file.
+
+        ``present`` (no peer, or it runs or starts), ``broken`` (in retry
+        backoff), or ``absent`` with the peer's (definition, root, key) to start.
+        """
+        if server_def.tsserver_peer is None:
+            return "present", None
+        peer_def = get_server_by_id(server_def.tsserver_peer)
+        if peer_def is None:
+            raise ValueError(f"{server_def.server_id}: unknown tsserver peer")
+        peer_root = _find_project_root(abs_path, peer_def.root_markers)
+        peer_key = f"{peer_def.server_id}:{peer_root}"
+        peer_client = self._clients.get(peer_key)
+        if (peer_client is not None and peer_client.is_alive) or peer_key in self._spawning:
+            return "present", None
+        broken_until = self._broken.get(peer_key)
+        if broken_until is not None and monotonic() < broken_until:
+            return "broken", None
+        return "absent", (peer_def, peer_root, peer_key)
+
+    async def _run_on_tsserver_peer(self, peer_key: str, command: str, arguments: Any) -> Any:
+        """Run a forwarded tsserver command on the peer client and return its body."""
+        peer = self._clients.get(peer_key)
+        if peer is None and (spawn := self._spawning.get(peer_key)) is not None:
+            try:
+                peer = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+                # Another caller cancelled the shared spawn, not this request.
+                raise RuntimeError(f"tsserver client {peer_key} did not start") from None
+        if peer is None or not peer.is_alive:
+            raise RuntimeError(f"no tsserver client {peer_key}")
+        # Forwarded requests are use of the peer: keep it from idling out.
+        self._last_access[peer_key] = monotonic()
+        result = await peer.execute_command("typescript.tsserverRequest", [command, arguments])
+        return result.get("body") if isinstance(result, dict) else None
+
     def _mark_broken(self, client_key: str) -> None:
         """Mark a server+root combo as broken with retry-after."""
         self._broken[client_key] = monotonic() + _BROKEN_RETRY_SECONDS
@@ -1151,6 +1251,10 @@ class LSPManager:
                         to_remove.append(key)
 
                 for key in to_remove:
+                    # A query may have used the server while an earlier close ran.
+                    latest = self._last_access.get(key)
+                    if latest is None or monotonic() - latest <= self.idle_timeout_seconds:
+                        continue
                     logger.info(
                         "lsp: shutting down idle server "
                         f"client_key={key} "

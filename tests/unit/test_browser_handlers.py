@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -33,9 +34,11 @@ from cognis.tools.executor.browser.handlers import (
     handle_browser_list_profiles,
     handle_browser_list_sessions,
     handle_browser_open,
+    handle_browser_pointer,
     handle_browser_press,
     handle_browser_query,
     handle_browser_save_auth_state,
+    handle_browser_screenshot,
     handle_browser_scroll,
     handle_browser_select,
     handle_browser_snapshot,
@@ -45,6 +48,7 @@ from cognis.tools.executor.browser.handlers import (
     handle_browser_wait_for,
 )
 from cognis.tools.executor.browser.manager import BrowserManager, BrowserSessionSettings
+from cognis.tools.executor.browser.site_policy import SiteGuard
 from cognis.tools.registry import ToolExecutionContext
 
 
@@ -402,6 +406,8 @@ class _FakeManager:
         self.humanize_input = False
         self.humanize_intensity = "off"
         self.close_calls: list[dict[str, Any]] = []
+        # No paced sites: the guard never touches its state directory.
+        self.site_guard = SiteGuard({}, state_dir=Path("/nonexistent/browser-sites"))
 
     async def open_session(self, **kwargs: Any) -> Any:
         self.open_calls.append(kwargs)
@@ -586,6 +592,189 @@ async def test_browser_fill_humanized_does_not_clear_another_field(
     assert await chromium_page.locator("#overlay").get_attribute("data-clicked") == "yes"
     assert await other.input_value() == "keep me"
     assert await other.get_attribute("data-received-key") is None
+
+
+def _real_page_manager(monkeypatch: pytest.MonkeyPatch, page: Page) -> _FakeManager:
+    manager = _FakeManager()
+    manager.session.page = page
+    manager.session.pointer_position = None
+    manager.session.document_challenge = False
+    manager.session.input_lock = asyncio.Lock()
+    manager.session.browser_settings = replace(
+        manager.session.browser_settings, humanize_input=True
+    )
+    monkeypatch.setattr(browser_handlers, "_get_manager", lambda _context: manager)
+    return manager
+
+
+_VIEWER_TOOLBAR = """
+    <div class="toolbar">
+      <span class="zoom-in"><svg width="16" height="16"><rect width="16" height="16"/></svg></span>
+      <span class="zoom-out" style="cursor: pointer">-</span>
+    </div>
+    <script>
+      window.zoomIn = 0;
+      document.querySelector('.zoom-in').addEventListener('click', () => { window.zoomIn += 1; });
+    </script>
+"""
+
+
+@pytest.mark.asyncio
+async def test_browser_click_selector_reaches_a_plain_viewer_icon(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
+    _real_page_manager(monkeypatch, chromium_page)
+    await chromium_page.set_content(_VIEWER_TOOLBAR)
+
+    result = await handle_browser_click(
+        {"session_id": "sess-1", "selector": ".zoom-in"}, _context()
+    )
+
+    assert result.is_error is False
+    assert await chromium_page.evaluate("window.zoomIn") == 1
+
+
+@pytest.mark.asyncio
+async def test_browser_snapshot_lists_pointer_cursor_controls_and_frames(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
+    _real_page_manager(monkeypatch, chromium_page)
+    await chromium_page.set_content(
+        _VIEWER_TOOLBAR
+        + '<iframe srcdoc="<p>widget</p>" style="position:absolute;left:100px;top:50px;'
+        'width:300px;height:65px;border:0"></iframe>'
+    )
+    await chromium_page.wait_for_function("document.querySelector('iframe').contentDocument.body")
+
+    payload = json.loads(
+        (await handle_browser_snapshot({"session_id": "sess-1"}, _context())).output
+    )
+
+    texts = [item["text"] for item in payload["elements"]]
+    assert "-" in texts
+    assert payload["frames"] == [
+        {
+            "frame_index": 1,
+            "url": "about:srcdoc",
+            "name": "",
+            "box": {"x": 100.0, "y": 50.0, "width": 300.0, "height": 65.0},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_browser_pointer_clicks_inside_a_frame_at_frame_coordinates(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
+    _real_page_manager(monkeypatch, chromium_page)
+    frame_html = (
+        "<body style='margin:0'><div id=box style='width:300px;height:65px'></div><script>"
+        "document.getElementById('box').addEventListener('click', e => {"
+        "parent.postMessage({x: e.clientX, y: e.clientY, trusted: e.isTrusted}, '*');});"
+        "</script></body>"
+    )
+    await chromium_page.set_content(
+        f'<iframe srcdoc="{frame_html}" style="position:absolute;left:100px;top:50px;'
+        'width:300px;height:65px;border:0"></iframe>'
+        "<script>window.addEventListener('message', e => { window.frameClick = e.data; });</script>"
+    )
+    await chromium_page.wait_for_function(
+        "document.querySelector('iframe').contentDocument.getElementById('box')"
+    )
+
+    result = await handle_browser_pointer(
+        {"session_id": "sess-1", "action": "click", "frame_index": 1, "x": 28, "y": 32},
+        _context(),
+    )
+    await chromium_page.wait_for_function("window.frameClick")
+
+    assert (json.loads(result.output)["x"], json.loads(result.output)["y"]) == (128, 82)
+    assert await chromium_page.evaluate("window.frameClick") == {"x": 28, "y": 32, "trusted": True}
+
+
+@pytest.mark.asyncio
+async def test_browser_pointer_wheel_and_drag_reach_a_canvas_viewer(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
+    _real_page_manager(monkeypatch, chromium_page)
+    await chromium_page.set_content("""
+        <canvas id="scan" width="400" height="300" style="position:absolute;left:0;top:0"></canvas>
+        <script>
+          const scan = document.getElementById('scan');
+          window.events = {wheel: 0, down: null, up: null};
+          scan.addEventListener('wheel', e => { e.preventDefault(); window.events.wheel += e.deltaY; });
+          scan.addEventListener('mousedown', e => { window.events.down = [e.clientX, e.clientY]; });
+          scan.addEventListener('mouseup', e => { window.events.up = [e.clientX, e.clientY]; });
+        </script>
+    """)
+
+    await handle_browser_pointer(
+        {"session_id": "sess-1", "action": "wheel", "selector": "#scan", "delta_y": -300},
+        _context(),
+    )
+    await handle_browser_pointer(
+        {
+            "session_id": "sess-1",
+            "action": "drag",
+            "selector": "#scan",
+            "x": 50,
+            "y": 60,
+            "to_x": 250,
+            "to_y": 160,
+        },
+        _context(),
+    )
+
+    assert await chromium_page.evaluate("window.events") == {
+        "wheel": -300,
+        "down": [50, 60],
+        "up": [250, 160],
+    }
+
+
+@pytest.mark.asyncio
+async def test_browser_pointer_rejects_points_outside_the_viewport(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page
+) -> None:
+    _real_page_manager(monkeypatch, chromium_page)
+    await chromium_page.set_content("<p>page</p>")
+
+    with pytest.raises(ValueError, match="outside the visible viewport"):
+        await handle_browser_pointer(
+            {"session_id": "sess-1", "action": "click", "x": 5000, "y": 10}, _context()
+        )
+
+
+@pytest.mark.asyncio
+async def test_browser_screenshot_saves_a_clip_to_a_file_without_an_attachment(
+    monkeypatch: pytest.MonkeyPatch, chromium_page: Page, tmp_path: Path
+) -> None:
+    manager = _real_page_manager(monkeypatch, chromium_page)
+    manager.save_capture = BrowserManager(  # type: ignore[attr-defined]
+        profile_base_dir=str(tmp_path / "browser-profiles")
+    ).save_capture
+    await chromium_page.set_content("<div style='width:800px;height:600px;background:#ccc'></div>")
+
+    result = await handle_browser_screenshot(
+        {
+            "session_id": "sess-1",
+            "clip": {"x": 10, "y": 20, "width": 120, "height": 80},
+            "output": "file",
+        },
+        _context(),
+    )
+
+    payload = json.loads(result.output)
+    saved = Path(payload["path"])
+    assert result.attachments in (None, [])
+    assert saved.parent == tmp_path / "browser-captures"
+    assert saved.stat().st_mode & 0o777 == 0o600
+    assert saved.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert (payload["width"], payload["height"], payload["bytes"]) == (
+        120,
+        80,
+        saved.stat().st_size,
+    )
 
 
 @pytest.mark.asyncio

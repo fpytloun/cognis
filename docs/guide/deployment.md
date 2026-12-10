@@ -46,6 +46,87 @@ Executors own runtime work:
 
 For ephemeral jobs, a WebSocket executor can be mostly stateless. For browser profiles, local identity, code workspaces, and LSP caches, mount a persistent executor home directory.
 
+## Network access of the production images
+
+The published images start, register and run without downloading anything.
+Everything they need at runtime is built into the image. Every build checks this
+without network access (`docker/check-offline-startup.py`). It starts the
+controller application, including database bootstrap, and lets the executor
+register with a local stand-in controller. The build fails if Python code in
+the process resolves or connects to a remote host, or if any process sends a
+request through the standard proxy variables, which the check points at a local
+proxy that logs and refuses it. A program that ignores proxy variables is not
+detected, but its download fails because the build has no network.
+
+### Controller image
+
+The controller contacts only the services you configure: its database, Redis,
+Mnemory, Intaris, Qdrant, S3, LLM and embedding providers, MCP servers and
+channels. Apart from those, it makes outbound requests only for features whose
+purpose is to fetch something, and only when someone uses them:
+
+- `web_search` and `web_fetch`;
+- skill import from a URL;
+- the Hugging Face model search for local model downloads;
+- the result URL an image-generation provider returns;
+- Rich map tiles: the tile server in `COGNIS_MAP_TILE_URL`. An empty value
+  disables tiles. See the Rich map tiles section below.
+
+The image bundles the web UI, the in-app docs and their media, the tiktoken
+encodings, the LiteLLM model cost map, the DuckDB SQLite extension, fonts and
+the Chromium that renders Mermaid diagrams. Dependencies that would otherwise
+download data are switched off with their own settings. You can override them
+with ordinary environment variables:
+
+| Variable | Image default | Effect |
+|---|---|---|
+| `LITELLM_LOCAL_MODEL_COST_MAP` | `True` | LiteLLM uses its bundled model cost map. `False` fetches the current map from GitHub at startup. |
+| `HF_HUB_OFFLINE` | `1` | Hugging Face libraries never contact the Hub. `0` allows it. |
+| `TIKTOKEN_CACHE_DIR`, `CUSTOM_TIKTOKEN_CACHE_DIR` | the encodings bundled with LiteLLM | Where tiktoken reads encodings. Encodings missing from this directory fail instead of downloading. |
+| `COGNIS_MAP_TILE_URL` | OpenStreetMap | Tile server for Rich maps; an empty value disables tiles. |
+| `COGNIS_BUNDLE_DOCS_MEDIA` | `1` (build time) | Bundles the screenshots and diagrams of the in-app docs. `0` leaves them out of a UI build; the docs then show alt text and never load images from another host. |
+
+`cognis-controller` applies the first three defaults itself, so a controller
+installed with `pip` or `uv`, or run from a checkout, does not download them
+either. Development installs still download packages, and building the image or
+the UI downloads its dependencies.
+
+### Executor images
+
+Starting the executor and registering it with the controller does not download
+anything in any image variant. Executors install what their configuration asks
+for: language servers, OfficeCLI, browsers, MCP server packages and Python
+dependencies of skills and programs. Each of these downloads has a setting.
+Set it before the executor registers, in the container environment or in
+**Settings → Executors**. When a download is off, the feature that needs it
+fails with an error that says so; nothing falls back to downloading.
+
+| Download | Setting | minimal | general | development | When off |
+|---|---|---|---|---|---|
+| Language servers (npm packages, release binaries) | `COGNIS_LSP_AUTO_INSTALL`, executor setting `lsp_auto_install` | off | off | on (servers preinstalled) | A server that is not installed does not start; diagnostics and `lsp` report it unavailable. |
+| OfficeCLI binary | `COGNIS_OFFICECLI_AUTO_INSTALL`, executor setting `officecli.auto_install` | off | on (binary preinstalled) | on (binary preinstalled) | Office tools stay unavailable with "auto-install disabled". |
+| OfficeCLI self-update | `OFFICECLI_SKIP_UPDATE` | not set | `1` | `1` | Cognis always skips the update check for its own OfficeCLI calls. The image default also covers `officecli` run from `bash`; `0` re-enables it there. |
+| Browser binaries | executor setting `browser.auto_install` | off | off (Chrome preinstalled) | off (Chrome preinstalled) | The `chrome` channel never installs. A missing browser fails at launch. |
+| MCP server packages started with `npx` or `uvx` | `npm_config_offline=true` or `UV_OFFLINE=1` in the server's `env` setting | not set (`uvx` only) | not set | not set | A package that is not cached fails to start; the server is left out and the executor is marked degraded. |
+| Python dependencies of skills and programs (PEP 723) | `UV_OFFLINE=1` | not set | not set | not set | `skill_load` reports the failed preparation; a program fails with `program_environment_unavailable`. Scripts without dependencies and packages already in the uv cache still work. |
+
+Stdio MCP servers do not inherit the executor's environment. They get only
+`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER` and the variables in the
+server's own `env` setting, so put the offline switch there. Setting it on the
+executor container has no effect on MCP servers.
+
+While a browser session is open, Chrome itself contacts Google services
+(component updates, Safe Browsing, account checks). Patchright keeps this
+behaviour because a browser without it looks automated. To stop it, add
+Chrome's own switches to the executor setting `browser.extra_args`, for example
+`--disable-background-networking` and `--disable-component-update`.
+
+An executor installed with `pip` or `uv` outside the image does not set
+`LITELLM_LOCAL_MODEL_COST_MAP`, so LiteLLM fetches its cost map when the
+executor starts unless you set it. Where `uv` is not on `PATH`, skill and
+program environments are built with `pip`, which has no offline mode:
+`PIP_NO_INDEX=1` stops index lookups but not requirements that point to a URL.
+
 ## Rich map tiles
 
 `COGNIS_MAP_TILE_URL` configures the controller's server-side raster tile URL
@@ -156,7 +237,7 @@ docker run -d \
   -e COGNIS_DATA_DIR=/data \
   -e COGNIS_MNEMORY_URL=http://host.docker.internal:8050 \
   -e COGNIS_INTARIS_URL=http://host.docker.internal:8060 \
-  ghcr.io/fpytloun/cognis:latest
+  ghcr.io/cognisrun/cognis:latest
 ```
 
 On Linux, `--add-host=host.docker.internal:host-gateway` lets the container reach services running on the Docker host.
@@ -202,7 +283,7 @@ docker run -d \
   -v cognis-executor-home:/home/cognis \
   -e COGNIS_CONTROLLER_URL=wss://cognis.example.com/api/executor/ws \
   -e COGNIS_EXECUTOR_TOKEN=eyJ... \
-  ghcr.io/fpytloun/cognis-executor:latest
+  ghcr.io/cognisrun/cognis-executor:latest
 ```
 
 Use `wss://` for remote executors. Plain `ws://` is only appropriate for localhost or trusted local development networks.

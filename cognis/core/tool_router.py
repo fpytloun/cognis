@@ -2970,7 +2970,7 @@ class ToolRouter:
                     on_sent=after_executor_send,
                 )
                 if scoped_tool_call.name == "python_execute":
-                    # PTC's active runtime budget is 330 seconds; a normal
+                    # PTC's active budget covers the largest wall_seconds; a normal
                     # approval suspends that clock and has its own deadline.
                     # A program tool may first wait for its dependency environment.
                     outer_timeout = PYTHON_EXECUTE_ACTIVE_TIMEOUT_SECONDS + 20

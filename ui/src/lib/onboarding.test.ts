@@ -17,7 +17,7 @@ describe('first-run resources', () => {
   it('keeps tokens out of scripts and container command arguments', () => {
     const docker = executorInstallCommands('docker', 'https://cognis.localhost');
     expect(docker).toContain('-e COGNIS_EXECUTOR_TOKEN');
-    expect(docker).toContain('ghcr.io/fpytloun/cognis-executor:latest');
+    expect(docker).toContain('ghcr.io/cognisrun/cognis-executor:latest');
     const kubernetes = executorInstallCommands('kubernetes', 'https://cognis.localhost');
     expect(kubernetes).toContain('PersistentVolumeClaim');
     expect(kubernetes).toContain('automountServiceAccountToken: false');

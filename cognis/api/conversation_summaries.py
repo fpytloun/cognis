@@ -13,6 +13,7 @@ from cognis.api.attention_actions import (
 from cognis.api.conversation_identity import enrich_conversation_identity
 from cognis.api.models import ConversationResponse
 from cognis.api.serializers import conversation_to_response
+from cognis.channels.app_contact import working_contact_conversation_ids
 from cognis.core.conversation_state import snapshots_for_conversations
 from cognis.store.models import Conversation
 from cognis.store.queries import (
@@ -71,11 +72,13 @@ async def conversation_list_summaries(
         ],
         user_email=user_email,
     )
+    working_contacts = await working_contact_conversation_ids(session, own_rows)
     items = [
         conversation_to_response(
             row,
             viewer_email=user_email,
-            has_active_turn=active_turn_states.get(row.conversation_id) is not None,
+            has_active_turn=active_turn_states.get(row.conversation_id) is not None
+            or row.conversation_id in working_contacts,
             active_session=(
                 active_sessions.get(row.active_session_id) if row.active_session_id else None
             ),

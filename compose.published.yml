@@ -1,6 +1,6 @@
 services:
   cognis:
-    image: ghcr.io/fpytloun/cognis:${COGNIS_IMAGE_TAG:?Set COGNIS_IMAGE_TAG to the release tag}
+    image: ghcr.io/cognisrun/cognis:${COGNIS_IMAGE_TAG:?Set COGNIS_IMAGE_TAG to the release tag}
 
   cognis-executor:
-    image: ghcr.io/fpytloun/cognis-executor:${COGNIS_IMAGE_TAG:?Set COGNIS_IMAGE_TAG to the release tag}
+    image: ghcr.io/cognisrun/cognis-executor:${COGNIS_IMAGE_TAG:?Set COGNIS_IMAGE_TAG to the release tag}

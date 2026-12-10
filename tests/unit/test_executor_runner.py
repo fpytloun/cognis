@@ -2660,6 +2660,32 @@ async def test_configure_keeps_event_loop_responsive_while_scanning_browser_prof
 
 
 @pytest.mark.asyncio
+async def test_invalid_browser_setting_fails_configure_and_keeps_previous_browser(
+    tmp_path: Path,
+) -> None:
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+    browser = {"enabled": True, "profile_base_dir": str(tmp_path / "profiles")}
+    await runner._handle_configure(
+        ws, "cfg-1", {"enabled_tools": [], "config": {"browser": browser}}
+    )
+    working_manager = runner._runtime_metadata[BROWSER_MANAGER_KEY]
+
+    await runner._handle_configure(
+        ws,
+        "cfg-2",
+        {
+            "enabled_tools": [],
+            "config": {"browser": {**browser, "extra_args": "--use-angle=vulkan"}},
+        },
+    )
+
+    assert "extra_args" in ws.sent[-1]["error"]["message"]
+    assert runner._runtime_metadata[BROWSER_MANAGER_KEY] is working_manager
+    await working_manager.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_reconfigure_retains_manager_after_permanent_cleanup_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

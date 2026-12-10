@@ -4,11 +4,17 @@
 
 # Cognis
 
-**A self-hosted workspace where AI agents do real work.** Think of a private
-ChatGPT or Claude workspace that runs on your own infrastructure with the
-models you choose. Agents research, write code, use a real browser,
-run scheduled workflows and build small apps from your data. You review the
-results from your desk or your phone.
+**AI agents that do real work, on your own infrastructure.** A self-hosted
+alternative to Claude Cowork and ChatGPT Work. Agents research, write code, use
+a real browser, run scheduled workflows and build small apps from your data,
+with the models you choose, cloud or local. You review the results from your
+desk or your phone.
+
+<p align="center">
+  <a href="https://cognis.run/">
+    <img src="docs/assets/images/cognis-landing-hero.webp" alt="Cognis: an agent turns a request into a daily workflow that runs without a model until it needs judgment, then updates a document" width="960" />
+  </a>
+</p>
 
 [Website](https://cognis.run/) ·
 [Live demos](https://docs.cognis.run/showcase/) ·
@@ -57,6 +63,22 @@ gives agents long-term memory.
 
 Cognis is not a minimal single-binary tool. It runs as a few services and is
 built to scale from one person to a team.
+
+## Compared with Claude Cowork and ChatGPT Work
+
+They are polished hosted products. Cognis is for people and teams who want
+their data, their models and their infrastructure.
+
+| | Cognis | Claude Cowork | ChatGPT Work |
+|---|---|---|---|
+| Where it runs | Your server, home lab or cloud account. Executors on any machine you connect. | Anthropic cloud. Team and Enterprise can run sessions in a local VM. | OpenAI cloud. The desktop app can use local files and apps. |
+| Where data lives | Your databases and object storage. Model calls go to the provider you configure. | Your Claude account in Anthropic's cloud. Local folders stay local. | Your ChatGPT workspace in OpenAI's cloud. Data residency on Business and up. |
+| Models | OpenAI, Anthropic, OpenAI-compatible APIs, LiteLLM or Ollama, with routing and failover. | Claude models. | OpenAI GPT models. |
+| Price model | Free to self-host for internal use (BSL 1.1). You pay your model provider, or nothing with local models. | Subscription from $20 a month, Team per seat, usage limits. | Subscription from $20 a month, Business per seat, usage credits. |
+| Setup | You run a few services with Docker Compose and keep them updated. | Nothing to run. Sign in. | Nothing to run. Sign in. |
+
+Vendor facts from their own documentation and pricing pages, checked 9 December
+2026. Plans change; check the vendor before you decide.
 
 <p align="center">
   <a href="https://youtu.be/fjPwNEow7h4">
@@ -185,7 +207,7 @@ The important rule is simple: **the controller decides, executors do**. Even loc
 ## Other installs
 
 - **Python (3.12+):** Run `pip install cognis-controller "cognis-executor[full]"`, or use `uvx cognis-controller` and `uvx --from 'cognis-executor[full]' cognis-executor`. See [Deployment](docs/guide/deployment.md) for companion services and [Executors](docs/guide/executors.md) for connection options.
-- **Published Docker images:** `ghcr.io/fpytloun/cognis` ships the controller and UI; `ghcr.io/fpytloun/cognis-executor` runs as a separate executor. See [Deployment](docs/guide/deployment.md) and [High Availability](docs/guide/high-availability.md).
+- **Published Docker images:** `ghcr.io/cognisrun/cognis` ships the controller and UI; `ghcr.io/cognisrun/cognis-executor` runs as a separate executor. See [Deployment](docs/guide/deployment.md) and [High Availability](docs/guide/high-availability.md).
 - **macOS executor:** Run `brew install fpytloun/tap/cognis-executor`, `cognis-executor configure` and `cognis-executor start`. The executor uses system Google Chrome and runs as a per-user launchd service; see the [macOS executor guide](docs/guide/macos-executor.md).
 
 ## Features

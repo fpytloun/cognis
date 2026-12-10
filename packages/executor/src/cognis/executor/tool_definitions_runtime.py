@@ -785,6 +785,7 @@ def executor_tool_handlers() -> dict[str, Any]:
             "browser_scroll",
             "browser_hover",
             "browser_drag_drop",
+            "browser_pointer",
             "browser_press",
             "browser_wait_for",
             "browser_screenshot",

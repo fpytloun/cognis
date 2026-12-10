@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import zlib
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import anyio
+import anyio.to_thread
 from starlette.datastructures import Headers
-from starlette.responses import FileResponse, Response
+from starlette.responses import FileResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from cognis import json_codec as json
@@ -205,6 +209,27 @@ def resolve_ui_build_dir() -> Path | None:
 # Prefixes that should always be handled by the FastAPI router, never
 # by the SPA middleware.
 _API_PREFIXES = ("/api/", "/api", "/v1/", "/.well-known/")
+# A short comment-link token opens the public reader in the app.
+_SHORT_SHARE_PATH = re.compile(r"/s/[0-9A-Za-z]{22}/?")
+_SHARE_PATH = re.compile(r"/s/[A-Za-z0-9_-]+/?")
+
+
+def _app_serves_share_link(path: str, scope: Scope) -> bool:
+    """Signed /s/ links resolve on the server, except for a browser with a session.
+
+    A signed-in browser gets the app, which opens the reader's own view when they may
+    read the document and the public target otherwise.
+    """
+    if not path.startswith("/s/") or _SHORT_SHARE_PATH.fullmatch(path):
+        return False
+    if _SHARE_PATH.fullmatch(path) is None:
+        return True
+    if b"public=" in scope.get("query_string", b""):
+        # The app sends a signed link back here when the session turned out expired.
+        return True
+    headers = Headers(scope=scope)
+    signed_in = "cognis_session=" in headers.get("cookie", "")
+    return not (signed_in and "text/html" in headers.get("accept", ""))
 
 
 def _cache_control_for_path(path: Path, relative_path: str) -> str | None:
@@ -218,9 +243,12 @@ def _cache_control_for_path(path: Path, relative_path: str) -> str | None:
     return None
 
 
-# Build-time sidecar encodings written by ``ui/scripts/precompress-build.mjs``,
-# in server preference order.
-_PRECOMPRESSED_ENCODINGS = (("br", ".br"), ("gzip", ".gz"))
+# ``ui/scripts/precompress-build.mjs`` writes one Brotli sidecar per compressible
+# file. Clients without Brotli (plain-HTTP browsers) get gzip compressed while
+# streaming; the sidecar's presence marks a file as worth compressing.
+_BROTLI_SUFFIX = ".br"
+_GZIP_LEVEL = 6
+_GZIP_CHUNK_SIZE = 64 * 1024
 
 
 def _accepted_encodings(accept_encoding: str) -> set[str]:
@@ -241,19 +269,14 @@ def _accepted_encodings(accept_encoding: str) -> set[str]:
     return accepted
 
 
-def _precompressed_variant(path: Path, accept_encoding: str) -> tuple[Path, str] | None:
-    """Return the best build-time compressed sidecar the client accepts."""
-
-    if not accept_encoding:
-        return None
-    accepted = _accepted_encodings(accept_encoding)
-    for encoding, suffix in _PRECOMPRESSED_ENCODINGS:
-        if encoding not in accepted:
-            continue
-        candidate = path.with_name(path.name + suffix)
-        if candidate.is_file():
-            return candidate, encoding
-    return None
+async def _gzip_file_chunks(path: Path) -> AsyncIterator[bytes]:
+    compressor = zlib.compressobj(_GZIP_LEVEL, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+    async with await anyio.open_file(path, "rb") as handle:
+        while chunk := await handle.read(_GZIP_CHUNK_SIZE):
+            compressed = await anyio.to_thread.run_sync(compressor.compress, chunk)
+            if compressed:
+                yield compressed
+    yield compressor.flush()
 
 
 def _file_response(
@@ -262,22 +285,28 @@ def _file_response(
     media_type: str,
     relative_path: str,
     accept_encoding: str = "",
-) -> FileResponse:
+) -> Response:
+    """Serve *path* as Brotli sidecar, streamed gzip or identity bytes.
+
+    ``accept_encoding`` is empty for HEAD and Range requests, which describe
+    the identity file.
+    """
+
     headers: dict[str, str] = {}
     cache_control = _cache_control_for_path(path, relative_path)
     if cache_control:
         headers["Cache-Control"] = cache_control
-    has_sidecar = any(
-        path.with_name(path.name + suffix).is_file()
-        for _encoding, suffix in _PRECOMPRESSED_ENCODINGS
-    )
-    if has_sidecar:
-        headers["Vary"] = "Accept-Encoding"
-    variant = _precompressed_variant(path, accept_encoding) if has_sidecar else None
-    if variant is not None:
-        compressed_path, encoding = variant
-        headers["Content-Encoding"] = encoding
-        return FileResponse(compressed_path, media_type=media_type, headers=headers)
+    sidecar = path.with_name(path.name + _BROTLI_SUFFIX)
+    if not sidecar.is_file():
+        return FileResponse(path, media_type=media_type, headers=headers)
+    headers["Vary"] = "Accept-Encoding"
+    accepted = _accepted_encodings(accept_encoding)
+    if "br" in accepted:
+        headers["Content-Encoding"] = "br"
+        return FileResponse(sidecar, media_type=media_type, headers=headers)
+    if "gzip" in accepted:
+        headers["Content-Encoding"] = "gzip"
+        return StreamingResponse(_gzip_file_chunks(path), media_type=media_type, headers=headers)
     return FileResponse(path, media_type=media_type, headers=headers)
 
 
@@ -305,7 +334,9 @@ class SPAMiddleware:
         path: str = scope.get("path", "/")
 
         # Let the FastAPI router handle API and well-known routes.
-        if any(path.startswith(prefix) for prefix in _API_PREFIXES):
+        if any(path.startswith(prefix) for prefix in _API_PREFIXES) or _app_serves_share_link(
+            path, scope
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -314,12 +345,12 @@ class SPAMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # Try to serve a static file. Range requests always use identity
-        # bytes so byte offsets keep their uncompressed meaning.
+        # Try to serve a static file. HEAD and Range requests always use
+        # identity bytes so lengths and byte offsets keep their uncompressed
+        # meaning.
         request_headers = Headers(scope=scope)
-        accept_encoding = (
-            "" if "range" in request_headers else request_headers.get("accept-encoding", "")
-        )
+        identity_only = method == "HEAD" or "range" in request_headers
+        accept_encoding = "" if identity_only else request_headers.get("accept-encoding", "")
         response = self._resolve_file(path, accept_encoding=accept_encoding)
         if response is not None:
             await response(scope, receive, send)
@@ -338,6 +369,9 @@ class SPAMiddleware:
                     relative_path="index.html",
                     accept_encoding=accept_encoding,
                 )
+                if path.startswith("/s/"):
+                    # The path holds a bearer token; keep it out of every referrer.
+                    response.headers["Referrer-Policy"] = "no-referrer"
                 await response(scope, receive, send)
                 return
 

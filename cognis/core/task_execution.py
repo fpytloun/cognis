@@ -41,6 +41,23 @@ def delegation_arguments_binding(arguments: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+def send_fence_proves_unsent(descriptor: dict[str, Any]) -> bool:
+    """Whether a dispatch descriptor's send fence proves its call never ran.
+
+    The fence vouches only for the call's first, still unbound attempt. A replay
+    attempt that was reserved or consumed may have run without the fence, for
+    example in-process or under an older replica that kept the field, so such a
+    descriptor stays an unknown outcome.
+    """
+    return (
+        descriptor.get("send_fence") is True
+        and descriptor.get("dispatch_state") == "pending"
+        and not descriptor.get("executor_id")
+        and not descriptor.get("executor_retry_attempt")
+        and "reserved_executor_attempt" not in descriptor
+    )
+
+
 class StaleTaskExecutionOwner(RuntimeError):
     """Raised when a workflow task mutation has lost its ownership fence."""
 
@@ -619,8 +636,14 @@ class TaskExecutionFence:
         turn_id: str | None,
         descriptors: list[dict[str, Any]],
     ) -> None:
-        """Persist dispatch identities only; arguments/content remain in Intaris."""
-        allowed = {"call_id", "tool_name", "dispatch_state"}
+        """Persist dispatch identities only; arguments/content remain in Intaris.
+
+        ``send_fence`` states that the attempt about to dispatch can reach an
+        executor only after ``bind_tool_dispatch`` committed it. It is kept only
+        where ``send_fence_proves_unsent`` accepts it, and refreshed while the
+        descriptor is unbound.
+        """
+        allowed = {"call_id", "tool_name", "dispatch_state", "send_fence"}
         async with self._claim_lock, self.store._session_factory() as db:
             await self.assert_current(db)
             task = await db.get(Task, self.claim.task_id, with_for_update=True)
@@ -629,12 +652,19 @@ class TaskExecutionFence:
             batches = dict(data.get("execution_recovery") or {})
             key = f"{session_id}:{turn_id}"
             previous = batches.get(key, {})
-            prior_calls = {d["call_id"]: d for d in previous.get("tool_calls", [])}
+            prior_calls = {d["call_id"]: dict(d) for d in previous.get("tool_calls", [])}
             for descriptor in descriptors:
                 call_id = descriptor["call_id"]
-                if call_id not in prior_calls:
+                prior = prior_calls.get(call_id)
+                if prior is None:
                     prior_calls[call_id] = {k: v for k, v in descriptor.items() if k in allowed}
                     prior_calls[call_id]["canonical_turn_id"] = turn_id
+                elif prior.get("dispatch_state") == "pending":
+                    # A batch records the call before its dispatch knows the route.
+                    prior.pop("send_fence", None)
+                    fenced = {**prior, "send_fence": descriptor.get("send_fence")}
+                    if send_fence_proves_unsent(fenced):
+                        prior["send_fence"] = True
             batches[key] = {
                 "attempt_number": self.claim.attempt_number,
                 "session_id": session_id,

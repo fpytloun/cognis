@@ -670,6 +670,134 @@ async def test_unsent_side_effect_is_admitted_again_once_after_restart(tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["shutdown", "crash"])
+async def test_side_effect_stopped_before_send_is_admitted_again_once(tmp_path, monkeypatch, stop):
+    async def executes(call, before_send, on_sent):
+        await before_send("exec-active", "instance-before")
+        rt.executions.append(call.arguments["content"])
+        await on_sent("exec-active", "instance-before")
+        return ToolResult(output="done")
+
+    rt = await _append_runtime(tmp_path, monkeypatch, executes)
+    # Like the WebSocket transports: the call is written only after before_send.
+    rt.connection.binds_dispatch_before_send = True
+    evaluate = rt.ledger.evaluate
+
+    async def owner_stops_while_intaris_admits(*args, **kwargs):
+        rt.ledger.evaluate = evaluate
+        # Intaris finishes the admission after the stopping owner gave up waiting.
+        await evaluate(*args, **kwargs)
+        raise asyncio.CancelledError if stop == "shutdown" else _ControllerStopped
+
+    rt.ledger.evaluate = owner_stops_while_intaris_admits
+    workflow = _append_workflow()
+    try:
+        first = _Controller.start(rt.factory)
+        claim = await first.store.claim_existing(rt.task.task_id, statuses={"running"})
+        with pytest.raises((asyncio.CancelledError, _ControllerStopped)):
+            await first.run(rt, claim, workflow)
+        assert rt.executions == []
+
+        second = _Controller.start(rt.factory)
+        claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        resumed = await second.run(rt, claim, workflow)
+        assert resumed.status == TaskStatus.COMPLETED, _outcome(resumed)
+        assert rt.executions == ["checked"]
+        original = rt.ledger.admissions[0]
+        assert rt.ledger.admissions == [original, f"{original}.a1"]
+        assert rt.ledger.conflicts == []
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_send_fence_kept_by_an_older_replica_does_not_prove_its_replays_unsent(
+    tmp_path, monkeypatch
+):
+    async def runs(call, before_send, on_sent):
+        await before_send("exec-active", "instance-before")
+        rt.executions.append(call.arguments["file_path"])
+        await on_sent("exec-active", "instance-before")
+        return ToolResult(output="done")
+
+    read_tool = next(tool for tool in executor_tool_definitions() if tool.name == "read")
+    rt = await _executor_tool_runtime(tmp_path, monkeypatch, read_tool, "file_path", runs)
+    rt.connection.binds_dispatch_before_send = True
+    evaluate = rt.ledger.evaluate
+
+    async def owner_stops_while_intaris_admits(*args, **kwargs):
+        rt.ledger.evaluate = evaluate
+        await evaluate(*args, **kwargs)
+        raise _ControllerStopped
+
+    rt.ledger.evaluate = owner_stops_while_intaris_admits
+    workflow = _executor_step_workflow({"tool": "read", "args": {"file_path": "/notes/item.md"}})
+    try:
+        first = _Controller.start(rt.factory)
+        claim = await first.store.claim_existing(rt.task.task_id, statuses={"running"})
+        with pytest.raises(_ControllerStopped):
+            await first.run(rt, claim, workflow)
+
+        # An older replica ignored the fence, used both replay attempts the
+        # dispatch budget allows on an unbound executor, and kept the field.
+        async with rt.factory() as db:
+            row = await db.get(TaskRow, rt.task.task_id)
+            data = dict(row.result_data)
+            row.result_data = {
+                **data,
+                "execution_recovery": {
+                    key: {
+                        **batch,
+                        "tool_calls": [
+                            {**call, "executor_retry_attempt": 2, "admission_attempt": 2}
+                            for call in batch["tool_calls"]
+                        ],
+                    }
+                    for key, batch in data["execution_recovery"].items()
+                },
+            }
+            await db.commit()
+
+        second = _Controller.start(rt.factory)
+        claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        recovered = await second.run(rt, claim, workflow)
+        assert recovered.status == TaskStatus.FAILED
+        assert "was not replayed" in recovered.workflow_state.step_outputs["append"]["error"]
+        assert rt.executions == []
+        assert len(rt.ledger.admissions) == 1
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unbound_side_effect_on_a_transport_without_send_fence_stays_uncertain(
+    tmp_path, monkeypatch
+):
+    async def runs_without_binding(call, before_send, on_sent):
+        # An in-process executor runs the call without binding its dispatch.
+        rt.executions.append(call.arguments["content"])
+        raise _ControllerStopped
+
+    rt = await _append_runtime(tmp_path, monkeypatch, runs_without_binding)
+    workflow = _append_workflow()
+    try:
+        first = _Controller.start(rt.factory)
+        claim = await first.store.claim_existing(rt.task.task_id, statuses={"running"})
+        with pytest.raises(_ControllerStopped):
+            await first.run(rt, claim, workflow)
+
+        second = _Controller.start(rt.factory)
+        claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        recovered = await second.run(rt, claim, workflow)
+        assert recovered.status == TaskStatus.FAILED
+        assert "was not replayed" in recovered.workflow_state.step_outputs["append"]["error"]
+        assert rt.executions == ["checked"]
+        assert len(rt.ledger.admissions) == 1
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
 async def test_uncertain_side_effect_is_never_replayed_by_restart_or_retry(tmp_path, monkeypatch):
     async def controller_stops_after_send(call, before_send, on_sent):
         await before_send("exec-active", "instance-before")

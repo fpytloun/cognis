@@ -442,6 +442,11 @@
           <Square class="absolute h-2.5 w-2.5 fill-current text-foreground" />
         {/if}
       </button>
+    {:else if active}
+      <!-- The same turn indicator when this viewer cannot stop the turn. -->
+      <span class="relative inline-flex h-9 w-9 shrink-0 rounded-full bg-raised" role="status" aria-label="Working">
+        <span class="conversation-turn-orbit" aria-hidden="true"><span></span></span>
+      </span>
     {:else if showMic}
       {#if onOpenMode}
         <button

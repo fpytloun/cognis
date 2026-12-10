@@ -1,9 +1,14 @@
 """Real language-server smoke tests for the executor ``lsp`` tool.
 
-These tests spawn pinned language servers (pyright, typescript-language-server,
-gopls) when they are on PATH or in the Cognis LSP cache.  They never install
-anything.  Each server is skipped independently when unavailable, so the
-module is safe in CI and useful locally.
+These tests spawn pinned language servers (pyright, TypeScript, Vue, gopls,
+yaml) when they are on PATH or in the Cognis LSP cache.  By default they never
+install anything and each server is skipped independently when unavailable, so
+the module is safe in CI and useful locally.
+
+The LSP qualification workflow sets ``COGNIS_LSP_QUALIFICATION=1``: every
+server with an install strategy is then installed at its pinned version through
+the executor installer into an empty cache, the smoke tests run against those
+installs, and an unavailable server fails instead of skipping.
 
 Run with::
 
@@ -13,8 +18,11 @@ Run with::
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -23,38 +31,110 @@ from typing import Any
 import pytest
 
 from cognis.models.tool import ExecutorHandle
-from cognis.tools.executor.lsp.install import get_cache_dir, resolve_command
+from cognis.tools.executor.lsp.install import (
+    NpmInstall,
+    ToolchainInstall,
+    get_cache_dir,
+    resolve_command,
+)
 from cognis.tools.executor.lsp.manager import LSPManager
-from cognis.tools.executor.lsp.servers import get_server_by_id
+from cognis.tools.executor.lsp.servers import BUILTIN_SERVERS, get_server_by_id
 from cognis.tools.executor.lsp.tool import handle_lsp
 from cognis.tools.registry import ToolExecutionContext
 
 pytestmark = pytest.mark.lsp_real
+
+QUALIFICATION = os.environ.get("COGNIS_LSP_QUALIFICATION") == "1"
 
 # Pyright is skipped by the manager under /tmp, so smoke projects live in a
 # non-scratch directory.
 _PROJECT_BASE = Path(os.environ.get("COGNIS_LSP_SMOKE_DIR", str(Path.home() / ".cache")))
 
 
-def _server_available(server_id: str) -> bool:
+def _resolve(server_id: str) -> str | None:
     definition = get_server_by_id(server_id)
     if definition is None:
-        return False
-    resolved = asyncio.run(
+        return None
+    return asyncio.run(
         resolve_command(
             definition.command,
             server_id,
             definition.install_strategy,
-            auto_install=False,
+            auto_install=QUALIFICATION,
             cache_dir=get_cache_dir(),
+            path_lookup=definition.path_lookup,
         )
     )
-    return resolved is not None
 
 
 def _require(server_id: str) -> None:
-    if not _server_available(server_id):
-        pytest.skip(f"{server_id} not on PATH or in LSP cache")
+    resolved = _resolve(server_id)
+    if not QUALIFICATION:
+        if resolved is None:
+            pytest.skip(f"{server_id} not on PATH or in LSP cache")
+        return
+    # Qualification must exercise the pinned install, not a server found on PATH.
+    assert resolved is not None, f"{server_id}: pinned install failed"
+    assert Path(resolved).is_relative_to(get_cache_dir()), resolved
+
+
+def _npm_pins(strategy: NpmInstall) -> dict[str, str]:
+    """Package name to pinned version for the server package and its pinned extras."""
+    pins = {strategy.package: strategy.version}
+    for spec in strategy.extra_packages:
+        name, _, version = spec.rpartition("@")
+        assert name and version, f"{strategy.package}: extra package {spec!r} is not pinned"
+        pins[name] = version
+    return pins
+
+
+@pytest.mark.parametrize(
+    "server_id",
+    sorted(server.server_id for server in BUILTIN_SERVERS if server.install_strategy is not None),
+)
+def test_pinned_install_provides_the_pinned_version(server_id: str) -> None:
+    if not QUALIFICATION:
+        pytest.skip("installs every pinned server; runs in the LSP qualification gate")
+    _require(server_id)
+    definition = get_server_by_id(server_id)
+    assert definition is not None
+    strategy = definition.install_strategy
+    installed_path = asyncio.run(strategy.detect(server_id, get_cache_dir()))
+    assert installed_path is not None
+    if isinstance(strategy, NpmInstall):
+        node_modules = Path(str(installed_path).split("/node_modules/", 1)[0]) / "node_modules"
+        for package, version in _npm_pins(strategy).items():
+            installed = json.loads((node_modules / package / "package.json").read_text())
+            assert installed["version"] == version, package
+    elif isinstance(strategy, ToolchainInstall):
+        pinned = strategy.command[-1].rsplit("@", 1)[1]
+        reported = subprocess.run(
+            [str(installed_path), "version"], capture_output=True, text=True, check=True, timeout=60
+        ).stdout
+        assert pinned in reported.split(), reported
+    else:
+        pytest.fail(f"{server_id}: no qualification for {type(strategy).__name__}")
+
+
+def test_development_image_installs_the_qualified_versions() -> None:
+    """The development image preinstalls, at the qualified versions, the servers run from PATH."""
+    dockerfile = (Path(__file__).resolve().parents[2] / "Dockerfile.executor").read_text()
+    # The `# renovate:` annotation and ARG pairs are what .renovaterc.json updates.
+    image_pins = dict(
+        re.findall(
+            r'^# renovate: datasource=npm depName=(\S+)\nARG \w+_VERSION="([^"]+)"$',
+            dockerfile,
+            flags=re.MULTILINE,
+        )
+    )
+    executor_pins = {
+        package: version
+        for server in BUILTIN_SERVERS
+        if isinstance(server.install_strategy, NpmInstall) and server.path_lookup != "never"
+        for package, version in _npm_pins(server.install_strategy).items()
+    }
+
+    assert image_pins == executor_pins
 
 
 @pytest.fixture()
@@ -338,6 +418,136 @@ class TestTypeScript:
         assert "function compute" in output
         assert "function entry" in output
 
+    async def test_hover_and_pulled_diagnostics(
+        self, manager: LSPManager, ts_project: Path
+    ) -> None:
+        output, meta = await _call(
+            manager,
+            ts_project,
+            "hover",
+            file_path=str(ts_project / "main.ts"),
+            line=4,
+            character=10,
+        )
+        assert meta["status"] == "ok", output
+        assert "add(x: number, y: number): number" in output
+        # TypeScript 7 publishes no diagnostics; the client pulls them.
+        (ts_project / "main.ts").write_text(TS_MAIN + 'export const wrong: number = "text";\n')
+        await manager.touch_file(str(ts_project / "main.ts"), wait=True, purpose="semantic")
+        output, meta = await _call(
+            manager, ts_project, "diagnostics", file_path=str(ts_project / "main.ts")
+        )
+        assert "is not assignable to type 'number'" in output, output
+
+    async def test_javascript(self, manager: LSPManager, project: Path) -> None:
+        (project / "package.json").write_text('{"name": "smoke", "type": "module"}\n')
+        (project / "util.js").write_text(
+            "export function greet(name) {\n  return `hi ${name}`;\n}\n"
+        )
+        (project / "app.js").write_text(
+            'import { greet } from "./util.js";\n\nexport const message = greet("x");\n'
+        )
+        output, meta = await _call(
+            manager,
+            project,
+            "goToDefinition",
+            file_path=str(project / "app.js"),
+            line=3,
+            character=24,
+        )
+        assert meta["status"] == "ok", output
+        assert "util.js" in output and "1:17" in output
+        output, meta = await _call(
+            manager, project, "hover", file_path=str(project / "app.js"), line=3, character=24
+        )
+        assert meta["status"] == "ok", output
+        assert "function greet(name: any): string" in output
+        output, meta = await _call(
+            manager, project, "documentSymbol", file_path=str(project / "util.js")
+        )
+        assert meta["status"] == "ok", output
+        assert "function greet" in output
+
+
+VUE_APP = """\
+<script setup lang="ts">
+import { double } from "./math";
+
+const count: number = 2;
+const twice = double(count);
+function reset(): void {}
+</script>
+
+<template>
+  <button @click="reset">{{ twice }}</button>
+</template>
+"""
+
+VUE_MATH = """\
+export function double(n: number): number {
+  return n * 2;
+}
+"""
+
+
+class TestVue:
+    """The Vue server with its tsserver peer (`tsserver/request` forwarding)."""
+
+    @pytest.fixture(autouse=True)
+    def _available(self) -> None:
+        _require("vue")
+        _require("vue-typescript")
+
+    @pytest.fixture()
+    def vue_project(self, project: Path) -> Path:
+        (project / "package.json").write_text('{"name": "smoke", "version": "0.0.0"}\n')
+        (project / "tsconfig.json").write_text(
+            '{"compilerOptions": {"strict": true, "module": "esnext",'
+            ' "moduleResolution": "bundler"}, "include": ["*.ts", "*.vue"]}\n'
+        )
+        (project / "App.vue").write_text(VUE_APP)
+        (project / "math.ts").write_text(VUE_MATH)
+        return project
+
+    async def test_script_hover_and_definition(
+        self, manager: LSPManager, vue_project: Path
+    ) -> None:
+        app = str(vue_project / "App.vue")
+        output, meta = await _call(
+            manager, vue_project, "hover", file_path=app, line=5, character=16
+        )
+        assert meta["status"] in {"ok", "partial"}, output
+        assert "double(n: number): number" in output
+        output, meta = await _call(
+            manager, vue_project, "goToDefinition", file_path=app, line=5, character=16
+        )
+        assert meta["status"] in {"ok", "partial"}, output
+        assert "math.ts" in output and "1:17" in output
+
+    async def test_template_hover_and_definition(
+        self, manager: LSPManager, vue_project: Path
+    ) -> None:
+        app = str(vue_project / "App.vue")
+        output, meta = await _call(
+            manager, vue_project, "hover", file_path=app, line=10, character=29
+        )
+        assert meta["status"] in {"ok", "partial"}, output
+        # Without the `vue` package in the project, template bindings are `any`.
+        assert "twice: any" in output
+        output, meta = await _call(
+            manager, vue_project, "goToDefinition", file_path=app, line=10, character=20
+        )
+        assert meta["status"] in {"ok", "partial"}, output
+        assert "App.vue" in output and "6:10" in output
+
+    async def test_document_symbol(self, manager: LSPManager, vue_project: Path) -> None:
+        output, meta = await _call(
+            manager, vue_project, "documentSymbol", file_path=str(vue_project / "App.vue")
+        )
+        assert meta["status"] in {"ok", "partial"}, output
+        assert "template" in output
+        assert "twice" in output
+
 
 GO_MAIN = """\
 package main
@@ -391,3 +601,18 @@ class TestGopls:
         assert meta["status"] in {"ok", "partial"}, output
         assert "compute" in output
         assert "main" in output
+
+
+class TestYaml:
+    @pytest.fixture(autouse=True)
+    def _available(self) -> None:
+        _require("yaml")
+
+    async def test_document_symbol(self, manager: LSPManager, project: Path) -> None:
+        (project / "config.yaml").write_text("service:\n  port: 8080\n  hosts:\n    - a\n")
+        output, meta = await _call(
+            manager, project, "documentSymbol", file_path=str(project / "config.yaml")
+        )
+        assert meta["status"] == "ok", output
+        assert "service" in output
+        assert "port" in output

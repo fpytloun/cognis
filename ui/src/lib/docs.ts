@@ -6,6 +6,7 @@
  * inlined JavaScript chunk.
  */
 
+import { docsMediaUrls } from '$docs-media';
 import {
   type DocCategory,
   type DocMeta,
@@ -30,12 +31,6 @@ const overviewModules = import.meta.glob('../../../docs/README.md', {
   query: '?raw',
   import: 'default'
 }) as Record<string, RawMarkdownLoader>;
-
-const assetUrlModules = import.meta.glob('../../../docs/assets/**/*.{svg,png,jpg,jpeg,webp,gif}', {
-  query: '?url',
-  import: 'default',
-  eager: true
-}) as Record<string, string>;
 
 export {
   DOC_CATEGORIES,
@@ -141,7 +136,7 @@ function getGitHubRepoUrl(path: string): string {
 }
 
 function lookupAssetUrl(repoPath: string): string | null {
-  for (const [globKey, url] of Object.entries(assetUrlModules)) {
+  for (const [globKey, url] of Object.entries(docsMediaUrls ?? {})) {
     const rel = globKey.replace(/^(\.\.\/)+/, '');
     if (rel === repoPath) return url;
   }
@@ -184,8 +179,26 @@ function resolveRelativeMarkdownTarget(sourcePath: string, rawTarget: string): s
   return null;
 }
 
+const DOCS_MEDIA_IMAGE_RE = /^!\[([^\]]*)\]/;
+
+/**
+ * Builds without docs media (COGNIS_BUNDLE_DOCS_MEDIA=0) show a guide image as
+ * its alt text. The image is never requested, locally or remotely.
+ */
+function docsMediaPlaceholder(sourcePath: string, fullMatch: string, rawTarget: string): string | null {
+  if (docsMediaUrls !== null) return null;
+  const image = DOCS_MEDIA_IMAGE_RE.exec(fullMatch);
+  if (!image || /^[a-z][a-z0-9+.-]*:|^[/#]/i.test(rawTarget)) return null;
+  const target = resolveDocRelativePath(sourcePath, rawTarget.split('#', 1)[0]);
+  if (!target.startsWith('docs/assets/')) return null;
+  const alt = image[1].trim();
+  return alt ? `*[Image: ${alt}]*` : '*[Image not included in this build]*';
+}
+
 function rewriteMarkdownTargets(sourcePath: string, markdown: string): string {
   return markdown.replace(MARKDOWN_LINK_RE, (fullMatch, rawTarget: string) => {
+    const placeholder = docsMediaPlaceholder(sourcePath, fullMatch, rawTarget);
+    if (placeholder !== null) return placeholder;
     const rewrittenTarget = resolveRelativeMarkdownTarget(sourcePath, rawTarget);
     if (!rewrittenTarget) return fullMatch;
     return fullMatch.replace(rawTarget, rewrittenTarget);

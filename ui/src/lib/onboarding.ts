@@ -113,7 +113,7 @@ spec:
         fsGroup: 1000
       containers:
         - name: executor
-          image: ghcr.io/fpytloun/cognis-executor:latest
+          image: ghcr.io/cognisrun/cognis-executor:latest
           envFrom:
             - secretRef:
                 name: executor-connection
@@ -141,7 +141,7 @@ docker run -d --name cognis-executor --restart unless-stopped${network} \\
   -e COGNIS_CONTROLLER_URL -e COGNIS_EXECUTOR_TOKEN \\
   -e COGNIS_EXECUTOR_WORKDIR=/home/cognis/workspace \\
   -v cognis-executor-data:/home/cognis \\
-  ghcr.io/fpytloun/cognis-executor:latest
+  ghcr.io/cognisrun/cognis-executor:latest
 unset COGNIS_EXECUTOR_TOKEN
 docker logs --tail=30 cognis-executor`;
 }

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-controller"
-version = "0.22.0"
+version = "0.22.1"
 description = "Decoupled control plane for AI agents"
 readme = "README.md"
 license = { text = "BUSL-1.1" }
@@ -71,7 +71,7 @@ dependencies = [
     "psutil>=6.1.0",
     "youtube-transcript-api>=1.2.0",
     "pyotp>=2.9.0",
-    "cognis-common==0.22.0",
+    "cognis-common==0.22.1",
     "zstandard>=0.23",
     # Lifecycle rule regex conditions match with a per-call timeout.
     "regex>=2026.2.28",
@@ -120,21 +120,14 @@ members = ["packages/common", "packages/executor"]
 cognis-common = { workspace = true }
 
 [tool.hatch.build.targets.sdist]
-exclude = [
-    "/docs/development/macos-0.18.0-integration-qualification.md",
-    "/docs/development/release-0.18.0-qualification.md",
-    "/docs/development/resource-audit-qualification.md",
-    "/docs/development/attachment-idb-diagnostic-checkpoint.md",
-    "/docs/development/attachment-idb-integrated-gates.md",
-]
+# The sdist carries the built UI (cognis/ui_dist, added by build.py) instead of
+# the ui/ and docs/ sources: together they exceed PyPI's 100 MB file limit.
 include = [
     "/LICENSE",
     "/README.md",
     "/CHANGELOG.md",
     "/build.py",
     "/cognis/**/*",
-    "/ui/**/*",
-    "/docs/**/*",
     "/pyproject.toml",
 ]
 

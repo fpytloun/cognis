@@ -27,6 +27,7 @@ from cognis.tools.executor.browser.install import (
     ensure_browser_runtime,
     ensure_playwright_browser,
 )
+from cognis.tools.executor.browser.site_policy import SiteBinding, SiteGuard, parse_site_pacing
 
 logger = get_logger(__name__)
 
@@ -46,9 +47,7 @@ BROWSER_DEFAULT_STEALTH_ENABLED = True
 BROWSER_DEFAULT_VIEWPORT_WIDTH = 1365
 BROWSER_DEFAULT_VIEWPORT_HEIGHT = 900
 BROWSER_DIAGNOSTIC_EVENT_LIMIT = 200
-
-BROWSER_DEFAULT_ACCEPT_LANGUAGE = "en-US,en;q=0.9"
-BROWSER_DEFAULT_TIMEZONE_ID = "UTC"
+BROWSER_CAPTURE_RETENTION_SECONDS = 7 * 24 * 3600
 
 # Stage C defaults
 BROWSER_DEFAULT_AUTO_CONSENT_DELAY_MS = 800
@@ -57,6 +56,33 @@ BROWSER_DEFAULT_NATIVE_BOOTSTRAP_SECONDS = 15
 _NATIVE_BOOTSTRAP_MARKER = ".cognis-native-bootstrap-v1"
 SUPPORTED_HUMANIZE_INTENSITIES: tuple[str, ...] = ("off", "low", "medium", "high")
 SUPPORTED_AUTO_CONSENT_ACTIONS: tuple[str, ...] = ("accept", "reject", "off")
+
+
+def _parse_extra_args(value: Any) -> list[str]:
+    """Validate the executor's extra Chrome command-line switches."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("browser extra_args must be a list of strings")
+    args = [item.strip() for item in value]
+    # A bare "--" ends Chrome's switches, so every switch after it is ignored.
+    invalid = [item for item in args if not item.startswith("--") or item == "--"]
+    if invalid:
+        raise ValueError(
+            f"browser extra_args must be Chrome switches such as --name: {invalid[0]!r}"
+        )
+    return args
+
+
+def _document_frame(request: Any) -> Any | None:
+    """Return the frame a document request loads into, or ``None``."""
+    if getattr(request, "resource_type", None) != "document":
+        return None
+    try:
+        return request.frame
+    except Exception:
+        # Service-worker navigations have no frame.
+        return None
 
 
 def _coherent_chromium_user_agent(version: str) -> str | None:
@@ -180,6 +206,11 @@ class BrowserSession:
     navigation_url: str | None = None
     navigation_status: int | None = None
     navigation_ok: bool | None = None
+    # Whether the latest main-frame document was a Cloudflare challenge page.
+    document_challenge: bool = False
+    pointer_position: tuple[float, float] | None = None
+    input_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    site_route: asyncio.Task[None] | None = None
 
 
 class BrowserManager:
@@ -201,15 +232,15 @@ class BrowserManager:
         profile_base_dir: str | None = None,
         realistic_launch: bool = True,
         xvfb_auto: bool = True,
-        locale: str = "en-US",
+        locale: str | None = None,
         timezone_id: str | None = None,
         viewport_width: int = BROWSER_DEFAULT_VIEWPORT_WIDTH,
         viewport_height: int = BROWSER_DEFAULT_VIEWPORT_HEIGHT,
         stealth_enabled: bool | None = None,
         stealth_evasions: list[str] | None = None,
         realistic_user_agent: bool = True,
-        default_timezone_id: str | None = BROWSER_DEFAULT_TIMEZONE_ID,
-        default_accept_language: str = BROWSER_DEFAULT_ACCEPT_LANGUAGE,
+        default_timezone_id: str | None = None,
+        default_accept_language: str | None = None,
         auto_consent: str | None = None,
         auto_consent_disabled_domains: list[str] | None = None,
         auto_consent_delay_ms: int = BROWSER_DEFAULT_AUTO_CONSENT_DELAY_MS,
@@ -221,6 +252,8 @@ class BrowserManager:
         network_idle_after_dom_seconds: int = BROWSER_DEFAULT_NETWORK_IDLE_AFTER_DOM_SECONDS,
         native_bootstrap_enabled: bool = True,
         native_bootstrap_seconds: int = BROWSER_DEFAULT_NATIVE_BOOTSTRAP_SECONDS,
+        site_pacing: dict[str, Any] | None = None,
+        extra_args: list[str] | None = None,
     ) -> None:
         self.enabled = enabled
         self.auto_install = auto_install
@@ -298,6 +331,13 @@ class BrowserManager:
         self.network_idle_after_dom_seconds = max(0, int(network_idle_after_dom_seconds))
         self.native_bootstrap_enabled = bool(native_bootstrap_enabled)
         self.native_bootstrap_seconds = max(1, int(native_bootstrap_seconds))
+        self.extra_args = _parse_extra_args(extra_args)
+        self.site_guard = SiteGuard(
+            parse_site_pacing(site_pacing),
+            state_dir=self.profile_base_dir.parent / "browser-sites",
+        )
+        self._site_tasks: set[asyncio.Task[None]] = set()
+        self._site_opening: set[str] = set()
 
         self._stealth: Any | None = None  # Lazily instantiated
         # Stage B: per-mode browser instances so headless and headed can run
@@ -604,6 +644,57 @@ class BrowserManager:
         browser_settings: dict[str, Any] | None = None,
         owner: BrowserSessionOwner | None = None,
     ) -> BrowserSession:
+        """Open or reuse a session after the site pacing gate admits it."""
+        # A session counts as working on its site from admission on, so a
+        # concurrent open cannot take the site while this one starts Chrome.
+        self._site_opening.add(session_id)
+        try:
+            await self.site_guard.before_action(
+                url=url, session_id=session_id, holder_active=self.session_active_on_site
+            )
+            return await self._open_admitted_session(
+                session_id=session_id,
+                url=url,
+                headless=headless,
+                auth_state=auth_state,
+                profile_mode=profile_mode,
+                profile_id=profile_id,
+                wait_for_slot=wait_for_slot,
+                wait_timeout_seconds=wait_timeout_seconds,
+                lifecycle=lifecycle,
+                session_idle_seconds=session_idle_seconds,
+                navigation_timeout_seconds=navigation_timeout_seconds,
+                wait_until=wait_until,
+                network_idle_after_dom_seconds=network_idle_after_dom_seconds,
+                browser_settings=browser_settings,
+                owner=owner,
+            )
+        except BaseException:
+            if session_id not in self._sessions:
+                self.site_guard.release(session_id)
+            raise
+        finally:
+            self._site_opening.discard(session_id)
+
+    async def _open_admitted_session(
+        self,
+        *,
+        session_id: str,
+        url: str,
+        headless: bool,
+        auth_state: dict[str, Any] | None,
+        profile_mode: str,
+        profile_id: str | None,
+        wait_for_slot: bool,
+        wait_timeout_seconds: float,
+        lifecycle: str,
+        session_idle_seconds: float | None,
+        navigation_timeout_seconds: float | None,
+        wait_until: str | None,
+        network_idle_after_dom_seconds: float | None,
+        browser_settings: dict[str, Any] | None,
+        owner: BrowserSessionOwner | None,
+    ) -> BrowserSession:
         self._ensure_idle_reaper()
         await self._cleanup_idle_sessions()
         resolved_settings = self._resolve_session_settings(browser_settings)
@@ -624,6 +715,7 @@ class BrowserManager:
                 requested=browser_settings,
                 resolved=resolved_settings,
             )
+            await self.ensure_site_route(session, url)
             response = await self._goto(
                 session.page,
                 url,
@@ -700,6 +792,7 @@ class BrowserManager:
                 )
                 try:
                     await self._attach_session_observers(session)
+                    await self.ensure_site_route(session, url)
                     response = await self._goto(
                         page,
                         url,
@@ -755,6 +848,7 @@ class BrowserManager:
                     raise
                 try:
                     await self._attach_session_observers(session)
+                    await self.ensure_site_route(session, url)
                     response = await self._goto(
                         page,
                         url,
@@ -805,6 +899,18 @@ class BrowserManager:
             except RuntimeError:
                 pass
         return session
+
+    def session_active_on_site(self, session_id: str, site: str) -> bool:
+        """Return whether a session is opening or still has a page on a paced site."""
+        if session_id in self._site_opening:
+            return True
+        session = self._sessions.get(session_id)
+        if session is None or self._session_is_idle(session):
+            return False
+        pages = getattr(session.context, "pages", None) or [session.page]
+        return any(
+            self.site_guard.match(str(getattr(page, "url", "") or "")) == site for page in pages
+        )
 
     def get_session(self, session_id: str) -> BrowserSession:
         session = self._sessions.get(session_id)
@@ -891,6 +997,7 @@ class BrowserManager:
     ) -> asyncio.Task[bool]:
         self._sessions.pop(session.session_id, None)
         self._closing_sessions[session.session_id] = session
+        self.site_guard.release(session.session_id)
         task = asyncio.create_task(
             self._close_session_once(session),
             name=f"browser-close-{session.session_id}",
@@ -1029,6 +1136,7 @@ class BrowserManager:
             *(self.close_session(session_id) for session_id in session_ids),
             return_exceptions=True,
         )
+        self.site_guard.flush()
         close_failures = [result for result in close_results if isinstance(result, BaseException)]
         if close_failures:
             async with self._lock:
@@ -1441,12 +1549,47 @@ class BrowserManager:
         )
 
     async def _idle_reaper_loop(self) -> None:
+        captures_pruned_at = 0.0
         while True:
             await asyncio.sleep(30)
             try:
                 await self._cleanup_idle_sessions()
             except Exception:
                 logger.debug("browser: idle session reaper failed", exc_info=True)
+            if time.monotonic() - captures_pruned_at >= 3600:
+                captures_pruned_at = time.monotonic()
+                try:
+                    await asyncio.to_thread(self.prune_captures)
+                except OSError:
+                    logger.warning("browser: capture pruning failed", exc_info=True)
+
+    @property
+    def captures_dir(self) -> Path:
+        """Return the executor-local directory for screenshots saved as files."""
+        return self.profile_base_dir.parent / "browser-captures"
+
+    def save_capture(self, session_id: str, content: bytes) -> Path:
+        """Write a screenshot PNG readable only by the executor user."""
+        directory = self.captures_dir
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.prune_captures()
+        safe_session = re.sub(r"[^A-Za-z0-9_.-]+", "-", session_id)[:60] or "session"
+        path = (
+            directory
+            / f"{safe_session}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.png"
+        )
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+        return path
+
+    def prune_captures(self) -> None:
+        """Delete saved screenshots older than the retention period."""
+        cutoff = time.time() - BROWSER_CAPTURE_RETENTION_SECONDS
+        for old in self.captures_dir.glob("*.png"):
+            with contextlib.suppress(FileNotFoundError):
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
 
     def _normalize_lifecycle(self, lifecycle: str) -> str:
         normalized = (lifecycle or "explicit").strip().lower()
@@ -1869,12 +2012,34 @@ class BrowserManager:
             )
             if not headless:
                 args.append("--start-maximized")
+        args.extend(self._language_args())
+        args.extend(self.extra_args)
         kwargs: dict[str, Any] = {"headless": headless, "env": self._launch_env(display)}
         if args:
             kwargs["args"] = args
         if self.channel:
             kwargs["channel"] = self.channel
         return kwargs
+
+    def _language_args(self) -> list[str]:
+        """Chrome's own language settings for a configured locale or Accept-Language.
+
+        Languages are browser settings, never per-page CDP emulation: locale
+        emulation in a persistent profile makes Cloudflare reject the clearance
+        it has just issued, so the challenge reloads forever.
+        """
+        args: list[str] = []
+        if self.locale:
+            args.append(f"--lang={self.locale}")
+        if self.default_accept_language:
+            languages = [
+                item.split(";", 1)[0].strip()
+                for item in self.default_accept_language.split(",")
+                if item.split(";", 1)[0].strip()
+            ]
+            if languages:
+                args.append(f"--accept-lang={','.join(languages)}")
+        return args
 
     def _native_chrome_executable(self) -> str | None:
         """Resolve installed Chrome for an uninstrumented profile bootstrap."""
@@ -1937,6 +2102,8 @@ class BrowserManager:
                 f"--user-data-dir={user_data_dir}",
                 "--no-first-run",
                 "--no-default-browser-check",
+                *self._language_args(),
+                *self.extra_args,
                 bootstrap_page.as_uri(),
                 env=self._launch_env(display),
                 stdout=asyncio.subprocess.DEVNULL,
@@ -1968,21 +2135,15 @@ class BrowserManager:
         settings = settings or self._resolve_session_settings()
         kwargs: dict[str, Any] = {
             "viewport": {"width": self.viewport_width, "height": self.viewport_height},
-            "locale": self.locale,
         }
         realistic_context = settings.stealth_enabled
         timezone_id = self.timezone_id or (self.default_timezone_id if realistic_context else None)
         if timezone_id:
             kwargs["timezone_id"] = timezone_id
-        if realistic_context:
-            if self.realistic_user_agent and headless is not None:
-                user_agent = self._browser_user_agents.get(headless)
-                if user_agent:
-                    kwargs["user_agent"] = user_agent
-            if self.default_accept_language:
-                kwargs["extra_http_headers"] = {
-                    "Accept-Language": self.default_accept_language,
-                }
+        if realistic_context and self.realistic_user_agent and headless is not None:
+            user_agent = self._browser_user_agents.get(headless)
+            if user_agent:
+                kwargs["user_agent"] = user_agent
         if auth_state is not None:
             kwargs["storage_state"] = auth_state
         return kwargs
@@ -2486,6 +2647,42 @@ class BrowserManager:
             extra_data["retry_count"] = retry_count
         logger.info("browser: lifecycle", extra={"extra_data": extra_data})
 
+    def _spawn_site_task(self, coroutine: Any) -> None:
+        task = asyncio.create_task(coroutine)
+        self._site_tasks.add(task)
+        task.add_done_callback(self._site_tasks.discard)
+
+    async def ensure_site_route(self, session: BrowserSession, url: str) -> None:
+        """Route a session's requests to paced sites once it works on one.
+
+        Routing makes Chrome skip its HTTP cache for the whole context, so a
+        context that only visits unlisted sites is never routed.
+        """
+        if self.site_guard.match(url) is None:
+            return
+        task = session.site_route
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            # One installation per session: concurrent callers await the same
+            # task, a cancelled caller does not abort it, and a failed
+            # installation is retried by the next caller.
+            task = asyncio.create_task(
+                self.site_guard.install(
+                    session.context,
+                    SiteBinding(
+                        session_id=session.session_id,
+                        cache_partition=(
+                            session.profile_id
+                            if session.profile_mode == "persistent_local"
+                            else None
+                        ),
+                        holder_active=self.session_active_on_site,
+                    ),
+                ),
+                name=f"browser-site-route-{session.session_id}",
+            )
+            session.site_route = task
+        await asyncio.shield(task)
+
     async def _attach_session_observers(self, session: BrowserSession) -> None:
         def _push_console(event: dict[str, Any]) -> None:
             session.console_events.append(event)
@@ -2540,6 +2737,24 @@ class BrowserManager:
         def _response_listener(response: Any) -> None:
             request = response.request
             self._bump_session_activity(session)
+            headers = getattr(response, "headers", None) or {}
+            frame = _document_frame(request)
+            if frame is not None:
+                self.site_guard.finish_navigation(request)
+            if frame is not None and frame is getattr(session.page, "main_frame", None):
+                session.document_challenge = (
+                    str(headers.get("cf-mitigated") or "").lower() == "challenge"
+                )
+            self.site_guard.observe_response(
+                url=str(response.url),
+                status=int(response.status),
+                headers=headers,
+                resource_type=str(request.resource_type),
+                main_frame_document=frame is not None
+                and getattr(frame, "parent_frame", None) is None,
+            )
+            if request.resource_type in ("image", "fetch", "xhr") and self.site_guard.enabled:
+                self._spawn_site_task(self.site_guard.settle_response(response))
             _push_network(
                 {
                     "phase": "response",
@@ -2553,6 +2768,7 @@ class BrowserManager:
             )
 
         def _request_failed_listener(request: Any) -> None:
+            self.site_guard.forget_request(request)
             failure = request.failure
             _push_network(
                 {

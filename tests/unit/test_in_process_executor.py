@@ -4,6 +4,7 @@ import asyncio
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -272,6 +273,24 @@ async def test_in_process_executor_lists_and_executes_system_tools(
 
     assert listed_tools[0]["name"] == "list_agents"
     assert '"agent_id": "agent-a"' in result.output
+
+
+@pytest.mark.asyncio
+async def test_invalid_browser_setting_fails_in_process_spawn(tmp_path: Path) -> None:
+    provider = InProcessExecutorProvider(session_factory=cast(Any, None))
+    browser = {
+        "enabled": True,
+        "profile_base_dir": str(tmp_path),
+        "extra_args": "--use-angle=vulkan",
+    }
+
+    with pytest.raises(ValueError, match="extra_args"):
+        await provider.spawn(
+            ExecutorConfig(executor_id="exec-browser", tools=[], metadata={"browser": browser})
+        )
+
+    assert "exec-browser" not in provider._active  # noqa: SLF001
+    await provider.cleanup()
 
 
 @pytest.mark.asyncio

@@ -299,6 +299,33 @@ Briefs, summaries and plans can query open and upcoming items directly with
 automatically modify existing briefs. Leave out `kind = 'triage'` there: those
 items are the handler's own work queue.
 
+### Decisions from a notice card
+
+When a handler needs your decision, its notice card has one button per option.
+A click records your choice in the journal directly: no conversation and no
+model turn. The action sets `data.choice` (option ID and label) and
+`data.decided_at`, hands the item to its handler (`owner = 'agent:<id>'`,
+`next_at = now()`) and writes an event with `action = 'decided'` naming the
+option, as you (`user:<email>`). The new journal revision wakes the handler
+right away. In quiet hours or on an inactive day it handles only such fresh
+decisions and leaves its other due items for later.
+
+The handler treats a choice made by the journal owner as an explicit
+instruction for exactly that option, within the scope the card described. It
+does a small action itself or starts a task for real work, delivered to the
+item's conversation, then closes the decision or keeps it open until that task
+finishes. A choice made by anyone else is not acted on; the handler reopens
+the decision for the owner with a note naming who chose what.
+
+The journal guard accepts a decision only from a person, and only when it
+changes `data.choice`, `data.decided_at`, `owner`, `next_at`, `state` and
+`updated_*`. A second click on the same option changes nothing; a click on
+another option of a decided or closed item reports that it is already
+decided. The dashboard's Done, Snooze and Drop buttons work on decisions as
+before. The action is documented in the skill under "Decision buttons on a
+notice card"; re-run `journal_setup` on an existing journal to install the
+guard and the handler instructions.
+
 ### New once, again when due
 
 An output such as a daily brief should show an item when it is new, then not

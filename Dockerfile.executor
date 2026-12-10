@@ -53,6 +53,9 @@ ENV COGNIS_EXECUTOR_SHELL=/bin/bash
 ENV COGNIS_EXECUTOR_VARIANT=minimal
 ENV COGNIS_LSP_AUTO_INSTALL=false
 ENV COGNIS_OFFICECLI_AUTO_INSTALL=false
+# Starting and registering must not download anything: LiteLLM, where installed,
+# uses its bundled cost map instead of fetching the remote one at import.
+ENV LITELLM_LOCAL_MODEL_COST_MAP=True
 ENV COGNIS_LOG_LEVEL=info
 ENV HOME=/home/cognis
 ENV LANG=C.UTF-8
@@ -72,6 +75,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /tmp/*
 
 COPY --from=python-builder /opt/cognis /opt/cognis
+# Skill and program environments install with uv, whose UV_OFFLINE=1 stops every
+# download; pip has no equivalent switch.
+COPY --from=python-builder /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
 
 RUN groupadd --gid 1000 cognis \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash cognis \
@@ -109,6 +115,14 @@ WORKDIR /home/cognis/workspace
 STOPSIGNAL SIGTERM
 USER 1000:1000
 
+# Start and register as the shipped user with no network; see the script.
+RUN --network=none \
+    --mount=type=bind,source=docker/check-offline-startup.py,target=/tmp/check-offline-startup.py \
+    mkdir -p /tmp/offline-check/data \
+    && HOME=/tmp/offline-check COGNIS_DATA_DIR=/tmp/offline-check/data PYTHONDONTWRITEBYTECODE=1 \
+        timeout -k 10 600 python /tmp/check-offline-startup.py executor \
+    && rm -rf /tmp/offline-check
+
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/cognis-executor-entrypoint"]
 CMD ["cognis-executor"]
 
@@ -121,11 +135,20 @@ LABEL org.opencontainers.image.cognis.executor.variant="general"
 
 ENV COGNIS_EXECUTOR_VARIANT=general
 ENV COGNIS_OFFICECLI_AUTO_INSTALL=true
+# OfficeCLI otherwise checks for updates on every run, including runs from bash.
+ENV OFFICECLI_SKIP_UPDATE=1
 
 ARG COGNIS_EXECUTOR_BROWSERS="chrome"
 ENV COGNIS_EXECUTOR_DEFAULT_BROWSER_CHANNEL=${COGNIS_EXECUTOR_BROWSERS}
 ARG TARGETARCH
-ARG OFFICECLI_VERSION="v1.0.102"
+# Keep in sync with packages/executor/src/cognis/tools/executor/officecli/manifest.py;
+# Renovate updates both in one PR.
+# renovate: datasource=github-release-attachments depName=iOfficeAI/OfficeCLI
+ARG OFFICECLI_VERSION="v1.0.164"
+# renovate: datasource=github-release-attachments depName=iOfficeAI/OfficeCLI digestVersion=v1.0.164
+ARG OFFICECLI_SHA256_LINUX_X64="5454cafbe0b923c20f2869e72ec8a01783f523e697e73726bf9f61b1a039fdcd"
+# renovate: datasource=github-release-attachments depName=iOfficeAI/OfficeCLI digestVersion=v1.0.164
+ARG OFFICECLI_SHA256_LINUX_ARM64="842e35581e9e5936e23e4f0bb5f458c4a92afe84d2a37462d536d5f75ea06c2a"
 
 USER root
 
@@ -159,7 +182,6 @@ RUN apt-get update \
         xz-utils \
         zip \
         zstd \
-    && /usr/local/bin/python -m pip install --no-cache-dir --upgrade uv \
     && rm -rf \
         /home/cognis/.cache/uv \
         /root/.cache \
@@ -170,8 +192,7 @@ RUN apt-get update \
 
 COPY --from=python-builder /app/packages/executor /tmp/cognis-executor
 COPY --from=python-builder /opt/executor-full-constraints.txt /tmp/executor-full-constraints.txt
-RUN /usr/local/bin/python -m pip install --no-cache-dir uv \
-    && uv pip install --python /opt/cognis/bin/python --no-cache-dir \
+RUN uv pip install --python /opt/cognis/bin/python --no-cache-dir \
         --constraint /tmp/executor-full-constraints.txt \
         '/tmp/cognis-executor[full]' \
     && rm -rf /tmp/cognis-executor /root/.cache/uv
@@ -205,8 +226,8 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
-      amd64) officecli_asset="officecli-linux-x64"; officecli_sha="d58438a2d701ec68685bb04bb043b546696b1620f141e670eaf438dae5898a66" ;; \
-      arm64) officecli_asset="officecli-linux-arm64"; officecli_sha="dedca5682cad211df9c75886936b441475cf7840a8bd6974dcbd2278c7f1d1a1" ;; \
+      amd64) officecli_asset="officecli-linux-x64"; officecli_sha="${OFFICECLI_SHA256_LINUX_X64}" ;; \
+      arm64) officecli_asset="officecli-linux-arm64"; officecli_sha="${OFFICECLI_SHA256_LINUX_ARM64}" ;; \
       *) echo "Unsupported OfficeCLI TARGETARCH=${TARGETARCH:-}" >&2; exit 1 ;; \
     esac; \
     curl -fsSL -o /tmp/officecli "https://github.com/iOfficeAI/OfficeCLI/releases/download/${OFFICECLI_VERSION}/${officecli_asset}"; \
@@ -217,6 +238,13 @@ RUN set -eux; \
 
 USER 1000:1000
 
+RUN --network=none \
+    --mount=type=bind,source=docker/check-offline-startup.py,target=/tmp/check-offline-startup.py \
+    mkdir -p /tmp/offline-check/data \
+    && HOME=/tmp/offline-check COGNIS_DATA_DIR=/tmp/offline-check/data PYTHONDONTWRITEBYTECODE=1 \
+        timeout -k 10 600 python /tmp/check-offline-startup.py executor \
+    && rm -rf /tmp/offline-check
+
 
 FROM general AS development
 
@@ -226,8 +254,27 @@ LABEL org.opencontainers.image.cognis.executor.variant="development"
 
 ENV COGNIS_EXECUTOR_VARIANT=development
 ENV COGNIS_LSP_AUTO_INSTALL=true
+ENV COGNIS_LSP_BUNDLED_CACHE_DIR=/opt/cognis/lsp-bundled
 
 USER root
+
+# Keep in sync with packages/executor/src/cognis/tools/executor/lsp/servers.py;
+# Renovate updates both in one PR. The Vue pair is installed separately using
+# its runtime cache layout, keeping its TypeScript 6 separate from global tsc.
+# renovate: datasource=npm depName=bash-language-server
+ARG BASH_LANGUAGE_SERVER_VERSION="5.8.1"
+# renovate: datasource=npm depName=dockerfile-language-server-nodejs
+ARG DOCKERFILE_LANGUAGE_SERVER_VERSION="0.15.0"
+# renovate: datasource=npm depName=pyright
+ARG PYRIGHT_VERSION="1.1.414"
+# renovate: datasource=npm depName=svelte-language-server
+ARG SVELTE_LANGUAGE_SERVER_VERSION="0.18.8"
+# renovate: datasource=npm depName=typescript
+ARG TYPESCRIPT_VERSION="7.0.2"
+# renovate: datasource=npm depName=vscode-langservers-extracted
+ARG VSCODE_LANGSERVERS_EXTRACTED_VERSION="4.10.0"
+# renovate: datasource=npm depName=yaml-language-server
+ARG YAML_LANGUAGE_SERVER_VERSION="2.0.0"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -235,16 +282,20 @@ RUN apt-get update \
         shellcheck \
     && /usr/local/bin/python -m pip install --no-cache-dir "ruff>=0.5.0" \
     && npm install -g --ignore-scripts \
-        @vue/language-server@2.2.8 \
-        bash-language-server@5.4.2 \
-        dockerfile-language-server-nodejs@0.13.0 \
+        "bash-language-server@${BASH_LANGUAGE_SERVER_VERSION}" \
+        "dockerfile-language-server-nodejs@${DOCKERFILE_LANGUAGE_SERVER_VERSION}" \
         prettier@3.4.2 \
-        pyright@1.1.390 \
-        svelte-language-server@0.17.8 \
-        typescript \
-        typescript-language-server@4.3.3 \
-        vscode-langservers-extracted@4.10.0 \
-        yaml-language-server@1.15.0 \
+        "pyright@${PYRIGHT_VERSION}" \
+        "svelte-language-server@${SVELTE_LANGUAGE_SERVER_VERSION}" \
+        "typescript@${TYPESCRIPT_VERSION}" \
+        "vscode-langservers-extracted@${VSCODE_LANGSERVERS_EXTRACTED_VERSION}" \
+        "yaml-language-server@${YAML_LANGUAGE_SERVER_VERSION}" \
+    && python -c "import asyncio, os; from pathlib import Path; \
+from cognis.tools.executor.lsp.servers import VUE, VUE_TYPESCRIPT; \
+cache = Path(os.environ['COGNIS_LSP_BUNDLED_CACHE_DIR']); \
+all(asyncio.run(server.install_strategy.install(server.server_id, cache)) \
+for server in (VUE, VUE_TYPESCRIPT)) or exit('Failed to install pinned Vue servers')" \
+    && chmod -R a+rX "$COGNIS_LSP_BUNDLED_CACHE_DIR" \
     && npm cache clean --force \
     && rm -rf \
         /home/cognis/.cache/uv \

@@ -88,7 +88,9 @@ async def _artifact_surfaces(app, client, ref: str) -> dict[str, object]:
             await client.get(f"/api/v1/artifacts/{ref}/signed-url", headers=HEADERS)
         ).status_code,
         "signed_bytes": (await client.get(_relative(signed))).status_code,
-        "document_link": (await client.get(_relative(document_link))).status_code,
+        "document_link": (
+            await client.get(_relative(document_link), follow_redirects=True)
+        ).status_code,
     }
 
 
@@ -210,6 +212,8 @@ async def test_unlisted_deliverable_status_is_invisible_on_every_read_surface(li
     mirror_link = app.state.artifact_store.get_document_link_url(
         ref, ttl_seconds=600, mode="download"
     )
+    redirect = await client.get(_relative(mirror_link))
+    assert redirect.headers["location"].startswith(f"/api/v1/artifacts/latest/{ref}/download?")
 
     await _set_status(app, DeliverableRow, DeliverableRow.deliverable_id, ref, UNLISTED)
 
@@ -229,7 +233,7 @@ async def test_unlisted_deliverable_status_is_invisible_on_every_read_surface(li
         "mirror_readable": False,
         "mirror_agent": False,
     }
-    assert (await client.get(_relative(mirror_link))).status_code == 404
+    assert (await client.get(_relative(mirror_link), follow_redirects=True)).status_code == 404
 
 
 @pytest.mark.parametrize("status", ["superseded", "rejected"])

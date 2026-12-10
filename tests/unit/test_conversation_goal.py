@@ -197,6 +197,7 @@ async def _finish_turn(
     turn_id: str,
     *,
     tool_call: bool = True,
+    reply: bool = True,
     **extra: Any,
 ) -> None:
     env.cache.add("user_message", {"content": "work", "turn_id": turn_id})
@@ -209,7 +210,8 @@ async def _finish_turn(
             "tool_result",
             {"name": "bash", "result": "3 failed", "is_error": False, "turn_id": turn_id},
         )
-    env.cache.add("assistant_message", {"content": f"done with {turn_id}", "turn_id": turn_id})
+    if reply:
+        env.cache.add("assistant_message", {"content": f"done with {turn_id}", "turn_id": turn_id})
     await env.bus.publish(
         Event(
             type=EventType.TURN_COMPLETED,
@@ -333,16 +335,81 @@ async def test_goal_continuation_does_not_consume_ceiling_continuation_budget(en
 
 
 @pytest.mark.anyio
-async def test_failed_verdict_marks_goal_impossible_with_reason(env: Any) -> None:
-    service = env.make(_Evaluator(_verdict("failed", "no write access to the repository")))
+async def test_failed_verdict_pauses_goal_with_what_is_needed(env: Any) -> None:
+    service = env.make(
+        _Evaluator(
+            _verdict("failed", "", "needs a repository token from the user"),
+            _verdict("approved", "pushed"),
+        )
+    )
     await _start_goal(env, service, "/goal push the fix")
 
     await _finish_turn(env, service, "turn-1")
 
     goal = await _goal(env)
-    assert goal.status == "impossible"
-    assert "no write access" in env.notices[-1]["message"]
+    assert goal.status == "paused"
+    assert env.notices[-1]["goal"] == {
+        "condition": "push the fix",
+        "status": "paused",
+        "turn": 1,
+        "max_turns": 5,
+        "decision": "failed",
+        "feedback": "needs a repository token from the user",
+    }
+    assert "needs a repository token" in env.notices[-1]["message"]
     assert env.follow_ups == []
+
+    # Once the user supplies what was missing, resume continues the same goal.
+    await _set_goal(env, service, "/goal resume")
+    [resumed] = _goal_follow_ups(env)
+    assert resumed.attempt == 2
+    await _finish_turn(env, service, "turn-2")
+    assert (await _goal(env)).status == "met"
+
+
+@pytest.mark.anyio
+async def test_goal_paused_on_its_last_turn_resumes_with_a_fresh_budget(env: Any) -> None:
+    service = env.make(
+        _Evaluator(_verdict("failed", "", "needs a token"), _verdict("revise", "", "retry"))
+    )
+    await _start_goal(env, service, "/goal push the fix --max 1")
+    await _finish_turn(env, service, "turn-1")
+    assert ((await _goal(env)).status, (await _goal(env)).turns) == ("paused", 1)
+
+    await _set_goal(env, service, "/goal resume")
+    [resumed] = _goal_follow_ups(env)
+    assert (resumed.attempt, resumed.max_attempts) == (1, 1)
+    await _finish_turn(env, service, "turn-2")
+    goal = await _goal(env)
+    assert (goal.status, goal.turns) == ("exhausted", 1)
+
+
+@pytest.mark.anyio
+async def test_evaluator_sees_its_earlier_verdicts_and_the_replies_they_judged(env: Any) -> None:
+    evaluator = _Evaluator(
+        _verdict("revise", "", "open image 308 in book 164/7"),
+        _verdict("revise", "", "check the {parish} index"),
+        _verdict("approved", "blocked as the condition allows"),
+    )
+    service = env.make(evaluator)
+    await _start_goal(env, service, "/goal research the line until you are blocked")
+
+    await _finish_turn(env, service, "turn-1")
+    await _finish_turn(env, service, "turn-2", reply=False)
+    await _finish_turn(env, service, "turn-3")
+
+    first, second, third = (call["task_context"] for call in evaluator.calls)
+    assert first == "(none, this is the first evaluation)"
+    assert second == (
+        "Turn 1: revise\nReply judged: done with turn-1\n"
+        "Your feedback: open image 308 in book 164/7"
+    )
+    # A turn without a reply is not credited with the previous turn's reply.
+    assert third == (
+        second + "\n\nTurn 2: revise\nReply judged: (no reply in that turn)\n"
+        "Your feedback: check the {parish} index"
+    )
+    assert (await _goal(env)).status == "met"
 
 
 @pytest.mark.anyio

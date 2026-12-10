@@ -22,9 +22,12 @@
     searchSelectedId = null,
     getToolCall = () => null,
     onViewSession,
-    scope
+    scope,
+    expandable = true
   } = $props<{
     row: ToolGroupRow;
+    /** False shows only the group header, for viewers without access to its calls. */
+    expandable?: boolean;
     active?: boolean;
     agent?: Agent | null;
     compact?: boolean;
@@ -40,7 +43,7 @@
   const memberIds = $derived(row.items.map((item: ToolGroupRow['items'][number]) => item.id));
   const restored = untrack(() => disclosures?.read('tool_group', memberIds));
   let instantDisclosure = $state(true);
-  let expanded = $state(restored ?? untrack(() => row.defaultExpanded));
+  let expanded = $state(untrack(() => expandable) && (restored ?? untrack(() => row.defaultExpanded)));
   let userChoice = $state(restored);
   let initializedGroupId = $state<string | null>(null);
   let liveNow = $state(Date.now());
@@ -56,6 +59,7 @@
   let collapseTimer: number | null = null;
 
   $effect(() => {
+    if (!expandable) return;
     if (initializedGroupId !== row.id) {
       const remembered = untrack(() => disclosures?.read('tool_group', memberIds));
       userChoice = remembered;
@@ -71,6 +75,7 @@
   });
 
   $effect(() => {
+    if (!expandable) return;
     if (row.defaultExpanded) {
       // Running again (another call joined): wait for this run to finish.
       if (collapseTimer !== null) window.clearTimeout(collapseTimer);
@@ -139,12 +144,14 @@
 </script>
 
 <div class="group relative my-0.5" data-kind="tool_group" data-tool-group-kind={row.summary.kind} data-tool-group-status={row.summary.status}>
-  <button
-    type="button"
-    onclick={toggleExpanded}
-    class={`chat-state-handoff flex w-full items-start gap-2 rounded-xl px-3 py-2 text-left text-sm hover:bg-surface-hover focus-visible:outline-accent ${row.summary.accentClass}`}
+  <svelte:element
+    this={expandable ? 'button' : 'div'}
+    type={expandable ? 'button' : undefined}
+    role={expandable ? undefined : 'status'}
+    onclick={expandable ? toggleExpanded : undefined}
+    class={`chat-state-handoff flex w-full items-start gap-2 rounded-xl px-3 py-2 text-left text-sm ${expandable ? 'hover:bg-surface-hover focus-visible:outline-accent' : ''} ${row.summary.accentClass}`}
     data-motion-state={row.summary.status}
-    aria-expanded={expanded}
+    aria-expanded={expandable ? expanded : undefined}
   >
     <ActivityGroupIcon
       icon={row.summary.icon}
@@ -166,12 +173,14 @@
     {#if durationLabel}
       <span class="shrink-0 text-xs tabular-nums text-quiet">{durationLabel}</span>
     {/if}
-    <ChevronDown
-      class="chat-disclosure-chevron h-3.5 w-3.5 shrink-0 text-quiet {expanded ? 'rotate-180' : ''}"
-    />
-  </button>
+    {#if expandable}
+      <ChevronDown
+        class="chat-disclosure-chevron h-3.5 w-3.5 shrink-0 text-quiet {expanded ? 'rotate-180' : ''}"
+      />
+    {/if}
+  </svelte:element>
 
-  {#if expanded}
+  {#if expandable && expanded}
     <div transition:chatDisclosure={{ instant: instantDisclosure }}
       onoutrostart={(event) => { event.currentTarget.inert = true; }}
       onintrostart={(event) => { event.currentTarget.inert = false; }}

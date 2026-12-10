@@ -11,25 +11,34 @@ protocol LocalProcessRunning: Sendable {
     func run(binary: URL, arguments: [String]) throws -> LocalProcessResult
 }
 
+struct ExecutorInstallation: Equatable, Sendable {
+    let brew: URL
+    let tap: ExecutorTap
+    let keg: URL
+}
+
 @MainActor
 final class LocalExecutorAdapter: NSObject {
     private let runner: any LocalProcessRunning
-    private let discover: @MainActor () -> URL?
+    private let discover: @MainActor () -> ExecutorInstallation?
     private var observation: ExecutorObservation?
+    private var observedInstallation: ExecutorInstallation?
     private var busy = false
     private var status = "Not inspected"
     var onChange: (() -> Void)?
 
     init(runner: any LocalProcessRunning = BoundedLocalProcess(),
-         discover: @escaping @MainActor () -> URL? = LocalExecutorAdapter.installedBinary) {
+         discover: @escaping @MainActor () -> ExecutorInstallation? = LocalExecutorAdapter.installedExecutor) {
         self.runner = runner; self.discover = discover
     }
 
-    static func installedBinary() -> URL? {
+    nonisolated static func installedExecutor() -> ExecutorInstallation? {
         for prefix in ["/opt/homebrew", "/usr/local"] {
             let binary = URL(fileURLWithPath: prefix + "/bin/cognis-executor")
             let target = binary.resolvingSymlinksInPath()
+            let serviceBinary = URL(fileURLWithPath: prefix + "/opt/cognis-executor/bin/cognis-executor")
             guard target.path.hasPrefix(prefix + "/Cellar/cognis-executor/"),
+                  serviceBinary.resolvingSymlinksInPath() == target,
                   FileManager.default.isExecutableFile(atPath: binary.path),
                   let attributes = try? FileManager.default.attributesOfItem(atPath: target.path),
                   let owner = attributes[.ownerAccountID] as? NSNumber,
@@ -42,10 +51,11 @@ final class LocalExecutorAdapter: NSObject {
             guard let data = try? Data(contentsOf: keg.appendingPathComponent("INSTALL_RECEIPT.json")),
                   let receipt = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let source = receipt["source"] as? [String: Any],
-                  source["tap"] as? String == "fpytloun/tap" else { continue }
+                  let tapName = source["tap"] as? String,
+                  let tap = ExecutorTap(rawValue: tapName) else { continue }
             let brew = URL(fileURLWithPath: prefix + "/bin/brew")
             guard FileManager.default.isExecutableFile(atPath: brew.path) else { continue }
-            return brew
+            return ExecutorInstallation(brew: brew, tap: tap, keg: keg)
         }
         return nil
     }
@@ -70,25 +80,33 @@ final class LocalExecutorAdapter: NSObject {
     func perform(_ action: ExecutorAction) async {
         guard !busy else { return }
         guard action == .status || observation?.owned == true && observation?.ok == true else { return }
-        guard let binary = discover() else {
-            observation = nil; status = "Existing Homebrew executor not installed"; onChange?(); return
+        guard let installation = discover() else {
+            observation = nil; observedInstallation = nil
+            status = "Existing Homebrew executor not installed"; onChange?(); return
         }
+        guard action == .status || installation == observedInstallation else {
+            observation = nil; observedInstallation = nil
+            status = "Homebrew executor changed; refresh status"; onChange?(); return
+        }
+        let binary = installation.brew
         busy = true; onChange?()
         let runner = runner
             let result: LocalProcessResult? = await Task.detached {
                 do {
-                    let outcome = try runner.run(binary: binary, arguments: action.arguments)
+                    guard await self.discover() == installation else { return nil }
+                    let outcome = try runner.run(binary: binary, arguments: action.arguments(tap: installation.tap))
                     if action == .status || action == .logs { return outcome }
                     // Mutation output is prose and is never used as status.
                     guard outcome.code == 0 else { return outcome }
-                    return try runner.run(binary: binary, arguments: ExecutorAction.status.arguments)
+                    return try runner.run(binary: binary, arguments: ExecutorAction.status.arguments(tap: installation.tap))
                 } catch { return nil }
             }.value
             self.busy = false
             let prefix = binary.deletingLastPathComponent().deletingLastPathComponent().path
-            if let result, result.code == 0,
+            if discover() == installation, let result, result.code == 0,
                let value = try? ExecutorObservation.homebrew(result.data, prefix: prefix, user: NSUserName()) {
                 self.observation = value
+                self.observedInstallation = installation
                 self.status = value.state + (value.ok ? "" : " — " + value.code)
                 if action == .logs {
                     let alert = NSAlert()
@@ -99,6 +117,7 @@ final class LocalExecutorAdapter: NSObject {
                 }
             } else {
                 self.observation = nil
+                self.observedInstallation = nil
                 self.status = result == nil
                     ? "Operation outcome unknown; refresh status before any retry"
                     : "Homebrew service status could not be verified; refresh before retrying"

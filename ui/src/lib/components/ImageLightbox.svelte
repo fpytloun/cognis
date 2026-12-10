@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getAttachmentAccess } from '$lib/attachments/access';
+  import { documentLink } from '$lib/share-links';
   const documentAccess = getAttachmentAccess()?.documentAccess ?? true;
   import { getContext, onMount } from 'svelte';
   import { readable, type Readable } from 'svelte/store';
@@ -353,7 +354,7 @@
           />
           {/key}
           {#if documentAccess && favoriteId && !favoriteId.startsWith('local:')}
-            <DocumentLinkActions internalUrl={`/library/artifact/${encodeURIComponent(favoriteId)}`} createLink={$sharingPermission ? createPublicLink : undefined} allowModeChoice={false} defaultMode="download" shareLabel={menu ? 'Share link' : ''} />
+            <DocumentLinkActions internalUrl={documentLink(favoriteId)} createLink={$sharingPermission ? createPublicLink : undefined} allowModeChoice={false} defaultMode="download" shareLabel={menu ? 'Share link' : ''} />
           {/if}
         {/snippet}
       </CompactHeaderActions>

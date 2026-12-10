@@ -1,11 +1,20 @@
 <script lang="ts">
   import { api } from '$lib/api/client';
-  import type { AppContactView } from '$lib/app-contacts';
+  import {
+    contactActivityGroups,
+    contactQueueMessages,
+    type AppContactView,
+  } from '$lib/app-contacts';
+  import type { QueueMessage } from '$lib/chat-v2/types';
   import type { Agent } from '$lib/types/api';
   import TimelineItemRenderer from '$lib/components/timeline/TimelineItemRenderer.svelte';
   import ChatV2Composer from '$lib/components/chat-v2/ChatV2Composer.svelte';
+  import QueuedMessagesPanel from '$lib/components/chat-v2/QueuedMessagesPanel.svelte';
+  import ToolCallGroupBlock from '$lib/components/chat-v2/ToolCallGroupBlock.svelte';
   import SessionLogHeader from '$lib/components/chat-v2/SessionLogHeader.svelte';
-  import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import ActivityAvatar from '$lib/components/ActivityAvatar.svelte';
+  import { userPreferences } from '$lib/stores/userPreferences';
+  import { wsClient } from '$lib/ws/client';
   import UserIdentity from '$lib/components/UserIdentity.svelte';
   import Menu from 'lucide-svelte/icons/menu';
   import ArrowLeft from 'lucide-svelte/icons/arrow-left';
@@ -34,12 +43,20 @@
   let viewport = $state<HTMLDivElement | null>(null);
   let readSequence = 0;
   let lastAttempt: { content: string; id: string } | null = null;
+  let refreshContact: () => Promise<void> = async () => {};
+  const working = $derived(Boolean(contact?.working));
+  const activityGroups = $derived(
+    contact?.working ? contactActivityGroups(contact.activity, $userPreferences) : [],
+  );
+  const queuedMessages = $derived(contactQueueMessages(contact?.queued));
 
   $effect(() => {
     const id = contactId;
     const abort = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let initialLoaded = false;
+    let reading: Promise<void> | null = null;
+    let readAgain = false;
+    let conversationId: string | null = null;
     contact = null;
     draft = '';
     lastAttempt = null;
@@ -48,7 +65,7 @@
     editingTitle = false;
     infoOpen = false;
     busy = false;
-    async function refresh(): Promise<void> {
+    async function read(): Promise<void> {
       const sequence = ++readSequence;
       try {
         const next = await api.appContacts.get(id, { signal: abort.signal });
@@ -56,6 +73,7 @@
           const following = !viewport || viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 72;
           const changed = next.messages.at(-1)?.id !== contact?.messages.at(-1)?.id;
           contact = next;
+          conversationId = next.conversation_id ?? null;
           loadError = '';
           if (!initialLoaded) {
             initialLoaded = true;
@@ -66,13 +84,63 @@
         }
       } catch (cause) {
         if (!abort.signal.aborted && sequence === readSequence) loadError = cause instanceof Error ? cause.message : 'Could not load this conversation. Try refreshing.';
-      } finally {
-        if (!abort.signal.aborted) timer = setTimeout(() => void refresh(), 5000);
       }
     }
+    // One read at a time; changes during a read cause exactly one more.
+    function refresh(): Promise<void> {
+      if (reading) {
+        readAgain = true;
+        return reading;
+      }
+      reading = read().finally(() => {
+        reading = null;
+        if (readAgain && !abort.signal.aborted) {
+          readAgain = false;
+          void refresh();
+        }
+      });
+      return reading;
+    }
+    refreshContact = refresh;
     void refresh();
-    return () => { abort.abort(); clearTimeout(timer); };
+    // The exchange pushes every change to this contact's conversation row; nothing polls.
+    const unsubscribe = wsClient.subscribe((event) => {
+      if (event.type !== 'sidebar_conversation_upsert' && event.type !== 'conversation_updated') return;
+      // Before the first read names this contact's conversation, any change re-reads once.
+      if (conversationId === null ? reading !== null : event.conversation_id === conversationId) void refresh();
+    });
+    let connection: string | null = null;
+    const unsubscribeConnection = wsClient.state.subscribe((state) => {
+      // Pushes missed while disconnected are read once on reconnect.
+      if (state.status === 'connected' && connection !== null && connection !== 'connected') void refresh();
+      connection = state.status;
+    });
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    // Replies close at a known time; read once then instead of polling for it.
+    $effect(() => {
+      const closesIn = contact?.can_reply && contact.expires_at
+        ? Date.parse(contact.expires_at) - Date.now() : NaN;
+      if (!(closesIn > 0 && closesIn < 2 ** 31 - 1)) return;
+      const timer = setTimeout(() => void refresh(), closesIn + 1_000);
+      return () => clearTimeout(timer);
+    });
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      abort.abort();
+      unsubscribe();
+      unsubscribeConnection();
+      document.removeEventListener('visibilitychange', onVisible);
+      refreshContact = async () => {};
+    };
   });
+
+  async function deleteQueued(message: QueueMessage): Promise<void> {
+    const id = contactId;
+    await api.appContacts.deleteQueued(id, message.queue_id);
+    if (id === contactId) await refreshContact();
+  }
 
   async function send(): Promise<void> {
     if (busy || !contact?.can_reply || !draft.trim() || draft.length > 32000) return;
@@ -87,15 +155,15 @@
       if (id !== contactId) return;
       draft = '';
       lastAttempt = null;
-      const sequence = ++readSequence;
-      const next = await api.appContacts.get(id);
-      if (id === contactId && sequence === readSequence) {
-        contact = next;
-        await tick();
-        if (viewport) viewport.scrollTop = viewport.scrollHeight;
-      }
+      await refreshContact();
+      await tick();
+      if (id === contactId && viewport) viewport.scrollTop = viewport.scrollHeight;
     } catch (cause) {
-      if (id === contactId) error = cause instanceof Error ? cause.message : 'Reply was not confirmed. Retry to check the same message safely.';
+      if (id === contactId) {
+        error = cause instanceof Error ? cause.message : 'Reply was not confirmed. Retry to check the same message safely.';
+        // A refused reply usually means the exchange closed: show that state.
+        void refreshContact();
+      }
     } finally {
       if (id === contactId) busy = false;
     }
@@ -115,9 +183,7 @@
     error = '';
     try {
       await api.appContacts.end(id, block);
-      const sequence = ++readSequence;
-      const next = await api.appContacts.get(id);
-      if (id === contactId && sequence === readSequence) contact = next;
+      if (id === contactId) await refreshContact();
     } catch (cause) {
       if (id === contactId) error = cause instanceof Error ? cause.message : 'Could not end this contact. Try again.';
     } finally {
@@ -165,7 +231,7 @@
     {#snippet metadata()}
       {#if contact}
         <div class="flex min-w-0 items-center gap-1.5">
-          <AgentAvatar name={contact.agent_name} avatarUrl={contact.agent_avatar_url} class="h-4 w-4 shrink-0" />
+          <ActivityAvatar name={contact.agent_name} avatarUrl={contact.agent_avatar_url} turnInProgress={working} class="h-4 w-4 shrink-0" />
           <span class="truncate">{contact.agent_name}<span class="hidden sm:inline"> · On behalf of <UserIdentity label={contact.sender_email} disabled={contact.sender_disabled} /></span></span>
         </div>
       {/if}
@@ -218,18 +284,30 @@
           {/each}
         </li>
       {/each}
+      {#each activityGroups as row (row.id)}
+        <li data-testid="app-contact-activity">
+          <ToolCallGroupBlock {row} {agent} expandable={false} />
+        </li>
+      {/each}
     </ol>
   {:else if !loadError}
     <p class="text-sm text-muted" role="status">Loading conversation…</p>
   {/if}
   </div>
+  {#if contact?.conversation_id}
+    <QueuedMessagesPanel conversationId={contact.conversation_id} messages={queuedMessages} onDelete={deleteQueued} />
+  {/if}
   {#if contact}
     <footer class="shrink-0 border-t border-separator px-3 pt-3 sm:px-4" style="padding-bottom: max(0.75rem, var(--app-bottom-control-inset, 0px));">
       <div class="mx-auto w-full max-w-4xl">
         {#if contact.can_reply}
-          <ChatV2Composer bind:value={draft} {busy} maxLength={32000} placeholder={`Message ${contact.agent_name}`} ariaLabel="Message" textareaTestId="app-contact-message" showMic={false} allowQueue={false} allowSlashCommands={false} onSend={send} />
+          <ChatV2Composer bind:value={draft} {busy} active={working} maxLength={32000} placeholder={`Message ${contact.agent_name}`} ariaLabel="Message" textareaTestId="app-contact-message" showMic={false} allowSlashCommands={false} onSend={send} />
           {#if draft.length > 32000}<p role="alert" class="mt-1 text-xs text-danger">Messages must be at most 32,000 characters.</p>{/if}
         {:else}
+          {#if working}
+            <!-- The reply is still on its way: keep the normal working indicator. -->
+            <ChatV2Composer value="" disabled active placeholder={`${contact.agent_name} is finishing a reply`} ariaLabel="Message" showMic={false} allowSlashCommands={false} onSend={() => {}} />
+          {/if}
           <p class="py-2 text-sm text-muted" role="status">{contact.expires_at ? `This exchange is ${contact.blocked ? 'blocked' : 'not accepting replies'}.` : 'One-way message. This message has no return route.'}</p>
         {/if}
         <p class="mt-2 text-center text-xs text-muted">Sender’s workspace · Only messages sent here are shared.</p>

@@ -125,6 +125,30 @@ def test_urls_embed_or_link_and_inline_actions_name_ids() -> None:
     }
 
 
+def test_document_and_public_links_name_their_documents() -> None:
+    import base64
+
+    def signed(raw: str) -> str:
+        return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+    content = (
+        f"Open [the notes](/d/{A}) or [revision 2](/d/{D}?rev=2).\n"
+        f"![photo](https://cognis.example.org/s/{signed(f'{B}.1.view.' + 'f' * 64)})\n"
+        f"Public [report](https://cognis.example.org/s/{signed(f'{E}.1.' + 'f' * 64)}) and a "
+        f"[comment link](https://cognis.example.org/s/{'a1' * 11}).\n"
+    )
+    found = {
+        (ref.ref_kind, ref.target_id, ref.follows_head)
+        for ref in extract_references(None, content, markdown=True)
+    }
+    assert found == {
+        ("url_link", A, True),
+        ("url_link", D, True),
+        ("url_embed", B, True),
+        ("url_link", E, False),
+    }
+
+
 def test_markdown_images_naming_a_file_embed_it() -> None:
     content = f"![QR Platba]({A})\n\n![logo][brand]\n\n[brand]: {B}\n\nPlain mention of {C}."
     assert _kinds(extract_references(None, content, markdown=True)) == {

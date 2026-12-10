@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getAttachmentAccess } from '$lib/attachments/access';
+  import { documentLink } from '$lib/share-links';
   const access = getAttachmentAccess();
   const documentAccess = access?.documentAccess ?? true;
   import X from 'lucide-svelte/icons/x';
@@ -193,7 +194,7 @@
             {#key shown.attachment.artifact_id}
               <AttachmentSaveButton filename={shown.attachment.filename} resolveUrl={downloadUrl} class="" label="Download" />
             {/key}
-            {#if documentAccess}<DocumentLinkActions internalUrl={`/library/artifact/${encodeURIComponent(shown.attachment.artifact_id)}`} createLink={$sharingPermission ? createPublicLink : undefined} defaultMode={viewEligible(shown.attachment.mime_type ?? '', shown.attachment.filename) ? 'view' : 'download'} shareLabel="Share link" />{/if}
+            {#if documentAccess}<DocumentLinkActions internalUrl={documentLink(shown.attachment.artifact_id)} createLink={$sharingPermission ? createPublicLink : undefined} defaultMode={viewEligible(shown.attachment.mime_type ?? '', shown.attachment.filename) ? 'view' : 'download'} shareLabel="Share link" />{/if}
           {/snippet}
         </CompactHeaderActions>
         <Button variant="ghost" size="icon" class="document-icon-action" onclick={onClose} title="Close" aria-label="Close preview" data-close-preview><X aria-hidden="true" /></Button>

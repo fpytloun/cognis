@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
-VERIFY = runpy.run_path(
+_SCRIPT = runpy.run_path(
     str(Path(__file__).resolve().parents[2] / "scripts/verify_controller_dist_assets.py")
-)["verify_dockerfile"]
+)
+VERIFY = _SCRIPT["verify_dockerfile"]
 DOCKERFILE = """
 FROM python:3.12-slim AS controller-wheel
 COPY packages/executor/pyproject.toml ./packages/executor/pyproject.toml
@@ -20,6 +21,14 @@ RUN apt-get install ffmpeg
 HEALTHCHECK CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health')"
 CMD ["cognis-controller", "serve"]
 """
+
+
+def test_distribution_over_the_pypi_file_limit_fails_before_upload(tmp_path: Path) -> None:
+    sdist = tmp_path / "cognis_controller-0.0.0.tar.gz"
+    with sdist.open("wb") as handle:
+        handle.truncate(101 * 1024 * 1024)
+    with pytest.raises(RuntimeError, match="over the PyPI file limit"):
+        _SCRIPT["verify_distribution"](sdist)
 
 
 def test_build_only_workspace_manifest_is_allowed(tmp_path: Path) -> None:

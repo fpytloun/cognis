@@ -14,15 +14,18 @@
     conversationId,
     messages,
     compact = false,
-    onMutation
+    onMutation,
+    onDelete
   } = $props<{
     conversationId: string;
     messages: QueueMessage[];
     compact?: boolean;
-    onMutation: (
+    onMutation?: (
       response: QueueMutationResponse,
       mutation: { kind: 'update'; message: QueueMessage; content: string } | { kind: 'delete'; message: QueueMessage }
     ) => void | Promise<void>;
+    /** Deletes through another owner of the queue (a channel exchange) instead of Chat v2. */
+    onDelete?: (message: QueueMessage) => Promise<void>;
   }>();
 
   let busyId = $state<string | null>(null);
@@ -92,7 +95,7 @@
         content
       });
       if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
-      await onMutation(response, { kind: 'update', message, content });
+      await onMutation?.(response, { kind: 'update', message, content });
       cancelEdit();
     } catch (caught) {
       if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
@@ -120,11 +123,17 @@
     busyId = message.queue_id;
     error = '';
     try {
+      if (onDelete) {
+        await onDelete(message);
+        if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
+        if (editingId === message.queue_id) cancelEdit();
+        return;
+      }
       const response = await chatV2Api.deleteQueuedMessage(targetConversationId, message.queue_id, {
         client_txn_id: crypto.randomUUID()
       });
       if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
-      await onMutation(response, { kind: 'delete', message });
+      await onMutation?.(response, { kind: 'delete', message });
       if (editingId === message.queue_id) cancelEdit();
     } catch (caught) {
       if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;

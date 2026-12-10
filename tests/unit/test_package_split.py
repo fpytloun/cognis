@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
 import subprocess
 import sys
@@ -115,7 +114,7 @@ def test_standalone_source_archive_preserves_complete_license(package: str, tmp_
         assert license_file.read() == (REPOSITORY_ROOT / "LICENSE").read_bytes()
 
 
-def test_controller_source_archive_preserves_distribution_exclusions(tmp_path: Path) -> None:
+def test_controller_source_archive_contains_only_distribution_files(tmp_path: Path) -> None:
     subprocess.run(
         [
             "uv",
@@ -134,20 +133,20 @@ def test_controller_source_archive_preserves_distribution_exclusions(tmp_path: P
     source = next(tmp_path.glob("cognis_controller-*.tar.gz"))
     with tarfile.open(source) as archive:
         members = {name.split("/", 1)[1] for name in archive.getnames() if "/" in name}
-    assert {
+    required = {
         "LICENSE",
         "README.md",
         "CHANGELOG.md",
+        "build.py",
         "pyproject.toml",
         "cognis/main.py",
-    } <= members
-    config = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text())
-    exclusions = config["tool"]["hatch"]["build"]["targets"]["sdist"]["exclude"]
-    assert exclusions
-    assert not any(
-        fnmatch.fnmatch(f"/{name}", pattern) for name in members for pattern in exclusions
-    )
-    assert not any(name.startswith(".gitea/") for name in members)
+    }
+    assert required <= members
+    permitted = required | {".gitignore", "PKG-INFO"}
+    unexpected = {
+        name for name in members if name not in permitted and not name.startswith("cognis/")
+    }
+    assert not unexpected, sorted(unexpected)
 
 
 def test_executor_wheel_imports_without_controller_tree(

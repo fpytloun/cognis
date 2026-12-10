@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Any
 from cognis.core.chat_modes import call_is_read_only
 from cognis.core.harness_guards import tool_call_argument_fingerprint
 from cognis.core.runtime import TransientExecutorUnavailable
-from cognis.core.task_execution import TaskExecutionFence, delegation_arguments_binding
+from cognis.core.task_execution import (
+    TaskExecutionFence,
+    delegation_arguments_binding,
+    send_fence_proves_unsent,
+)
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.tool_result_settlement import (
     CanonicalToolHistoryError,
@@ -496,9 +500,12 @@ async def recover_task_tools(
                 # call with it, never ask the owner again.
                 recovered = ToolResult(output=json.dumps(resolved_answer))
                 state, reason = "terminal", "resolved_question"
-            elif descriptor.get("dispatch_state") == "not_sent" and (
-                tc.name != "delegate" or unsent_unreserved_delegate
-            ):
+            elif (
+                descriptor.get("dispatch_state") == "not_sent"
+                # The prior owner committed that the first attempt could reach
+                # the executor only after binding it, and it never bound.
+                or send_fence_proves_unsent(descriptor)
+            ) and (tc.name != "delegate" or unsent_unreserved_delegate):
                 # Proven non-delivery precedes delegate reservation as well as
                 # executor dispatch; replay must acquire a new admission.
                 state, recovered, reason = "not_sent", None, "not_sent"

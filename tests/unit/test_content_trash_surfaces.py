@@ -133,6 +133,8 @@ async def test_a_trashed_document_is_unavailable_everywhere_until_restored(libra
     mirror_link = app.state.artifact_store.get_document_link_url(
         ref, ttl_seconds=600, mode="download"
     )
+    redirect = await client.get(_relative(mirror_link))
+    assert redirect.headers["location"].startswith(f"/api/v1/artifacts/latest/{ref}/download?")
 
     entry = (await _service(app).trash(OWNER_PERSON, "deliverable", ref)).entry
 
@@ -152,7 +154,7 @@ async def test_a_trashed_document_is_unavailable_everywhere_until_restored(libra
         "mirror_readable": False,
         "mirror_agent": False,
     }
-    assert (await client.get(_relative(mirror_link))).status_code == 404
+    assert (await client.get(_relative(mirror_link), follow_redirects=True)).status_code == 404
     for url in (
         f"/api/v1/deliverables/{ref}",
         f"/api/v1/library/deliverables/{ref}/content",

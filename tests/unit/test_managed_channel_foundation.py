@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -101,7 +101,11 @@ def _admission_scheduler(factory):
         )
         return None
 
-    scheduler = SimpleNamespace(submit_turn=AsyncMock(side_effect=_submit))
+    scheduler = SimpleNamespace(
+        submit_turn=AsyncMock(side_effect=_submit),
+        has_active_turn=lambda _conversation_id: False,
+        wait_until_turn_released=AsyncMock(),
+    )
 
     async def _replay_last() -> None:
         await _submit(*captured["args"], **captured["kwargs"])
@@ -917,7 +921,9 @@ async def test_expired_uncertain_delivery_releases_without_retrying_or_replaying
         )
         await session.commit()
 
-    scheduler = SimpleNamespace(submit_turn=AsyncMock())
+    scheduler = SimpleNamespace(
+        submit_turn=AsyncMock(), has_active_turn=lambda _conversation_id: False
+    )
     service = ManagedChannelService(factory, turn_scheduler=scheduler)
     held = InboundMessage(
         message_id="message-held-across-expiry",
@@ -1431,6 +1437,7 @@ async def test_controller_prepare_recovery_and_owner_fencing(tmp_path) -> None:
     scheduler = SimpleNamespace(
         has_active_turn=lambda _conversation_id: False,
         submit_turn=AsyncMock(return_value=None),
+        wait_until_turn_released=AsyncMock(),
     )
     service = ManagedChannelService(factory, turn_scheduler=scheduler)
     prepared_results = await asyncio.gather(
@@ -1840,6 +1847,17 @@ async def test_empty_final_still_drains_next_held_message_fifo(tmp_path) -> None
         stored_link.last_result_turn_id = "turn-empty"
         await session.commit()
 
+    # The final is enqueued from inside the finishing turn, before it releases its
+    # durable request; the next reply must wait for that release.
+    released = asyncio.Event()
+    waited_for = []
+
+    async def wait_until_turn_released(conversation_id):
+        waited_for.append(conversation_id)
+        await released.wait()
+
+    scheduler.wait_until_turn_released = wait_until_turn_released
+    scheduler.has_active_turn = lambda _conversation_id: not released.is_set()
     service = ManagedChannelService(factory, turn_scheduler=scheduler)
     await service.enqueue_final(
         binding_id=admission.binding_id,
@@ -1851,6 +1869,26 @@ async def test_empty_final_still_drains_next_held_message_fifo(tmp_path) -> None
             final_content="",
         ),
     )
+    # A reply arriving between the idle binding and the release waits its turn.
+    late = first.model_copy(
+        update={
+            "message_id": "fifo-3",
+            "content": "Late",
+            "timestamp": datetime.now(UTC) + timedelta(seconds=2),
+        }
+    )
+    assert await service.admit_inbound(late, user_email="owner@example.com") is True
+    await asyncio.sleep(0.05)
+    scheduler.submit_turn.assert_not_awaited()
+    assert waited_for == [stored_link.target_conversation_id]
+    released.set()
+    async with asyncio.timeout(5):
+        while True:
+            async with factory() as session:
+                drained = await queries.get_managed_channel_binding_for_link(session, link.link_id)
+            if drained is not None and drained.state == "processing":
+                break
+            await asyncio.sleep(0.01)
 
     scheduler.submit_turn.assert_awaited_once()
     assert scheduler.submit_turn.await_args.args[1] == ""
@@ -1863,6 +1901,177 @@ async def test_empty_final_still_drains_next_held_message_fifo(tmp_path) -> None
             "size_bytes": 33,
         }
     ]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reply_waits_for_a_turn_another_replica_has_not_settled(tmp_path) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'other-replica.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = create_session_factory(engine)
+    async with factory() as session:
+        link, _, _, _ = await _seed_channel_link(session)
+        await session.commit()
+    scheduler = _admission_scheduler(factory)
+    released = asyncio.Event()
+
+    async def wait_until_turn_released(_conversation_id):
+        await released.wait()
+
+    scheduler.wait_until_turn_released = wait_until_turn_released
+    service = ManagedChannelService(factory, turn_scheduler=scheduler)
+    first = InboundMessage(
+        channel_type="signal",
+        account_id="account-1",
+        message_id="replica-1",
+        sender_id="sender-1",
+        sender_name="Participant",
+        chat_id="chat-1",
+        content="First",
+        timestamp=datetime.now(UTC),
+    )
+    admission = await service.admit_inbound(first, user_email="owner@example.com")
+    assert admission is not None and admission is not True
+
+    async def no_fence(_db, _request, _created):
+        return None
+
+    await DirectTurnStore(factory).admit(
+        conversation_id=admission.conversation_id,
+        session_id="target-session",
+        agent_id="target",
+        user_id="owner@example.com",
+        idempotency_scope="other-replica",
+        idempotency_key="replica-1",
+        payload={"schema_version": 1, "content": "First", "attachments": [], "metadata": {}},
+        request_id="dtr_other_replica",
+        turn_id="turn_other_replica",
+        transaction_participant=no_fence,
+    )
+    # That turn finished on another replica: the binding is idle, its request not settled.
+    async with factory() as session:
+        binding = await queries.get_managed_channel_binding_for_link(session, link.link_id)
+        stored_link = await queries.get_managed_conversation_link(session, link.link_id)
+        assert binding is not None and stored_link is not None
+        binding.state = "waiting_external"
+        binding.version += 1
+        stored_link.turn_state = "idle"
+        stored_link.active_turn_id = None
+        await session.commit()
+
+    second = first.model_copy(
+        update={
+            "message_id": "replica-2",
+            "content": "Second",
+            "timestamp": datetime.now(UTC) + timedelta(seconds=1),
+        }
+    )
+    assert await service.admit_inbound(second, user_email="owner@example.com") is True
+    async with factory() as session:
+        waiting = await queries.get_managed_channel_binding_for_link(session, link.link_id)
+        assert waiting is not None and waiting.state == "waiting_external"
+        held = await session.scalar(
+            select(ChannelInboundLedgerRow.disposition).where(
+                ChannelInboundLedgerRow.message_id == "replica-2"
+            )
+        )
+        assert held == "held"
+    scheduler.submit_turn.assert_not_awaited()
+
+    async with factory() as session:
+        await session.execute(
+            update(DirectTurnRequestRow)
+            .where(DirectTurnRequestRow.conversation_id == stored_link.target_conversation_id)
+            .values(status="completed")
+        )
+        await session.commit()
+    released.set()
+    async with asyncio.timeout(5):
+        while not scheduler.submit_turn.await_count:
+            await asyncio.sleep(0.01)
+    assert scheduler.submit_turn.await_args.args[1] == "Second"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_drains_replies_a_stopped_replica_left_held(tmp_path) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stranded.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = create_session_factory(engine)
+    async with factory() as session:
+        link, _, _, _ = await _seed_channel_link(session)
+        await session.commit()
+    first = InboundMessage(
+        channel_type="signal",
+        account_id="account-1",
+        message_id="stranded-1",
+        sender_id="sender-1",
+        sender_name="Participant",
+        chat_id="chat-1",
+        content="First",
+        timestamp=datetime.now(UTC),
+    )
+    stopped = ManagedChannelService(
+        factory, turn_scheduler=SimpleNamespace(has_active_turn=lambda _conversation_id: False)
+    )
+    admission = await stopped.admit_inbound(first, user_email="owner@example.com")
+    assert admission is not None and admission is not True
+    second = first.model_copy(
+        update={
+            "message_id": "stranded-2",
+            "content": "Second",
+            "timestamp": datetime.now(UTC) + timedelta(seconds=1),
+        }
+    )
+    assert await stopped.admit_inbound(second, user_email="owner@example.com") is True
+    # The turn settled and its binding went idle, but the replica stopped before draining.
+    async with factory() as session:
+        binding = await queries.get_managed_channel_binding_for_link(session, link.link_id)
+        stored_link = await queries.get_managed_conversation_link(session, link.link_id)
+        assert binding is not None and stored_link is not None
+        binding.state = "waiting_external"
+        binding.version += 1
+        stored_link.turn_state = "idle"
+        stored_link.active_turn_id = None
+        await session.commit()
+
+    async def no_fence(_db, _request, _created):
+        return None
+
+    # While the predecessor is still unsettled, maintenance leaves the reply held.
+    await DirectTurnStore(factory).admit(
+        conversation_id=stored_link.target_conversation_id,
+        session_id="target-session",
+        agent_id="target",
+        user_id="owner@example.com",
+        idempotency_scope="stranded",
+        idempotency_key="stranded-1",
+        payload={"schema_version": 1, "content": "First", "attachments": [], "metadata": {}},
+        request_id="dtr_stranded",
+        turn_id="turn_stranded",
+        transaction_participant=no_fence,
+    )
+    scheduler = _admission_scheduler(factory)
+    maintenance = ManagedChannelService(factory, turn_scheduler=scheduler)
+    await maintenance.recover_stale_reservations()
+    scheduler.submit_turn.assert_not_awaited()
+
+    async with factory() as session:
+        await session.execute(
+            update(DirectTurnRequestRow)
+            .where(DirectTurnRequestRow.request_id == "dtr_stranded")
+            .values(status="completed")
+        )
+        await session.commit()
+    await maintenance.recover_stale_reservations()
+
+    scheduler.submit_turn.assert_awaited_once()
+    assert scheduler.submit_turn.await_args.args[1] == "Second"
+    async with factory() as session:
+        drained = await queries.get_managed_channel_binding_for_link(session, link.link_id)
+        assert drained is not None and drained.state == "processing"
     await engine.dispose()
 
 
@@ -2616,7 +2825,11 @@ async def test_signal_uncertain_managed_final_notifies_without_draining(
             del message
             raise RuntimeError("outcome unknown")
 
-    scheduler = SimpleNamespace(submit_turn=AsyncMock(return_value=None))
+    scheduler = SimpleNamespace(
+        submit_turn=AsyncMock(return_value=None),
+        has_active_turn=lambda _conversation_id: False,
+        wait_until_turn_released=AsyncMock(),
+    )
     managed = ManagedChannelService(factory, turn_scheduler=scheduler)
     delivery = ChannelDeliveryService(
         session_factory=factory,

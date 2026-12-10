@@ -70,7 +70,7 @@ async def create_comment_link(
     if not share.share_token:
         raise FeedbackError(503, "comment_link_unconfirmed", "Check existing links before retrying")
     return {
-        "comment_url": f"{base_url}/feedback#{quote(share.share_token, safe='')}",
+        "comment_url": f"{base_url}/s/{quote(share.share_token, safe='')}",
         "comment_share_id": share.share_id,
         "comment_link_expires_at": aware(share.expires_at).isoformat(),
         "comment_link_status": "ready",

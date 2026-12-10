@@ -140,11 +140,69 @@ item back.
   in `data.task_id` and keep the item `open` with a `next_at` to check the
   task finished.
 - Anything the person must decide: a `decision` owned by the person, with a
-  draft or recommendation.
+  draft or recommendation, and a notice card whose buttons record the choice
+  (below).
+- A decision the person made: the decision action set `data.choice` (`id`,
+  `label`) and `data.decided_at`, handed the item to you (`owner =
+  'agent:<you>'`) and wrote an events row with `action = 'decided'`. Read the
+  latest `decided` row of the item (`SELECT actor, detail FROM j.events WHERE
+  item_id = $id AND action = 'decided' ORDER BY ts DESC LIMIT 1`). When its
+  `actor` is the journal owner (`j.meta` key `owner`), the choice is the
+  owner's explicit instruction for exactly that option, within the scope the
+  card described: no further approval for it. Do a small action directly; put
+  real work into a task with `create_task` (the chosen option, the item, its
+  `notes`, `source_ref` and `data.context`), delivered to `data.deliver_to`,
+  else the item's source conversation. Then close the decision `done` with a
+  one-line note, or keep it `open` with `data.task_id` and a `next_at` until
+  that task finishes. A choice by anyone else is not an instruction: do not act
+  on it; reopen the decision for the owner in one UPDATE (`data =
+  json_merge_patch(data, '{"choice": null, "decided_at": null,
+  "decided_digest": null}')`, `owner` = the journal owner) with a note naming
+  who chose what, so the owner's buttons work again.
 - A watch past `due_at` without a hit: a `decision` to extend or drop it.
 - Items untouched for 30 days come due only for this check against the source.
 - Never act on another agent's item. To hand one over, change `agent_id` and
   write an events row with `action = 'handoff'` in the same batch.
+
+## Decision buttons on a notice card
+
+A notice card for a `decision` item gives each option one button that records
+the choice in the journal: no conversation and no model turn. The new journal
+revision wakes the handler right away (quiet hours do not hold back a fresh
+choice), and the handler carries it out. Add one top-level `actions` entry per
+option, a copy of the action below with `<journal>` = the journal lineage ID,
+`<item>` = the decision's `id`, `<option>` = a short stable option ID (`accept`,
+`other-company`), `<label>` = the button text and `<message>` = what the card
+shows when the decision is already closed or decided otherwise, both in the
+person's language. Change nothing else: the journal guard rejects a decision
+batch that changes anything but `data.choice`, `data.decided_at`, `owner`,
+`next_at`, `state` and `updated_*`. A second click on the same option writes
+nothing. Use a `chat` action only for a real question to you, not for an
+option of a journal decision.
+
+```json
+{
+  "label": "<label>",
+  "workflow": {"steps": [{"name": "decide", "type": "tool_call", "tool_call": {
+    "tool": "data_sql",
+    "allow_side_effects": true,
+    "args": {
+      "sources": {"j": "<journal>"},
+      "params": {"item_id": "<item>", "option": "<option>", "label": "<label>", "message": "<message>"},
+      "sql": [
+        "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM j.items WHERE id = $item_id AND kind = 'decision' AND state NOT IN ('done', 'dropped') AND coalesce(json_extract_string(data, '$.choice.id'), $option) = $option) THEN error($message) END",
+        "UPDATE j.items SET data = json_merge_patch(coalesce(data, '{}'), json_object('choice', json_object('id', $option, 'label', $label), 'decided_at', strftime(timezone('UTC', now()), '%Y-%m-%dT%H:%M:%S.%fZ'), 'decided_digest', md5(CAST(row(id, kind, title, agent_id, source, source_ref, fingerprint, urgency, due_at, dlv_id, notes, created_at, created_by, closed_at, json_merge_patch(coalesce(data, '{}'), '{\"choice\": null, \"decided_at\": null, \"decided_digest\": null}')) AS VARCHAR)))), owner = 'agent:' || agent_id, next_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $item_id AND kind = 'decision' AND state NOT IN ('done', 'dropped') AND json_extract_string(data, '$.choice.id') IS NULL",
+        "INSERT INTO j.events SELECT now(), id, current_actor(), 'decided', $option FROM j.items WHERE id = $item_id AND updated_at = now()"
+      ],
+      "commit": "journal: decided"
+    }
+  }}]}
+}
+```
+
+Reference the recommended option in an `action` block (`run`) and the others
+in one `actions` block. `current_actor()` is the person who clicked
+(`user:<email>`); the handler acts only on the journal owner's choice.
 
 ## Triage items: new mail, chats and tasks
 

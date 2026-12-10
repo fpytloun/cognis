@@ -111,7 +111,7 @@ script so they are not embedded in shell history.
   `doctor --test-connection`, and `brew services start cognis-executor`.
   Install Homebrew first if needed; run without sudo. Configuration persists.
   Grant macOS filesystem/browser permissions only as required.
-- **Docker:** public `ghcr.io/fpytloun/cognis-executor` image, restart policy,
+- **Docker:** public `ghcr.io/cognisrun/cognis-executor` image, restart policy,
   and persistent home/workspace. Local HTTP uses host networking with localhost:
   Linux, or Docker Desktop with host networking enabled. Otherwise use HTTPS.
 - **Kubernetes:** generated namespace, connection Secret, workspace PVC, and

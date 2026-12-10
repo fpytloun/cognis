@@ -187,8 +187,13 @@ class Harness:
             ),
         )
 
-    def app(self) -> FastAPI:
+    def app(
+        self, *, public_base_url: str = "", trusted_proxy_cidrs: tuple[str, ...] = ()
+    ) -> FastAPI:
         app = FastAPI()
+        app.state.config = SimpleNamespace(
+            public_base_url=public_base_url, trusted_proxy_cidrs=trusted_proxy_cidrs
+        )
         app.state.feedback = self.service
         app.state.session_factory = self.factory
         app.state.auth_provider = SimpleNamespace(
@@ -340,7 +345,9 @@ async def test_agent_comment_link_pins_source_and_bounds_expiration(
     assert datetime.fromisoformat(result["comment_link_expires_at"]) <= limit
     from urllib.parse import unquote, urlsplit
 
-    token = unquote(urlsplit(result["comment_url"]).fragment)
+    path = urlsplit(result["comment_url"]).path
+    assert path.startswith("/s/")
+    token = unquote(path.removeprefix("/s/"))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=h.app()),
         base_url="http://feedback.test",
@@ -535,6 +542,132 @@ async def test_public_source_preserves_artifact_media_type(
         assert raw.status_code == 200
         assert raw.headers["content-type"] == mime
         assert raw.content == data
+
+
+@pytest.mark.asyncio
+async def test_comment_links_are_short_and_older_links_keep_working(harness: Harness) -> None:
+    h = harness
+    source = await h.source()
+    share = await h.service.public.create_share(
+        h.actor,
+        source.subject_id,
+        dto.ShareRequest(
+            source=source.source,
+            expected_content_digest=source.content_digest,
+            allow_comments=True,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        ),
+    )
+    token = share.share_token
+    assert token is not None
+    assert len(token) == 22 and token.isalnum() and share.share_id not in token
+    assert (await h.service.public.copy_share(h.actor, share.share_id)).share_token == token
+    assert (await h.service.public.exchange(token)).share_id == share.share_id
+    with pytest.raises(FeedbackError):
+        await h.service.public.exchange(("A" if token[0] != "A" else "B") + token[1:])
+    with pytest.raises(FeedbackError):
+        await h.service.public.exchange(f"{share.share_id}.{token}")
+
+    # A link created before short tokens carries `<share id>.<secret>`.
+    secret = uuid4().hex
+    async with h.factory() as db:
+        row = await db.get(rows.FeedbackShareRow, share.share_id)
+        assert row is not None
+        row.token_hash, row.token_format = digest(secret.encode()), "random_v1"
+        await db.commit()
+    assert (await h.service.public.exchange(f"{share.share_id}.{secret}")).share_id == (
+        share.share_id
+    )
+    with pytest.raises(FeedbackError):
+        await h.service.public.exchange(token)
+
+
+@pytest.mark.asyncio
+async def test_signed_in_reader_of_a_comment_link_gets_their_own_view(harness: Harness) -> None:
+    from cognis.api.routes.short_links import router as short_links_router
+
+    h = harness
+    source = await h.source()
+    share = await h.service.public.create_share(
+        h.actor,
+        source.subject_id,
+        dto.ShareRequest(
+            source=source.source,
+            expected_content_digest=source.content_digest,
+            allow_comments=True,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        ),
+    )
+    app = h.app()
+    app.state.artifact_store = h.store
+    app.include_router(short_links_router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://feedback.test"
+    ) as client:
+        url = f"/api/v1/links/{share.share_token}"
+        owner = await client.get(url, headers={"x-test-user": OWNER})
+        assert owner.status_code == 200, owner.text
+        assert owner.json() == {"ref": source.source.content_ref, "public_url": None}
+        # An admin who cannot read the document keeps the public view.
+        other = await client.get(url, headers={"x-test-user": OTHER})
+        assert other.json() == {"ref": None, "public_url": None}
+        assert (await client.get(url)).status_code == 401
+        assert (
+            await client.get("/api/v1/links/" + "x" * 22, headers={"x-test-user": OWNER})
+        ).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app_options", "client_address", "request_headers", "expected_status"),
+    [
+        # TLS terminates at the ingress: the app sees http, the browser sends https.
+        ({"public_base_url": "https://cognis.example.org"}, "10.0.0.5", {}, 200),
+        (
+            {"trusted_proxy_cidrs": ("10.0.0.0/8",)},
+            "10.0.0.5",
+            {"X-Forwarded-Proto": "https"},
+            200,
+        ),
+        ({}, "203.0.113.10", {"X-Forwarded-Proto": "https"}, 403),
+        (
+            {"public_base_url": "https://cognis.example.org"},
+            "10.0.0.5",
+            {"Origin": "https://unrelated.example"},
+            403,
+        ),
+    ],
+)
+async def test_public_exchange_accepts_the_deployment_origin_behind_a_tls_proxy(
+    harness: Harness,
+    app_options: dict[str, Any],
+    client_address: str,
+    request_headers: dict[str, str],
+    expected_status: int,
+) -> None:
+    source = await harness.source(b"Original text", "text/plain", "review.txt")
+    share = await harness.service.public.create_share(
+        harness.actor,
+        source.subject_id,
+        dto.ShareRequest(
+            source=source.source,
+            expected_content_digest=source.content_digest,
+            allow_comments=True,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        ),
+    )
+    transport = httpx.ASGITransport(app=harness.app(**app_options), client=(client_address, 50000))
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://cognis.example.org"
+    ) as client:
+        exchange = await client.post(
+            "/api/v1/public/feedback/exchange",
+            headers={"Origin": "https://cognis.example.org", **request_headers},
+            json={"share_token": share.share_token},
+        )
+    assert exchange.status_code == expected_status, exchange.text
+    if expected_status == 403:
+        assert exchange.json()["detail"]["code"] == "origin_forbidden"
 
 
 @pytest.mark.asyncio

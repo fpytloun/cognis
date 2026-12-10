@@ -8,6 +8,8 @@ retries append the same idempotent event even after session rotation.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -54,9 +56,16 @@ from cognis.store.models import (
 
 # A managed channel agent's final is a message it sends the participant, so the
 # documents it carries are shared like an explicit send.
+logger = logging.getLogger(__name__)
+
 _DOCUMENT_SHARING_SOURCES = frozenset(
     {CHANNEL_TOOL_MESSAGE_SOURCE, CHANNEL_RECIPIENT_MESSAGE_SOURCE, MANAGED_CHANNEL_FINAL_SOURCE}
 )
+# The agent is answering the participant: a turn runs or its reply is being delivered.
+_WORKING_BINDING_STATES = frozenset({"processing", "delivery_pending"})
+# A participant reply waiting for the running turn; "withdrawn" is one they deleted.
+_HELD = "held"
+_WITHDRAWN = "withdrawn"
 
 
 class RecipientAccessRevoked(ValueError):
@@ -99,6 +108,7 @@ async def _share_on_send(
 
 if TYPE_CHECKING:
     from cognis.channels.managed import ManagedChannelService
+    from cognis.core.cluster_signals import ClusterSignalService
     from cognis.core.events import EventBus
     from cognis.core.session import SessionManager
     from cognis.core.session_cache import SessionCache
@@ -151,6 +161,14 @@ class AppContactMessage(BaseModel):
     deliverables: list[AppContactDeliverable] = Field(default_factory=list)
 
 
+class AppContactQueuedMessage(BaseModel):
+    """A participant reply held until the agent finishes its current turn."""
+
+    id: str
+    content: str
+    occurred_at: datetime
+
+
 class AppContactView(BaseModel):
     """Recipient-only view; no controller, session, tool, or resource grants."""
 
@@ -167,6 +185,42 @@ class AppContactView(BaseModel):
     blocked: bool = False
     main_conversation_id: str | None = None
     messages: list[AppContactMessage] = Field(default_factory=list)
+    working: bool = False
+    queued: list[AppContactQueuedMessage] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class LiveExchange:
+    """The sender-owned conversation answering an authorized participant right now."""
+
+    owner_email: str
+    conversation_id: str
+
+
+async def working_contact_conversation_ids(
+    db: AsyncSession, conversations: list[Conversation]
+) -> set[str]:
+    """Recipient contact rows whose exchange is answering them, as a sidebar activity state."""
+    contacts: dict[str, tuple[str, str]] = {}
+    for row in conversations:
+        binding_id = (getattr(row, "context_data", None) or {}).get("app_contact_binding_id")
+        if getattr(row, "context_type", None) == "web" and isinstance(binding_id, str):
+            contacts[binding_id] = (row.conversation_id, row.user_email)
+    if not contacts:
+        return set()
+    rows = await db.execute(
+        select(ManagedChannelBinding.binding_id, ManagedChannelBinding.chat_id).where(
+            ManagedChannelBinding.binding_id.in_(contacts),
+            ManagedChannelBinding.channel_type == "web",
+            ManagedChannelBinding.state.in_(_WORKING_BINDING_STATES),
+            ManagedChannelBinding.active_route_key.is_not(None),
+        )
+    )
+    return {
+        contacts[binding_id][0]
+        for binding_id, chat_id in rows.all()
+        if contacts[binding_id][1] == chat_id
+    }
 
 
 class AppContactService:
@@ -182,6 +236,7 @@ class AppContactService:
         managed_channels: ManagedChannelService,
         turn_scheduler: TurnScheduler,
         session_cache: SessionCache | None = None,
+        cluster_signals: ClusterSignalService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._session_manager = session_manager
@@ -190,6 +245,43 @@ class AppContactService:
         self._managed_channels = managed_channels
         self._turn_scheduler = turn_scheduler
         self._session_cache = session_cache
+        self._cluster_signals = cluster_signals
+        # One signal task per exchange; a change during it causes exactly one more.
+        self._change_tasks: dict[str, asyncio.Task[None]] = {}
+        self._changed_again: set[str] = set()
+
+    def schedule_change(self, binding_id: str) -> None:
+        """Signal an exchange change without making turns or transactions wait for it."""
+        if binding_id in self._change_tasks:
+            self._changed_again.add(binding_id)
+            return
+        self._change_tasks[binding_id] = asyncio.create_task(
+            self._signal_changes(binding_id), name=f"app-contact-change:{binding_id}"
+        )
+
+    async def _signal_changes(self, binding_id: str) -> None:
+        try:
+            while True:
+                self._changed_again.discard(binding_id)
+                try:
+                    await self.notify_changed(binding_id)
+                except Exception:
+                    logger.warning(
+                        "App contact change signal failed for binding %s",
+                        binding_id,
+                        exc_info=True,
+                    )
+                if binding_id not in self._changed_again:
+                    return
+        finally:
+            self._change_tasks.pop(binding_id, None)
+
+    async def stop(self) -> None:
+        """Cancel pending change signals; open views re-read on reconnect."""
+        tasks = list(self._change_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def deliver(self, delivery_id: str) -> AppPublication:
         """Publish an existing web outbox item exactly once to its recipient.
@@ -518,15 +610,7 @@ class AppContactService:
             await db.commit()
         await publish_notification(self._event_bus, notification)
         if destination_conversation_id:
-            await self._event_bus.publish(
-                Event(
-                    type=EventType.CONVERSATION_UPDATED,
-                    data={
-                        "conversation_id": destination_conversation_id,
-                        "user_email": recipient_email,
-                    },
-                )
-            )
+            await self._publish_contact_change(destination_conversation_id, recipient_email)
         return AppPublication(message_id=delivery_id, withheld_refs=withheld_refs)
 
     async def view(self, contact_id: str, recipient_email: str) -> AppContactView:
@@ -584,6 +668,14 @@ class AppContactService:
                 and _utc(binding.expires_at) > datetime.now(UTC)
                 and account.enabled
                 and agent.status == "active"
+                and not blocked
+            )
+            # Replies close at expiry, but an admitted turn still answers and delivers.
+            working = (
+                binding is not None
+                and binding.chat_id == recipient_email
+                and binding.active_route_key is not None
+                and binding.state in _WORKING_BINDING_STATES
                 and not blocked
             )
             attachment_ids = {
@@ -661,7 +753,19 @@ class AppContactService:
                         occurred_at=row.occurred_at,
                     )
                     for row in inbound
+                    if row.disposition not in {_HELD, _WITHDRAWN}
                 )
+                queued = [
+                    AppContactQueuedMessage(
+                        id=row.inbound_id, content=row.content, occurred_at=row.occurred_at
+                    )
+                    for row in sorted(
+                        inbound, key=lambda row: (_utc(row.occurred_at), row.inbound_id)
+                    )
+                    if row.disposition == _HELD
+                ]
+            else:
+                queued = []
             messages.sort(key=lambda message: (_utc(message.occurred_at), message.id))
             sender = await db.get(User, first_outbox.user_email)
             return AppContactView(
@@ -688,6 +792,8 @@ class AppContactService:
                     first.destination_conversation_id if first.destination_session_id else None
                 ),
                 messages=messages,
+                working=bool(working),
+                queued=queued,
             )
 
     async def reply(
@@ -737,7 +843,112 @@ class AppContactService:
                 )
                 if error is not None:
                     raise ValueError(error.message)
-            return "accepted"
+        self.schedule_change(contact_id)
+        return "accepted"
+
+    async def withdraw_queued(self, contact_id: str, recipient_email: str, message_id: str) -> None:
+        """Delete the participant's held reply before the agent receives it."""
+        async with self._session_factory() as db:
+            binding = await db.get(ManagedChannelBinding, contact_id, with_for_update=True)
+            if (
+                binding is None
+                or binding.channel_type != "web"
+                or binding.chat_id != recipient_email
+                or binding.sender_id != recipient_email
+            ):
+                raise LookupError("Contact not found")
+            held = (
+                await db.execute(
+                    select(ChannelInboundLedgerRow)
+                    .where(
+                        ChannelInboundLedgerRow.inbound_id == message_id,
+                        ChannelInboundLedgerRow.binding_id == contact_id,
+                        ChannelInboundLedgerRow.sender_id == recipient_email,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if held is None:
+                raise LookupError("Queued message not found")
+            if held.disposition != _HELD:
+                raise ValueError("The agent already received this message")
+            held.disposition = _WITHDRAWN
+            link = await db.get(ManagedConversationLink, binding.link_id)
+            owner_email = binding.user_email
+            agent_id = link.target_agent_id if link is not None else None
+            await db.commit()
+        # A FIFO admission that selected this reply fails its fence; admit the next one so
+        # the remaining replies never stall behind a withdrawn one.
+        with scoped_runtime_context(
+            user_email=owner_email,
+            agent_id=agent_id,
+            access_context=RuntimeAccessContext(
+                user_email=owner_email, agent_owner_email=owner_email
+            ),
+        ):
+            await self._managed_channels.submit_next_held(contact_id)
+        self.schedule_change(contact_id)
+
+    async def live_exchange(self, contact_id: str, recipient_email: str) -> LiveExchange | None:
+        """Locate the sender conversation currently answering this exact participant."""
+        async with self._session_factory() as db:
+            binding = await db.get(ManagedChannelBinding, contact_id)
+            if (
+                binding is None
+                or binding.channel_type != "web"
+                or binding.chat_id != recipient_email
+                or binding.active_route_key is None
+                or binding.state not in _WORKING_BINDING_STATES
+            ):
+                return None
+            if await db.get(AppContactBlockRow, (recipient_email, binding.user_email)) is not None:
+                return None
+            link = await db.get(ManagedConversationLink, binding.link_id)
+            if link is None:
+                return None
+            return LiveExchange(
+                owner_email=link.user_email, conversation_id=link.target_conversation_id
+            )
+
+    async def notify_changed(self, binding_id: str) -> None:
+        """Tell the participant's open views that their exchange changed."""
+        async with self._session_factory() as db:
+            destination = (
+                await db.execute(
+                    select(
+                        AppChannelDeliveryRow.destination_conversation_id,
+                        AppChannelDeliveryRow.recipient_email,
+                    )
+                    .where(
+                        AppChannelDeliveryRow.binding_id == binding_id,
+                        AppChannelDeliveryRow.published_at.is_not(None),
+                        AppChannelDeliveryRow.destination_conversation_id.is_not(None),
+                    )
+                    .limit(1)
+                )
+            ).first()
+        if destination is not None:
+            await self._publish_contact_change(destination[0], destination[1])
+
+    async def _publish_contact_change(self, conversation_id: str, recipient_email: str) -> None:
+        """Refresh the recipient's row and open contact view on every controller."""
+        await self._event_bus.publish(
+            Event(
+                type=EventType.CONVERSATION_UPDATED,
+                data={"conversation_id": conversation_id, "user_email": recipient_email},
+            )
+        )
+        if self._cluster_signals is not None:
+            from cognis.core.cluster_signals import ClusterSignalKind, ClusterSignalScope
+
+            await self._cluster_signals.publish(
+                ClusterSignalKind.SIDEBAR_CHANGED,
+                scope=ClusterSignalScope(
+                    conversation_id=conversation_id,
+                    owner_token=self._cluster_signals.owner_token(recipient_email),
+                ),
+                revision=uuid.uuid4().hex,
+            )
 
     async def end(self, contact_id: str, recipient_email: str, *, block: bool) -> None:
         """Refuse this exchange, optionally refusing future sender contact."""
@@ -754,6 +965,7 @@ class AppContactService:
             await self._managed_channels.end_app_contact(
                 binding_id=contact_id, recipient_email=recipient_email
             )
+            self.schedule_change(contact_id)
 
 
 def _utc(value: datetime) -> datetime:

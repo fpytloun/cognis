@@ -172,12 +172,12 @@ INTARIS_JWKS_URL=https://cognis.example.com/.well-known/jwks.json
 
 ## Docker Compose
 
-The released controller image is `ghcr.io/fpytloun/cognis`. The released full executor image is `ghcr.io/fpytloun/cognis-executor`.
+The released controller image is `ghcr.io/cognisrun/cognis`. The released full executor image is `ghcr.io/cognisrun/cognis-executor`.
 
 ```yaml
 services:
   cognis:
-    image: ghcr.io/fpytloun/cognis:latest
+    image: ghcr.io/cognisrun/cognis:latest
     ports:
       - "8080:8080"
     environment:
@@ -212,18 +212,18 @@ services:
 
   # Internal services - NOT exposed to host
   mnemory:
-    image: ghcr.io/fpytloun/mnemory:latest
+    image: ghcr.io/cognisrun/mnemory:latest
     # No host ports - only accessible within Docker network
 
   intaris:
-    image: ghcr.io/fpytloun/intaris:latest
+    image: ghcr.io/cognisrun/intaris:latest
     # No host ports - only accessible within Docker network
 
   # Start after creating a WebSocket executor in Cognis and generating a token.
   # Local non-TLS WebSocket URLs must use localhost, so use host networking for
   # local Docker. For production, prefer wss:// through your ingress instead.
   executor:
-    image: ghcr.io/fpytloun/cognis-executor:latest
+    image: ghcr.io/cognisrun/cognis-executor:latest
     network_mode: host
     environment:
       COGNIS_CONTROLLER_URL: "ws://localhost:8080/api/executor/ws"
@@ -254,11 +254,38 @@ frontend deployment.
 The release [`Dockerfile`](../../Dockerfile) uses separate Node UI-build,
 common-wheel, controller-wheel, and slim-runtime stages. The UI is built in the
 Node stage, then the controller build hook consumes those assets with
-`COGNIS_SKIP_UI_BUILD=1`. The runtime copies only the `cognis-common` and
+`COGNIS_SKIP_UI_BUILD=1`. The image bundles the docs media (guide screenshots
+and diagrams). The PyPI controller release is built with
+`COGNIS_BUNDLE_DOCS_MEDIA=0`, so its in-app docs show each image's alt text;
+Cognis never loads these images from another host. Every other build keeps the
+media by default. The runtime copies only the `cognis-common` and
 `cognis-controller` wheels into a virtual environment; it does not contain the
 source workspace, executor package, documentation, scripts, or UI build trees.
 The runtime keeps `ffmpeg` for controller-side STT preprocessing and uses a
 Python standard-library HTTP health check.
+
+Production images never download at runtime. The controller image bundles the
+tiktoken encodings, the LiteLLM cost map and the DuckDB SQLite extension and
+disables dependency downloads with their own switches
+(`LITELLM_LOCAL_MODEL_COST_MAP=True`, `HF_HUB_OFFLINE=1`, `TIKTOKEN_CACHE_DIR`);
+`cognis.offline_runtime` applies the same defaults outside the image and makes
+unbundled tiktoken encodings fail fast. Outbound traffic goes only to configured
+services and to features whose purpose is a fetch (web search and fetch, skill
+import, the Hugging Face model search, image-generation result URLs, Rich map
+tiles). Executor images start and register offline; downloads they make for
+their configuration (language servers, OfficeCLI, browsers, MCP packages, skill
+and program dependencies) are each controlled by executor configuration. Both
+Dockerfiles run `docker/check-offline-startup.py` with `RUN --network=none` as
+the image's runtime user. It runs the controller lifespan against a scratch
+SQLite database, and the executor runner until a loopback stand-in controller
+has accepted its registration and received its first heartbeat. Python audit
+hooks record name lookups and connections to non-loopback hosts in the process.
+A loopback egress proxy, set as `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, logs and
+denies requests from child processes, including detached ones during a short
+grace period. Any recorded attempt fails the build. A child that ignores proxy
+settings is not observed; its download still fails without a network. See
+[Network access of the production images](../guide/deployment.md#network-access-of-the-production-images)
+for the exceptions, every override and the executor defaults.
 
 This image is intentionally remote-WebSocket-only. Run a
 `cognis-executor[full]` sidecar or external process for filesystem, shell,
@@ -405,7 +432,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: cognis-executor-browser
-          image: ghcr.io/fpytloun/cognis-executor:latest
+          image: ghcr.io/cognisrun/cognis-executor:latest
           imagePullPolicy: Always
           env:
             - name: COGNIS_PORT
@@ -554,7 +581,7 @@ The SvelteKit UI reads browser-visible environment variables:
 | session | `session.escalation_timeout_seconds` | 300 | 5 min escalation timeout |
 | session | `session.step_request_questions_timeout_seconds` | 3600 | Default wait for workflow `step_request_questions` answers before returning a timeout tool result with prescribed next action |
 | evaluator | `evaluator.timeout_ms` | 180000 | Step evaluator LLM timeout |
-| goal | `goal.default_max_turns` | 20 | Turns a `/goal` may run before it stops as not met when the command has no `--max N` (1–200) |
+| goal | `goal.default_max_turns` | 5 | Turns a `/goal` may run before it stops as not met when the command has no `--max N` (1–200) |
 | decision_engine | `decision_engine.inline_max_length` | 200 | Short messages → inline |
 | security | `security.non_bypassable_tools` | ["shell","bash","write_file","delete_file"] | Always go through guardrails |
 | security | `security.token_ttl_seconds` | 3600 | JWT TTL |

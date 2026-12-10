@@ -10,6 +10,7 @@ Storage layout: {namespace}/{object_id}/{filename}; compressed objects use
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -1512,8 +1513,24 @@ class ArtifactStore:
             raise ValueError("Artifact public URLs require base_url and signing_secret")
         exp = int(time.time()) + ttl_seconds
         sig = self._document_link_signature(artifact_id, exp, mode)
-        path = f"/api/v1/artifacts/latest/{quote(artifact_id)}/{mode}"
-        return f"{self._config.base_url}{path}?exp={exp}&sig={sig}"
+        token = base64.urlsafe_b64encode(f"{artifact_id}.{exp}.{mode}.{sig}".encode())
+        return f"{self._config.base_url}/s/{token.rstrip(b'=').decode('ascii')}"
+
+    def verified_document_link(self, token: str) -> tuple[str, str] | None:
+        """Verify a /s/ document link token; return its artifact ID and signed route."""
+        try:
+            raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode("ascii")
+            artifact_id, exp, mode, sig = raw.split(".")
+        except ValueError:
+            return None
+        if (
+            # Artifact records include deliverable mirrors (dlv_), so any content ID shape.
+            re.fullmatch(r"[a-z]{2,12}_[A-Za-z0-9_]+", artifact_id) is None
+            or not exp.isdigit()
+            or not self.verify_document_link(artifact_id, exp=int(exp), sig=sig, mode=mode)
+        ):
+            return None
+        return artifact_id, f"/api/v1/artifacts/latest/{artifact_id}/{mode}?exp={exp}&sig={sig}"
 
     def verify_document_link(self, artifact_id: str, *, exp: int, sig: str, mode: str) -> bool:
         """Check a document link signature and expiry."""

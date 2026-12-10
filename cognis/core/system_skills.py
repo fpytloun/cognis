@@ -830,8 +830,12 @@ CSS, SVG, or placement.
   `tone: "warning"` only for real risks to check first; (5) a `quote` with the
   draft reply or message and a `byline` naming its recipient (quotes render as
   neutral quoted text); (6) the next step: for a decision, one entry in the
-  top-level `actions` map per option, each a `chat` action whose instruction
-  names the selected option and the item it decides. Treat the selection as the
+  top-level `actions` map per option. For a decision that is a journal item
+  (Cognis Journal skill), each option is that skill's journal decision action:
+  the click records the choice in the journal and the item's handler carries it
+  out, with no conversation. Otherwise each option is a `chat` action whose
+  instruction names the selected option and the item it decides; keep `chat`
+  for that and for a real question to you. Treat a chat selection as the
   caller's answer: check that the caller (`triggered_by`) is the owner before
   treating it as the owner's decision, and follow your normal approval rules. Reference the recommended option in an
   `action` block's `run` (inline primary button) and the others in one

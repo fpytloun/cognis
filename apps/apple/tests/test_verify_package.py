@@ -53,6 +53,24 @@ class PackageLayoutTests(unittest.TestCase):
             PRODUCER.write_info(contents / "Info.plist", recorded)
             self.assertTrue((contents / "Resources/BuildIdentity.json").is_file())
             MODULE.verify_package(app)
+            bundled = (
+                "      cmd LC_RPATH\n  cmdsize 48\n"
+                "     path @executable_path/../Frameworks (offset 12)\n"
+            )
+            external = (
+                "      cmd LC_RPATH\n  cmdsize 80\n"
+                "     path /opt/build-toolchain/usr/lib/swift/macosx (offset 12)\n"
+            )
+            linked = "@rpath/Sparkle.framework/Versions/B/Sparkle"
+            with (
+                patch.object(MODULE.sys, "platform", "darwin"),
+                patch.object(MODULE.subprocess, "check_output") as inspect,
+            ):
+                inspect.side_effect = [linked, bundled]
+                MODULE.verify_package(app, mach_o=True)
+                inspect.side_effect = [linked, external + bundled]
+                with self.assertRaisesRegex(ValueError, "Non-system absolute runpath"):
+                    MODULE.verify_package(app, mach_o=True)
             info_path = contents / "Info.plist"
             info = plistlib.loads(info_path.read_bytes())
             tampered = {**info, "CFBundleURLTypes": [{"CFBundleURLSchemes": ["cognisbundle"]}]}

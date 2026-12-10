@@ -80,16 +80,7 @@ async def public_link(
         link = signed_deliverable_view_link(
             artifact_store, ref, base_url=base_url, ttl_seconds=ttl_seconds
         )
-        token = link.url.rsplit("/", 1)[1]
-        public_base = link.url.rsplit("/api/v1/deliverables/s/", 1)[0]
-        url = (
-            link.url
-            if effective == "view"
-            else (
-                f"{public_base}/api/v1/deliverables/share/{token}"
-                + ("/download.md" if row.format == "markdown" else "/download.html")
-            )
-        )
+        url = link.url if effective == "view" else f"{link.url}/download"
         return PublicLink(url=url, expires_at=link.expires_at, mode=effective)
     # Public links follow the document, so judge format and expiry by its newest revision.
     from cognis.store.queries import get_artifact_lineage_head

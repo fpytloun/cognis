@@ -22,6 +22,7 @@ attachments backfill (:func:`chat_attachments_recorded`).
 
 from __future__ import annotations
 
+import base64
 import re
 import uuid
 from collections.abc import Iterable, Iterator
@@ -141,7 +142,13 @@ _API_URLS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"/api/v1/deliverables/(?P<id>dlv_[0-9a-f]{32})(?![0-9A-Za-z_])"), "exact"),
     (re.compile(r"/api/v1/library/deliverables/(?P<id>dlv_[0-9a-f]{32})/"), "exact"),
     (re.compile(rf"/library/(?:deliverable|artifact)/(?P<id>{_ID})"), "exact"),
+    # A private document link opens the newest revision.
+    (re.compile(rf"/d/(?P<id>{_ID})(?![0-9a-f])"), "latest"),
 )
+# Public /s/ links: a signed token encodes its document (artifact links follow the head,
+# deliverable links name one revision); short comment-link tokens name no document.
+_PUBLIC_LINK = re.compile(r"/s/(?P<token>[A-Za-z0-9_-]{24,})")
+_SIGNED_TOKEN_ID = re.compile(r"(art_[0-9a-f]{32}|dlv_[0-9a-f]{32})\.")
 _MD_IMAGE = re.compile(r"!\[[^\]\n]*\]\(\s*<?([^)\s>]+)")
 _MD_IMAGE_REF = re.compile(r"!\[([^\]\n]*)\](?:\[([^\]\n]*)\])?(?!\()")
 _MD_REF_DEF = re.compile(r"^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*<?(\S+?)>?(?=\s|$)", re.MULTILINE)
@@ -222,8 +229,21 @@ def literal_content_ids(value: Any) -> set[str]:
 
 def _api_targets(text: str) -> Iterator[tuple[int, PayloadReference]]:
     """Content routes named in ``text``, with their offsets; ``ref_kind`` is unset."""
-    if "/api/v1/" not in text and "/library/" not in text:
+    if not any(marker in text for marker in ("/api/v1/", "/library/", "/d/", "/s/")):
         return
+    for match in _PUBLIC_LINK.finditer(text):
+        token = match["token"]
+        try:
+            decoded = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        except ValueError:
+            continue
+        found = _SIGNED_TOKEN_ID.match(decoded.decode("ascii", errors="replace"))
+        if found is not None:
+            target = found[1]
+            yield (
+                match.start(),
+                PayloadReference("", target_id=target, follows_head=target.startswith("art_")),
+            )
     for pattern, shape in _API_URLS:
         for match in pattern.finditer(text):
             if shape == "object":

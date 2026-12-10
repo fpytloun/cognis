@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext, onDestroy } from 'svelte';
+  import { documentLink } from '$lib/share-links';
   import FeedbackHost from '$lib/components/feedback/FeedbackHost.svelte';
   import DocumentCommentCount from './DocumentCommentCount.svelte';
   import ChatFeedbackIntent from '$lib/components/chat-v2/ChatFeedbackIntent.svelte';
@@ -333,7 +334,7 @@
       liveMode={revisionView ? 'pinned' : 'follow'}
        instanceId={deliverable.deliverable_id}
       {accessorConversationId}
-      internalUrl={conversational && (!showLibraryLink || displayOnly) ? '' : `/library/deliverable/${encodeURIComponent(deliverable.deliverable_id)}`}
+      internalUrl={conversational && (!showLibraryLink || displayOnly) ? '' : documentLink(deliverable.deliverable_id)}
       mediaUrlFor={authenticatedMediaUrlFor}
       standaloneUrl={standaloneUrl}
       pdfUrl={pdfUrl}

@@ -3,6 +3,7 @@
 import argparse
 import json
 import plistlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -72,8 +73,14 @@ def verify_package(app: Path, *, mach_o: bool = False) -> None:
         paths = subprocess.check_output(["/usr/bin/otool", "-l", str(binary)], text=True)
         if "@rpath/Sparkle.framework/Versions/B/Sparkle" not in linked:
             raise ValueError("Sparkle framework linkage missing")
-        if "@executable_path/../Frameworks" not in paths:
+        runpaths = re.findall(
+            r"(?m)^\s*cmd LC_RPATH\n\s*cmdsize \d+\n\s*path (.+) \(offset \d+\)$", paths
+        )
+        if "@executable_path/../Frameworks" not in runpaths:
             raise ValueError("Relative framework runpath missing")
+        for path in runpaths:
+            if path.startswith("/") and path != "/usr/lib/swift":
+                raise ValueError(f"Non-system absolute runpath in packaged executable: {path}")
 
 
 if __name__ == "__main__":

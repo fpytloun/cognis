@@ -36,6 +36,9 @@ class CustomBuildHook(BuildHookInterface):
         if os.environ.get("COGNIS_SKIP_UI_BUILD") == "1":
             self._warn("Skipping UI build because COGNIS_SKIP_UI_BUILD=1.")
             return
+        if not (UI_DIR / "package.json").exists():
+            # The sdist ships the built UI in cognis/ui_dist, not its sources.
+            return
 
         npm = shutil.which("npm")
         node = shutil.which("node")

@@ -10,9 +10,8 @@ from typing import Any
 
 import pytest
 
+from cognis.tools.executor.browser.handlers import build_manager_from_config
 from cognis.tools.executor.browser.manager import (
-    BROWSER_DEFAULT_ACCEPT_LANGUAGE,
-    BROWSER_DEFAULT_TIMEZONE_ID,
     BrowserManager,
     _coherent_chromium_user_agent,
 )
@@ -37,9 +36,10 @@ def test_context_kwargs_includes_stealth_defaults_when_enabled() -> None:
         else "X11; Linux x86_64"
     )
     assert expected_platform in kwargs["user_agent"]
-    assert kwargs["extra_http_headers"] == {"Accept-Language": BROWSER_DEFAULT_ACCEPT_LANGUAGE}
-    assert kwargs["timezone_id"] == BROWSER_DEFAULT_TIMEZONE_ID
-    assert kwargs["locale"] == "en-US"
+    # Language and time zone come from the host and Chrome's own settings.
+    assert "locale" not in kwargs
+    assert "extra_http_headers" not in kwargs
+    assert "timezone_id" not in kwargs
 
 
 def test_context_kwargs_skips_stealth_defaults_when_disabled() -> None:
@@ -50,11 +50,38 @@ def test_context_kwargs_skips_stealth_defaults_when_disabled() -> None:
     assert "timezone_id" not in kwargs
 
 
-def test_patchright_keeps_coherent_locale_defaults_without_stealth_stack() -> None:
-    manager = BrowserManager(runtime="patchright")
-    kwargs = manager._context_kwargs(headless=False)  # noqa: SLF001
-    assert kwargs["timezone_id"] == BROWSER_DEFAULT_TIMEZONE_ID
-    assert kwargs["extra_http_headers"] == {"Accept-Language": BROWSER_DEFAULT_ACCEPT_LANGUAGE}
+def test_configured_languages_are_chrome_settings_not_page_emulation() -> None:
+    manager = BrowserManager(
+        runtime="patchright",
+        locale="cs-CZ",
+        default_accept_language="cs-CZ,cs;q=0.9,en;q=0.8",
+    )
+
+    launch = manager._launch_kwargs(headless=False)  # noqa: SLF001
+    context = manager._context_kwargs(headless=False)  # noqa: SLF001
+
+    assert "--lang=cs-CZ" in launch["args"]
+    assert "--accept-lang=cs-CZ,cs,en" in launch["args"]
+    assert "locale" not in context
+    assert "extra_http_headers" not in context
+
+
+def test_executor_extra_args_reach_every_chrome_launch() -> None:
+    gpu_args = ["--use-angle=vulkan", "--enable-features=Vulkan,DefaultANGLEVulkan"]
+    manager = build_manager_from_config({"browser": {"extra_args": gpu_args}})
+
+    assert manager._launch_kwargs(headless=False)["args"][-2:] == gpu_args  # noqa: SLF001
+    assert manager._launch_kwargs(headless=True)["args"][-2:] == gpu_args  # noqa: SLF001
+    assert BrowserManager()._launch_kwargs(headless=False)["args"][-1:] != gpu_args[-1:]  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    ["--use-angle=vulkan", ["use-angle=vulkan"], [1], ["--", "--use-angle=vulkan"], [" "]],
+)
+def test_executor_extra_args_must_be_chrome_switches(extra_args: object) -> None:
+    with pytest.raises(ValueError, match="extra_args"):
+        build_manager_from_config({"browser": {"extra_args": extra_args}})
 
 
 def test_context_kwargs_respects_explicit_timezone_override() -> None:
@@ -68,9 +95,6 @@ def test_context_kwargs_skips_user_agent_when_realistic_ua_disabled() -> None:
     manager._browser_user_agents[False] = "unused"  # noqa: SLF001
     kwargs = manager._context_kwargs(headless=False)  # noqa: SLF001
     assert "user_agent" not in kwargs
-    # Accept-Language and timezone still applied because stealth is on.
-    assert kwargs["extra_http_headers"] == {"Accept-Language": BROWSER_DEFAULT_ACCEPT_LANGUAGE}
-    assert kwargs["timezone_id"] == BROWSER_DEFAULT_TIMEZONE_ID
 
 
 def test_context_kwargs_preserves_native_ua_when_version_is_not_probed() -> None:

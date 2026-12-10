@@ -1,6 +1,11 @@
 import adapter from '@sveltejs/adapter-static';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { usesInjectedRichStyles, richDocumentStyles } from './build-plugins/rich-document-styles.js';
+import { bundleDocsMedia } from './scripts/docs-media.mjs';
+
+const docsMediaAlias = {
+  '$docs-media': bundleDocsMedia() ? './src/lib/docs-media/bundled.ts' : './src/lib/docs-media/none.ts'
+};
 
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
@@ -14,12 +19,12 @@ const config = {
       // WK HTTPS documents cannot fetch custom-scheme executable modules.
       // Use SvelteKit's canonical self-contained export, not a second UI build.
       output: { bundleStrategy: 'inline' },
-      alias: { '$env/dynamic/public': './src/lib/native/build-env.ts' },
+      alias: { ...docsMediaAlias, '$env/dynamic/public': './src/lib/native/build-env.ts' },
       // The native host serves the one SPA fallback at every validated route.
       // Do not duplicate the complete inline graph into every prerendered page.
       // This host has no service-worker entry point; all code ships in the bundle.
       files: { serviceWorker: 'src/lib/native/service-worker' }
-    } : {}),
+    } : { alias: docsMediaAlias }),
     // The PWA store owns module-worker registration and update handling.
     serviceWorker: { register: false },
     adapter: adapter({

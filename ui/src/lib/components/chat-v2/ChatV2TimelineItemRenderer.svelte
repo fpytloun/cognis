@@ -14,6 +14,7 @@
   import type { Agent, TaskDeliverableFreshness } from '$lib/types/api';
   import type { CommandV2Response } from '$lib/chat-v2/types';
   import TaskOutcomeLink from './TaskOutcomeLink.svelte';
+  import GoalCard from './GoalCard.svelte';
   import DeferredPrivateView from '$lib/components/ui/DeferredPrivateView.svelte';
   import { taskOutcomeCard } from '$lib/components/ui/private-view-definitions';
 
@@ -96,6 +97,8 @@
   <DeferredPrivateView definition={taskOutcomeCard} viewProps={{ item }} label="task outcome" />
 {:else if item.kind === 'message' && item.role === 'system' && item.task_outcome}
   <TaskOutcomeLink task={item.task_outcome} handling />
+{:else if item.kind === 'message' && item.role === 'system' && item.goal}
+  <div data-timeline-item-id={item.id}><GoalCard goal={item.goal} text={item.content} /></div>
 {:else if renderItem && !(item.kind === 'message' && item.notice_resolved)}
   <FeedbackHost source={feedbackSource}>
   <FeedbackWorkspace>

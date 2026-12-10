@@ -321,6 +321,28 @@ def test_draft_operations_use_existing_artifact_id_contract(operation):
     )
 
 
+def test_goal_notice_timeline_contract() -> None:
+    goal = {
+        "condition": "all tests pass",
+        "status": "paused",
+        "turn": 3,
+        "max_turns": 5,
+        "decision": "failed",
+        "feedback": "Needs a repository token from the user.",
+    }
+    item = MessageTimelineItem(
+        id="system:goal:paused:t",
+        sort_key="0001",
+        source_refs=[],
+        role="system",
+        content="Goal paused",
+        message_id="goal:paused:t",
+        goal=goal,
+    )
+    restored = MessageTimelineItem.model_validate_json(item.model_dump_json())
+    assert restored.model_dump(mode="json")["goal"] == goal
+
+
 def test_task_outcome_timeline_contracts() -> None:
     reference = {
         "task_id": "contract-task",
@@ -2466,6 +2488,29 @@ def test_app_contact_contract_has_no_sender_runtime_or_agent_permissions() -> No
         "conversation_id",
         "main_conversation_id",
         "messages",
+        "working",
+        "queued",
+    }
+    from cognis.api.routes.app_contacts import AppContactViewResponse
+
+    activity = AppContactViewResponse.model_fields["activity"].annotation.__args__[0]
+    # Tool names and timing only: never arguments, output, evaluation or delegated work.
+    assert set(activity.model_fields) == {
+        "kind",
+        "id",
+        "sort_key",
+        "call_id",
+        "tool_name",
+        "display_name",
+        "parent_call_id",
+        "turn_id",
+        "assistant_phase_index",
+        "turn_cycle_index",
+        "status",
+        "is_error",
+        "duration_ms",
+        "created_at",
+        "updated_at",
     }
 
 

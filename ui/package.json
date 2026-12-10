@@ -1,11 +1,11 @@
 {
   "name": "cognis-ui",
-  "version": "0.22.0",
+  "version": "0.22.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite dev",
-    "build": "vite build && node scripts/check-bundle-budget.mjs && node scripts/precompress-build.mjs build",
+    "build": "vite build && node scripts/docs-media.mjs build && node scripts/check-bundle-budget.mjs && node scripts/precompress-build.mjs build",
     "build:standalone": "svelte-kit sync && vite build --config vite.standalone.config.ts && node scripts/check-standalone-build.mjs && vite build --config vite.standalone.config.ts --mode offline && node scripts/check-offline-build.mjs && vite build --config vite.standalone.config.ts --mode live && node scripts/check-offline-build.mjs live && node scripts/build-live-engine.mjs",
     "preview": "vite preview",
     "check": "npm run lint:design && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && npm run test:rich-screenshot && npm run test:bundle-budget",

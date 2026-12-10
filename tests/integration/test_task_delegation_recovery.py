@@ -1565,7 +1565,7 @@ class _Executor:
         await on_sent(self.executor_id, self.executor_instance_id)
         if call.call_id in self.stop_after_send:
             raise _ControllerStopped()
-        return ToolResult(output=f"{call.arguments['file_path']}: checked")
+        return ToolResult(output=f"{call.arguments.get('file_path', 'command')}: checked")
 
 
 def _run_step_controller(database, ledger, executor):
@@ -1766,6 +1766,125 @@ async def test_run_step_never_replays_an_undelivered_write_or_an_uncertain_one(d
     rejected = await restarted.execute_controller_tool(ctx, uncertain)
     assert rejected.metadata["evaluation"]["conflict_code"] == "duplicate_admission"
     assert executions == [uncertain.call_id, read.call_id]
+
+
+@pytest.mark.asyncio
+async def test_run_step_calls_stopped_before_send_settle_as_undelivered(database):
+    ids = await _seed(database)
+    task_id, session_id, read_id, _, _ = ids
+    read = ToolCall(call_id=read_id, name="read", arguments={"file_path": "/notes/item.md"})
+    write = ToolCall(
+        call_id=uuid4().hex,
+        name="write",
+        arguments={"file_path": "/notes/item.md", "content": "item"},
+    )
+    executions: list[str] = []
+    ledger = _AdmissionLedger()
+    admit = ledger.evaluate
+
+    async def owner_stops_while_intaris_admits(*args, **kwargs):
+        # Intaris finishes the admission after the stopping owner gave up waiting.
+        await admit(*args, **kwargs)
+        raise _ControllerStopped()
+
+    ledger.evaluate = owner_stops_while_intaris_admits
+    first = _Executor(executions, instance="instance-one")
+    # Like the WebSocket transports: the call is written only after before_send.
+    first.binds_dispatch_before_send = True
+    controller = _run_step_controller(database, ledger, first)
+    fence = await _claim(database, task_id, "controller-one")
+    ctx = _run_step_ctx(ids, fence, first)
+    for call in (read, write):
+        with pytest.raises(_ControllerStopped):
+            await _dispatch(controller, ctx, ledger, call)
+    assert executions == []
+
+    ledger.evaluate = admit
+    executor = _Executor(executions, instance="instance-two")
+    executor.binds_dispatch_before_send = True
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-two")
+    output = await _run_step_controller(database, ledger, executor).run_step(
+        _run_step_ctx(ids, fence, executor)
+    )
+    assert output is not None and output.summary == "Recovered"
+    # The read runs once under its original receipt identity and a new admission.
+    assert executions == [read.call_id]
+    assert ledger.admissions == [read.call_id, write.call_id, f"{read_id}.a1"]
+    (read_result,) = _results(ledger, session_id, read.call_id)
+    assert read_result["is_error"] is False
+    # The write never ran, so the model may issue it again.
+    (write_result,) = _results(ledger, session_id, write.call_id)
+    assert write_result["is_error"] is True
+    assert write_result["metadata"]["recovery"] == "not_sent"
+    assert "uncertain" not in write_result
+
+
+class _UnfencedExecutor(_Executor):
+    """Runs a call without binding its dispatch first, as in-process executors do."""
+
+    async def tool_execute(self, call, **_kwargs):
+        self.executions.append(call.executor_call_id)
+        raise _ControllerStopped()
+
+
+@pytest.mark.asyncio
+async def test_replay_stopped_before_send_keeps_an_earlier_unfenced_run_uncertain(database):
+    from cognis.tools.executor.definitions import BASH_TOOL
+
+    ids = await _seed(database)
+    task_id, session_id, call_id, _, _ = ids
+    call = ToolCall(
+        call_id=call_id, name="bash", arguments={"command": "make report", "retryable": True}
+    )
+    executions: list[str] = []
+    ledger = _AdmissionLedger()
+
+    def ctx_for(fence, executor):
+        ctx = _run_step_ctx(ids, fence, executor)
+        ctx.tool_registry.register(RegisteredTool(definition=BASH_TOOL))
+        return ctx
+
+    # The first attempt runs on a transport without a send fence, then the owner stops.
+    unfenced = _UnfencedExecutor(executions, instance="instance-one")
+    fence = await _claim(database, task_id, "controller-one")
+    with pytest.raises(_ControllerStopped):
+        await _dispatch(
+            _run_step_controller(database, ledger, unfenced),
+            ctx_for(fence, unfenced),
+            ledger,
+            call,
+        )
+    assert executions == [call_id]
+
+    # The takeover replays the opted-in command on a fenced transport and stops
+    # while Intaris admits the replay, before it is sent.
+    admit = ledger.evaluate
+
+    async def owner_stops_while_intaris_admits(*args, **kwargs):
+        await admit(*args, **kwargs)
+        raise _ControllerStopped()
+
+    ledger.evaluate = owner_stops_while_intaris_admits
+    fenced = _Executor(executions, instance="instance-two")
+    fenced.binds_dispatch_before_send = True
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-two")
+    with pytest.raises(_ControllerStopped):
+        await _run_step_controller(database, ledger, fenced).run_step(ctx_for(fence, fenced))
+    assert executions == [call_id]
+    ledger.evaluate = admit
+
+    # The first attempt's outcome is still unknown, so the next owner replays
+    # the opted-in command within its budget instead of reporting it as not run.
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-three")
+    output = await _run_step_controller(database, ledger, fenced).run_step(ctx_for(fence, fenced))
+    assert output is not None and output.summary == "Recovered"
+    assert len(executions) == 2 and executions[0] == call_id
+    assert ledger.admissions == [call_id, f"{call_id}.a1", f"{call_id}.a2"]
+    (result,) = _results(ledger, session_id, call_id)
+    assert result["is_error"] is False
 
 
 @pytest.mark.asyncio

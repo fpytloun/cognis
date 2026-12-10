@@ -252,7 +252,7 @@ spec:
         fsGroup: 1000
       containers:
         - name: executor
-          image: ghcr.io/fpytloun/cognis-executor:latest
+          image: ghcr.io/cognisrun/cognis-executor:latest
           env:
             - name: COGNIS_CONTROLLER_URL
               value: wss://cognis.example.com/api/executor/ws

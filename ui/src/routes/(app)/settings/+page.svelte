@@ -102,6 +102,7 @@
     ApiKeyCreateResponse,
     ApiKeyMetadata,
     CredentialMetadata,
+    ExecutorBrowserConfig,
     ExecutorConfig,
     ExecutorStatus,
     ExecutorRuntimeConfig,
@@ -335,6 +336,13 @@
   // the configuration version the draft started from.
   let executorDrafts = $state<Record<string, ExecutorDraft>>({});
   let executorDraftConflicts = $state<Record<string, string>>({});
+  // Fields whose current text could not be staged; saving would apply an older value.
+  let executorInvalidFields = $state<Record<string, string[]>>({});
+
+  function setExecutorFieldInvalid(executorId: string, field: string, invalid: boolean): void {
+    const others = (executorInvalidFields[executorId] ?? []).filter((item) => item !== field);
+    executorInvalidFields = { ...executorInvalidFields, [executorId]: invalid ? [...others, field] : others };
+  }
   let executorDraftSavingId = $state<string | null>(null);
 
   function stageExecutorChange(executor: ExecutorConfig, patch: ExecutorDraftPatch): void {
@@ -353,6 +361,8 @@
     const { [executorId]: _conflict, ...conflicts } = executorDraftConflicts;
     executorDrafts = drafts;
     executorDraftConflicts = conflicts;
+    const { [executorId]: _invalid, ...invalidFields } = executorInvalidFields;
+    executorInvalidFields = invalidFields;
   }
 
   function discardExecutorDraft(executorId: string): void {
@@ -365,6 +375,7 @@
     const draft = executorDrafts[executor.executor_id];
     const changes = executorDraftChanges(executor, draft);
     if (!draft || executorDraftSavingId || Object.keys(changes).length === 0) return;
+    if ((executorInvalidFields[executor.executor_id] ?? []).length > 0) return;
     executorDraftSavingId = executor.executor_id;
     try {
       const saved = await api.executor.update(executor.executor_id, {
@@ -4556,16 +4567,19 @@
            {@const canConfigure = canManage && !unavailable}
            {@const draftConflict = executorDraftConflicts[source.executor_id] ?? null}
            {@const draftSaving = executorDraftSavingId === source.executor_id}
+           {@const draftInvalid = (executorInvalidFields[source.executor_id] ?? []).length > 0}
            {#snippet executorDraftBar()}
              <div class="flex flex-wrap items-center justify-between gap-3" data-testid="executor-draft-bar">
                {#if draftConflict}
                  <p class="text-sm text-danger" role="alert">{draftConflict}</p>
+               {:else if draftInvalid}
+                 <p class="text-sm text-danger" role="alert">Fix the invalid browser setting before saving.</p>
                {:else}
                  <p class="text-sm text-secondary">Unsaved tool or runtime changes. Saving applies them in one update and reconfigures the executor once.</p>
                {/if}
                <div class="flex gap-2">
                  <Button size="sm" variant="secondary" disabled={draftSaving} onclick={() => discardExecutorDraft(source.executor_id)}>Discard</Button>
-                 <Button size="sm" disabled={draftSaving || !!draftConflict || !draftDirty} onclick={() => saveExecutorDraft(source)}>{draftSaving ? 'Saving…' : 'Save'}</Button>
+                 <Button size="sm" disabled={draftSaving || !!draftConflict || !draftDirty || draftInvalid} onclick={() => saveExecutorDraft(source)}>{draftSaving ? 'Saving…' : 'Save'}</Button>
                </div>
              </div>
            {/snippet}
@@ -4971,8 +4985,8 @@
               ? browserRuntime !== 'patchright'
               : browserStealthEnabledRaw !== false}
             {@const browserRealisticUserAgent = browserConfig.realistic_user_agent !== false}
-            {@const browserDefaultTimezoneId = String(browserConfig.default_timezone_id ?? 'UTC')}
-            {@const browserDefaultAcceptLanguage = String(browserConfig.default_accept_language ?? 'en-US,en;q=0.9')}
+            {@const browserDefaultTimezoneId = String(browserConfig.default_timezone_id ?? '')}
+            {@const browserDefaultAcceptLanguage = String(browserConfig.default_accept_language ?? '')}
             {@const browserStealthEvasionsRaw = browserConfig.stealth_evasions}
             {@const browserStealthEvasions = Array.isArray(browserStealthEvasionsRaw)
               ? browserStealthEvasionsRaw.map((entry) => String(entry)).join(', ')
@@ -5134,9 +5148,11 @@
                   </label>
                   <label class="space-y-1 text-sm text-secondary">
                     <span class="text-xs text-muted">Locale</span>
-                    <Input value={String(browserConfig.locale ?? 'en-US')}
+                    <Input value={String(browserConfig.locale ?? '')}
+                      placeholder="Host language"
                       onchange={async (e) => {
-                        const cfg = { ...(exec.config || {}), browser: { ...browserConfig, locale: e.currentTarget.value || 'en-US' } };
+                        const value = e.currentTarget.value.trim();
+                        const cfg = { ...(exec.config || {}), browser: { ...browserConfig, locale: value || undefined } };
                         stageExecutorChange(exec, { config: cfg });
                       }}
                     />
@@ -5243,7 +5259,7 @@
                     <label class="space-y-1 text-sm text-secondary">
                       <span class="text-xs text-muted">Default timezone (when not overridden)</span>
                       <Input value={browserDefaultTimezoneId} disabled={!browserEnabled || !browserStealthEnabled}
-                        placeholder="UTC"
+                        placeholder="Host time zone"
                         onchange={async (e) => {
                           const value = e.currentTarget.value.trim();
                           const cfg = { ...(exec.config || {}), browser: { ...browserConfig, default_timezone_id: value || undefined } };
@@ -5252,12 +5268,12 @@
                       />
                     </label>
                     <label class="space-y-1 text-sm text-secondary">
-                      <span class="text-xs text-muted">Accept-Language header</span>
-                      <Input value={browserDefaultAcceptLanguage} disabled={!browserEnabled || !browserStealthEnabled}
-                        placeholder="en-US,en;q=0.9"
+                      <span class="text-xs text-muted">Accept-Language</span>
+                      <Input value={browserDefaultAcceptLanguage} disabled={!browserEnabled}
+                        placeholder="Host languages"
                         onchange={async (e) => {
                           const value = e.currentTarget.value.trim();
-                          const cfg = { ...(exec.config || {}), browser: { ...browserConfig, default_accept_language: value || 'en-US,en;q=0.9' } };
+                          const cfg = { ...(exec.config || {}), browser: { ...browserConfig, default_accept_language: value || undefined } };
                           stageExecutorChange(exec, { config: cfg });
                         }}
                       />
@@ -5362,6 +5378,63 @@
                       }}
                     />
                     Inject AudioContext / Battery / viewport-jitter fingerprint hardening
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Site pacing (JSON)</span>
+                    <textarea
+                      class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 font-mono text-xs text-foreground"
+                      rows="5"
+                      disabled={!browserEnabled}
+                      placeholder={'{"sites": {"archive.example.org": {}}}'}
+                      value={browserConfig.site_pacing ? JSON.stringify(browserConfig.site_pacing, null, 2) : ''}
+                      onchange={async (e) => {
+                        const field = e.currentTarget;
+                        const text = field.value.trim();
+                        let value: unknown;
+                        try {
+                          value = text ? JSON.parse(text) : undefined;
+                        } catch {
+                          value = null;
+                        }
+                        const invalid = value !== undefined && (value === null || typeof value !== 'object' || Array.isArray(value));
+                        setExecutorFieldInvalid(exec.executor_id, 'site_pacing', invalid);
+                        if (invalid) {
+                          field.setCustomValidity('Enter a JSON object such as {"sites": {"archive.example.org": {}}}');
+                          field.reportValidity();
+                          return;
+                        }
+                        field.setCustomValidity('');
+                        const sitePacing = value as ExecutorBrowserConfig['site_pacing'];
+                        const cfg = { ...(exec.config || {}), browser: { ...browserConfig, site_pacing: sitePacing } };
+                        stageExecutorChange(exec, { config: cfg });
+                      }}
+                    ></textarea>
+                    <span class="block text-xs text-quiet">Sites browsed at a human pace with one session per site, an image budget and cache, and cooldowns after 403, 429 or overload notices. See the executors guide for limits.</span>
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Extra Chrome arguments (one per line)</span>
+                    <textarea
+                      class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 font-mono text-xs text-foreground"
+                      rows="3"
+                      disabled={!browserEnabled}
+                      placeholder="--use-angle=vulkan"
+                      value={Array.isArray(browserConfig.extra_args) ? browserConfig.extra_args.join('\n') : ''}
+                      onchange={async (e) => {
+                        const field = e.currentTarget;
+                        const args = field.value.split('\n').map((line) => line.trim()).filter(Boolean);
+                        const invalid = args.some((arg) => !arg.startsWith('--') || arg === '--');
+                        setExecutorFieldInvalid(exec.executor_id, 'extra_args', invalid);
+                        if (invalid) {
+                          field.setCustomValidity('Each line must be a Chrome switch such as --use-angle=vulkan');
+                          field.reportValidity();
+                          return;
+                        }
+                        field.setCustomValidity('');
+                        const cfg = { ...(exec.config || {}), browser: { ...browserConfig, extra_args: args.length ? args : undefined } };
+                        stageExecutorChange(exec, { config: cfg });
+                      }}
+                    ></textarea>
+                    <span class="block text-xs text-quiet">Added to every browser launch on this executor, for example GPU switches for this host's graphics driver.</span>
                   </label>
                 </div>
               </div>

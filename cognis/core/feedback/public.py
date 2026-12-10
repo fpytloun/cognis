@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.feedback.primitives import (
+    SHORT_SHARE_TOKEN_PATTERN,
     Actor,
     FeedbackError,
     Payloads,
@@ -175,11 +176,12 @@ class PublicFeedback:
         )
 
     def _recover_share_token(self, row: rows.FeedbackShareRow) -> str | None:
-        if (
-            row.token_format != "derived_v1"
-            or row.revoked
-            or aware(row.expires_at) <= datetime.now(UTC)
-        ):
+        if row.revoked or aware(row.expires_at) <= datetime.now(UTC):
+            return None
+        if row.token_format == "short_v1":
+            token = self.tokens.public_share_short_token(row.share_id)
+            return token if hmac.compare_digest(digest(token.encode()), row.token_hash) else None
+        if row.token_format != "derived_v1":
             return None
         secret = self.tokens.public_share_secret(row.share_id)
         if not hmac.compare_digest(digest(secret.encode()), row.token_hash):
@@ -231,13 +233,13 @@ class PublicFeedback:
                 if artifact is not None and artifact.expires_at is not None:
                     expires_at = min(expires_at, aware(artifact.expires_at))
             share_id = identifier("fsh")
-            secret = self.tokens.public_share_secret(share_id)
+            token = self.tokens.public_share_short_token(share_id)
             row = rows.FeedbackShareRow(
                 share_id=share_id,
                 subject_id=subject_id,
                 owner_email=subject.owner_email,
-                token_hash=digest(secret.encode()),
-                token_format="derived_v1",
+                token_hash=digest(token.encode()),
+                token_format="short_v1",
                 link_mode=request.link_mode,
                 source=request.source.model_dump(mode="json"),
                 content_digest=request.expected_content_digest,
@@ -251,7 +253,7 @@ class PublicFeedback:
             db.add(row)
             await db.commit()
             await db.refresh(row)
-        return self.share_dto(row, f"{row.share_id}.{secret}")
+        return self.share_dto(row, token)
 
     async def update_share(
         self, actor: Actor, share_id: str, request: dto.ShareUpdateRequest
@@ -282,20 +284,40 @@ class PublicFeedback:
             await db.refresh(row)
         return self.share_dto(row)
 
-    async def exchange(self, token: str) -> dto.PublicExchangeResponse:
-        try:
-            share_id, secret = token.split(".", 1)
-        except ValueError as exc:
-            raise FeedbackError(404, "not_found", "Share is unavailable") from exc
+    async def _share_for_token(self, db: AsyncSession, token: str) -> rows.FeedbackShareRow | None:
+        if SHORT_SHARE_TOKEN_PATTERN.fullmatch(token):
+            # Lookup by the digest of a 128-bit secret reveals nothing about other links.
+            found: rows.FeedbackShareRow | None = await db.scalar(
+                select(rows.FeedbackShareRow).where(
+                    rows.FeedbackShareRow.token_hash == digest(token.encode())
+                )
+            )
+            return found
+        share_id, separator, secret = token.partition(".")
+        if not separator:
+            return None
+        share = await db.get(rows.FeedbackShareRow, share_id)
+        if share is None or share.token_format == "short_v1":
+            return None
+        return share if secrets.compare_digest(digest(secret.encode()), share.token_hash) else None
+
+    async def shared_content_ref(self, token: str) -> str | None:
+        """The document a live share link shows; callers authorize their own reader."""
         async with self.factory() as db:
-            share = await db.get(rows.FeedbackShareRow, share_id)
-            if (
-                share is None
-                or not secrets.compare_digest(digest(secret.encode()), share.token_hash)
-                or share.revoked
-                or aware(share.expires_at) <= datetime.now(UTC)
-            ):
+            share = await self._share_for_token(db, token)
+            if share is None or share.revoked or aware(share.expires_at) <= datetime.now(UTC):
+                return None
+            subject = await db.get(rows.FeedbackSubjectRow, share.subject_id)
+        if subject is None or subject.source.get("kind") != "document":
+            return None
+        return str(subject.source["content_ref"])
+
+    async def exchange(self, token: str) -> dto.PublicExchangeResponse:
+        async with self.factory() as db:
+            share = await self._share_for_token(db, token)
+            if share is None or share.revoked or aware(share.expires_at) <= datetime.now(UTC):
                 raise FeedbackError(404, "not_found", "Share is unavailable")
+        share_id = share.share_id
         actor = Actor(identity=f"share:{share_id}", label="Public viewer", share_id=share_id)
         await self.rate(actor, "exchange", 60)
         share = await self.follow_latest(share)

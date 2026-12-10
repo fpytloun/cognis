@@ -139,7 +139,7 @@ def _request(
     code: str,
     inputs: dict[str, Any] | None = None,
     output_schema: dict[str, Any] | None = None,
-    wall_seconds: int = 20,
+    wall_seconds: int | None = 20,
     output_bytes: int | None = None,
     input_schema: dict[str, Any] | None = None,
     mode: str = "interactive",
@@ -1029,11 +1029,45 @@ async def test_timeout_discards_kernel_and_advances_generation(
         tool_call_handler=lambda _request: _no_tool_call(),
     )
     assert result.status == "timed_out"
+    assert result.error is not None
+    assert result.error.bounded_message == (
+        "Program execution exceeded its wall-time limit of 1 seconds. "
+        "Rerun with a higher limits.wall_seconds (up to 3600)."
+    )
     assert result.kernel_generation == initial_generation + 1
     assert result.state_lost_reason == "timeout"
     status = await runtime.status(scope_id)
     assert status["state"] == "absent"
     assert status["kernel_generation"] == result.kernel_generation
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "effective"),
+    [(None, 300), (1800, 1800), (3600, 3600), (100_000, 3600)],
+)
+async def test_program_sees_its_effective_wall_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: int | None, effective: int
+) -> None:
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    runtime = ProgramRuntime(executor_id=f"executor-{uuid.uuid4().hex}")
+    result = await runtime.execute(
+        _request(
+            _scope(),
+            generation=None,
+            wall_seconds=requested,
+            output_schema={"type": "integer"},
+            code=(
+                "import json\n"
+                "contract = cognis.runtime_guide.split('Effective runtime contract:\\n', 1)[1]\n"
+                "await cognis.emit(json.loads(contract)['limits']['wall_seconds'])"
+            ),
+        ),
+        tool_call_handler=lambda _request: _no_tool_call(),
+    )
+    assert result.status == "completed", result.error
+    assert result.result == effective
     await runtime.close()
 
 

@@ -434,12 +434,24 @@ export interface TaskOutcomeReference {
   attempt_number: number;
 }
 
+/** Goal state carried by a goal turn or goal outcome notice. */
+export interface GoalNoticeDetails {
+  condition: string;
+  /** "set" or "active" when a goal turn starts, otherwise the goal's resulting status. */
+  status: string;
+  turn?: number | null;
+  max_turns?: number | null;
+  decision?: string | null;
+  feedback?: string | null;
+}
+
 export interface MessageTimelineItem extends TimelineItemBase {
   kind: 'message';
   role: 'user' | 'assistant' | 'system';
   content: string;
   message_id: string;
   task_outcome?: TaskOutcomeReference | null;
+  goal?: GoalNoticeDetails | null;
   client_message_id?: string | null;
   message_metadata?: import('$lib/types/api').MessageMetadata | null;
   client_txn_id?: string | null;

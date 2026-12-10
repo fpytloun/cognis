@@ -51,6 +51,7 @@ def test_companion_status_and_operation_reobserve(monkeypatch):
 
 
 def test_foreign_owner_and_unknown_status_never_mutate(monkeypatch):
+    monkeypatch.setattr(service.getpass, "getuser", lambda: "local-user")
     run = Mock(
         side_effect=[
             subprocess.CompletedProcess([], 0, "installed", ""),

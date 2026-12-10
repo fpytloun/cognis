@@ -644,14 +644,25 @@ Use `/goal <condition>` to keep a chat working until a condition is met, for
 example `/goal all tests in tests/unit pass and the change is committed`. Setting
 a goal starts a turn with the condition as its instruction. After each finished
 turn, the workflow step evaluator checks the turn's messages and tool results
-against the condition:
+against the condition. It also sees its own last five verdicts on the goal,
+with the reply each one judged, so it does not ask again for a step the agent
+already reported as blocked:
 
-- **Met**: the goal ends and the chat shows "Goal met".
+- **Met**: the goal ends and the chat shows "Goal met". A condition can carry
+  its own stop rule, such as "until you are blocked by something you cannot
+  resolve"; once the evidence shows it holds, the goal is met.
 - **Not met yet**: the chat continues with a new turn that carries the
-  evaluator's feedback, until the turn limit is reached. The limit is
-  `goal.default_max_turns` (20 by default); `/goal <condition> --max N` sets it
-  for one goal (1–200).
-- **Cannot be met**: the goal stops and the chat shows the evaluator's reason.
+  evaluator's feedback with concrete next steps, until the turn limit is
+  reached. The limit is `goal.default_max_turns` (5 by default);
+  `/goal <condition> --max N` sets it for one goal (1–200).
+- **No further progress possible now**: the goal pauses and the chat shows what
+  is needed to continue, for example a document only you have or an account.
+  Use `/goal resume` once you have supplied it.
+
+Each goal turn starts with a **Goal** card in the chat that shows the turn count
+and the evaluator's feedback; expand it for the full feedback and the condition.
+The goal's other notices (set, met, paused, not met after the turn limit) use
+the same card.
 
 A conversation has one goal. A new `/goal` replaces the previous one and says
 so. `/goal` shows the current goal and its progress. `/goal clear` removes it,
@@ -668,8 +679,8 @@ While background shell jobs, delegated work, or tasks started from the chat are
 still running, evaluation waits for the turn that integrates their result. Your
 own messages keep the goal active; their turns are evaluated like any other.
 `/goal` works the same in the web chat and in external channels. External
-channels also receive the outcome notices (met, cannot be met, not met after
-the turn limit, paused). A goal turn that was already requested when you clear,
+channels also receive the outcome notices (met, not met after the turn limit,
+paused). A goal turn that was already requested when you clear,
 replace, or stop the goal does not run.
 
 Active and paused goals also appear under **Loops & goals** in the **Ongoing

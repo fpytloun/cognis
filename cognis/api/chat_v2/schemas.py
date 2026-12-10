@@ -200,12 +200,25 @@ class TaskOutcomeReference(StrictModel):
     attempt_number: int = Field(ge=1)
 
 
+class GoalNoticeDetails(StrictModel):
+    """Goal state carried by a goal turn or goal outcome notice."""
+
+    condition: str
+    # "set" or "active" (a goal turn starts), or the goal's resulting status.
+    status: str
+    turn: int | None = Field(default=None, ge=0)
+    max_turns: int | None = Field(default=None, ge=1)
+    decision: str | None = None
+    feedback: str | None = None
+
+
 class MessageTimelineItem(TimelineItemBase):
     kind: Literal["message"] = "message"
     role: Literal["user", "assistant", "system"]
     content: str
     message_id: str
     task_outcome: TaskOutcomeReference | None = None
+    goal: GoalNoticeDetails | None = None
     client_message_id: str | None = None
     message_metadata: dict[str, Any] | None = None
     client_txn_id: str | None = None

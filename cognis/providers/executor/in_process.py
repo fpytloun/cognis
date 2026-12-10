@@ -950,6 +950,10 @@ def _wire_browser_manager(runtime_metadata: dict[str, Any]) -> None:
     try:
         manager = build_manager_from_config(runtime_metadata)
         runtime_metadata[BROWSER_MANAGER_KEY] = manager
+    except ValueError:
+        # An invalid browser setting fails the spawn visibly instead of
+        # leaving the executor without a browser.
+        raise
     except Exception as exc:
         _logger.warning(
             "browser: failed to build BrowserManager for in-process executor: %s",

@@ -16,7 +16,21 @@ setting AS (
   FROM meta
 ),
 touched AS (SELECT * FROM items WHERE updated_at = now()),
-batch_events AS (SELECT * FROM events WHERE ts = now())
+batch_events AS (SELECT * FROM events WHERE ts = now()),
+-- A person's choice on a decision (the journal decision action of a notice
+-- card). The action's UPDATE stores data.decided_digest, the digest of every
+-- column a decision must not change, computed from the row before the update
+-- (SET expressions read the old row); here it is recomputed from the new row.
+decided AS (
+  SELECT t.*, e.detail,
+         md5(CAST(row(t.id, t.kind, t.title, t.agent_id, t.source, t.source_ref, t.fingerprint,
+                       t.urgency, t.due_at, t.dlv_id, t.notes, t.created_at, t.created_by,
+                       t.closed_at,
+                       json_merge_patch(coalesce(t.data, '{}'),
+                                        '{"choice": null, "decided_at": null, "decided_digest": null}'))
+                  AS VARCHAR)) AS digest
+  FROM touched t JOIN batch_events e ON e.item_id = t.id AND e.action = 'decided'
+)
 SELECT 'item ' || id || ': unknown kind ' || kind AS problem FROM touched
 WHERE kind NOT IN ('event', 'prep', 'mail', 'commitment', 'waiting_for', 'reminder', 'decision',
                    'watch', 'watch_hit', 'deadline', 'crew_health', 'handoff', 'work', 'note', 'triage')
@@ -75,6 +89,55 @@ WHERE a.id NOT LIKE 'user:%' AND t.agent_id <> a.id
                   WHERE e.item_id = t.id AND e.action = 'handoff')
   AND NOT (a.id = s.collector AND EXISTS (SELECT 1 FROM batch_events e
                                           WHERE e.item_id = t.id AND e.action = 'check'))
+UNION ALL
+-- Only a person decides, and a decision changes only data.choice,
+-- data.decided_at, owner (to the handler), next_at, state and updated_*.
+SELECT 'events: only a person records a decision, not ' || a.id
+FROM batch_events e, actor a WHERE e.action = 'decided' AND a.id NOT LIKE 'user:%'
+UNION ALL
+SELECT 'item ' || coalesce(e.item_id, 'NULL')
+       || ': a decided events row needs its decision item, changed in the same batch'
+FROM batch_events e
+WHERE e.action = 'decided'
+  AND NOT EXISTS (SELECT 1 FROM touched t WHERE t.id = e.item_id AND t.kind = 'decision')
+UNION ALL
+SELECT 'item ' || t.id || ': a decision recorded now needs an events row with action decided'
+FROM touched t
+WHERE t.kind = 'decision'
+  AND TRY_CAST(json_extract_string(t.data, '$.decided_at') AS TIMESTAMPTZ) = now()
+  AND NOT EXISTS (SELECT 1 FROM batch_events e WHERE e.item_id = t.id AND e.action = 'decided')
+UNION ALL
+-- A person's write that leaves a choice on a decision needs the decided events
+-- row of exactly that choice: its option, written at data.decided_at.
+SELECT 'item ' || t.id || ': data.choice ' || json_extract_string(t.data, '$.choice.id')
+       || ' has no events row with action decided naming it at data.decided_at'
+FROM touched t, actor a
+WHERE a.id LIKE 'user:%' AND t.kind = 'decision'
+  AND json_extract_string(t.data, '$.choice.id') IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM events e
+                  WHERE e.item_id = t.id AND e.action = 'decided'
+                    AND e.detail = json_extract_string(t.data, '$.choice.id')
+                    AND e.ts = TRY_CAST(json_extract_string(t.data, '$.decided_at') AS TIMESTAMPTZ))
+UNION ALL
+SELECT 'item ' || id || ': ' || CASE
+    WHEN coalesce(json_extract_string(data, '$.choice.id'), '') = ''
+         OR detail IS DISTINCT FROM json_extract_string(data, '$.choice.id')
+      THEN 'a decision sets data.choice.id, and its decided events row names that option in detail'
+    WHEN TRY_CAST(json_extract_string(data, '$.decided_at') AS TIMESTAMPTZ) IS DISTINCT FROM now()
+      THEN 'a decision sets data.decided_at to now()'
+    WHEN owner <> 'agent:' || agent_id
+      THEN 'a decision hands the item to its handler: owner must be agent:' || agent_id
+    WHEN next_at IS NULL OR next_at > now()
+      THEN 'a decision makes the item due for its handler: next_at must be now()'
+    ELSE 'a decision may change only data.choice, data.decided_at, owner, next_at, state and updated_*'
+  END
+FROM decided
+WHERE coalesce(json_extract_string(data, '$.choice.id'), '') = ''
+   OR detail IS DISTINCT FROM json_extract_string(data, '$.choice.id')
+   OR TRY_CAST(json_extract_string(data, '$.decided_at') AS TIMESTAMPTZ) IS DISTINCT FROM now()
+   OR owner <> 'agent:' || agent_id
+   OR next_at IS NULL OR next_at > now()
+   OR json_extract_string(data, '$.decided_digest') IS DISTINCT FROM digest
 UNION ALL
 SELECT 'item ' || t.id || ': every changed item needs an events row in the same batch'
 FROM touched t

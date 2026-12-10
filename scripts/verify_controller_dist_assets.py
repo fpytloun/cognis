@@ -10,6 +10,8 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 
+# PyPI rejects larger files (its default per-project limit); fail before any upload.
+PYPI_FILE_LIMIT_BYTES = 100 * 1024 * 1024
 REQUIRED_ASSETS = {
     "cognis/rendering/deliverables.py",
     "cognis/rendering/assets/noto-emoji/NotoColorEmoji.ttf",
@@ -78,6 +80,12 @@ def _wheel_metadata(path: Path) -> tuple[str, list[str]]:
 
 
 def verify_distribution(path: Path) -> None:
+    size = path.stat().st_size
+    if size > PYPI_FILE_LIMIT_BYTES:
+        raise RuntimeError(
+            f"{path.name} is {size / 1024 / 1024:.1f} MiB, over the PyPI file limit of "
+            f"{PYPI_FILE_LIMIT_BYTES // 1024 // 1024} MiB"
+        )
     members = _wheel_members(path) if path.suffix == ".whl" else _sdist_members(path)
     missing = REQUIRED_ASSETS - members
     if missing:

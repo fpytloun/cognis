@@ -2328,6 +2328,11 @@ export interface ExecutorBrowserConfig {
   humanize_input?: boolean;
   humanize_intensity?: 'off' | 'low' | 'medium' | 'high';
   fingerprint_hardening?: boolean;
+  site_pacing?: {
+    defaults?: Record<string, unknown>;
+    sites?: Record<string, Record<string, unknown> | null> | string[];
+  };
+  extra_args?: string[];
 }
 
 export interface ExecutorOfficeCliConfig {

@@ -195,6 +195,13 @@ Run steps replay a call (an affirmatively undelivered classified read, or a
 replay-safe unknown outcome) only while fewer than two admission attempts are
 reserved, the same-executor dispatch budget. An undelivered call they do not
 replay gets a "not replayed" result, and the model may issue a new call.
+An unbound `pending` descriptor proves non-delivery only when it carries
+`send_fence` on its first attempt (`send_fence_proves_unsent`). Dispatch records
+the field for executor-native tools whose WebSocket or forwarded transport
+commits the dispatch binding before writing the call. Any other unbound `pending`
+descriptor remains an unknown outcome: controller-run and MCP calls, reserved or
+consumed replay attempts (which may have run unfenced, also under an older
+replica that kept the field), and descriptors written before the field existed.
 Descriptors without the field count attempt 0 as admitted. Deterministic replays
 use the engine's exact rendering (events hold redacted previews) and only when its
 digest matches the interrupted dispatch; a mismatch fails before the step run's

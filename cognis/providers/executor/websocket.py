@@ -315,6 +315,10 @@ class WebSocketExecutorConnection:
     callbacks.
     """
 
+    # rpc_call awaits before_send before it writes the request, so no tool call
+    # reaches the executor before its dispatch binding is committed.
+    binds_dispatch_before_send = True
+
     def __init__(
         self,
         ws: WebSocket,

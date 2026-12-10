@@ -2586,8 +2586,10 @@ def test_render_follow_up_turn_notice_includes_task_failure_metadata() -> None:
     assert notice == "Handling task: Nightly import (failed)"
 
 
-@pytest.mark.asyncio
-async def test_follow_up_turn_persists_visible_system_notice() -> None:
+async def _run_follow_up_turn_for_notice(
+    follow_up: Any,
+) -> tuple[_RecordingGuardrails, SimpleNamespace, _RecordingObserver]:
+    """Run one system-initiated follow-up turn and return what its notice recorded."""
     guardrails = _RecordingGuardrails()
     session_cache = SimpleNamespace(
         append_recorded_events=AsyncMock(),
@@ -2618,22 +2620,6 @@ async def test_follow_up_turn_persists_visible_system_notice() -> None:
     scheduler._adopt_late_intaris_title = AsyncMock()  # type: ignore[method-assign]
     scheduler._load_visible_conversation_title = AsyncMock(return_value="Conversation")  # type: ignore[method-assign]
     observer = _RecordingObserver()
-    follow_up = TaskResultFollowUp(
-        follow_up_id="fup_task_failed",
-        mode=FollowUpMode.NOTIFY,
-        origin_kind=FollowUpOriginKind.TASK_RESULT,
-        relevance_hint=FollowUpRelevanceHint.UNKNOWN,
-        required_action=FollowUpRequiredAction.INFORM_FAILURE,
-        topic_ref="task-1",
-        status=FollowUpStatus.FAILED,
-        task_id="task-1",
-        task_title="Nightly import",
-        source_type="api",
-        delivery_mode="same_conversation",
-        result_summary="Importer exited with code 1",
-        description=None,
-    )
-
     await scheduler._run_turn(
         conversation=ConversationModel(
             conversation_id="conv-1",
@@ -2672,6 +2658,28 @@ async def test_follow_up_turn_persists_visible_system_notice() -> None:
         turn_control=_TurnControl(turn_observers=[observer]),
         turn_id="turn-1",
     )
+    return guardrails, session_cache, observer
+
+
+@pytest.mark.asyncio
+async def test_follow_up_turn_persists_visible_system_notice() -> None:
+    follow_up = TaskResultFollowUp(
+        follow_up_id="fup_task_failed",
+        mode=FollowUpMode.NOTIFY,
+        origin_kind=FollowUpOriginKind.TASK_RESULT,
+        relevance_hint=FollowUpRelevanceHint.UNKNOWN,
+        required_action=FollowUpRequiredAction.INFORM_FAILURE,
+        topic_ref="task-1",
+        status=FollowUpStatus.FAILED,
+        task_id="task-1",
+        task_title="Nightly import",
+        source_type="api",
+        delivery_mode="same_conversation",
+        result_summary="Importer exited with code 1",
+        description=None,
+    )
+
+    guardrails, session_cache, observer = await _run_follow_up_turn_for_notice(follow_up)
 
     assert len(guardrails.calls) == 1
     call = guardrails.calls[0]
@@ -2708,6 +2716,37 @@ async def test_follow_up_turn_persists_visible_system_notice() -> None:
             "turn_id": "turn-1",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_goal_turn_notice_carries_the_evaluator_feedback() -> None:
+    feedback = "Open image 308 via the finding aid, then check the parish index for siblings."
+    follow_up = ContinuationFollowUp(
+        follow_up_id="fup_goal",
+        mode=FollowUpMode.INTEGRATE,
+        origin_kind=FollowUpOriginKind.CONTINUATION,
+        relevance_hint=FollowUpRelevanceHint.SAME_THREAD,
+        required_action=FollowUpRequiredAction.INTEGRATE_RESULT,
+        status=FollowUpStatus.COMPLETED,
+        reason="goal_not_met",
+        attempt=3,
+        max_attempts=5,
+        condition="research the line until you are blocked",
+        feedback=feedback,
+    )
+
+    guardrails, _, _ = await _run_follow_up_turn_for_notice(follow_up)
+
+    [event] = guardrails.calls[0]["events"]
+    assert event.data["kind"] == "turn_initiated"
+    assert event.data["goal"] == {
+        "condition": "research the line until you are blocked",
+        "status": "active",
+        "turn": 3,
+        "max_turns": 5,
+        "decision": None,
+        "feedback": feedback,
+    }
 
 
 @pytest.mark.asyncio
@@ -10897,6 +10936,7 @@ async def test_retry_notice_uses_safe_reason_and_stable_lineage_id(
         reason.value,
         "turn-source",
         2,
+        None,
         None,
     )
     guardrails.record_events.return_value = SimpleNamespace(ok=True, count=0)

@@ -1764,6 +1764,42 @@ async def test_agent_approval_mode_sets_unattended_intaris_policy(tmp_path, appr
 
 
 @pytest.mark.asyncio
+async def test_hook_child_is_independent_of_parent_intention(tmp_path) -> None:
+    engine, factory = await _session_factory(tmp_path)
+    providers = _Providers()
+    manager = SessionManager(factory, providers, _Cache())
+    try:
+        _conversation, root = await manager.create_conversation_with_root_session(
+            user_email="user@example.com",
+            agent_id="agent-1",
+            context=ConversationContext(type="web"),
+        )
+        assert "parent_alignment" not in providers.guardrails.last_policy
+        delegate = await manager.create_child_session(
+            root,
+            mode="delegate",
+            task_description="Inspect source",
+            agent_id="agent-1",
+            effective_agent_id="agent-1",
+        )
+        assert "parent_alignment" not in providers.guardrails.last_policy
+        hook = await manager.create_child_session(
+            root,
+            mode="hook",
+            task_description="Background hook: Debrief",
+            agent_id="agent-1",
+            effective_agent_id="agent-1",
+        )
+        assert providers.guardrails.last_policy["parent_alignment"] == "independent"
+        await manager.refresh_intaris_session_policy(hook)
+        assert providers.guardrails.last_policy["parent_alignment"] == "independent"
+        await manager.refresh_intaris_session_policy(delegate)
+        assert "parent_alignment" not in providers.guardrails.last_policy
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("task_override", "workflow_mode", "expected_mode"),
     [

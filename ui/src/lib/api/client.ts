@@ -486,6 +486,12 @@ export const api = {
         method: 'POST', body: JSON.stringify({ block_sender: blockSender }),
       });
     },
+    deleteQueued(id: string, messageId: string): Promise<{ status: 'deleted' }> {
+      return request(
+        `/api/v1/app-contacts/${encodeURIComponent(id)}/queued/${encodeURIComponent(messageId)}`,
+        { method: 'DELETE' },
+      );
+    },
     attachment(href: string, mode: 'download' | 'view' = 'download', signal?: AbortSignal): Promise<{ url: string }> {
       return request(`${href}${mode === 'view' ? '?mode=view' : ''}`, { signal });
     },

@@ -386,6 +386,7 @@ def system_message_runtime_item(
         content=content,
         message_id=notice_id,
         task_outcome=(metadata or {}).get("task_outcome"),
+        goal=(metadata or {}).get("goal"),
         notice_id=notice_id,
         notice_kind=notice_kind,
         notice_scope=notice_scope,

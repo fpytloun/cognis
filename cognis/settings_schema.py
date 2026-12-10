@@ -67,7 +67,7 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "session.follow_up_context_replay_enabled": ("session", True),
     "work.source_preview_max_lifetime_seconds": ("work", 0),
     "managed_conversations.cleanup_retention_days": ("managed_conversations", 7),
-    "goal.default_max_turns": ("goal", 20),
+    "goal.default_max_turns": ("goal", 5),
     "loop.default_expiry_days": ("loop", 7),
     "loop.max_expiry_days": ("loop", 30),
     "search.display_min_score": ("search", 0.2),

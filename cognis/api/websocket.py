@@ -74,6 +74,7 @@ from cognis.api.timeline_visibility import (
     is_visible_persisted_system_message,
 )
 from cognis.api.view_state import cognis_build_id, runtime_generation, server_time_iso
+from cognis.channels.app_contact import working_contact_conversation_ids
 from cognis.core.attachment_utils import hydrate_attachment_refs, strip_attachment_payload_bytes
 from cognis.core.chat_v2_runtime_relay import (
     AdmissionDecision,
@@ -1458,6 +1459,7 @@ class WebSocketTurnObserver:
         retry_source_turn_id: str | None = None,
         attempt: int | None = None,
         task_outcome: dict[str, Any] | None = None,
+        goal: dict[str, Any] | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "type": "system_message",
@@ -1509,7 +1511,7 @@ class WebSocketTurnObserver:
                         retry_reason=retry_reason,
                         retry_source_turn_id=retry_source_turn_id,
                         attempt=attempt,
-                        metadata={"task_outcome": task_outcome},
+                        metadata={"task_outcome": task_outcome, "goal": goal},
                     )
                 ],
                 active_session_id=session_id,
@@ -2965,6 +2967,9 @@ class WebSocketConnectionManager:
                             and hasattr(turn_scheduler, "running_turn_state")
                             else None
                         )
+                        has_active_turn = running_turn_state is not None or bool(
+                            await working_contact_conversation_ids(db_session, [conversation])
+                        )
                         platform_data = conversation.context_data or {}
                         managed_link = (
                             await get_managed_conversation_link_for_target(
@@ -2983,7 +2988,7 @@ class WebSocketConnectionManager:
                             "revision": str(revision_before),
                             "conversation": conversation_to_response(
                                 conversation,
-                                has_active_turn=running_turn_state is not None,
+                                has_active_turn=has_active_turn,
                                 active_session=active_session,
                                 active_turn_state=running_turn_state,
                                 pending_notification_types=pending_by_conversation.get(

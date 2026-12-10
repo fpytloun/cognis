@@ -13,18 +13,18 @@ deployments, use the production guidance in [Deployment](deployment.md).
 `compose.local.yml` starts:
 
 - `qdrant` for local vector storage
-- `mnemory` from the published `ghcr.io/fpytloun/mnemory:latest` image
-- `intaris` from the published `ghcr.io/fpytloun/intaris:latest` image
+- `mnemory` from the published `ghcr.io/cognisrun/mnemory:latest` image
+- `intaris` from the published `ghcr.io/cognisrun/intaris:latest` image
 - `cognis`, built from this repository by default
 - `cognis-executor`, built from this repository by default
 
 The dependency image tags can be overridden:
 
 ```bash
-MNEMORY_IMAGE=ghcr.io/fpytloun/mnemory:<tag>
-INTARIS_IMAGE=ghcr.io/fpytloun/intaris:<tag>
-COGNIS_IMAGE=ghcr.io/fpytloun/cognis:<tag>
-COGNIS_EXECUTOR_IMAGE=ghcr.io/fpytloun/cognis-executor:<tag>
+MNEMORY_IMAGE=ghcr.io/cognisrun/mnemory:<tag>
+INTARIS_IMAGE=ghcr.io/cognisrun/intaris:<tag>
+COGNIS_IMAGE=ghcr.io/cognisrun/cognis:<tag>
+COGNIS_EXECUTOR_IMAGE=ghcr.io/cognisrun/cognis-executor:<tag>
 ```
 
 Use `latest` or `general` for normal operation. The `minimal` tag omits

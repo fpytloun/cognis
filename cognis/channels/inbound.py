@@ -2354,6 +2354,7 @@ class ChannelTurnObserver:
         retry_source_turn_id: str | None = None,
         attempt: int | None = None,
         task_outcome: dict[str, Any] | None = None,
+        goal: dict[str, Any] | None = None,
     ) -> None:
         """Forward system messages to the channel."""
         if kind == "turn_initiated":

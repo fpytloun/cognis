@@ -21,6 +21,7 @@ from starlette.testclient import TestClient
 from cognis.api.authentication import AuthenticatedUser
 from cognis.api.middleware import AuthenticationMiddleware
 from cognis.api.routes import deliverables as deliverable_routes
+from cognis.api.routes.short_links import router as short_links_router
 from cognis.core import deliverable_links, deliverable_pdf
 from cognis.models.deliverable import CANONICAL_CHART_TYPES as MODEL_CHART_TYPES
 from cognis.models.deliverable import RichPayloadValidationError, normalize_rich_payload
@@ -92,6 +93,7 @@ def _row(**overrides: object) -> SimpleNamespace:
 def _client(factory: object, monkeypatch: pytest.MonkeyPatch, *, email: str) -> TestClient:
     app = FastAPI()
     app.include_router(deliverable_routes.router)
+    app.include_router(short_links_router)
     app.state.session_factory = factory
     app.state.artifact_store = factory.artifact_store  # type: ignore[attr-defined]
     app.state.config = SimpleNamespace(deliverable_share_link_ttl_seconds=604800)

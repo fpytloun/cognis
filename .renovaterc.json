@@ -1,0 +1,107 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "enabledManagers": [
+    "custom.regex"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Third-party release pins annotated with `# renovate:` comments",
+      "managerFilePatterns": [
+        "/^Dockerfile\\.executor$/",
+        "/^packages/executor/src/cognis/tools/executor/officecli/manifest\\.py$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*(?:ARG\\s+)?[A-Z0-9_]+_VERSION\\s*=\\s*\"(?<currentValue>[^\"]+)\"",
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+) digestVersion=(?<currentValue>\\S+)\\n\\s*(?:ARG\\s+)?[A-Za-z0-9_]+\\s*=\\s*\"(?<currentDigest>[a-f0-9]{64})\""
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "Language server install pins annotated with `# renovate:` comments",
+      "managerFilePatterns": [
+        "/^packages/executor/src/cognis/tools/executor/lsp/servers\\.py$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: packageName=(?<packageName>\\S+))?\\n\\s*version=\"(?<currentValue>[^\"]+)\"",
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: packageName=(?<packageName>\\S+))?\\n[^\\n]*@(?<currentValue>[^\"@]+)\""
+      ]
+    }
+  ],
+  "platformAutomerge": true,
+  "packageRules": [
+    {
+      "description": "OfficeCLI: version and every platform checksum in one PR, merged once the required checks on main pass; the OfficeCLI qualification gate drives every Office tool against the real release, so majors merge too",
+      "matchPackageNames": [
+        "iOfficeAI/OfficeCLI"
+      ],
+      "groupName": "OfficeCLI",
+      "automerge": true
+    },
+    {
+      "description": "Language servers: executor install pins and the development image in one PR; majors wait for a manual merge unless a rule below allows them",
+      "matchPackageNames": [
+        "@vue/language-server",
+        "@vue/typescript-plugin",
+        "bash-language-server",
+        "dockerfile-language-server-nodejs",
+        "golang.org/x/tools/gopls",
+        "pyright",
+        "svelte-language-server",
+        "typescript",
+        "typescript-language-server",
+        "vscode-langservers-extracted",
+        "yaml-language-server"
+      ],
+      "groupName": "language servers",
+      "automerge": false
+    },
+    {
+      "description": "Language-server minor and patch updates merge once the required checks on main pass",
+      "matchPackageNames": [
+        "@vue/language-server",
+        "@vue/typescript-plugin",
+        "bash-language-server",
+        "dockerfile-language-server-nodejs",
+        "golang.org/x/tools/gopls",
+        "pyright",
+        "svelte-language-server",
+        "typescript",
+        "typescript-language-server",
+        "vscode-langservers-extracted",
+        "yaml-language-server"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Majors merge on their own only for servers the LSP qualification gate exercises behaviorally; a grouped PR automerges only when every update in it may",
+      "matchPackageNames": [
+        "@vue/language-server",
+        "@vue/typescript-plugin",
+        "golang.org/x/tools/gopls",
+        "pyright",
+        "typescript",
+        "typescript-language-server",
+        "yaml-language-server"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "The tsserver behind the Vue language server: @vue/typescript-plugin is a tsserver plugin and @vue/language-server loads the TypeScript library, neither of which TypeScript 7 has",
+      "matchDepNames": [
+        "typescript-tsserver"
+      ],
+      "allowedVersions": "<7"
+    }
+  ]
+}

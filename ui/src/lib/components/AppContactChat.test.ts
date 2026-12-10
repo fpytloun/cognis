@@ -5,11 +5,40 @@ import AppContactChat from './AppContactChat.svelte';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), reply: vi.fn(), end: vi.fn(), update: vi.fn(), confirm: vi.fn(),
-  attachment: vi.fn(), textPreview: vi.fn(), deliverable: vi.fn(),
+  attachment: vi.fn(), textPreview: vi.fn(), deliverable: vi.fn(), deleteQueued: vi.fn(),
 }));
+const ws = vi.hoisted(() => {
+  const listeners = new Set<(event: unknown) => void>();
+  const states = new Set<(state: { status: string }) => void>();
+  return {
+    client: {
+      subscribe(listener: (event: unknown) => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      state: {
+        subscribe(listener: (state: { status: string }) => void) {
+          listener({ status: 'connected' });
+          states.add(listener);
+          return () => states.delete(listener);
+        },
+      },
+    },
+    emit(event: unknown) {
+      for (const listener of listeners) listener(event);
+    },
+    connection(status: string) {
+      for (const listener of states) listener({ status });
+    },
+  };
+});
+vi.mock('$lib/ws/client', () => ({ wsClient: ws.client }));
 vi.mock('$lib/api/client', () => ({
   api: {
-    appContacts: { get: mocks.get, reply: mocks.reply, end: mocks.end, attachment: mocks.attachment, textPreview: mocks.textPreview },
+    appContacts: {
+      get: mocks.get, reply: mocks.reply, end: mocks.end, attachment: mocks.attachment,
+      textPreview: mocks.textPreview, deleteQueued: mocks.deleteQueued,
+    },
     conversations: { update: mocks.update },
     deliverables: { get: mocks.deliverable },
   },
@@ -42,7 +71,21 @@ beforeEach(() => {
   mocks.confirm.mockResolvedValue(true);
   mocks.attachment.mockResolvedValue({ url: '/api/v1/artifacts/download/delivered-image.png' });
   mocks.textPreview.mockResolvedValue({ content: 'Delivered file contents', truncated: false, rich_payload: null });
+  mocks.deleteQueued.mockResolvedValue({ status: 'deleted' });
 });
+
+function answering(): AppContactView {
+  const call = (id: string, status: 'running' | 'complete') => ({
+    kind: 'tool_call' as const, id: `tool:${id}`, sort_key: id, call_id: id, tool_name: 'web_search',
+    turn_id: 'turn-live', status, is_error: false, created_at: '2026-10-28T20:01:00Z',
+    updated_at: '2026-10-28T20:01:05Z',
+  });
+  return {
+    ...contact(), state: 'processing', working: true,
+    activity: [call('call-1', 'complete'), call('call-2', 'running')],
+    queued: [{ id: 'held-1', content: 'Or Wednesday?', occurred_at: '2026-10-28T20:02:00Z' }],
+  };
+}
 
 describe('recipient chat', () => {
   it('uses the shared normal composer and only renders delivered messages', async () => {
@@ -175,6 +218,84 @@ describe('recipient chat', () => {
     expect(mocks.deliverable.mock.calls[0][0]).toBe('dlv_sent');
     expect(screen.queryByRole('button', { name: /Preview .*\.md/ })).not.toBeInTheDocument();
     expect(mocks.attachment).not.toHaveBeenCalled();
+  });
+
+  it('shows the running turn like a normal chat, without opening its tool calls', async () => {
+    mocks.get.mockResolvedValue(answering());
+    render(AppContactChat, { contactId: 'contact-binding' });
+    await screen.findByRole('heading', { name: 'Friday evening' });
+    expect(await screen.findByRole('status', { name: 'Working' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Cancel turn' })).not.toBeInTheDocument();
+    const group = screen.getByTestId('app-contact-activity');
+    expect(group).toHaveTextContent('Searching web');
+    expect(group).toHaveTextContent('2 tools');
+    expect(within(group).queryByRole('button')).not.toBeInTheDocument();
+    expect(document.querySelector('[data-testid="activity-avatar-orbit"]')).not.toBeNull();
+
+    const queue = screen.getByRole('region', { name: 'Queued messages' });
+    expect(queue).toHaveTextContent('Or Wednesday?');
+    expect(within(queue).queryByRole('button', { name: /Edit/ })).not.toBeInTheDocument();
+    mocks.get.mockResolvedValue({ ...answering(), queued: [] });
+    await fireEvent.click(within(queue).getByRole('button', { name: /Delete queued message/ }));
+    await waitFor(() => expect(mocks.deleteQueued).toHaveBeenCalledWith('contact-binding', 'held-1'));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Queued messages' })).not.toBeInTheDocument());
+  });
+
+  it('keeps held replies deletable after the exchange stops accepting replies', async () => {
+    mocks.get.mockResolvedValue({ ...answering(), can_reply: false });
+    render(AppContactChat, { contactId: 'contact-binding' });
+    const queue = await screen.findByRole('region', { name: 'Queued messages' });
+    expect(within(queue).getByRole('button', { name: /Delete queued message/ })).toBeEnabled();
+    // The last reply is still being delivered: the indicator stays, sending does not.
+    expect(screen.getByRole('status', { name: 'Working' })).toBeVisible();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /Send|Queue message/ })).not.toBeInTheDocument();
+  });
+
+  it('re-reads once when the exchange changes during the first read', async () => {
+    let finish: (view: AppContactView) => void = () => {};
+    mocks.get.mockImplementationOnce(() => new Promise<AppContactView>((resolve) => { finish = resolve; }));
+    mocks.get.mockResolvedValue(answering());
+    render(AppContactChat, { contactId: 'contact-binding' });
+    ws.emit({ type: 'sidebar_conversation_upsert', conversation_id: 'recipient-conversation' });
+    finish(contact());
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole('status', { name: 'Working' })).toBeVisible();
+  });
+
+  it('queues a reply while the agent works', async () => {
+    mocks.get.mockResolvedValue(answering());
+    render(AppContactChat, { contactId: 'contact-binding' });
+    const composer = await screen.findByRole('textbox', { name: 'Message' });
+    await fireEvent.input(composer, { target: { value: 'Morning is best' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Queue message' }));
+    await waitFor(() => expect(mocks.reply).toHaveBeenCalledWith(
+      'contact-binding', 'Morning is best', expect.any(String),
+    ));
+  });
+
+  it('re-reads the exchange when it is pushed or reconnects, never on a timer', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(AppContactChat, { contactId: 'contact-binding' });
+      await screen.findByRole('heading', { name: 'Friday evening' });
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+
+      ws.emit({ type: 'sidebar_conversation_upsert', conversation_id: 'another-conversation' });
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+      mocks.get.mockResolvedValue(answering());
+      ws.emit({ type: 'sidebar_conversation_upsert', conversation_id: 'recipient-conversation' });
+      await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
+      expect(await screen.findByRole('status', { name: 'Working' })).toBeVisible();
+
+      ws.connection('reconnecting');
+      ws.connection('connected');
+      await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(3));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('opens recipient details and navigates back to conversations without exposing agent controls', async () => {

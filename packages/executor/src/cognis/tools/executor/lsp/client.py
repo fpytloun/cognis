@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import os
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import islice
@@ -151,6 +152,7 @@ class LSPClient:
         env: dict[str, str] | None = None,
         init_options: dict[str, Any] | None = None,
         workspace_configuration: dict[str, Any] | None = None,
+        tsserver_request_handler: Callable[[str, Any], Awaitable[Any]] | None = None,
     ) -> None:
         self.server_id = server_id
         self.command = command
@@ -159,6 +161,10 @@ class LSPClient:
         self.env: dict[str, str] = {**os.environ, **(env or {})}
         self.init_options = init_options
         self.workspace_configuration = workspace_configuration
+        # Runs a server's ``tsserver/request`` (command, arguments) on a tsserver
+        # and returns the response body.
+        self._tsserver_request_handler = tsserver_request_handler
+        self._tsserver_tasks: set[asyncio.Task[None]] = set()
 
         self.process: asyncio.subprocess.Process | None = None
         self.server_name: str | None = None
@@ -330,7 +336,7 @@ class LSPClient:
                     await process.wait()
 
         # Cancel background tasks
-        for task in (self._reader_task, self._stderr_task):
+        for task in (self._reader_task, self._stderr_task, *self._tsserver_tasks):
             if task is not None and not task.done():
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -571,6 +577,14 @@ class LSPClient:
         event.clear()
         self._pending_diagnostics.add(uri)
         snapshot = None
+        pull_task: asyncio.Task[None] | None = None
+        if self.capabilities and self.capabilities.get("diagnosticProvider"):
+            # Pull-model servers (TypeScript 7) answer textDocument/diagnostic
+            # and publish nothing; the answer arrives like a notification.
+            pull_task = asyncio.create_task(
+                self._pull_diagnostics(uri, timeout_s=timeout_ms / 1000.0),
+                name=f"lsp-pull-diagnostics-{self.server_id}",
+            )
         if self._matching_snapshot(uri, target_version) is not None:
             # A matching snapshot may arrive between didChange/didSave and the
             # wait setup.  Treat it as an immediate event but still pass
@@ -629,6 +643,10 @@ class LSPClient:
                         break
         finally:
             self._pending_diagnostics.discard(uri)
+            if pull_task is not None and not pull_task.done():
+                pull_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pull_task
 
         duration_ms = int((monotonic() - start) * 1000)
         if snapshot is None:
@@ -831,13 +849,9 @@ class LSPClient:
         if params is not None:
             payload["params"] = params
 
-        await self._send(payload)
-
         try:
+            await self._send(payload)
             response = await asyncio.wait_for(future, timeout=timeout)
-        except TimeoutError:
-            self._pending.pop(request_id, None)
-            raise
         finally:
             self._pending.pop(request_id, None)
 
@@ -857,7 +871,17 @@ class LSPClient:
 
         return response.get("result")
 
-    async def _notify(self, method: str, params: dict[str, Any] | None) -> None:
+    async def execute_command(
+        self, command: str, arguments: list[Any], *, timeout: float = 30.0
+    ) -> Any:
+        """Run ``workspace/executeCommand`` and return its result."""
+        return await self._request(
+            "workspace/executeCommand",
+            {"command": command, "arguments": arguments},
+            timeout=timeout,
+        )
+
+    async def _notify(self, method: str, params: dict[str, Any] | list[Any] | None) -> None:
         """Send a JSON-RPC notification (no response expected)."""
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
@@ -978,6 +1002,42 @@ class LSPClient:
                 asyncio.create_task(self._respond(message["id"], None))
         elif method == "$/progress":
             self._handle_progress(params)
+        elif method == "tsserver/request" and self._tsserver_request_handler is not None:
+            for entry in params if isinstance(params, list) else []:
+                if not isinstance(entry, list) or len(entry) < 2:
+                    continue
+                request_id, command = entry[0], entry[1]
+                arguments = entry[2] if len(entry) > 2 else None
+                if not isinstance(command, str):
+                    continue
+                task = asyncio.create_task(
+                    self._answer_tsserver_request(request_id, command, arguments),
+                    name=f"lsp-tsserver-{self.server_id}",
+                )
+                self._tsserver_tasks.add(task)
+                task.add_done_callback(self._tsserver_tasks.discard)
+
+    async def _answer_tsserver_request(self, request_id: Any, command: str, arguments: Any) -> None:
+        """Answer one ``tsserver/request`` with ``tsserver/response``.
+
+        The server waits for every request it sent, so a failed request is
+        answered with a null body rather than left open.
+        """
+        handler = self._tsserver_request_handler
+        assert handler is not None
+        body: Any = None
+        try:
+            body = await handler(command, arguments)
+        except Exception:
+            logger.debug(
+                "lsp: tsserver request failed",
+                extra={"extra_data": {"server_id": self.server_id, "command": command}},
+                exc_info=True,
+            )
+        if self.is_alive:
+            # The server may exit between the check and the write.
+            with suppress(OSError):
+                await self._notify("tsserver/response", [[request_id, body]])
 
     def _handle_progress(self, params: Any) -> None:
         if not isinstance(params, dict):
@@ -1050,6 +1110,33 @@ class LSPClient:
             section = item.get("section") if isinstance(item, dict) else None
             sections.append(section if isinstance(section, str) else None)
         return sections
+
+    async def _pull_diagnostics(self, uri: str, *, timeout_s: float) -> None:
+        """Request diagnostics for ``uri`` and record them as published."""
+        version = self._document_versions.get(uri)
+        try:
+            report = await self._request(
+                "textDocument/diagnostic",
+                {"textDocument": {"uri": uri}},
+                timeout=timeout_s,
+            )
+        except (TimeoutError, RuntimeError, OSError):
+            logger.debug(
+                "lsp: diagnostic pull failed",
+                extra={"extra_data": {"server_id": self.server_id, "uri": uri}},
+                exc_info=True,
+            )
+            return
+        if not isinstance(report, dict) or report.get("kind") != "full":
+            return
+        items = report.get("items")
+        self._handle_publish_diagnostics(
+            {
+                "uri": uri,
+                "version": version,
+                "diagnostics": items if isinstance(items, list) else [],
+            }
+        )
 
     def _handle_publish_diagnostics(self, params: dict[str, Any]) -> None:
         """Process a ``textDocument/publishDiagnostics`` notification."""

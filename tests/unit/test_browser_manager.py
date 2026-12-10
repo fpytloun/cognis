@@ -1595,7 +1595,7 @@ def test_launch_env_does_not_mutate_process_display(monkeypatch: pytest.MonkeyPa
 async def test_ensure_playwright_ready_restarts_for_new_display(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = BrowserManager(headed_allowed=True)
+    manager = BrowserManager(headed_allowed=True, channel=None)
     stops: list[str] = []
 
     async def _fake_stop(*, headless: bool) -> None:
@@ -1644,7 +1644,7 @@ async def test_ensure_playwright_ready_restarts_for_new_display(
 async def test_ensure_playwright_ready_blocks_restart_with_live_generation_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = BrowserManager(headed_allowed=True)
+    manager = BrowserManager(headed_allowed=True, channel=None)
 
     async def _fake_ensure_playwright_browser(**_: object) -> tuple[bool, str]:
         return True, "available"
@@ -1681,7 +1681,7 @@ async def test_ensure_playwright_ready_blocks_restart_with_live_generation_sessi
 async def test_headed_runtime_can_start_while_headless_session_is_live(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = BrowserManager(headed_allowed=True)
+    manager = BrowserManager(headed_allowed=True, channel=None)
 
     async def _fake_ensure_playwright_browser(**_: object) -> tuple[bool, str]:
         return True, "available"

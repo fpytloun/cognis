@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -74,13 +75,9 @@ def test_office_query_schema_does_not_advertise_unsupported_limit() -> None:
 
 
 def test_office_manifest_is_pinned_and_unknown_versions_are_not_supported() -> None:
-    assert OFFICECLI_CERTIFIED_VERSION == "v1.0.102"
-    assert OFFICECLI_ASSETS["linux-x64"].sha256 == (
-        "d58438a2d701ec68685bb04bb043b546696b1620f141e670eaf438dae5898a66"
-    )
-    assert OFFICECLI_ASSETS["linux-arm64"].sha256 == (
-        "dedca5682cad211df9c75886936b441475cf7840a8bd6974dcbd2278c7f1d1a1"
-    )
+    for key, asset in OFFICECLI_ASSETS.items():
+        assert asset.platform_key == key
+        assert re.fullmatch(r"[0-9a-f]{64}", asset.sha256)
     assert certified_capabilities_for_version("v0.0.0") is None
     assert certified_tool_names("v0.0.0") == set()
     assert "office_patch" in certified_tool_names(OFFICECLI_CERTIFIED_VERSION)
@@ -584,3 +581,30 @@ async def test_executor_configure_exposes_office_runtime_metadata(
     assert metadata["officecli_enabled"] is False
     assert metadata["officecli_auto_install"] is False
     assert metadata["officecli_error"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_office_render_refuses_a_stdout_render_larger_than_the_output_limit(
+    tmp_path: Path,
+) -> None:
+    from cognis.tools.executor.officecli.handlers import handle_office_render
+    from cognis.tools.registry import ToolExecutionContext
+
+    # OfficeCLI prints SVG to stdout; this one is larger than the 256 kB capture limit.
+    fake = tmp_path / "officecli"
+    fake.write_text(
+        "#!/bin/sh\nprintf '<svg>'\nhead -c 300000 /dev/zero | tr '\\0' x\nprintf '</svg>'\n"
+    )
+    fake.chmod(0o755)
+    source = tmp_path / "deck.pptx"
+    source.write_bytes(b"pptx")
+    context = ToolExecutionContext(
+        executor_handle=ExecutorHandle(executor_id="test", executor_type="local"),
+        runtime_metadata={"officecli": {"available": True, "command": str(fake)}},
+    )
+
+    result = await handle_office_render({"source_path": str(source), "render": "svg"}, context)
+
+    assert result.is_error is True
+    assert "exceeds the output size limit" in result.output
+    assert not result.attachments

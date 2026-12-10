@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -56,6 +57,7 @@ from cognis.models.channel import InboundMessage
 from cognis.models.session import ConversationContext
 from cognis.models.tool import ToolResult
 from cognis.store import queries
+from cognis.store.direct_turns import NONTERMINAL_STATUSES
 from cognis.store.models import (
     ChannelContextConsumptionRow,
     ChannelDeliveryOutboxRow,
@@ -146,6 +148,22 @@ def _delivery_lease_active(binding: ManagedChannelBinding, now: datetime) -> boo
         and binding.delivery_lease_expires_at
         and _as_utc(binding.delivery_lease_expires_at) > now
     )
+
+
+async def _drain_pending(
+    session: AsyncSession, binding_id: str, conversation_id: str, inbound_id: str
+) -> bool:
+    """Whether a reply must wait: an older reply is held or a turn has not settled."""
+    older_held = exists().where(
+        ChannelInboundLedgerRow.binding_id == binding_id,
+        ChannelInboundLedgerRow.disposition == "held",
+        ChannelInboundLedgerRow.inbound_id != inbound_id,
+    )
+    unsettled = exists().where(
+        DirectTurnRequestRow.conversation_id == conversation_id,
+        DirectTurnRequestRow.status.in_([status.value for status in NONTERMINAL_STATUSES]),
+    )
+    return bool(await session.scalar(select(or_(older_held, unsettled))))
 
 
 def _truncate_utf8(value: str, max_bytes: int) -> str:
@@ -321,6 +339,12 @@ class ManagedChannelFinalObserver(ManagedConversationTurnObserver):
         self._binding_version = binding_version
         self._owner_epoch = owner_epoch
 
+    async def on_tool_call(self, *_args: Any, **_kwargs: Any) -> None:
+        self._service.notify_participant(self._binding_id)
+
+    async def on_tool_result(self, *_args: Any, **_kwargs: Any) -> None:
+        self._service.notify_participant(self._binding_id)
+
     async def on_turn_complete(self, result: Any) -> None:
         await self._service.enqueue_final(
             binding_id=self._binding_id,
@@ -328,6 +352,7 @@ class ManagedChannelFinalObserver(ManagedConversationTurnObserver):
             owner_epoch=self._owner_epoch,
             result=result,
         )
+        self._service.notify_participant(self._binding_id)
 
     async def on_turn_error(self, _conversation_id: str, error: Any) -> None:
         await self._service.release_after_failure(
@@ -336,6 +361,7 @@ class ManagedChannelFinalObserver(ManagedConversationTurnObserver):
             admitted_owner_epoch=self._owner_epoch,
             reason=str(getattr(error, "message", None) or "managed_channel_turn_failed"),
         )
+        self._service.notify_participant(self._binding_id)
 
 
 class ManagedChannelService:
@@ -352,6 +378,9 @@ class ManagedChannelService:
         self._turn_scheduler = turn_scheduler
         self._notification_service = notification_service
         self._delivery_service: Any | None = None
+        self._participant_notifier: Callable[[str], None] | None = None
+        self._drain_tasks: dict[str, asyncio.Task[None]] = {}
+        self._drain_again: set[str] = set()
         self._group_context_locks: dict[str, asyncio.Lock] = {}
 
     def set_delivery_service(self, delivery_service: Any) -> None:
@@ -359,6 +388,19 @@ class ManagedChannelService:
         setter = getattr(delivery_service, "set_managed_channel_service", None)
         if callable(setter):
             setter(self)
+
+    def set_participant_notifier(self, notifier: Callable[[str], None]) -> None:
+        """Register who tells an in-app participant that their exchange changed.
+
+        The notifier only schedules its signal: turn observers and lifecycle
+        transactions call it inline and must never wait for its I/O.
+        """
+        self._participant_notifier = notifier
+
+    def notify_participant(self, binding_id: str) -> None:
+        """Content-free change signal after a committed change; the view is re-read."""
+        if self._participant_notifier is not None:
+            self._participant_notifier(binding_id)
 
     def observer(
         self,
@@ -572,6 +614,8 @@ class ManagedChannelService:
                     await db.commit()
             if held_token:
                 await self.settle_held_context(held_token, succeeded=admitted)
+        if admitted and prepared is not None:
+            self.notify_participant(prepared[0])
         return None if admitted else cast("TurnError | None", error)
 
     async def terminate_controller_conversation(
@@ -582,7 +626,7 @@ class ManagedChannelService:
             row = await _binding_with_link_id(db, link_id, lock=True)
             if row is None or row[1].owner_epoch != owner_epoch:
                 raise ValueError("Managed channel ownership changed.")
-            _, link = row
+            binding, link = row
             if link.conversation_state == "open":
                 closed = await queries.complete_managed_channel_conversation(
                     db,
@@ -596,10 +640,12 @@ class ManagedChannelService:
                         "A delivery is still settling. Retry termination after it settles."
                     )
             conversation_id = link.target_conversation_id
+            binding_id = binding.binding_id
             await db.commit()
         if self._turn_scheduler is not None:
             # A retry must still cancel a turn if the caller disconnected after the fence committed.
             await self._turn_scheduler.cancel_turn(conversation_id)
+        self.notify_participant(binding_id)
 
     async def prepare_controller_turn(
         self,
@@ -819,6 +865,7 @@ class ManagedChannelService:
                     return True
                 _release_binding(binding, link, state="expired", reason="binding_expired", now=now)
                 await session.commit()
+                self.notify_participant(binding.binding_id)
                 return None
 
             ledger = ChannelInboundLedgerRow(
@@ -881,6 +928,18 @@ class ManagedChannelService:
                 or _delivery_lease_active(binding, now)
             ):
                 await session.commit()
+                return True
+            # The binding goes idle before the finished turn settles its durable request,
+            # possibly on another replica, and older replies may still wait. Hold this one
+            # too and drain in order once the predecessor released.
+            if await _drain_pending(
+                session, binding.binding_id, link.target_conversation_id, ledger.inbound_id
+            ) or (
+                self._turn_scheduler is not None
+                and self._turn_scheduler.has_active_turn(link.target_conversation_id)
+            ):
+                await session.commit()
+                self._drain_after_turn(binding.binding_id, link.target_conversation_id)
                 return True
             binding.state = "processing"
             binding.version += 1
@@ -1422,7 +1481,44 @@ class ManagedChannelService:
         if delivery_id is not None and self._delivery_service is not None:
             self._delivery_service.wake_pending_deliveries()
         if delivery_id is None and not completed:
+            # This runs inside the finishing turn: admit the next reply once it released.
+            await self._drain_when_released(binding_id, link.target_conversation_id)
+
+    async def _drain_when_released(self, binding_id: str, conversation_id: str) -> None:
+        """Drain now when no local turn holds the conversation, otherwise after it ends."""
+        if self._turn_scheduler is not None and self._turn_scheduler.has_active_turn(
+            conversation_id
+        ):
+            self._drain_after_turn(binding_id, conversation_id)
+        else:
             await self.submit_next_held(binding_id)
+
+    def _drain_after_turn(self, binding_id: str, conversation_id: str) -> None:
+        """Admit the next held reply once the conversation's local turn has settled.
+
+        One drain per binding on this replica; a request during it runs it once more.
+        A drain rejected because another replica has not settled yet is retried by
+        that replica's own drain, which every finishing turn schedules.
+        """
+        if binding_id in self._drain_tasks:
+            self._drain_again.add(binding_id)
+            return
+
+        async def drain() -> None:
+            try:
+                while True:
+                    self._drain_again.discard(binding_id)
+                    if self._turn_scheduler is not None:
+                        await self._turn_scheduler.wait_until_turn_released(conversation_id)
+                    await self.submit_next_held(binding_id)
+                    if binding_id not in self._drain_again:
+                        return
+            finally:
+                self._drain_tasks.pop(binding_id, None)
+
+        self._drain_tasks[binding_id] = asyncio.create_task(
+            drain(), name=f"managed-channel-drain:{binding_id}"
+        )
 
     async def complete_pending_delivery(
         self,
@@ -1501,8 +1597,11 @@ class ManagedChannelService:
                     return False
             await session.commit()
             binding_id = binding.binding_id
+            conversation_id = link.target_conversation_id
         if completion is None:
-            await self.submit_next_held(binding_id)
+            # A fast delivery can finish before the answering turn releases its request.
+            await self._drain_when_released(binding_id, conversation_id)
+        self.notify_participant(binding_id)
         return True
 
     async def abandon_pending_delivery(
@@ -1608,6 +1707,8 @@ class ManagedChannelService:
                 reason=reason,
             )
             await session.commit()
+            binding_id = binding.binding_id
+        self.notify_participant(binding_id)
         return True
 
     async def reconcile_pending_deliveries(self) -> int:
@@ -1701,6 +1802,7 @@ class ManagedChannelService:
                         drain = True
                     await session.commit()
                     reconciled += 1
+                    self.notify_participant(binding_id)
                 elif outbox is not None and outbox.status in {"pending", "sending", "failed"}:
                     continue
                 elif outbox is not None and outbox.status == "sent":
@@ -1733,6 +1835,7 @@ class ManagedChannelService:
                         drain = True
                     await session.commit()
                     reconciled += 1
+                    self.notify_participant(binding_id)
                 else:
                     reason = (
                         str(outbox.last_error or "managed_delivery_abandoned")
@@ -1754,6 +1857,7 @@ class ManagedChannelService:
                     await session.commit()
                     drain = False
                     reconciled += 1
+                    self.notify_participant(binding_id)
             if drain:
                 await self.submit_next_held(binding_id)
         return reconciled
@@ -1927,7 +2031,9 @@ class ManagedChannelService:
                 or locked_binding is None
                 or locked_link is None
                 or locked_inbound is None
-                or locked_binding.state != "delivery_sent"
+                # The same drainable states the selection above accepted; a turn with
+                # nothing to deliver settles to waiting_external, not delivery_sent.
+                or locked_binding.state not in {"waiting_external", "delivery_sent"}
                 or locked_binding.version != prepared_version
                 or locked_link.owner_epoch != owner_epoch
                 or locked_link.conversation_state != "open"
@@ -1985,7 +2091,10 @@ class ManagedChannelService:
         except Exception:
             logger.exception("Managed FIFO admission failed for binding %s", binding_id)
             return False
-        return submit_error is None
+        if submit_error is not None:
+            return False
+        self.notify_participant(binding_id)
+        return True
 
     async def release_after_failure(
         self,
@@ -2277,14 +2386,53 @@ class ManagedChannelService:
                 link.active_turn_id = None
                 link.updated_at = current
                 recoverable_bindings.append(binding.binding_id)
+            # An idle exchange can keep held replies when the replica that finished its
+            # last turn stopped before its post-settlement drain ran.
+            stranded = list(
+                (
+                    await session.execute(
+                        select(
+                            ManagedChannelBinding.binding_id,
+                            ManagedConversationLink.target_conversation_id,
+                        )
+                        .join(
+                            ManagedConversationLink,
+                            ManagedConversationLink.link_id == ManagedChannelBinding.link_id,
+                        )
+                        .where(
+                            ManagedChannelBinding.state == "waiting_external",
+                            ManagedChannelBinding.active_route_key.is_not(None),
+                            ManagedConversationLink.conversation_state == "open",
+                            ManagedConversationLink.turn_state == "idle",
+                            exists().where(
+                                ChannelInboundLedgerRow.binding_id
+                                == ManagedChannelBinding.binding_id,
+                                ChannelInboundLedgerRow.disposition == "held",
+                            ),
+                            ~exists().where(
+                                DirectTurnRequestRow.conversation_id
+                                == ManagedConversationLink.target_conversation_id,
+                                DirectTurnRequestRow.status.in_(
+                                    [status.value for status in NONTERMINAL_STATUSES]
+                                ),
+                            ),
+                        )
+                    )
+                ).all()
+            )
             await session.commit()
         for binding_id in recoverable_bindings:
             await self.submit_next_held(binding_id)
+            self.notify_participant(binding_id)
+        for binding_id, conversation_id in stranded:
+            await self._drain_when_released(binding_id, conversation_id)
+            self.notify_participant(binding_id)
         return (
             delivery_reconciliations
             + len(rows)
             + len(resuming_signal_refs)
             + len(recoverable_bindings)
+            + len(stranded)
         )
 
     async def expire_bindings(self, *, now: datetime | None = None, limit: int = 100) -> int:
@@ -2311,7 +2459,7 @@ class ManagedChannelService:
                 .scalars()
                 .all()
             )
-            expired = 0
+            expired_ids: list[str] = []
             for binding_id in binding_ids:
                 joined = await _binding_with_link(session, binding_id, lock=True)
                 if joined is None:
@@ -2332,9 +2480,11 @@ class ManagedChannelService:
                     actor={"type": "maintenance", "action": "expire"},
                 )
                 if audit is not None:
-                    expired += 1
+                    expired_ids.append(binding_id)
             await session.commit()
-        return expired
+        for binding_id in expired_ids:
+            self.notify_participant(binding_id)
+        return len(expired_ids)
 
     async def recover_expired_delivery_failure(
         self,
