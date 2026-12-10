@@ -13,14 +13,19 @@ available at [cognisrun/homebrew-tap](https://github.com/cognisrun/homebrew-tap)
 The `cognis-executor` formula installs from published, immutable macOS assets:
 
 ```bash
-brew tap fpytloun/tap
-brew install cognis-executor
+brew tap cognisrun/tap
+brew install cognisrun/tap/cognis-executor
 cognis-executor configure
-brew services start cognis-executor
+brew services start cognisrun/tap/cognis-executor
 ```
 
 For development, use the public GitHub checkout or the local immutable-asset
 flow below.
+
+Existing installations from `fpytloun/tap` can continue to upgrade through
+that tap. If you use the macOS companion 0.22.0 to manage the executor service,
+keep using `fpytloun/tap`. For a new executor from `cognisrun/tap`, use the
+command-line service controls above.
 
 ## Configure and operate
 

@@ -113,9 +113,9 @@ creates a private executor and connection code for you. Copy the command into
 your terminal and paste the code when asked. Tokens stay separate from the
 script so they are not embedded in shell history.
 
-- **macOS:** native Homebrew path: `brew tap fpytloun/tap`,
-  `brew install cognis-executor`, interactive `cognis-executor configure`,
-  `doctor --test-connection`, and `brew services start cognis-executor`.
+- **macOS:** native Homebrew path: `brew tap cognisrun/tap`,
+  `brew install cognisrun/tap/cognis-executor`, interactive `cognis-executor configure`,
+  `doctor --test-connection`, and `brew services start cognisrun/tap/cognis-executor`.
   Install Homebrew first if needed; run without sudo. Configuration persists.
   Grant macOS filesystem/browser permissions only as required.
 - **Docker:** public `ghcr.io/cognisrun/cognis-executor` image, restart policy,

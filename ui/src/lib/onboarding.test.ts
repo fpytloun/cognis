@@ -8,7 +8,9 @@ import type { ExecutorConfig, LLMProvider, ModelEntry, ModelRouting, Skill } fro
 describe('first-run resources', () => {
   it('uses the public Homebrew tap, persistent configure, doctor, and user service', () => {
     const script = executorInstallCommands('macos', 'https://cognis.localhost');
-    expect(script).toContain('brew tap fpytloun/tap');
+    expect(script).toContain('brew tap cognisrun/tap');
+    expect(script).toContain('brew install cognisrun/tap/cognis-executor');
+    expect(script).toContain('brew services start cognisrun/tap/cognis-executor');
     expect(script).toContain("configure --controller-url 'wss://cognis.localhost/api/executor/ws'");
     expect(script).toContain('doctor --test-connection');
     expect(script).not.toContain('--token');

@@ -60,11 +60,11 @@ export function executorWebsocketUrl(origin: string): string {
 export function executorInstallCommands(platform: string, origin: string): string {
   const url = executorWebsocketUrl(origin);
   if (platform === 'macos') {
-    return `brew tap fpytloun/tap
-brew install cognis-executor
+    return `brew tap cognisrun/tap
+brew install cognisrun/tap/cognis-executor
 cognis-executor configure --controller-url ${shellQuote(url)}
 cognis-executor doctor --test-connection
-brew services start cognis-executor
+brew services start cognisrun/tap/cognis-executor
 cognis-executor status`;
   }
   const connection = `printf 'Paste executor token: '

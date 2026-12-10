@@ -208,7 +208,7 @@ The important rule is simple: **the controller decides, executors do**. Even loc
 
 - **Python (3.12+):** Run `pip install cognis-controller "cognis-executor[full]"`, or use `uvx cognis-controller` and `uvx --from 'cognis-executor[full]' cognis-executor`. See [Deployment](docs/guide/deployment.md) for companion services and [Executors](docs/guide/executors.md) for connection options.
 - **Published Docker images:** `ghcr.io/cognisrun/cognis` ships the controller and UI; `ghcr.io/cognisrun/cognis-executor` runs as a separate executor. See [Deployment](docs/guide/deployment.md) and [High Availability](docs/guide/high-availability.md).
-- **macOS executor:** Run `brew install fpytloun/tap/cognis-executor`, `cognis-executor configure` and `cognis-executor start`. The executor uses system Google Chrome and runs as a per-user launchd service; see the [macOS executor guide](docs/guide/macos-executor.md).
+- **macOS executor:** Run `brew install cognisrun/tap/cognis-executor`, `cognis-executor configure` and `cognis-executor start`. The executor uses system Google Chrome and runs as a per-user launchd service; see the [macOS executor guide](docs/guide/macos-executor.md).
 
 ## Features
 

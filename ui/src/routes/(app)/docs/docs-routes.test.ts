@@ -22,7 +22,7 @@ describe('docs routes', () => {
     expect(doc?.title).toBe('Getting Started');
     expect(doc?.content).toContain('deploy → account → models → executor → XO → first chat');
     expect(doc?.content).toContain('Image generation is optional but recommended');
-    expect(doc?.content).toContain('brew tap fpytloun/tap');
+    expect(doc?.content).toContain('brew tap cognisrun/tap');
     expect(await getRelatedDocs(doc!)).not.toHaveLength(0);
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
