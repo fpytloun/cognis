@@ -100,6 +100,7 @@ final class WorkspaceApplicationTests: XCTestCase {
         var held: [(BundleWebView, [String: Any])] = []
         var commands: [(String, Int)] = []
         var mainResults: [Int] = []
+        var mainOwnerReady = false
         let root: URL
         let profile: ServerProfile
         let fixture: String
@@ -120,6 +121,7 @@ final class WorkspaceApplicationTests: XCTestCase {
                 guard let self, let host, case .workspace(let frame) = message else { return }
                 if frame.kind == "command" { self.commands.append((host.generation, frame.id)) }
                 if host === self.main && frame.kind == "result" { self.mainResults.append(frame.id) }
+                if host === self.main && frame.kind == "projection" { self.mainOwnerReady = true }
                 let recipients = self.relay?.route(frame, source: host.generation,
                     documents: Set(self.hosts.map(\.generation))) {
                         for secondary in self.hosts.dropFirst() { secondary.send(["type": "workspace-reset"]) }
@@ -190,7 +192,12 @@ final class WorkspaceApplicationTests: XCTestCase {
         let main = session.main
         try await awaitText(main, "auth-state", containing: "authenticated", readiness: true)
         try await awaitText(main, "workspace-state", containing: "owner@workspace.invalid", readiness: true)
-        // Public execute control confirms the runtime owner is installed first.
+        // Authentication can render before the owner validates its IndexedDB lease.
+        for _ in 0..<150 {
+            if session.mainOwnerReady { break }
+            try await poll()
+        }
+        XCTAssertTrue(session.mainOwnerReady, "Main must publish a projection before accepting commands")
         try await click(main, "select-first")
         try await awaitText(main, "workspace-result", containing: "missing-selection", readiness: true)
         try await click(main, "binding-seed")
