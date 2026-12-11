@@ -31,6 +31,7 @@ from cognis import json_codec as json
 from cognis.core.svg_sanitizer import sanitize_svg
 from cognis.rendering.chart_colors import SERIES_COLORS_KEY, SeriesColor
 from cognis.rendering.rich_pages import LIVE_BLOCK_STATIC_NOTES, live_block_static_note
+from cognis.rendering.rich_video import parse_video_source, video_empty_note, video_link_label
 from cognis.rendering.rich_visuals import (
     DEFAULT_CHART_WIDTH,
     RICH_ICON_SYMBOLS,
@@ -60,7 +61,7 @@ from cognis.rendering.value_format import (
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v33"
+RENDERER_VERSION = "standalone-deliverable-v34"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
@@ -1646,6 +1647,8 @@ def _render_block_content(
             number=number,
             context=context,
         )
+    if block_type == "video":
+        return _render_video(block, heading=heading, context=context)
     if block_type == "divider":
         return f'<section class="block block-divider"><hr>{child_html}</section>'
     if block_type == "custom":
@@ -2959,6 +2962,32 @@ def _render_figure(
         f"{source_line}"
         f"{child_html}</figure>"
     )
+
+
+def _render_video(
+    block: dict[str, Any], *, heading: str, context: PublicationContext | None
+) -> str:
+    """Exports never embed a player: the thumbnail, if given, and a link to the video."""
+    language = context.language if context else None
+    source = parse_video_source(block.get("video"))
+    start = block.get("start")
+    # An explicit 0 plays from the beginning even when the URL has a t=.
+    start = start if type(start) is int and start >= 0 else None
+    if source is None:
+        body = f'<p class="action-note">{html.escape(video_empty_note(language))}</p>'
+    else:
+        url = html.escape(source.watch_url(start), quote=True)
+        body = (
+            f"{_render_card_media(block, context=context)}"
+            f'<p class="video-link"><a href="{url}">'
+            f"{html.escape(video_link_label(source, language))}</a>"
+            f' <span class="video-url">{url}</span></p>'
+        )
+    caption = block.get("caption")
+    caption_html = (
+        _markdown_to_html(caption) if isinstance(caption, str) and caption.strip() else ""
+    )
+    return f'<section class="block block-video">{heading}{body}{caption_html}</section>'
 
 
 def _eyebrow(block: dict[str, Any]) -> str:
@@ -4424,6 +4453,8 @@ td.emphasis-muted { color: var(--muted); }
 .accordion-item[open] summary { margin-bottom: .55rem; }
 .block-figure { margin-right: 0; margin-left: 0; }
 .block-figure img { display: block; margin: 0 auto; }
+.block-video .card-media img { display: block; width: 100%; max-width: 42rem; height: auto; border-radius: 6px; }
+.block-video .video-url { display: block; color: var(--muted); font-size: var(--rich-fs-xs); overflow-wrap: anywhere; }
 .block-figure figcaption, caption { margin-top: .45rem; color: var(--muted); font-size: var(--rich-fs-sm); line-height: var(--rich-lh-relaxed); text-align: left; }
 .block-figure figcaption, .block-figure .figure-source { margin-top: .3rem; text-align: center; }
 .block-figure figcaption strong, caption strong { color: var(--heading-detail); }

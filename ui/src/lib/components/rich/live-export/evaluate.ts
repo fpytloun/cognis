@@ -397,19 +397,50 @@ async function evaluateBlock(
       if ((typeof detail === 'number' || typeof detail === 'string') && !('delta_detail' in block)) fields.delta_detail = detail;
     }
   }
+  if (type === 'data_table' && Array.isArray(fields.rows)) fields.rows = projectRows(block, fields.rows);
   if (typeof block.row_key === 'string' && Array.isArray(fields.rows)) {
     const keys = (fields.rows as Record<string, unknown>[]).map(row => row[block.row_key as string]);
     if (new Set(keys).size !== keys.length || keys.some(key => typeof key !== 'string' && !(typeof key === 'number' && Number.isInteger(key)))) {
       throw new Error('row keys must be unique strings or integers');
     }
   }
-  if (type === 'metric' && Object.entries(fields).some(([key, value]) => key !== 'sparkline' && value !== null && !isScalar(value))) {
+  const companions = new Set(['delta', 'tone', 'delta_detail', 'sparkline']);
+  const emptyKeys = new Set(Object.entries(fields).filter(([key, value]) => !(type === 'metric' && companions.has(key))
+    && (value === null || value === '' || (Array.isArray(value) && value.length === 0))).map(([key]) => key));
+  if (type === 'metric' && Object.entries(fields).some(([key, value]) => key !== 'sparkline' && !emptyKeys.has(key) && value !== null && !isScalar(value))) {
     throw new Error('metric fields must be scalar');
   }
-  const companions = new Set(['delta', 'tone', 'delta_detail', 'sparkline']);
-  const empty = Object.entries(fields).some(([key, value]) => !(type === 'metric' && companions.has(key))
-    && (value === null || (Array.isArray(value) && value.length === 0)));
+  const empty = emptyKeys.size > 0;
   return { status: empty ? 'empty' : 'fresh', fields, error: null, source_time: null };
+}
+
+/** `_project_rows`: keep the row fields a data_table declares or references. */
+function projectRows(block: Block, rows: unknown[]): unknown[] {
+  if (!Array.isArray(block.columns)) return rows;
+  // Column keys as the viewers resolve them (`tableColumns`: key, id or label as
+  // text); the viewer drops a column whose key is empty.
+  const keep = new Set<unknown>([block.row_key]);
+  for (const column of block.columns as unknown[]) {
+    if (typeof column === 'string' && column) keep.add(column);
+    if (!column || typeof column !== 'object') continue;
+    const { key, id, label, link } = column as Block;
+    const resolved = String(key ?? id ?? label ?? '');
+    if (!resolved) continue;
+    keep.add(resolved);
+    if (link && typeof link === 'object') keep.add((link as Block).value);
+  }
+  for (const rowAction of Array.isArray(block.row_actions) ? block.row_actions as unknown[] : []) {
+    if (!rowAction || typeof rowAction !== 'object') continue;
+    const { inputs, when } = rowAction as Block;
+    if (inputs && typeof inputs === 'object') {
+      for (const column of Object.values(inputs)) keep.add(column).add(`${String(column)}_crop`);
+    }
+    if (when && typeof when === 'object') keep.add((when as Block).column);
+  }
+  return rows.map(row => row && typeof row === 'object' && !Array.isArray(row)
+    // A `values` array holds the row's positional cells.
+    ? Object.fromEntries(Object.entries(row).filter(([key, value]) => keep.has(key) || (key === 'values' && Array.isArray(value))))
+    : row);
 }
 
 /** `resolve_table_images` for the evaluated blocks, with the media granted at export. */

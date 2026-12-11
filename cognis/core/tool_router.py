@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from time import monotonic, perf_counter
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 from prometheus_client import Counter
@@ -169,6 +169,9 @@ from cognis.tools.executor.definitions import PYTHON_EXECUTE_ACTIVE_TIMEOUT_SECO
 from cognis.tools.introspection import validate_available_tool_call_with_context
 from cognis.tools.native_validation import NativeValidationContext
 from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegistry
+
+if TYPE_CHECKING:
+    from cognis.core.rich_actions import RichActions
 
 TOOL_ROUTE_DECISIONS = Counter(
     "cognis_tool_route_decisions_total",
@@ -1495,12 +1498,19 @@ class ToolRouter:
     _feedback_agents: FeedbackAgents | None = None
     _comment_sharing: PublicFeedback | None = None
     _content_tools: ContentTools | None = None
+    _rich_actions: RichActions | None = None
 
     def configure_content_tools(self, tools: ContentTools) -> None:
         """Bind the Trash and storage services behind the content lifecycle tools."""
         if self._content_tools is not None:
             raise RuntimeError("Content tools already configured")
         self._content_tools = tools
+
+    def configure_rich_actions(self, actions: RichActions) -> None:
+        """Bind the action admission behind deliverable_action_run/get."""
+        if self._rich_actions is not None:
+            raise RuntimeError("Rich actions already configured")
+        self._rich_actions = actions
 
     def configure_feedback_tools(
         self, agents: FeedbackAgents, *, sharing: PublicFeedback | None = None
@@ -2083,7 +2093,7 @@ class ToolRouter:
                 return self._sanitize_result(
                     tool_call.name,
                     ToolResult(
-                        output=decision.reasoning or "This change to Trash requires approval.",
+                        output=decision.reasoning or "This change requires approval.",
                         is_error=True,
                         metadata={"evaluation": _evaluation_metadata(decision)},
                     ),
@@ -2111,6 +2121,7 @@ class ToolRouter:
                 comment_sharing=self._comment_sharing,
                 comment_actor_email=current_user_email.get() or session.user_email,
                 content_tools=self._content_tools,
+                rich_actions=self._rich_actions,
                 write_participant=feedback_write,
                 source_tool_call_id=cid,
                 llm=self.llm,

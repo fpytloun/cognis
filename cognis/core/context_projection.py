@@ -796,6 +796,7 @@ _LATEST_STATE_NOTICE_SOURCES = frozenset(
         "non_primary_executor_reminder",
         "orchestration_capability_guidance",
         "routing_reminder",
+        "shell_file_inspection_hint",
         "todo_freshness_reminder",
         "todos_reminder",
     }

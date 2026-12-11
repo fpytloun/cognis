@@ -643,13 +643,29 @@ class RichDataService:
                         block.source_time = last.source_time
                 blocks[path] = block
             if strict:
-                for path, block in blocks.items():
-                    if block.status in {"failed", "stale", "unavailable"}:
-                        raise RichPayloadValidationError(
-                            reason="rich_binding_failed",
-                            path=path,
-                            expected="binding that evaluates to the concrete field contract",
-                        )
+                # The author's write: name every failed block and the evaluator's reason,
+                # such as a forbidden construct or an undefined value.
+                issues = [
+                    {
+                        "reason": "rich_binding_failed",
+                        "path": path,
+                        "expected": "binding that evaluates to the concrete field contract"
+                        + (
+                            f" (evaluation failed: {block.diagnostic[:300]})"
+                            if block.diagnostic
+                            else ""
+                        ),
+                    }
+                    for path, block in blocks.items()
+                    if block.status in {"failed", "stale", "unavailable"}
+                ]
+                if issues:
+                    raise RichPayloadValidationError(
+                        reason="rich_binding_failed",
+                        path=issues[0]["path"],
+                        expected=issues[0]["expected"],
+                        issues=issues,
+                    )
             response = DeliverableDataResponse(
                 deliverable_id=row.deliverable_id,
                 source_vector=vector,

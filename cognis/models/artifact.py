@@ -19,6 +19,8 @@ RESERVED_ARTIFACT_PURPOSES = frozenset(
         "channel_input",
         "chat_input",
         "conversation_deliverable",
+        # Holds a document's evaluated data: stays in that document's project.
+        "custom_preview",
         "knowledgebase_document",
         "speech_script",
         "tool_artifact",

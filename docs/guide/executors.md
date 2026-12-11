@@ -4,16 +4,19 @@ Executors are the part of Cognis that perform tool execution. The controller dec
 
 ## Durable execution receipts
 
-Upgraded WebSocket executors commit private execution receipts before invoking
-tools and before returning terminal results. The journal lives under the
-executor data directory at `receipts/<controller-and-executor-hash>/calls.sqlite3`.
-Preserve that directory across process and container replacement; an ephemeral
-container filesystem cannot provide process-replacement recovery.
+Upgraded WebSocket executors record a small acceptance marker (call ID, payload
+fingerprint and scope, never arguments or results) before invoking a tool. A
+result is stored only when its delivery may have failed: the send failed, or
+the connection closed within the keepalive window after the send. The journal
+lives under the executor data directory at
+`receipts/<controller-and-executor-hash>/dead_letters.sqlite3`. Preserve that
+directory across process and container replacement; an ephemeral container
+filesystem cannot provide process-replacement recovery.
 
-Results can be fetched after an executor process restart. Acceptance without a
-terminal result remains indeterminate: a receipt cannot prove whether an
-external mutation finished immediately before a crash. Never delete the journal
-as a recovery shortcut.
+After an executor process restart, the controller can fetch stored results.
+A call that was accepted but has no stored result is indeterminate: the
+executor cannot prove whether an external mutation finished, so the controller
+never replays it. Never delete the journal as a recovery shortcut.
 
 Agent run steps receive an explicit unknown-outcome result when a mutation cannot
 be recovered. The agent must inspect the affected files or external state on the
@@ -24,37 +27,31 @@ Temporary disconnection and still-running calls continue waiting for recovery.
 Deterministic workflow steps pause for explicit reconciliation because they have
 no agent to inspect the effects.
 
-Unacknowledged receipts are not evicted. After the controller acknowledges durable
-canonical settlement, results are cached for up to fourteen days. Under admission
-pressure, the oldest acknowledged payloads can be reclaimed earlier. Permanent
-deduplication records remain and prevent re-execution; these records do not consume
-the retained-call admission quota. Reclaimed results report
-`terminal_result_unavailable`, never permission to replay.
+The controller acknowledges a call after it has recorded the result, which
+deletes any stored result. Unacknowledged stored results expire after 24 hours,
+and acceptance markers after seven days, except unacknowledged markers of the
+running process; an hourly sweep removes them. Stored results are capped at 256 MiB in
+total; the oldest are evicted first, and a single result over 16 MiB is not
+stored. A call whose result expired, was evicted or was too large to store
+reports `indeterminate` or `terminal_result_unavailable`, never permission to
+replay. The journal uses SQLite WAL with `synchronous=NORMAL`, so an accepted
+call costs one small write without fsync, and incremental vacuum returns freed
+space to the filesystem.
 
-The defaults are a 1 GiB payload admission budget and 100,000 retained calls,
-with 2 MiB reserved for each unfinished call plus the proposed admission.
-These are logical admission budgets, not hard SQLite file-size limits: accepted
-results may be larger than their reservation, tombstones remain, and freed pages
-are reused without shrinking the file. If unacknowledged evidence alone exhausts
-a budget, new execution stops instead of discarding that evidence. Increasing a
-limit provides headroom but does not settle unresolved calls.
+Admission errors and executor logs distinguish `sqlite`, `filesystem` and
+`identity_conflict`, with a storage error code when available. Stored results
+may contain sensitive data and must not be copied into logs or public
+diagnostics. Permissions are restricted to the executor user. Acknowledgement is
+a settlement hint, not a claim of generic exactly-once external effects.
 
-Set `COGNIS_EXECUTOR_RECEIPT_MAX_BYTES` (integer bytes, minimum 2097152) and
-`COGNIS_EXECUTOR_RECEIPT_MAX_CALLS` (positive integer) in the executor service
-environment to override the defaults, then restart the executor. Invalid limits
-fail startup. Admission errors and executor logs distinguish `capacity`, `sqlite`,
-`filesystem`, and `identity_conflict`, with numeric usage/limit evidence for
-capacity failures and a storage error code when available. This distinguishes
-the journal quota from filesystem free space. Monitor
-the executor data volume and investigate admission errors; result envelopes may
-contain sensitive data and must not be copied into logs or public diagnostics.
-Permissions are restricted to the executor user. Acknowledgement is a settlement
-hint, not a claim of generic exactly-once external effects.
-
-The executor journal owns reclamation and admission in one SQLite write
-transaction. Controller acknowledgments still occur only after canonical result
-settlement; neither reclamation nor capacity errors retry tool execution. This
-uses the existing private journal format and requires no Cognis database migration.
+Stop the old executor before upgrading. On first start, the new executor copies
+acceptance markers and completed, unacknowledged results from `calls.sqlite3`
+before removing the old journal. The controller can fetch and acknowledge those
+results without repeating the calls. Imported results get 24 hours from import
+to settle and are not evicted to make room for new dead letters. Allow space for
+both journals during migration. If the copy fails, the executor keeps the old
+journal and refuses new calls until it can recover the acceptance evidence.
+This requires no Cognis database migration.
 
 Upgrade both controller and executor to enable durable receipts. Older executors
 retain same-process reconnect recovery; their mutations cannot be safely

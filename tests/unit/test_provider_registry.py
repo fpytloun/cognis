@@ -88,6 +88,7 @@ def _test_config(tmp_path: Path, database_url: str) -> CognisConfig:
         knowledgebase_vector_backend="disabled",
         knowledgebase_qdrant_url="http://localhost:6333",
         knowledgebase_qdrant_api_key="",
+        knowledgebase_qdrant_path="",
         knowledgebase_qdrant_collection="cognis_knowledgebase_chunks",
         knowledgebase_index_poll_interval_seconds=5,
         knowledgebase_max_artifact_size_bytes=50 * 1024 * 1024,

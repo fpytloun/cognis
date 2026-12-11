@@ -313,5 +313,20 @@ def standalone_ui_build(tmp_path, monkeypatch):
         ),
         encoding="utf-8",
     )
+    # The single-file publication build is a separate Vite output with its own manifest.
+    offline_dir = build_dir / "offline"
+    (offline_dir / ".vite").mkdir(parents=True)
+    (offline_dir / "assets").mkdir()
+    (offline_dir / "assets" / "standalone-Test0001.js").write_text("void 0;", encoding="utf-8")
+    (offline_dir / "assets" / "style-Test0001.css").write_text(":root{}", encoding="utf-8")
+    (offline_dir / ".vite" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "src/standalone.ts": {"file": "assets/standalone-Test0001.js", "isEntry": True},
+                "style.css": {"file": "assets/style-Test0001.css"},
+            }
+        ),
+        encoding="utf-8",
+    )
     monkeypatch.setattr("cognis.ui_assets.resolve_standalone_build_dir", lambda: build_dir)
     return build_dir

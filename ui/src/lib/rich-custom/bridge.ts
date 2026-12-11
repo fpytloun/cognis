@@ -31,6 +31,8 @@ export interface CustomFrameHost {
   /** `activated` is the viewer's transient user activation when the request arrived. */
   runAction(name: string, inputs: Record<string, unknown>, activated: boolean,
     progress: (run: CustomFrameRun) => void): Promise<CustomFrameRun>;
+  /** Open a declared external link in a new tab; `activated` as for `runAction`. */
+  openLink(url: string, activated: boolean): void;
   error(message: string): void;
   /** The block tried to navigate; the shell refused it and removed the block. */
   navigated(): void;
@@ -73,6 +75,19 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
       case 'set_params':
         host.setParams(message.params).then(() => reply(message.request, true, null), error => reply(message.request, false, reason(error)));
         return;
+      case 'open_link': {
+        // As for run_action, and the host consumes it. The shell's own activation proves the
+        // gesture happened inside the view, not in the viewer (e.g. a Tab into the frame).
+        const activated = message.activated && (navigator.userActivation?.isActive ?? false)
+          && document.activeElement === frame;
+        try {
+          host.openLink(message.url, activated);
+          reply(message.request, true, null);
+        } catch (error) {
+          reply(message.request, false, reason(error));
+        }
+        return;
+      }
       case 'run_action': {
         // Read activation now; it is transient. A click elsewhere in the viewer also
         // activates the page, so the gesture must have moved focus into this frame

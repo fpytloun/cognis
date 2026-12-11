@@ -12,7 +12,7 @@ function setup(overrides: Partial<CustomFrameHost> = {}) {
     source: '<p>view</p>', libraries: [], actions: {},
     state: () => ({ data: { total: 1 }, params: { process: 'All' }, status: 'fresh', error: null, can_act: true }),
     theme: () => ({ mode: 'dark', tokens: { '--cognis-text': 'rgb(1, 2, 3)' }, series: [] }),
-    resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(),
+    resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(), openLink: vi.fn(),
     runAction: vi.fn(async () => ({ status: 'running' as const, run_id: 'run_1', error: null })),
     ...overrides,
   };
@@ -79,6 +79,21 @@ describe('custom frame bridge', () => {
     expect(host.setParams).not.toHaveBeenCalled();
     for (let index = 0; index < 100; index++) send({ channel: CUSTOM_CHANNEL, instance, type: 'resize', height: 100 + index });
     expect((host.resize as ReturnType<typeof vi.fn>).mock.calls.length).toBeLessThan(60);
+  });
+
+  it('passes link requests with their activation and replies with the outcome', async () => {
+    const openLink = vi.fn((url: string, activated: boolean) => {
+      if (!activated) throw new Error('Open links from a click or key press inside the view.');
+    });
+    const context = setup({ openLink });
+    context.send({ channel: CUSTOM_CHANNEL, type: 'ready' });
+    const instance = context.posted[0].instance as string;
+    context.send({ channel: CUSTOM_CHANNEL, instance, type: 'open_link', request: 7, url: 'https://kofio.cz/', activated: true });
+    // jsdom has no user activation, so the request arrives without a gesture.
+    expect(openLink).toHaveBeenCalledWith('https://kofio.cz/', false);
+    expect(context.posted.at(-1)).toMatchObject({
+      type: 'reply', request: 7, ok: false, error: 'Open links from a click or key press inside the view.',
+    });
   });
 
   it('pushes only changed state and stops after dispose', async () => {

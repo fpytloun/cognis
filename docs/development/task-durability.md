@@ -37,27 +37,32 @@ including controller calls such as `step_complete`, without retiring unresolved
 siblings. Executor rejection after successful admission also commits a terminal
 receipt through the identity-bound execution-result writer.
 
-The executor owns its local SQLite receipt journal. Each admission transaction
-commits a payload fingerprint and scope before effects. Each terminal envelope
-is committed before transport. The original process identity remains in the
-receipt after restart. An authenticated controller may trust a durable terminal
-receipt from a replacement process only when its original accepting identity
-matches the dispatch descriptor. Legacy executors must still match the live
-process identity; this compatibility path is required during rolling upgrades.
+The executor owns its local SQLite receipt journal. Each admission commits a
+payload fingerprint and scope before effects, so a replacement process never
+answers `unknown` (which the controller treats as never run) for an accepted
+call. Results are not journaled on the happy path: the accepting process keeps
+them in memory, and the journal stores one only as a dead letter when its send
+fails or the connection closes within the keepalive window after the send. The
+original process identity remains in the receipt after restart. An
+authenticated controller may trust a durable terminal receipt from a
+replacement process only when its original accepting identity matches the
+dispatch descriptor. Legacy executors must still match the live process
+identity; this compatibility path is required during rolling upgrades.
 
-Journal I/O is offloaded from the event loop. Transactions end before transport
-and tool execution. Acceptance is immutable and duplicate payload conflicts
-are rejected. Unacknowledged evidence is never evicted; admission applies
-backpressure. Settlement hints are idempotent. Payload reclamation has a
-fourteen-day grace and keeps non-replayable identity tombstones. This is not an
-Intaris replacement or a generic exactly-once guarantee: an executor can die
-between an external mutation and recording its result.
+Journal I/O runs on one dedicated thread with one connection (WAL,
+`synchronous=NORMAL`), off the event loop. Acceptance is immutable and
+duplicate payload conflicts are rejected. Settlement hints are idempotent and
+delete stored results. Stored results expire after 24 hours and are capped at
+256 MiB, oldest first; acceptance markers expire after seven days. An expired
+or evicted result reports an indeterminate outcome, never permission to replay.
+This is not an Intaris replacement or a generic exactly-once guarantee: an
+executor can die between an external mutation and delivering its result.
 
 Fault tests distinguish controller shutdown, hard ownership loss, explicit
 task cancellation, socket reconnect and executor process replacement. Assert
 no early occurrence consumption, no mutation replay on uncertain evidence,
 capacity-free infrastructure waiting, unchanged task/attempt identities,
-settlement idempotency, scope binding and journal pressure behavior.
+settlement idempotency, scope binding and dead-letter expiry and cap behavior.
 
 ## Workflow-owned continuations
 

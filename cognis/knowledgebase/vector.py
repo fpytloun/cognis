@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import re
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -69,6 +71,7 @@ class KnowledgebaseVectorBackend(Protocol):
     async def delete(
         self, *, point_ids: list[str] | None = None, filters: dict[str, Any] | None = None
     ) -> None: ...
+    async def close(self) -> None: ...
 
 
 class DisabledVectorBackend:
@@ -98,16 +101,33 @@ class DisabledVectorBackend:
     ) -> None:
         return None
 
+    async def close(self) -> None:
+        return None
+
 
 class QdrantVectorBackend:
+    """Qdrant hybrid backend against a server (``url``) or embedded (``path``).
+
+    With ``path`` the backend uses qdrant-client's local mode: no server, and
+    one process owns the directory through an exclusive file lock. Local-mode
+    calls are synchronous, so they run one at a time on a dedicated worker
+    thread to keep the event loop free.
+    """
+
     name = "qdrant"
 
-    def __init__(self, *, url: str, api_key: str, collection: str) -> None:
+    def __init__(self, *, url: str, api_key: str, collection: str, path: str = "") -> None:
         self._url = url
         self._api_key = api_key or None
+        self._path = path or None
         self._collection = collection
         self._client: Any | None = None
         self._vector_size: int | None = None
+        self._local_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="kb-qdrant-local")
+            if self._path
+            else None
+        )
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -119,16 +139,45 @@ class QdrantVectorBackend:
         self._client = AsyncQdrantClient(url=self._url, api_key=self._api_key)
         return self._client
 
+    def _call_local(self, method: str, kwargs: dict[str, Any]) -> Any:
+        # Runs on the single worker thread, which also opens the client: opening
+        # loads the collections and takes the directory lock.
+        if self._client is None:
+            try:
+                from qdrant_client import QdrantClient
+            except ImportError as exc:  # pragma: no cover - depends on optional extra
+                raise RuntimeError("qdrant-client is not installed") from exc
+            self._client = QdrantClient(path=self._path)
+        return getattr(self._client, method)(**kwargs)
+
+    async def _call(self, method: str, **kwargs: Any) -> Any:
+        if self._local_executor is None:
+            return await getattr(self._get_client(), method)(**kwargs)
+        return await asyncio.get_running_loop().run_in_executor(
+            self._local_executor, self._call_local, method, kwargs
+        )
+
+    async def close(self) -> None:
+        """Release the embedded store and its directory lock; no-op for a server."""
+        if self._local_executor is None:
+            return
+        if self._client is not None:
+            await asyncio.get_running_loop().run_in_executor(
+                self._local_executor, self._client.close
+            )
+            self._client = None
+        self._local_executor.shutdown(wait=False)
+
     async def health(self) -> dict[str, Any]:
         try:
-            client = self._get_client()
-            await client.get_collections()
+            await self._call("get_collections")
             self._assert_hybrid_client_support()
         except Exception as exc:
             return {"ok": False, "backend": self.name, "reason": str(exc)}
         return {
             "ok": True,
             "backend": self.name,
+            "mode": "embedded" if self._path else "server",
             "collection": self._collection,
             "retrieval_mode": "qdrant_native_hybrid",
             "dense_vector": DENSE_VECTOR_NAME,
@@ -138,8 +187,7 @@ class QdrantVectorBackend:
         }
 
     def _assert_hybrid_client_support(self) -> None:
-        client = self._get_client()
-        if not hasattr(client, "query_points"):
+        if self._path is None and not hasattr(self._get_client(), "query_points"):
             raise RuntimeError("Qdrant native hybrid search requires qdrant-client query_points")
         try:
             from qdrant_client import models
@@ -153,9 +201,8 @@ class QdrantVectorBackend:
             )
 
     async def _ensure_collection(self, vector_size: int) -> None:
-        client = self._get_client()
         try:
-            info = await client.get_collection(self._collection)
+            info = await self._call("get_collection", collection_name=self._collection)
             params = getattr(info.config, "params", None)
             vectors = getattr(params, "vectors", None)
             sparse_vectors = getattr(params, "sparse_vectors", None)
@@ -193,7 +240,8 @@ class QdrantVectorBackend:
         if modifier is not None and hasattr(modifier, "IDF"):
             sparse_params_kwargs["modifier"] = modifier.IDF
 
-        await client.create_collection(
+        await self._call(
+            "create_collection",
             collection_name=self._collection,
             vectors_config={
                 DENSE_VECTOR_NAME: models.VectorParams(
@@ -212,7 +260,8 @@ class QdrantVectorBackend:
         await self._ensure_collection(vector_size)
         from qdrant_client.models import PointStruct, SparseVector
 
-        await self._get_client().upsert(
+        await self._call(
+            "upsert",
             collection_name=self._collection,
             points=[
                 PointStruct(
@@ -253,7 +302,8 @@ class QdrantVectorBackend:
         from qdrant_client import models
 
         sparse_vector = sparse_vector or SparseVectorData(indices=[], values=[])
-        result = await self._get_client().query_points(
+        result = await self._call(
+            "query_points",
             collection_name=self._collection,
             prefetch=[
                 models.Prefetch(
@@ -300,4 +350,4 @@ class QdrantVectorBackend:
         )
         if selector is None:
             return
-        await self._get_client().delete(collection_name=self._collection, points_selector=selector)
+        await self._call("delete", collection_name=self._collection, points_selector=selector)

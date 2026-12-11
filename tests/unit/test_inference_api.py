@@ -705,6 +705,70 @@ def test_embeddings_preserve_usage_and_base64_encoding(gateway):
     )
 
 
+def test_embeddings_treat_null_optional_fields_as_omitted(gateway):
+    # LiteLLM sends explicit nulls for options the caller did not set.
+    client, _, _, _, _ = gateway
+    response = client.post(
+        "/v1/embeddings",
+        headers=companion(gateway, "mnemory"),
+        json={
+            "model": "routes/mnemory_embedding",
+            "input": ["memory"],
+            "dimensions": None,
+            "encoding_format": None,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"][0]["embedding"] == [0.1, 0.2]
+    assert client.post(
+        "/v1/embeddings",
+        headers=companion(gateway, "mnemory"),
+        json={"model": "routes/mnemory_embedding", "input": "x", "encoding_format": "int8"},
+    ).status_code in {400, 422}
+
+
+def test_chat_treats_null_optional_fields_as_omitted(gateway):
+    client, _, _, _, llm = gateway
+    response = client.post(
+        "/v1/chat/completions",
+        headers=companion(gateway),
+        json={
+            "model": "routes/intaris_evaluation",
+            "messages": [{"role": "user", "content": "evaluate"}],
+            "stream": None,
+            "n": None,
+            "stream_options": None,
+            "temperature": None,
+            "tools": None,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == "Ready"
+    assert "temperature" not in llm.generate.call_args.kwargs
+
+
+def test_end_user_field_is_accepted_and_ignored(gateway, caplog):
+    client, _, _, _, llm = gateway
+    caplog.set_level("DEBUG")
+    marker = "end-user-marker-7f3a"
+    chat = client.post(
+        "/v1/chat/completions",
+        headers=companion(gateway),
+        json=body(user=marker),
+    )
+    embedding = client.post(
+        "/v1/embeddings",
+        headers=companion(gateway, "mnemory"),
+        json={"model": "routes/mnemory_embedding", "input": "memory", "user": marker},
+    )
+    assert chat.status_code == 200, chat.text
+    assert embedding.status_code == 200, embedding.text
+    assert "user" not in llm.generate.call_args.kwargs
+    assert "user" not in llm.embed_response.call_args.kwargs
+    assert marker not in repr(llm.generate.call_args) + repr(llm.embed_response.call_args)
+    assert marker not in caplog.text
+
+
 def test_cached_tokens_are_attributed_without_token_id_labels(gateway):
     client, _, _, _, _ = gateway
     counter = INFERENCE_TOKENS.labels(

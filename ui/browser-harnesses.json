@@ -27,5 +27,7 @@
   {"name":"standalone-lazy-blocks","config":"playwright.standalone-lazy-blocks.config.ts","specs":["standalone-lazy-blocks.spec.ts"],"projects":["chromium","webkit-iphone"]},
   {"name":"rich-map","config":"playwright.rich-map.config.ts","specs":["rich-map.spec.ts"],"projects":["chromium-1440","webkit-iphone-390"]},
   {"name":"rich-calendar","config":"playwright.rich-calendar.config.ts","specs":["rich-calendar.spec.ts"],"projects":["chromium-1440","webkit-iphone-390"]},
-  {"name":"document-chat","config":"playwright.document-chat.config.ts","specs":["document-chat.spec.ts"],"projects":["chromium-390","webkit-iphone-390","chromium-1440"]}
+  {"name":"document-chat","config":"playwright.document-chat.config.ts","specs":["document-chat.spec.ts"],"projects":["chromium-390","webkit-iphone-390","chromium-1440"]},
+  {"name":"custom-frame","config":"playwright.custom-frame.config.ts","specs":["custom-frame-backdrop.spec.ts"],"projects":["chromium","webkit"]},
+  {"name":"standalone-custom-frame","config":"playwright.standalone-custom-frame.config.ts","specs":["standalone-custom-frame.spec.ts"],"projects":["chromium","webkit-iphone"]}
 ]

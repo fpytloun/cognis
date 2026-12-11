@@ -1,59 +1,81 @@
-"""Private executor-owned execution receipts, not a second tool audit store."""
+"""Executor dead-letter store for tool outcomes the controller may have missed.
+
+A call costs one small acceptance marker, committed without fsync (WAL with
+synchronous=NORMAL), so a reconnecting or restarted executor never reports an
+accepted call as unknown, which the controller would treat as never run and
+replay. Results are stored only when their delivery may have failed. An
+acknowledgement deletes a stored result, stored results expire after a day and
+markers after a week. This is not a second tool audit store.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
 import os
 import sqlite3
-import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
-_PENDING_RESULT_BYTES = 2 * 1024 * 1024
-
-
-class JournalCapacityError(OSError):
-    """Admission backpressure with content-free capacity evidence."""
-
-    def __init__(self, capacity: dict[str, int]) -> None:
-        super().__init__("Executor receipt journal is full; new execution was not admitted")
-        self.capacity = capacity
+_RESULT_TTL_SECONDS = 24 * 3600
+_MARKER_TTL_SECONDS = 7 * 24 * 3600
+_SWEEP_INTERVAL_SECONDS = 3600.0
+MAX_STORED_RESULT_BYTES = 16 * 1024 * 1024
+# The previous journal, which stored every result until acknowledged.
+_LEGACY_JOURNAL_NAME = "calls.sqlite3"
 
 
 class CallJournal:
-    """Commit acceptance before effects and terminal evidence before transport.
+    """Acceptance markers plus a bounded dead-letter store for undelivered results.
 
-    Unacknowledged receipts are never evicted. Storage pressure rejects new
-    admission instead. Acknowledged payloads are cached for up to fourteen days,
-    or reclaimed earlier under pressure. Deduplication tombstones never expire.
+    All SQLite work runs on one journal thread over one connection, so journal
+    operations never contend with each other or occupy the shared thread pool.
     """
 
-    def __init__(
-        self, path: Path, *, max_bytes: int = 1024 * 1024 * 1024, max_calls: int = 100_000
-    ) -> None:
-        if max_bytes < _PENDING_RESULT_BYTES or max_calls < 1:
-            raise ValueError("Receipt limits require at least 2 MiB and one retained call")
+    def __init__(self, path: Path, *, max_bytes: int = 256 * 1024 * 1024) -> None:
         self.path = path
         self.max_bytes = max_bytes
-        self.max_calls = max_calls
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="call-journal")
+        # Used only on the journal thread.
+        self._db: sqlite3.Connection | None = None
+        self._sweep_due = 0.0
+        # The process accepting calls; its unacknowledged markers never expire.
+        self._instance_id = ""
 
     @classmethod
     def from_environment(cls, path: Path) -> CallJournal:
-        """Read executor-local admission limits, failing startup on invalid values."""
-        return cls(
-            path,
-            max_bytes=int(os.environ.get("COGNIS_EXECUTOR_RECEIPT_MAX_BYTES", str(1024**3))),
-            max_calls=int(os.environ.get("COGNIS_EXECUTOR_RECEIPT_MAX_CALLS", "100000")),
+        """Build the journal at its default size cap."""
+        return cls(path)
+
+    async def _run[T](self, operation: Callable[..., T], *args: Any) -> T:
+        if time.monotonic() >= self._sweep_due:
+            # Queued ahead of this operation on the journal thread, not awaited.
+            self._sweep_due = time.monotonic() + _SWEEP_INTERVAL_SECONDS
+            self._executor.submit(self._sweep_in_background, self._instance_id)
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, functools.partial(self._call, operation, *args)
         )
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _call[T](self, operation: Callable[..., T], *args: Any) -> T:
+        try:
+            return operation(self._connection(), *args)
+        except sqlite3.Error:
+            # A broken connection is reopened by the next operation.
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+            raise
+
+    def _connection(self) -> sqlite3.Connection:
+        if self._db is not None:
+            return self._db
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.path.is_symlink():
             raise OSError("Executor receipt journal must not be a symlink")
@@ -61,34 +83,155 @@ class CallJournal:
         os.close(fd)
         if os.name == "posix":
             self.path.chmod(0o600)
-        db = sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
         try:
             db.row_factory = sqlite3.Row
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS receipts ("
-                "call_id TEXT PRIMARY KEY, digest TEXT NOT NULL, instance_id TEXT NOT NULL,"
-                "scope TEXT NOT NULL, result TEXT, acknowledged INTEGER NOT NULL DEFAULT 0,"
-                "settled_at REAL)"
-            )
-            db.execute("CREATE TABLE IF NOT EXISTS identity (id TEXT PRIMARY KEY)")
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS receipts_retained ON receipts(acknowledged,settled_at) "
-                "WHERE acknowledged=0 OR result IS NOT NULL"
-            )
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "UPDATE receipts SET result=NULL WHERE acknowledged=1 "
-                "AND result IS NOT NULL "
-                "AND settled_at < cast(strftime('%s','now') AS REAL)-1209600"
-            )
-            if db.execute("SELECT id FROM identity").fetchone() is None:
-                db.execute("INSERT INTO identity VALUES (?)", (uuid.uuid4().hex,))
-            db.commit()
+            # auto_vacuum only takes effect before the first table is created.
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             with db:
-                yield db
-        finally:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS calls (call_id TEXT PRIMARY KEY, "
+                    "digest TEXT NOT NULL, instance_id TEXT NOT NULL, scope TEXT NOT NULL, "
+                    "created_at REAL NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, "
+                    "result TEXT, stored_at REAL, legacy_imported INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execute("BEGIN IMMEDIATE")
+                if "legacy_imported" not in {
+                    row["name"] for row in db.execute("PRAGMA table_info(calls)")
+                }:
+                    db.execute(
+                        "ALTER TABLE calls ADD COLUMN legacy_imported INTEGER NOT NULL DEFAULT 0"
+                    )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS legacy_receipts_imported ("
+                    "id TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+                )
+                db.execute("CREATE INDEX IF NOT EXISTS calls_created ON calls(created_at)")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS calls_stored ON calls(stored_at) "
+                    "WHERE stored_at IS NOT NULL"
+                )
+            self._import_legacy_receipts(db)
+            self._sweep(db, self._instance_id)
+        except BaseException:
             db.close()
+            raise
+        self._db = db
+        return db
+
+    def _import_legacy_receipts(self, db: sqlite3.Connection) -> None:
+        """Migrate the 0.22.2 journal without losing evidence needed for settlement."""
+        legacy = self.path.with_name(_LEGACY_JOURNAL_NAME)
+        if legacy == self.path:
+            return
+        if legacy.is_symlink():
+            raise OSError("Legacy executor receipt journal must not be a symlink")
+        if not legacy.exists():
+            return
+        # A committed marker makes a retry after interrupted file cleanup safe.
+        db.execute("PRAGMA synchronous=FULL")
+        try:
+            db.execute("ATTACH DATABASE ? AS legacy", (str(legacy),))
+            try:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if db.execute("PRAGMA legacy.integrity_check(1)").fetchone()[0] != "ok":
+                        raise sqlite3.DatabaseError(
+                            "Legacy executor journal failed integrity check"
+                        )
+                    # Check the full 0.22.2 receipt schema before retiring the source.
+                    db.execute("SELECT settled_at FROM legacy.receipts LIMIT 0")
+                    identities = db.execute("SELECT id FROM legacy.identity LIMIT 2").fetchall()
+                    source_id = identities[0]["id"] if len(identities) == 1 else None
+                    if not isinstance(source_id, str) or not source_id:
+                        raise sqlite3.DatabaseError(
+                            "Legacy executor journal has no unique identity"
+                        )
+                    source_digest = self._legacy_receipt_digest(db)
+                    imported = db.execute(
+                        "SELECT digest FROM legacy_receipts_imported WHERE id=?", (source_id,)
+                    ).fetchone()
+                    if imported is not None and imported["digest"] != source_digest:
+                        raise sqlite3.DatabaseError("Legacy executor journal changed after import")
+                    if imported is None:
+                        # A missing table/column or a conflicting call aborts the
+                        # entire copy. Never silently omit evidence.
+                        now = time.time()
+                        db.execute(
+                            "INSERT INTO calls("
+                            "call_id,digest,instance_id,scope,created_at,acknowledged,result,"
+                            "stored_at,legacy_imported) "
+                            "SELECT call_id,digest,instance_id,scope,?,acknowledged,"
+                            "CASE WHEN acknowledged=0 THEN result END,"
+                            "CASE WHEN acknowledged=0 AND result IS NOT NULL THEN ? END,1 "
+                            "FROM legacy.receipts",
+                            (now, now),
+                        )
+                        db.execute(
+                            "INSERT INTO legacy_receipts_imported(id,digest) VALUES (?,?)",
+                            (source_id, source_digest),
+                        )
+            finally:
+                db.execute("DETACH DATABASE legacy")
+            if db.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]:
+                raise sqlite3.OperationalError("Executor receipt journal checkpoint incomplete")
+        finally:
+            db.execute("PRAGMA synchronous=NORMAL")
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            legacy.with_name(legacy.name + suffix).unlink(missing_ok=True)
+
+    @staticmethod
+    def _legacy_receipt_digest(db: sqlite3.Connection) -> str:
+        # Bind retry cleanup to the migrated evidence, not just the file name.
+        # Stream the rows without loading already-settled payloads.
+        digest = hashlib.sha256()
+        for row in db.execute(
+            "SELECT call_id,digest,instance_id,scope,acknowledged,"
+            "CASE WHEN acknowledged=0 THEN result END AS pending_result "
+            "FROM legacy.receipts ORDER BY call_id"
+        ):
+            try:
+                scope = json.loads(row["scope"])
+                payload = row["pending_result"]
+                if (
+                    any(
+                        not isinstance(row[key], str) or not row[key]
+                        for key in ("call_id", "digest", "instance_id", "scope")
+                    )
+                    or row["acknowledged"] not in (0, 1)
+                    or not isinstance(scope, dict)
+                    or (payload is not None and not isinstance(json.loads(payload), dict))
+                ):
+                    raise ValueError("Invalid legacy receipt")
+                digest.update(json.dumps(tuple(row), separators=(",", ":")).encode())
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise sqlite3.DatabaseError("Invalid legacy executor receipt data") from exc
+        return digest.hexdigest()
+
+    def _sweep(self, db: sqlite3.Connection, instance_id: str) -> None:
+        now = time.time()
+        with db:
+            # A call this process accepted may still be running, so its marker
+            # stays until it is acknowledged or the process is gone.
+            db.execute(
+                "DELETE FROM calls WHERE created_at < ? AND (instance_id != ? OR acknowledged)",
+                (now - _MARKER_TTL_SECONDS, instance_id),
+            )
+            db.execute(
+                "UPDATE calls SET result=NULL,stored_at=NULL WHERE stored_at < ?",
+                (now - _RESULT_TTL_SECONDS,),
+            )
+        # Each result row of the pragma frees one page.
+        db.execute("PRAGMA incremental_vacuum").fetchall()
+        self._sweep_due = time.monotonic() + _SWEEP_INTERVAL_SECONDS
+
+    def _sweep_in_background(self, instance_id: str) -> None:
+        try:
+            self._call(self._sweep, instance_id)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("Executor receipt sweep failed error_type=%s", type(exc).__name__)
 
     @staticmethod
     def _identity(params: dict[str, Any]) -> tuple[str, str]:
@@ -112,63 +255,26 @@ class CallJournal:
         return digest, scope
 
     async def accept(self, params: dict[str, Any], instance_id: str) -> bool:
-        """Return true only for the first committed admission of this identity."""
-        return await asyncio.to_thread(self._accept, params, instance_id)
+        """Return true only for the first admission of this call identity."""
+        self._instance_id = instance_id
+        return await self._run(self._accept, params, instance_id)
 
-    def _accept(self, params: dict[str, Any], instance_id: str) -> bool:
+    def _accept(self, db: sqlite3.Connection, params: dict[str, Any], instance_id: str) -> bool:
         digest, scope = self._identity(params)
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            prior = db.execute(
-                "SELECT digest FROM receipts WHERE call_id=?", (params["call_id"],)
-            ).fetchone()
-            if prior is not None:
-                if prior["digest"] != digest:
-                    raise ValueError("Conflicting executor call identity")
-                return False
-            count, size, pending, unresolved, unresolved_bytes = db.execute(
-                "SELECT count(*),"
-                "coalesce(sum(length(cast(result AS BLOB))),0),"
-                "coalesce(sum(result IS NULL AND acknowledged=0),0),"
-                "coalesce(sum(acknowledged=0),0),"
-                "coalesce(sum(CASE WHEN acknowledged=0 THEN length(cast(result AS BLOB)) "
-                "ELSE 0 END),0) FROM receipts WHERE acknowledged=0 OR result IS NOT NULL"
-            ).fetchone()
-            reservation = (pending + 1) * _PENDING_RESULT_BYTES
-            if unresolved >= self.max_calls or unresolved_bytes + reservation > self.max_bytes:
-                raise JournalCapacityError(
-                    {
-                        "retained_calls": count,
-                        "result_bytes": size,
-                        "pending_calls": pending,
-                        "unacknowledged_calls": unresolved,
-                        "unacknowledged_bytes": unresolved_bytes,
-                        "required_reservation_bytes": reservation,
-                        "max_bytes": self.max_bytes,
-                        "max_calls": self.max_calls,
-                    }
-                )
-            reclaimed = 0
-            while count >= self.max_calls or size + reservation > self.max_bytes:
-                rows = db.execute(
-                    "SELECT call_id,length(cast(result AS BLOB)) AS size FROM receipts "
-                    "WHERE acknowledged=1 AND result IS NOT NULL "
-                    "ORDER BY settled_at,call_id LIMIT 128"
-                ).fetchall()
-                for row in rows:
-                    db.execute("UPDATE receipts SET result=NULL WHERE call_id=?", (row["call_id"],))
-                    count -= 1
-                    size -= row["size"]
-                    reclaimed += 1
-                    if count < self.max_calls and size + reservation <= self.max_bytes:
-                        break
-            db.execute(
-                "INSERT INTO receipts(call_id,digest,instance_id,scope) VALUES (?,?,?,?)",
-                (params["call_id"], digest, instance_id, scope),
-            )
-        if reclaimed:
-            logger.info("Reclaimed acknowledged executor receipt payloads count=%d", reclaimed)
-        return True
+        with db:
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO calls(call_id,digest,instance_id,scope,created_at) "
+                "VALUES (?,?,?,?,?)",
+                (params["call_id"], digest, instance_id, scope, time.time()),
+            ).rowcount
+        if inserted:
+            return True
+        prior = db.execute(
+            "SELECT digest FROM calls WHERE call_id=?", (params["call_id"],)
+        ).fetchone()
+        if prior["digest"] != digest:
+            raise ValueError("Conflicting executor call identity")
+        return False
 
     async def complete(
         self,
@@ -178,9 +284,9 @@ class CallJournal:
         params: dict[str, Any] | None = None,
         instance_id: str | None = None,
     ) -> None:
-        """Persist the complete envelope before it can be sent to a controller."""
+        """Store a result whose delivery may have failed, until acknowledged."""
         try:
-            await asyncio.to_thread(self._complete, call_id, result, params, instance_id)
+            await self._run(self._complete, call_id, result, params, instance_id)
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.error(
                 "Executor receipt failed call_id=%s operation=complete error_type=%s",
@@ -191,26 +297,54 @@ class CallJournal:
 
     def _complete(
         self,
+        db: sqlite3.Connection,
         call_id: str,
         result: dict[str, Any],
         params: dict[str, Any] | None,
         instance_id: str | None,
     ) -> None:
         encoded = json.dumps(result, separators=(",", ":"))
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            prior = db.execute("SELECT * FROM receipts WHERE call_id=?", (call_id,)).fetchone()
+        size = len(encoded.encode())
+        with db:
+            prior = db.execute("SELECT * FROM calls WHERE call_id=?", (call_id,)).fetchone()
             if prior is None:
                 raise ValueError("Executor result has no committed acceptance")
-            if prior["acknowledged"] and prior["result"] is None:
-                raise ValueError("Terminal executor receipt payload was already reclaimed")
-            if params is not None and (
-                prior["digest"] != self._identity(params)[0] or prior["instance_id"] != instance_id
+            if (instance_id is not None and prior["instance_id"] != instance_id) or (
+                params is not None and prior["digest"] != self._identity(params)[0]
             ):
                 raise ValueError("Terminal receipt does not belong to the accepting execution")
-            if prior["result"] is not None and prior["result"] != encoded:
-                raise ValueError("Conflicting terminal executor receipt")
-            db.execute("UPDATE receipts SET result=? WHERE call_id=?", (encoded, call_id))
+            if prior["acknowledged"]:
+                return
+            if prior["result"] is not None:
+                if prior["result"] != encoded:
+                    raise ValueError("Conflicting terminal executor receipt")
+                return
+            if size > MAX_STORED_RESULT_BYTES or not self._make_room(db, size):
+                logger.warning(
+                    "Executor result too large to keep call_id=%s bytes=%d", call_id, size
+                )
+                return
+            db.execute(
+                "UPDATE calls SET result=?,stored_at=? WHERE call_id=?",
+                (encoded, time.time(), call_id),
+            )
+
+    def _make_room(self, db: sqlite3.Connection, size: int) -> bool:
+        """Evict the oldest stored results until the file fits within its cap."""
+        while True:
+            pages, free, page_size = (
+                db.execute(f"PRAGMA {name}").fetchone()[0]
+                for name in ("page_count", "freelist_count", "page_size")
+            )
+            if (pages - free) * page_size + size <= self.max_bytes:
+                return True
+            evicted = db.execute(
+                "UPDATE calls SET result=NULL,stored_at=NULL WHERE call_id IN ("
+                "SELECT call_id FROM calls WHERE stored_at IS NOT NULL AND legacy_imported=0 "
+                "ORDER BY stored_at LIMIT 1)"
+            ).rowcount
+            if not evicted:
+                return False
 
     async def fetch(
         self,
@@ -220,9 +354,9 @@ class CallJournal:
         scope: dict[str, Any] | None = None,
         require_scope: bool = False,
     ) -> dict[str, Any] | None:
-        """Read evidence; an old acceptance without a result stays indeterminate."""
+        """Report a call's journal evidence; ``None`` when it was never accepted here."""
         try:
-            return await asyncio.to_thread(self._fetch, call_id, instance_id, scope, require_scope)
+            return await self._run(self._fetch, call_id, instance_id, scope, require_scope)
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.error(
                 "Executor receipt failed call_id=%s operation=fetch error_type=%s",
@@ -233,39 +367,37 @@ class CallJournal:
 
     def _fetch(
         self,
+        db: sqlite3.Connection,
         call_id: str,
         instance_id: str,
         scope: dict[str, Any] | None,
         require_scope: bool,
     ) -> dict[str, Any] | None:
-        with self._connect() as db:
-            row = db.execute("SELECT * FROM receipts WHERE call_id=?", (call_id,)).fetchone()
-            if row is None:
-                return None
-            if require_scope and not self._matches_scope(row["scope"], scope):
-                return {
-                    "call_id": call_id,
-                    "executor_instance_id": instance_id,
-                    "state": "indeterminate",
-                }
-            journal_id = db.execute("SELECT id FROM identity").fetchone()["id"]
-            report: dict[str, Any] = {
+        row = db.execute("SELECT * FROM calls WHERE call_id=?", (call_id,)).fetchone()
+        if row is None:
+            return None
+        if require_scope and not self._matches_scope(row["scope"], scope):
+            return {
                 "call_id": call_id,
                 "executor_instance_id": instance_id,
-                "accepted_executor_instance_id": row["instance_id"],
-                "journal_id": journal_id,
-                "durable_receipt": True,
-                "state": (
-                    "terminal"
-                    if row["result"] is not None
-                    else "terminal_result_unavailable"
-                    if row["acknowledged"]
-                    else "indeterminate"
-                ),
+                "state": "indeterminate",
             }
-            if row["result"] is not None:
-                report["result"] = json.loads(row["result"])
-            return report
+        report: dict[str, Any] = {
+            "call_id": call_id,
+            "executor_instance_id": instance_id,
+            "accepted_executor_instance_id": row["instance_id"],
+            "durable_receipt": True,
+            "state": (
+                "terminal"
+                if row["result"] is not None
+                else "terminal_result_unavailable"
+                if row["acknowledged"]
+                else "indeterminate"
+            ),
+        }
+        if row["result"] is not None:
+            report["result"] = json.loads(row["result"])
+        return report
 
     @staticmethod
     def _matches_scope(stored: str, scope: dict[str, Any] | None) -> bool:
@@ -284,30 +416,28 @@ class CallJournal:
         scope: dict[str, Any] | None = None,
         require_scope: bool = False,
     ) -> bool:
-        """Record idempotent canonical settlement, enabling payload reclamation."""
-        return await asyncio.to_thread(self._acknowledge, call_id, scope, require_scope)
+        """Record canonical settlement and delete the call's stored result."""
+        return await self._run(self._acknowledge, call_id, scope, require_scope)
 
     def _acknowledge(
         self,
+        db: sqlite3.Connection,
         call_id: str,
         scope: dict[str, Any] | None,
         require_scope: bool,
     ) -> bool:
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT scope,result,acknowledged FROM receipts WHERE call_id=?", (call_id,)
-            ).fetchone()
-            if (
-                row is None
-                or (require_scope and not self._matches_scope(row["scope"], scope))
-                or (row["result"] is None and not row["acknowledged"])
-            ):
-                return False
+        row = db.execute(
+            "SELECT scope, legacy_imported, acknowledged, result IS NOT NULL AS has_result "
+            "FROM calls WHERE call_id=?",
+            (call_id,),
+        ).fetchone()
+        if row is None or (require_scope and not self._matches_scope(row["scope"], scope)):
+            return False
+        if row["legacy_imported"] and not row["acknowledged"] and not row["has_result"]:
+            return False
+        with db:
             db.execute(
-                "UPDATE receipts SET acknowledged=1,"
-                "settled_at=coalesce(settled_at,cast(strftime('%s','now') AS REAL)) "
-                "WHERE call_id=? AND result IS NOT NULL",
+                "UPDATE calls SET acknowledged=1,result=NULL,stored_at=NULL WHERE call_id=?",
                 (call_id,),
             )
         return True

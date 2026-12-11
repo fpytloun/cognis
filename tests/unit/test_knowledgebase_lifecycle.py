@@ -32,6 +32,7 @@ from cognis.store.models import (
     KnowledgebaseChunkRow,
     KnowledgebaseIndexJobRow,
     KnowledgebaseRow,
+    ModelRouting,
     StepRun,
     Task,
     User,
@@ -304,6 +305,45 @@ async def test_duplicate_generation_job_is_deduplicated(tmp_path: Path) -> None:
                 await session.scalar(sa.select(sa.func.count(KnowledgebaseIndexJobRow.job_id))) == 1
             )
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_running_indexer_waits_for_embedding_route_then_indexes_without_restart(
+    tmp_path: Path,
+) -> None:
+    engine, factory, vector = await _seed_replacement(tmp_path)
+    llm = _EmbeddingProvider()
+    indexer = _indexer(factory, vector, llm)
+    try:
+        async with factory() as session:
+            await session.execute(sa.delete(ModelRouting))
+            await session.commit()
+        await indexer.start()
+        await asyncio.sleep(0.1)  # several polls at a 10 ms interval
+
+        async with factory() as session:
+            jobs = (await session.execute(sa.select(KnowledgebaseIndexJobRow))).scalars().all()
+            assert [(job.status, job.attempts, job.error) for job in jobs] == [("queued", 0, None)]
+        assert not llm.entered.is_set()
+
+        async with factory() as session:
+            await upsert_model_routing(
+                session, task_type="embedding", provider_id=None, model="embed"
+            )
+            await session.commit()
+        for _ in range(500):
+            async with factory() as session:
+                attachment = await session.get(KnowledgebaseArtifactRow, "kba-1")
+            assert attachment is not None
+            if attachment.active_generation == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert attachment.active_generation == 2
+        assert attachment.status == "indexed"
+        assert len(vector.points) == 1
+    finally:
+        await indexer.stop()
         await engine.dispose()
 
 

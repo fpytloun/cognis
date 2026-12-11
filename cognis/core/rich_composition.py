@@ -64,6 +64,7 @@ STRUCTURED_TYPES = {
     "search",
     "segmented",
     "figure",
+    "video",
     "mermaid",
     "gallery",
     "chart",
@@ -312,8 +313,10 @@ def composition_hints(payload: dict[str, Any] | None) -> list[CompositionHint]:
             "A viewer evaluates and renders one page at a time. Split separate working areas "
             "of a large dashboard into pages so each opens quickly.",
         )
+    # A micro app's custom block carries its own orientation, evidence and next step.
+    is_app = payload_type == "dashboard" and "custom" in types
     for slot, accepted in EXPECTED_SLOTS[payload_type].items():
-        if not types.intersection(accepted):
+        if not is_app and not types.intersection(accepted):
             hint(
                 "missing_slot",
                 "$.blocks",

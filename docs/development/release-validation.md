@@ -163,6 +163,24 @@ pixel-string checks. Assert visible state transitions and deny paths. Avoid
 source-text contracts when a behavioral test can establish the same invariant.
 Do not replace one obsolete UI snapshot with another equally brittle snapshot.
 
+### Known load-sensitive backend tests
+
+Investigate a parallel-only failure by running the exact test alone on a quiet
+host. Keep the original failure in the qualification evidence; do not skip the
+test or treat unrelated failures as load-sensitive.
+
+- `test_agent_hooks`: `static_true` refresh.
+- `test_direct_turn_runtime`: `stale_uncertain_user_append`.
+- `test_executor_data_sql`: `sql_session_persists`.
+- `test_rich_actions_execution`: `two_step` budget.
+- `test_program_chat_activity_acceptance.py::test_python_execution_nested_activity_reconciles_after_approval`:
+  the v0.22.3 parallel gate timed out at the five-second wait for approval
+  while the test started a real Python kernel. On the same Ubuntu 24.04 host,
+  the isolated case passed five times with the journal migration fix and three
+  times each on the pre-fix baseline and v0.22.2. Controlled single-CPU contention
+  reproduced the same approval timeout on the pre-fix baseline. This class
+  applies only to that timeout, not to an approval or result assertion failure.
+
 ## Evidence
 
 Record:

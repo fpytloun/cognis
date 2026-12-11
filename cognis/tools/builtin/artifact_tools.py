@@ -9,7 +9,7 @@ import socket
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urljoin, urlparse
 
 import httpcore
@@ -99,6 +99,15 @@ from cognis.store.queries import (
     list_recent_artifact_records,
     search_artifact_records,
 )
+from cognis.tools.builtin.custom_preview_tools import (
+    DELIVERABLE_CUSTOM_PREVIEW_TOOL,
+    handle_custom_preview_tool,
+)
+from cognis.tools.builtin.document_action_tools import (
+    DELIVERABLE_ACTION_RUN_TOOL,
+    DOCUMENT_ACTION_TOOLS,
+    handle_document_action_tool,
+)
 from cognis.tools.builtin.lifecycle_rule_tool import (
     ARTIFACT_LIFECYCLE_RULE_TOOL,
     PreviewLedger,
@@ -107,6 +116,9 @@ from cognis.tools.builtin.lifecycle_rule_tool import (
 from cognis.tools.builtin.lifecycle_rule_tool import (
     WRITE_ACTIONS as LIFECYCLE_RULE_WRITE_ACTIONS,
 )
+
+if TYPE_CHECKING:
+    from cognis.core.rich_actions import RichActions
 
 _SOURCE = ToolSource(type="builtin")
 logger = get_logger(__name__)
@@ -554,7 +566,11 @@ ARTIFACT_WRITE_TOOL = ToolDefinition(
             },
             "draft": {
                 "type": "boolean",
-                "description": "Create a private mutable drf_ working document.",
+                "description": (
+                    "Create a private mutable drf_ working document. With an art_/dlv_ "
+                    "supersedes, start it from content, or from that revision changed by "
+                    "patch/edits."
+                ),
             },
             "publish": {
                 "type": "boolean",
@@ -917,7 +933,9 @@ ARTIFACT_STORAGE_SUMMARY_TOOL = ToolDefinition(
 )
 
 # Artifact tools the router sends through Intaris before they run.
-ARTIFACT_EVALUATED_TOOL_NAMES = frozenset({"artifact_delete", "artifact_restore"})
+ARTIFACT_EVALUATED_TOOL_NAMES = frozenset(
+    {"artifact_delete", "artifact_restore", DELIVERABLE_ACTION_RUN_TOOL.name}
+)
 
 ARTIFACT_LIFECYCLE_TOOLS = (
     ARTIFACT_DELETE_TOOL,
@@ -954,6 +972,8 @@ def artifact_tools() -> list[ToolDefinition]:
         ARTIFACT_SHARE_TOOL,
         ARTIFACT_SET_LABELS_TOOL,
         *ARTIFACT_LIFECYCLE_TOOLS,
+        *DOCUMENT_ACTION_TOOLS,
+        DELIVERABLE_CUSTOM_PREVIEW_TOOL,
     ]
 
 
@@ -964,6 +984,8 @@ def is_artifact_tool(name: str) -> bool:
         ARTIFACT_SHARE_TOOL.name,
         ARTIFACT_SET_LABELS_TOOL.name,
         *(tool.name for tool in ARTIFACT_LIFECYCLE_TOOLS),
+        *(tool.name for tool in DOCUMENT_ACTION_TOOLS),
+        DELIVERABLE_CUSTOM_PREVIEW_TOOL.name,
     )
 
 
@@ -1049,8 +1071,30 @@ async def handle_artifact_tool(
     comment_sharing: PublicFeedback | None = None,
     comment_actor_email: str | None = None,
     content_tools: ContentTools | None = None,
+    rich_actions: RichActions | None = None,
 ) -> ToolResult:
     """Handle artifact inspection tools."""
+
+    if tool_name in {tool.name for tool in DOCUMENT_ACTION_TOOLS}:
+        return await handle_document_action_tool(
+            tool_name,
+            arguments,
+            actions=rich_actions,
+            session_factory=session_factory,
+            user_email=user_email,
+            runtime_metadata=runtime_metadata or {},
+            source_tool_call_id=source_tool_call_id,
+        )
+
+    if tool_name == DELIVERABLE_CUSTOM_PREVIEW_TOOL.name:
+        return await handle_custom_preview_tool(
+            arguments,
+            actions=rich_actions,
+            session_factory=session_factory,
+            user_email=user_email,
+            runtime_metadata=runtime_metadata or {},
+            source_tool_call_id=source_tool_call_id,
+        )
 
     lifecycle_tool = next(
         (tool for tool in ARTIFACT_LIFECYCLE_TOOLS if tool.name == tool_name), None

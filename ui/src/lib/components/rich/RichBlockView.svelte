@@ -101,6 +101,8 @@
     style:--rich-loading-rows={Array.isArray(block.items) ? Math.max(1, block.items.length) : 1}>
     <span>Loading data…</span>
   </div>
+{:else if block.__data_status === 'empty' && type === 'markdown'}
+  <!-- Bound text with nothing to say for this selection renders nothing. -->
 {:else if block.__data_status === 'unavailable' || block.__data_status === 'failed' || block.__data_status === 'empty'}
   <p role="status">{block.__data_status === 'empty' ? 'No data for this selection.' : block.__data_status === 'unavailable' ? 'Source unavailable.' : 'Data evaluation failed.'}</p>
 {:else if analyticsComponent}
@@ -172,6 +174,14 @@
   <DividerBlock {block} {sources} {mediaUrlFor} />
 {:else if type === 'figure'}
   <FigureBlock {block} {mediaUrlFor} />
+{:else if type === 'video'}
+  {#await import('./blocks/VideoBlock.svelte')}
+    <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading video"><span>Loading video…</span></div>
+  {:then module}
+    <svelte:component this={module.default} {block} {mediaUrlFor} {viewer} />
+  {:catch}
+    <p role="status" data-rich-block-error>This block could not be loaded. Reload the page to try again.</p>
+  {/await}
 {:else if type === 'table' && tableValueFormat}
   {#await tableValueFormat}
     <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading table"

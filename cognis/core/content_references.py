@@ -121,6 +121,7 @@ NON_REFERENCE_FIELDS: dict[str, str] = {
     "max_files": "action file input limit",
     "redact_args": "inline action option, not content",
     "require_deliverable": "inline action step option, not content",
+    "links": "custom block option: bare hosts cognis.openLink may open, not content",
 }
 
 # Content IDs: a prefix and 32 hex digits, or 24 for generated chat message files.

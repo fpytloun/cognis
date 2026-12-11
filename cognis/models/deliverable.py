@@ -666,7 +666,8 @@ DASHBOARD_PRESENTATION_DESCRIPTOR: dict[str, Any] = {
     },
     "retry_guidance": (
         "Use a concise dashboard with a title, at least two metric/status items, "
-        "and at least one table or chart."
+        "and at least one table, data_table or chart. A micro app whose working area "
+        "is a custom block needs neither."
     ),
     "errors": [
         {"reason": "invalid_dashboard_composition", "path": "$.blocks"},
@@ -1145,6 +1146,7 @@ SUPPORTED_RICH_BLOCK_TYPES = {
     "source_list",
     "code",
     "custom",
+    "video",
     "map",
     "calendar",
     "family_tree",
@@ -2185,12 +2187,16 @@ def _validate_dashboard(payload: dict[str, Any]) -> None:
         block.get("type") in {"metric", "status"} for block, _path, _inside_agenda in walked
     )
     data_count = sum(
-        block.get("type") in {"table", "chart"} for block, _path, _inside_agenda in walked
+        block.get("type") in {"table", "data_table", "chart"}
+        for block, _path, _inside_agenda in walked
     )
+    # A custom block is the working area of a micro app; it replaces the signal and
+    # data minimums of an operational dashboard.
+    is_app = any(block.get("type") == "custom" for block, _path, _inside_agenda in walked)
     card_count = sum(block.get("type") == "card" for block, _path, _inside_agenda in walked)
     markdown_count = sum(block.get("type") == "markdown" for block, _path, _inside_agenda in walked)
     issues: list[dict[str, str]] = []
-    if signal_count < 2:
+    if signal_count < 2 and not is_app:
         issues.append(
             {
                 "reason": "invalid_dashboard_composition",
@@ -2198,12 +2204,12 @@ def _validate_dashboard(payload: dict[str, Any]) -> None:
                 "expected": "at least two metric or status blocks",
             }
         )
-    if data_count < 1:
+    if data_count < 1 and not is_app:
         issues.append(
             {
                 "reason": "invalid_dashboard_composition",
                 "path": "$.blocks",
-                "expected": "at least one table or chart block",
+                "expected": "at least one table, data_table or chart block, or a custom app",
             }
         )
     if card_count >= 4 and card_count > signal_count:
@@ -3309,13 +3315,19 @@ def _normalize_block(
     normalized["type"] = block_type
     if block_type == "custom":
         normalized = _normalize_custom_block(normalized, path)
-    if block_type in {"map", "calendar"}:
+    if block_type in {"map", "calendar", "video"}:
         from pydantic import ValidationError
 
         from cognis.models.rich_calendar import CalendarBlock
         from cognis.models.rich_map import MapBlock
+        from cognis.models.rich_video import VideoBlock
 
-        model = MapBlock if block_type == "map" else CalendarBlock
+        block_models: dict[str, type[BaseModel]] = {
+            "map": MapBlock,
+            "calendar": CalendarBlock,
+            "video": VideoBlock,
+        }
+        model = block_models[block_type]
         try:
             normalized = model.model_validate(normalized).model_dump(
                 mode="json", exclude_defaults=True, by_alias=True

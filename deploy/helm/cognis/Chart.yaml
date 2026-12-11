@@ -3,7 +3,7 @@ name: cognis
 description: Cognis controller deployment for simple, production, and HA modes
 type: application
 version: 0.1.0
-appVersion: "v0.22.2"
+appVersion: "v0.22.3"
 home: https://github.com/cognisrun/cognis
 sources:
   - https://github.com/cognisrun/cognis

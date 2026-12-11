@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 from websockets.exceptions import ConnectionClosed
 
 from cognis import json_codec as json
-from cognis.executor.call_journal import CallJournal, JournalCapacityError
+from cognis.executor.call_journal import MAX_STORED_RESULT_BYTES, CallJournal
 from cognis.executor.component_registry import component_available, load_component
 from cognis.executor.config import get_config_paths
 from cognis.executor.inference_types import json_safe_inference_payload
@@ -249,6 +249,9 @@ _MAX_RETAINED_RESULTS_TOTAL_BYTES = 32 * 1024 * 1024
 # Results are retained only long enough to survive a reconnect. Bounding the
 # lifetime also stops sensitive payloads from residing for the process lifetime.
 _RETAINED_RESULT_TTL_SECONDS = 600.0
+# Memory bound for results sent within the keepalive window; when the
+# connection closes within it, they become dead letters.
+_MAX_UNCONFIRMED_RESULT_BYTES = 64 * 1024 * 1024
 _OAUTH_LOOPBACK_DEFAULT_TTL_SECONDS = 600
 _OAUTH_LOOPBACK_MAX_TTL_SECONDS = 900
 _OAUTH_LOOPBACK_CALLBACK_PATH = "/oauth/callback"
@@ -666,6 +669,10 @@ class ExecutorRunner:
         self._completed_call_results: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._retained_result_bytes: dict[str, int] = {}
         self._retained_result_expiry: dict[str, float] = {}
+        # Results sent within the keepalive window, by call ID: send time,
+        # encoded size and result, oldest first.
+        self._unconfirmed_results: dict[str, tuple[float, int, dict[str, Any]]] = {}
+        self._unconfirmed_bytes = 0
         # Every call this process ever accepted. Only this ledger can prove a
         # call never ran, which is what lets the controller safely retry. It is
         # bounded, so overflow is tracked explicitly: once IDs are dropped the
@@ -717,7 +724,7 @@ class ExecutorRunner:
                 f"{self.config.controller_url}\0{self.config.executor_id}".encode()
             ).hexdigest()
             self._call_journal = CallJournal.from_environment(
-                get_config_paths().data_dir / "receipts" / namespace / "calls.sqlite3"
+                get_config_paths().data_dir / "receipts" / namespace / "dead_letters.sqlite3"
             )
         watchdog = _EventLoopWatchdog(
             asyncio.get_running_loop(),
@@ -947,6 +954,7 @@ class ExecutorRunner:
                 set_background_shell_completion_callback(self._runtime_metadata, None)
                 if self._channel_handler is not None:
                     self._channel_handler.pause_notifications()
+                await self._dead_letter_unconfirmed_results()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._close_oauth_loopback_listeners()
 
@@ -1212,32 +1220,25 @@ class ExecutorRunner:
                         )
                     except (OSError, ValueError, sqlite3.Error) as exc:
                         reason = (
-                            "capacity"
-                            if isinstance(exc, JournalCapacityError)
-                            else "sqlite"
+                            "sqlite"
                             if isinstance(exc, sqlite3.Error)
                             else "filesystem"
                             if isinstance(exc, OSError)
                             else "identity_conflict"
                         )
-                        capacity = exc.capacity if isinstance(exc, JournalCapacityError) else {}
                         storage_error_code = getattr(exc, "sqlite_errorcode", None) or getattr(
                             exc, "errno", None
                         )
                         logger.warning(
                             "Executor receipt admission rejected call_id=%s operation=accept reason=%s "
-                            "error_type=%s storage_error_code=%s capacity=%s",
+                            "error_type=%s storage_error_code=%s",
                             call_id,
                             reason,
                             type(exc).__name__,
                             storage_error_code,
-                            capacity,
                         )
                         detail = (
-                            "Receipt journal capacity is exhausted by unacknowledged calls; "
-                            "settle outstanding receipts or increase the executor receipt limits."
-                            if reason == "capacity"
-                            else "Receipt journal storage is unavailable; check executor logs, "
+                            "Receipt journal storage is unavailable; check executor logs, "
                             "disk space and permissions."
                             if reason in {"sqlite", "filesystem"}
                             else "The call ID conflicts with an existing execution receipt."
@@ -1256,13 +1257,12 @@ class ExecutorRunner:
                                     "error_type": type(exc).__name__,
                                     "reason": reason,
                                     "storage_error_code": storage_error_code,
-                                    **capacity,
                                 },
                             },
                         )
                         continue
                     if not admitted:
-                        report = await self._call_journal.fetch(call_id, self.executor_instance_id)
+                        report = await self._receipt_report(call_id)
                         if report is not None and report.get("state") == "terminal":
                             await self._send_rpc_result(ws, msg_id, report["result"])
                         else:
@@ -1360,6 +1360,11 @@ class ExecutorRunner:
                         scope=params.get("scope"),
                         require_scope=True,
                     )
+                if acknowledged:
+                    # The controller recorded the result, so it was delivered.
+                    tracked = self._unconfirmed_results.pop(str(params["call_id"]), None)
+                    if tracked is not None:
+                        self._unconfirmed_bytes -= tracked[1]
                 await self._send_rpc_result(ws, msg_id, {"acknowledged": acknowledged})
             elif method == "tool.background":
                 call_id = params.get("call_id")
@@ -1737,18 +1742,10 @@ class ExecutorRunner:
             "call_id": call_id,
             "executor_instance_id": self.executor_instance_id,
         }
-        if self._call_journal is not None:
-            report = await self._call_journal.fetch(
-                call_id,
-                self.executor_instance_id,
-                scope=params.get("scope"),
-                require_scope=True,
-            )
-            if report is not None:
-                if report["state"] != "terminal" and call_id in self._durable_tool_tasks:
-                    report["state"] = "active"
-                await self._send_rpc_result(ws, msg_id, report)
-                return
+        report = await self._receipt_report(call_id, scope=params.get("scope"), require_scope=True)
+        if report is not None:
+            await self._send_rpc_result(ws, msg_id, report)
+            return
         self._prune_retained_results()
         retained = self._completed_call_results.get(call_id)
         if retained is not None:
@@ -1766,6 +1763,97 @@ class ExecutorRunner:
         else:
             payload["state"] = "unknown"
         await self._send_rpc_result(ws, msg_id, payload)
+
+    async def _receipt_report(
+        self,
+        call_id: str,
+        *,
+        scope: dict[str, Any] | None = None,
+        require_scope: bool = False,
+    ) -> dict[str, Any] | None:
+        """Combine the journal's acceptance evidence with this process's memory."""
+        if self._call_journal is None:
+            return None
+        report = await self._call_journal.fetch(
+            call_id, self.executor_instance_id, scope=scope, require_scope=require_scope
+        )
+        if report is None or report["state"] == "terminal":
+            return report
+        if call_id in self._durable_tool_tasks:
+            report["state"] = "active"
+        elif report.get("accepted_executor_instance_id") == self.executor_instance_id:
+            # This process ran the call and keeps delivered results in memory
+            # only; the scope already matched.
+            self._prune_retained_results()
+            retained = self._completed_call_results.get(call_id)
+            if retained is not None:
+                report.update(state="terminal", result=dict(retained), durable_receipt=False)
+            elif call_id in self._call_records:
+                report["state"] = "active"
+            elif call_id in self._accepted_call_ids:
+                report["state"] = "terminal_result_unavailable"
+        return report
+
+    async def _dead_letter(
+        self, call_id: str, result: dict[str, Any], params: dict[str, Any] | None = None
+    ) -> None:
+        """Keep a result whose delivery may have failed until the controller fetches it."""
+        if self._call_journal is None:
+            return
+        # complete() logs the failure; the result stays in memory for this process.
+        with contextlib.suppress(OSError, ValueError, sqlite3.Error):
+            await self._call_journal.complete(
+                call_id, result, params=params, instance_id=self.executor_instance_id
+            )
+
+    async def _deliver_result(
+        self,
+        ws: Any,
+        msg_id: str | None,
+        call_id: str,
+        result: dict[str, Any],
+        params: dict[str, Any],
+    ) -> None:
+        """Send a tool result; keep it as a dead letter when delivery may fail.
+
+        A dead connection goes unnoticed for up to the ping interval plus its
+        timeout, and frames sent meanwhile are lost, so results sent within
+        that window are remembered until the connection closes.
+        """
+        try:
+            size = await self._send_rpc_result(ws, msg_id, result)
+        except BaseException:
+            # Also on cancellation, e.g. shutdown during a stalled send.
+            await asyncio.shield(self._dead_letter(call_id, result, params))
+            raise
+        previous = self._unconfirmed_results.pop(call_id, None)
+        if previous is not None:
+            self._unconfirmed_bytes -= previous[1]
+        # Nothing was sent without a message ID, and the store would refuse a
+        # result above its limit (checked on the sent frame, slightly larger
+        # than the stored form). Only admitted calls get here, and an
+        # acknowledgement removes the entry, so it needs no request identity.
+        if 0 < size <= MAX_STORED_RESULT_BYTES:
+            self._unconfirmed_results[call_id] = (monotonic(), size, result)
+            self._unconfirmed_bytes += size
+        self._prune_unconfirmed_results()
+
+    def _prune_unconfirmed_results(self) -> None:
+        cutoff = monotonic() - _WS_PING_INTERVAL_SECONDS - _WS_PING_TIMEOUT_SECONDS
+        while self._unconfirmed_results:
+            call_id, (sent_at, size, _result) = next(iter(self._unconfirmed_results.items()))
+            if sent_at >= cutoff and self._unconfirmed_bytes <= _MAX_UNCONFIRMED_RESULT_BYTES:
+                return
+            del self._unconfirmed_results[call_id]
+            self._unconfirmed_bytes -= size
+
+    async def _dead_letter_unconfirmed_results(self) -> None:
+        """Store the results sent within the keepalive window before a close."""
+        self._prune_unconfirmed_results()
+        unconfirmed, self._unconfirmed_results = self._unconfirmed_results, {}
+        self._unconfirmed_bytes = 0
+        for call_id, (_sent_at, _size, result) in unconfirmed.items():
+            await self._dead_letter(call_id, result)
 
     def _create_replay_safe_handler_task(
         self,
@@ -3172,19 +3260,6 @@ class ExecutorRunner:
                     "attachments": result.attachments,
                     "structured_content": result.structured_content,
                 }
-                if self._call_journal is not None:
-                    receipt = await self._call_journal.fetch(
-                        str(call_id), self.executor_instance_id
-                    )
-                    if receipt is not None and receipt.get("state") == "terminal":
-                        result_payload = receipt["result"]
-                    else:
-                        await self._call_journal.complete(
-                            str(call_id),
-                            result_payload,
-                            params=params,
-                            instance_id=self.executor_instance_id,
-                        )
             self._active_calls.pop(call_id, None)
             self._background_controls.pop(str(call_id), None)
             self._settle_call(str(call_id), terminal_state, result=result_payload)
@@ -3192,10 +3267,10 @@ class ExecutorRunner:
         if result_payload is None:
             return
         # A closed socket must not discard the outcome: it stays fetchable via
-        # tool.result_fetch until the retention window expires.
+        # tool.result_fetch from memory and, across a restart, the dead letters.
         with contextlib.suppress(Exception):
             async with send_lock:
-                await self._send_rpc_result(ws, msg_id, result_payload)
+                await self._deliver_result(ws, msg_id, str(call_id), result_payload, params)
 
     async def _handle_browser_session_terminal(
         self,
@@ -3970,6 +4045,7 @@ class ExecutorRunner:
 
     async def _heartbeat_loop(self, ws: Any) -> None:
         while self._running:
+            self._prune_unconfirmed_results()
             resource_snapshot = await self._refresh_resource_snapshot(force=False)
             params: dict[str, Any] = {
                 "uptime_seconds": int(perf_counter() - self._started_at),
@@ -4724,24 +4800,20 @@ class ExecutorRunner:
         params: dict[str, Any],
         result: dict[str, Any],
     ) -> None:
-        """Only the accepting handler can commit a terminal execution receipt."""
-        if self._call_journal is not None:
-            await self._call_journal.complete(
-                str(params["call_id"]),
-                result,
-                params=params,
-                instance_id=self.executor_instance_id,
-            )
-        await self._send_rpc_result(ws, msg_id, result)
+        """Send a result the handler produced without running the tool."""
+        await self._deliver_result(ws, msg_id, str(params["call_id"]), result, params)
 
-    async def _send_rpc_result(self, ws: Any, msg_id: str | None, result: dict[str, Any]) -> None:
+    async def _send_rpc_result(self, ws: Any, msg_id: str | None, result: dict[str, Any]) -> int:
+        """Send a result frame and return its size in bytes (ASCII-only JSON)."""
         if msg_id is None:
-            return
+            return 0
         frame = {"jsonrpc": "2.0", "result": result, "id": msg_id}
         dedup = self._unary_dedup_requests.pop(str(msg_id), None)
         if dedup is not None:
             self._unary_dedup.put(dedup[0], dedup[1], frame)
-        await self._send_ws(ws, json.dumps(frame))
+        payload = json.dumps(frame)
+        await self._send_ws(ws, payload)
+        return len(payload)
 
     async def _replay_unary_future(
         self, ws: Any, msg_id: str | None, future: asyncio.Future[dict[str, Any]]

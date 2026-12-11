@@ -70,6 +70,7 @@ from cognis.core.task_execution import (
     StaleTaskExecutionOwner,
     assert_task_execution_fence,
     current_task_execution_fence,
+    dispatch_written_to_executor,
 )
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.task_tool_recovery import RecoveredTaskTools
@@ -2676,6 +2677,7 @@ class WorkflowEngine:
             execution_fence=current_task_execution_fence(),
             only_tool=None if is_program or sql_uses_executor else tool_name,
         )
+        dispatch_timer: asyncio.Timeout | None = None
         try:
             end_phase("runtime")
             registry = runtime.tool_registry
@@ -2936,7 +2938,9 @@ class WorkflowEngine:
                         )
                     dispatch = self._agent_loop.execute_controller_tool(ctx, dispatch_call)
                     if dispatch_timeout is not None:
-                        result = await asyncio.wait_for(dispatch, timeout=dispatch_timeout)
+                        dispatch_timer = asyncio.timeout(dispatch_timeout)
+                        async with dispatch_timer:
+                            result = await dispatch
                     else:
                         result = await dispatch
                 raw_output = (
@@ -3184,6 +3188,28 @@ class WorkflowEngine:
                 next_step_index=int(runtime_info["next_step_index"]),
             )
         except TimeoutError:
+            fence = current_task_execution_fence()
+            if (
+                dispatch_timer is not None
+                and dispatch_timer.expired()
+                and fence is not None
+                and runtime_info.get("durable_tool_dispatch") is True
+            ):
+                written = [
+                    descriptor
+                    for batch in (await fence.recovery_batches()).values()
+                    for descriptor in batch.get("tool_calls", [])
+                    if descriptor["call_id"] == call_identity
+                    and dispatch_written_to_executor(descriptor)
+                ]
+                if written:
+                    # The call was written to the executor, so its result is the
+                    # real outcome even when it arrives after the step timeout. The
+                    # re-entry settles the step from the receipt through recovery.
+                    raise TransientExecutorUnavailable(
+                        "Waiting for the result of a call that outlived its step timeout.",
+                        executor_id=written[0]["executor_id"],
+                    ) from None
             runtime_info["dispatch_timeout"] = True
             runtime_info["ambiguous_side_effect"] = runtime_info.get("tool_read_only") is not True
             return await self._fail_deterministic_step(

@@ -184,6 +184,17 @@ Semantics:
 6. Persist output references rather than copying huge raw outputs into future
    prompts.
 
+`timeout_seconds` bounds how long the step's own dispatch waits for the live
+result. In a task, when it expires after the transport confirmed it wrote the
+call to the executor, the step does not fail: the task waits, and task recovery
+settles the step from that executor's receipt, so the call's actual result, even
+a late one, is the step's outcome. A call still running keeps the task waiting
+within the step's infrastructure window. A call whose write was not confirmed
+fails as timed out, as do calls outside a task (schedule prechecks). A replay that task
+recovery dispatches itself (every replay except the first re-dispatch of a call
+proven unsent, which goes through the step's own dispatch) is not bounded by
+`timeout_seconds`.
+
 `tool_call` and `program` must not fake an agent turn. They use the normal
 controller-tool entry point so deterministic steps preserve:
 

@@ -227,6 +227,8 @@ RECORDING_TOOLS = {
     "video_analyze",
     # Executor transfers resolve their source bytes through the tool router.
     "artifact_save",
+    # Writes the document's source and evaluated data into a page the agent opens.
+    "deliverable_custom_preview",
 }
 # Tools that take a document reference without reading its content: metadata,
 # writes, presentation, sharing, other stores (Mnemory) and byte copies at write time.
@@ -264,6 +266,10 @@ NOT_RECORDING_TOOLS = {
     "knowledgebase_detach_artifact",
     "knowledgebase_list_artifacts",
     "knowledgebase_reindex_artifact",
+    # Document actions start the owner's workflow and report run status, as their REST
+    # routes do; the document's own content is not handed to the agent.
+    "deliverable_action_run",
+    "deliverable_action_get",
 }
 _REFERENCE_ARGUMENTS = {
     "artifact_id",

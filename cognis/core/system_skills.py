@@ -635,6 +635,14 @@ visual is available, omit it rather than decorate or force a quota.
   Prefer Markdown over raw HTML: only the inline tags `small`, `sub`, `sup`, `kbd`,
   `mark`, `abbr` (title only), `ins`, `del`, `s`, `u`, and `br` render; any other HTML
   shows as text.
+- **Video**: `video` embeds a YouTube (privacy-enhanced) or Vimeo player:
+  `{"type": "video", "title": "…", "video": "<YouTube ID or YouTube/Vimeo URL>"}`
+  with optional `caption` (Markdown), `start` (seconds), `aspect_ratio`
+  (`16:9` default, `4:3`, `1:1`, `9:16`, `21:9`) and a `media` thumbnail that
+  exports and channels show next to the link (they never embed a player).
+  `video` and `caption` accept `{"bind": "…"}` to follow a param, e.g.
+  `{"bind": "{{ (data.cal.days | selectattr('day', 'equalto', params.day | int) | first or {}).get('video_id') }}"}`;
+  an empty or null result shows a quiet empty state.
 - **Visual evidence**: `chart` (multi-point quantitative series with `source`
   and `observed_at` only), `figure`, `gallery`, `mermaid`. A series name keeps
   one theme colour across all charts automatically. To choose one, set document
@@ -785,6 +793,8 @@ CSS, SVG, or placement.
   bind/query over `data_sources`), declared `params` (read and set) and declared
   `actions` (requested from a click in the view, confirmed by the reader in the
   viewer, normal admission), plus `--cognis-*` theme variables and resizing.
+  External pages open only through `cognis.openLink(url)` from a click in the
+  view, to hosts declared in `links` (e.g. `["kofio.cz", "youtube.com"]`).
   Always give a `fallback` and a `height`, `aspect_ratio` or, for a whole `pages`
   page, `fill`. Declare only the data the view needs.
 - **Chat**: declare top-level `chat` only when readers will ask follow-up

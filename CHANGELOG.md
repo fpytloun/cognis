@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 
 <!-- towncrier release notes start -->
 
+## [0.22.3] - 2026-12-11
+
+### Added
+
+- Agents can run a Rich document's declared actions with `deliverable_action_run` and follow the run with `deliverable_action_get`. A run needs write access to the document, uses its latest revision, is evaluated by Intaris first and is recorded in the document's action history as the person's own run.
+- Agents can preview a published document's custom block with `deliverable_custom_preview`: it writes a private standalone HTML page with the block's runtime, evaluated data, libraries and source that the executor browser can open, click and screenshot. Requests the view makes are recorded instead of run.
+- `artifact_write` with `draft=true`, an `art_`/`dlv_` `supersedes` and `patch` or `edits` starts a private draft from that published revision with the changes applied, without saving and re-uploading the document.
+- Knowledgebase vector search now works without a Qdrant server. Set `COGNIS_KNOWLEDGEBASE_QDRANT_PATH` to a directory and the controller keeps the vectors in an embedded Qdrant store with the same hybrid retrieval. This suits single-machine installs; one controller process owns the directory, and a second process on it makes the controller refuse to start. High-availability and multi-replica deployments still need a Qdrant server, which remains the default.
+- Custom Rich blocks can open external links: `cognis.openLink(url)` opens an http(s) page in a new tab after a click inside the view, limited to the hosts the block declares in `links`.
+- Rich deliverables have a `video` block that embeds a YouTube (privacy-enhanced) or Vimeo player from a video ID or URL. The video and its caption can follow a document param through a binding, an empty value shows a quiet empty state, and exports show a thumbnail and a link instead of the player.
+### Changed
+
+- The controller and executor packages now require LiteLLM `>=1.82.6,<1.83`, the version the container image has always shipped. Native installs from PyPI previously resolved the newest LiteLLM (1.113.1), which Cognis has not been qualified against. A native install now runs the same LiteLLM as the image; raising the range is a deliberate, tested change.
+- When an agent keeps reading, searching or listing files through `bash` (`cat`, `sed -n`, `grep`, `find`, `ls`) while the file tools are available, it now gets a short hint pointing to `read`, `grep`, `glob` and `list_directory`. The hint appears after three such calls and at most once every 25 cycles. It never blocks a command.
+### Fixed
+
+- A custom block with a transparent background no longer shows a white (or dark) rectangle behind its content in the Cognis apps. The block frame and the viewer iframe around it now declare the same colour scheme in every client, so the block sits on the document surface in light and dark.
+- A custom block no longer shows a dark square rectangle behind its rounded cards in dark mode. The view's page is now transparent by default in light and dark, so the block sits on the document surface like a native block; a view that wants an opaque background sets `html { background: var(--cognis-surface) }` itself.
+- A deterministic `tool_call` step in a task no longer fails with "Deterministic tool execution timed out." when its executor already accepted the call. The task now waits for the executor's stored result, for example after a brief executor disconnect, and that result decides the step: it succeeds if the command succeeded. A call that timed out before it reached an executor still fails as timed out.
+- WebSocket executors no longer write every tool result to their receipt journal. They record only a small acceptance marker per call and keep a result on disk only when its delivery may have failed, until the controller acknowledges it or 24 hours pass, within a 256 MiB cap. This removes the database lock contention, lost results and keepalive disconnects that a large journal caused.
+- The OpenAI-compatible `/v1/embeddings` and `/v1/chat/completions` endpoints now treat an explicit `null` for `encoding_format`, `stream` and `n` as omitted instead of rejecting the request. Clients such as LiteLLM send these nulls, so one Cognis instance can now use another as an embeddings or chat provider. Other unsupported values are still rejected.
+- The OpenAI-compatible `/v1/embeddings` and `/v1/chat/completions` endpoints now accept the standard `user` field and ignore it. It is not forwarded to the model provider and not recorded, so clients that always send it no longer fail.
+- Knowledgebase indexing no longer needs a controller restart after you configure the embedding model. The indexer starts whenever the vector backend is healthy and checks for the embedding route on every poll, so documents added before the route existed stay queued and are indexed once it is set.
+- Rich dashboards whose working area is a custom block are valid micro apps without the metric and table minimums or dashboard slot hints, and a `data_table` counts as a dashboard data block. Bindings over an empty selection (`first`/`last` of nothing is null) leave their block empty instead of failing the write, an empty bound markdown block renders nothing, `data_table.rows` may bind a JSON array of objects with extra fields, and a failed binding now names the block and the cause.
+### Upgrade notes
+
+- Stop the old executor before upgrading. On first start, the new executor copies acceptance markers and unacknowledged completed results from `calls.sqlite3` to `dead_letters.sqlite3`. Allow room for both files during the copy. Imported results stay recoverable for 24 hours or until acknowledged. Remove `COGNIS_EXECUTOR_RECEIPT_MAX_BYTES` and `COGNIS_EXECUTOR_RECEIPT_MAX_CALLS` from executor service environments; they no longer have any effect.
 ## [0.22.2] - 2026-12-10
 
 ### Added

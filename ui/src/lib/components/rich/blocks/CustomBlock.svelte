@@ -7,7 +7,7 @@
   import { connectCustomFrame, type CustomFrameConnection, type CustomFrameRun, type CustomFrameState } from '$lib/rich-custom/bridge';
   import {
     CUSTOM_FRAME_PATH, DEFAULT_FRAME_HEIGHT, MAX_FRAME_HEIGHT, MIN_FRAME_HEIGHT,
-    actionInputsError, frameActionMetadata, offsetInstant, paramValueError,
+    actionInputsError, allowedLink, frameActionMetadata, offsetInstant, paramValueError,
   } from '$lib/rich-custom/protocol';
   import { loadCustomLibrary, type CustomLibrary } from '$lib/rich-custom/libraries';
   import { customFrameTheme } from '$lib/rich-custom/theme';
@@ -39,6 +39,7 @@
   $: title = blockTitle(block) || 'Custom view';
   $: declaredParams = strings(block.params);
   $: declaredActions = strings(block.actions);
+  $: declaredLinks = strings(block.links);
   $: aspectRatio = typeof block.aspect_ratio === 'string' ? block.aspect_ratio.replace(':', ' / ') : '';
   $: fill = block.fill === true;
   $: declaredHeight = typeof block.height === 'number' ? block.height : DEFAULT_FRAME_HEIGHT;
@@ -256,6 +257,20 @@
     });
   }
 
+  /**
+   * Open a link the block declared, in a new tab without opener or referrer. Like a link
+   * block's: the author chose the hosts, a person's click inside the view opens each one.
+   */
+  function openLink(url: string, activated: boolean) {
+    const href = allowedLink(url, declaredLinks);
+    if (!href) throw new Error('This link is not declared for this view.');
+    if (!activated) throw new Error('Open links from a click or key press inside the view.');
+    // One gesture opens at most one tab: the next link needs another click inside the view.
+    statusLine.focus({ preventScroll: true });
+    // noopener makes window.open return null even when it opened the tab.
+    window.open(href, '_blank', 'noopener,noreferrer');
+  }
+
   function measureFill() {
     if (!fill || !container) return;
     const scope = container.closest('.rich-full, .rich-deliverable');
@@ -272,7 +287,7 @@
       source: prepared!.source, libraries: prepared!.libraries,
       // The document's own declarations: the action runtime is configured lazily and may not be yet.
       actions: frameActionMetadata(declaredActions, viewer?.actions() ?? $actionState.definitions, ownResult?.action_options ?? {}),
-      state, theme: () => customFrameTheme(container), resize, setParams, runAction,
+      state, theme: () => customFrameTheme(container), resize, setParams, runAction, openLink,
       error: () => {}, navigated: () => close(LEFT),
     });
     // The shell loads once and the block cannot navigate it; a second load is not ours.
@@ -374,7 +389,10 @@
 <style>
   .rich-custom { display: flex; flex-direction: column; min-width: 0; max-width: 100%; }
   .frame { position: relative; width: 100%; min-width: 0; overflow: hidden; border-radius: var(--rich-radius-md, .5rem); }
-  iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; color-scheme: normal; }
+  /* Must equal the scheme the frame shell pins on its root (`light`, cognis/rendering/custom_frame.py).
+     A browser paints an opaque canvas behind an iframe whose scheme differs from its document's, and
+     `normal` resolves from the host page's color-scheme meta and the OS, which differ per client. */
+  iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; color-scheme: light; }
   .note { margin: 0; padding: var(--rich-space-3, .75rem); color: var(--rich-text-secondary); font-size: var(--rich-fs-sm, .875rem); }
   .run { display: flex; flex-wrap: wrap; align-items: center; gap: var(--rich-space-2, .5rem); margin: 0;
     color: var(--rich-text-secondary); font-size: var(--rich-fs-sm, .875rem); }

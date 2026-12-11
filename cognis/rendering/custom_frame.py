@@ -32,6 +32,7 @@ CUSTOM_FRAME_CSP = (
 # Runs first inside the nested document, before the libraries and the block source.
 _RUNTIME = r"""function (init, CHANNEL, MAX_HEIGHT) {
   'use strict';
+  const MAX_LINK_CHARS = 2048;
   // CSP has no WebRTC directive that Chromium or WebKit enforce, and connect-src does
   // not cover ICE. Remove the API before any library or block code runs; a child frame
   // that could bring it back is refused by frame-src. If it cannot be removed, the rest
@@ -65,7 +66,7 @@ _RUNTIME = r"""function (init, CHANNEL, MAX_HEIGHT) {
       .filter(([name, value]) => /^--cognis-[a-z0-9-]+$/.test(name) && typeof value === 'string' && !/[;{}<>]/.test(value))
       .map(([name, value]) => name + ':' + value).join(';');
     return ':root{color-scheme:' + (theme.mode === 'dark' ? 'dark' : 'light') + ';' + tokens + '}'
-      + 'html{background:var(--cognis-surface,transparent);color:var(--cognis-text,CanvasText);'
+      + 'html{color:var(--cognis-text,CanvasText);'
       + 'font:16px/1.5 var(--cognis-font-sans,system-ui,sans-serif)}body{margin:0}';
   };
   const applyTheme = () => {
@@ -115,6 +116,11 @@ _RUNTIME = r"""function (init, CHANNEL, MAX_HEIGHT) {
     setParams(values) { return request('set_params', { params: copy(values) }); },
     setParam(name, value) { return api.setParams({ [name]: value }); },
     runAction(name, inputs) { return request('run_action', { name, inputs: copy(inputs || {}) }); },
+    openLink(url) {
+      const href = String(url);
+      if (href.length > MAX_LINK_CHARS) return Promise.reject(new Error('The link is too long.'));
+      return request('open_link', { url: href });
+    },
     resize(height) {
       const value = Math.round(Number(height));
       if (!Number.isFinite(value)) throw new TypeError('cognis.resize(height) needs a number');
@@ -163,9 +169,16 @@ _SHELL = r"""
   const json = value => JSON.stringify(value).replace(/</g, '\\u003c')
     .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   const script = code => '<script>' + code.replace(/<\/script/gi, '<\\/script') + '</scr' + 'ipt>';
+  // A browser paints an opaque canvas behind an iframe whose color-scheme differs from its
+  // document's. Every iframe in the chain therefore matches its document: the viewer's iframe and
+  // this shell are both pinned to `light` (an unset or `normal` scheme resolves from the host page's
+  // meta tag and the OS, so the two disagree), and the nested frame follows the block's own
+  // theme mode, which the block declares for itself.
+  const scheme = theme => theme && theme.mode === 'dark' ? 'dark' : 'light';
   const start = message => {
     instance = message.instance;
     inner = document.createElement('iframe');
+    inner.style.colorScheme = scheme(message.theme);
     inner.setAttribute('sandbox', 'allow-scripts');
     inner.setAttribute('title', 'Custom view');
     inner.srcdoc = '<!doctype html><html><head><meta charset="utf-8">'
@@ -207,6 +220,10 @@ _SHELL = r"""
     if (Object.getPrototypeOf(message) !== Object.prototype || !plain(message, 0, { nodes: 0, chars: 0 })) return;
     // Proven plain JSON: its encoding is exact and bounded, so the envelope limit is too.
     const envelope = Object.assign({}, message, { channel: CHANNEL, instance });
+    // A gesture inside the view activates this shell (activation reaches ancestors), one in
+    // the viewer does not (it never reaches descendants), so the viewer learns where the
+    // gesture happened. The block cannot set this field: it is always overwritten here.
+    if (message.type === 'open_link') envelope.activated = navigator.userActivation?.isActive === true;
     if (JSON.stringify(envelope).length > MAX_CHARS) return;
     host.postMessage(envelope, '*');
   };
@@ -220,6 +237,7 @@ _SHELL = r"""
     } else if (event.source === host && inner && message.instance === instance) {
       const forward = Object.assign({}, message);
       delete forward.instance;
+      if (message.type === 'theme') inner.style.colorScheme = scheme(message.theme);
       inner.contentWindow.postMessage(forward, '*');
     }
   });
@@ -229,7 +247,7 @@ _SHELL = r"""
 
 CUSTOM_FRAME_HTML = (
     '<!doctype html><html><head><meta charset="utf-8"><title>Custom view</title><style>'
-    "html,body{margin:0;height:100%;overflow:hidden;background:transparent}"
+    "html{color-scheme:light}html,body{margin:0;height:100%;overflow:hidden;background:transparent}"
     "iframe{display:block;width:100%;height:100%;border:0}</style></head><body><script>"
     + _SHELL.replace("__CHANNEL__", CUSTOM_FRAME_CHANNEL)
     .replace("__MAX_HEIGHT__", str(CUSTOM_FRAME_MAX_HEIGHT))

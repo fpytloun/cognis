@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CUSTOM_CHANNEL, MAX_MESSAGE_CHARS, actionInputsError, frameActionMetadata, paramValueError, parseFrameMessage,
+  CUSTOM_CHANNEL, MAX_MESSAGE_CHARS, actionInputsError, allowedLink, frameActionMetadata, paramValueError, parseFrameMessage,
 } from './protocol';
 import type { ActionDefinition } from '$lib/components/rich/actions';
 
@@ -16,6 +16,21 @@ describe('custom frame protocol', () => {
     expect(parseFrameMessage(message({ type: 'run_action', request: 2, name: 'log', inputs: { grams: 18 } }), instance))
       .toEqual({ type: 'run_action', request: 2, name: 'log', inputs: { grams: 18 } });
     expect(parseFrameMessage(message({ type: 'navigated' }), instance)).toEqual({ type: 'navigated' });
+    expect(parseFrameMessage(message({ type: 'open_link', request: 3, url: 'https://kofio.cz/kava', activated: true }), instance))
+      .toEqual({ type: 'open_link', request: 3, url: 'https://kofio.cz/kava', activated: true });
+  });
+
+  it('opens only http(s) links to a declared host or its subdomains', () => {
+    const hosts = ['kofio.cz', 'youtube.com'];
+    expect(allowedLink('https://kofio.cz/kava?den=3#hodnoceni', hosts)).toBe('https://kofio.cz/kava?den=3#hodnoceni');
+    expect(allowedLink('https://www.youtube.com/watch?v=dQw4w9WgXcQ', hosts)).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    expect(allowedLink('HTTP://KOFIO.CZ', hosts)).toBe('http://kofio.cz/');
+    for (const url of [
+      'https://evilkofio.cz/', 'https://kofio.cz.evil.example/', 'https://user@kofio.cz/',
+      'https://evil.example\\@kofio.cz/', 'javascript:alert(1)//kofio.cz', 'data:text/html,kofio.cz',
+      '//kofio.cz/', 'https://youtu.be/dQw4w9WgXcQ', `https://kofio.cz/${'x'.repeat(2100)}`,
+    ]) expect(allowedLink(url, hosts)).toBeNull();
+    expect(allowedLink('https://kofio.cz/', [])).toBeNull();
   });
 
   it.each([
@@ -30,6 +45,9 @@ describe('custom frame protocol', () => {
     ['an invalid request id', message({ type: 'set_params', request: 0, params: {} })],
     ['a fractional request id', message({ type: 'set_params', request: 1.5, params: {} })],
     ['an invalid action name', message({ type: 'run_action', request: 1, name: '../log', inputs: {} })],
+    ['a link that is not a string', message({ type: 'open_link', request: 1, url: { href: 'https://kofio.cz' }, activated: true })],
+    ['an oversized link', message({ type: 'open_link', request: 1, url: 'https://kofio.cz/' + 'x'.repeat(2048), activated: true })],
+    ['a link without the shell activation stamp', message({ type: 'open_link', request: 1, url: 'https://kofio.cz/' })],
     ['an invalid input name', message({ type: 'run_action', request: 1, name: 'log', inputs: { 'a b': 1 } })],
     ['an array of params', message({ type: 'set_params', request: 1, params: ['process'] })],
     ['an oversized message', message({ type: 'set_params', request: 1, params: { notes: 'x'.repeat(MAX_MESSAGE_CHARS) } })],

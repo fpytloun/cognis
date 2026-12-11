@@ -808,7 +808,7 @@ def create_app(
         from cognis.store.deliverable_chart_migration import (
             DeliverableChartPayloadMigration,
         )
-        from cognis.store.queries import get_model_routing, get_setting_value
+        from cognis.store.queries import get_setting_value
 
         deliverable_chart_migration = DeliverableChartPayloadMigration(
             session_factory=session_factory,
@@ -878,22 +878,29 @@ def create_app(
                 url=config_runtime.knowledgebase_qdrant_url,
                 api_key=config_runtime.knowledgebase_qdrant_api_key,
                 collection=config_runtime.knowledgebase_qdrant_collection,
+                path=config_runtime.knowledgebase_qdrant_path,
             )
         else:
             kb_vector_backend = DisabledVectorBackend()
             kb_notes.append("vector backend disabled")
-        async with session_factory() as kb_session:
-            kb_embedding_route = await get_model_routing(kb_session, "embedding")
-        if kb_embedding_route is None:
-            kb_notes.append("embedding route not configured")
         kb_backend_health = (
             await kb_vector_backend.health()
             if config_runtime.knowledgebase_vector_backend == "qdrant"
             else {"ok": False}
         )
-        if config_runtime.knowledgebase_vector_backend == "qdrant" and not kb_backend_health.get(
-            "ok", False
-        ):
+        kb_backend_unhealthy = config_runtime.knowledgebase_vector_backend == "qdrant" and (
+            not kb_backend_health.get("ok", False)
+        )
+        if kb_backend_unhealthy and config_runtime.knowledgebase_qdrant_path:
+            # The operator chose the embedded store, which one process may own;
+            # a lock conflict or unusable directory is not a transient outage.
+            raise RuntimeError(
+                "Embedded Qdrant (COGNIS_KNOWLEDGEBASE_QDRANT_PATH) cannot start: "
+                f"{str(kb_backend_health.get('reason', 'unknown')).rstrip('.')}. It supports a single "
+                "controller process; multi-replica or multi-worker deployments need "
+                "a Qdrant server (COGNIS_KNOWLEDGEBASE_QDRANT_URL)."
+            )
+        if kb_backend_unhealthy:
             kb_notes.append(
                 f"vector backend unhealthy: {kb_backend_health.get('reason', 'unknown')}"
             )
@@ -901,7 +908,6 @@ def create_app(
             config_runtime.knowledgebase_vector_backend == "qdrant"
             and bool(kb_backend_health.get("ok", False))
         )
-        knowledgebase_enabled = knowledgebase_backend_enabled and kb_embedding_route is not None
         knowledgebase_service = KnowledgebaseService(
             session_factory=session_factory,
             inbox_service=inbox_service,
@@ -920,7 +926,7 @@ def create_app(
             artifact_store=artifact_store,
             llm=providers.llm,
             vector_backend=kb_vector_backend,
-            enabled=knowledgebase_enabled,
+            enabled=knowledgebase_backend_enabled,
             poll_interval_seconds=config_runtime.knowledgebase_index_poll_interval_seconds,
             max_artifact_size_bytes=config_runtime.knowledgebase_max_artifact_size_bytes,
             max_chunks_per_artifact=config_runtime.knowledgebase_max_chunks_per_artifact,
@@ -1842,6 +1848,7 @@ def create_app(
         )
         app.state.rich_actions = rich_actions
         await rich_actions.start()
+        tool_router.configure_rich_actions(rich_actions)
         from cognis.api.document_chat_transcript import DocumentChatTranscript
         from cognis.core.document_chat import DocumentChat
 
@@ -2354,6 +2361,7 @@ def create_app(
         with contextlib.suppress(asyncio.CancelledError):
             await video_worker
         await knowledgebase_indexer.stop()
+        await kb_vector_backend.close()
         await deliverable_chart_migration.stop()
         await artifact_maintenance.stop()
         await storage_inventory.stop()

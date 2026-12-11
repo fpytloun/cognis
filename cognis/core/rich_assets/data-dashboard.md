@@ -37,6 +37,10 @@ steps read `inputs`, `params`, and `sources.<name>` as the frozen head for
 `supersedes`. On conflict read the head and rerun. Reuse the idempotency key after
 a lost response; use a fresh key for a new run. The Actions panel exposes outcomes
 and owner-only task/Inspector or chat links. Static/download views never execute.
+After publishing, test an action end to end yourself: `deliverable_action_run`
+(`deliverable_id`, `action`, `inputs`, `params`) runs it on the latest revision as
+the person's own run; poll `deliverable_action_get` (`deliverable_id`, `run_id`)
+until it completes, then check the source and the view. It is a real run.
 For per-row edit/delete, add `row_actions: [{"run", "label", "icon": "pencil",
 "inputs": {"<input>": "<column>"}, "when": {"column": "source", "equals": "manual"}}]`
 to a table with `row_key`; `when` only hides buttons, so the workflow must still
@@ -44,8 +48,9 @@ verify the record may change.
 For an overview, prefer one `actions` panel over inline `action` forms:
 `{"type": "actions", "items": [{"run": "<action>", "label": "...", "icon": "plus"}]}`
 renders buttons that open each form in a dialog or bottom sheet.
-An expanded `data_table` row lists the whole record (all non-image columns);
-`detail_columns: ["<key>", ...]` chooses and orders them. Image columns render
+An expanded `data_table` row lists all non-image columns, including
+`priority: 3` columns that appear only there; `detail_columns: ["<key>", ...]`
+chooses and orders declared columns. Image columns render
 action uploads automatically; for your own stored images set
 `"image_purpose": "<artifact purpose>"` on the column instead of listing each
 artifact in `images`. This publishes every owner raster image of that purpose to
@@ -149,8 +154,16 @@ remarks that are not a change.
 
 Jinja supports `sum,min,max,avg,round,selectattr,rejectattr,map,sort,groupby,unique,
 first,last,count,list`, the helpers `date_bucket`, `days_between` and `now`, and
-`*` between numbers. It reads JSON-like values only. Use SQL for sources larger
-than the Jinja input/row budget. Use `data_sql` in deterministic steps for
+`*` between numbers. It reads JSON-like values only. A binding is expressions
+only: `{% if %}` and `x if cond else y` work, `{% set %}` and `{% for %}` are
+refused. `first`/`last` of an empty selection is null, so
+`{{ (data.cal.days | selectattr('day', 'equalto', params.day) | first).name if data.cal.days | selectattr('day', 'equalto', params.day) | first else '' }}`
+is safe while a param is still unset. A binding that resolves to null, `""` or
+`[]` makes the block empty (an empty bound markdown block shows nothing); a write
+is refused only when a binding fails, and the error names the failing block and
+the cause. `data_table.rows` may bind a JSON array of objects; fields that are
+not columns, `row_key`, link values or row-action references are dropped. Use
+SQL for sources larger than the Jinja input/row budget. Use `data_sql` in deterministic steps for
 tabular refreshes and button writes. To refuse an invalid write, end the batch
 with a check such as `SELECT CASE WHEN … THEN error('Why it was refused') END`:
 nothing is published and the reader sees that text (one line, at most 500

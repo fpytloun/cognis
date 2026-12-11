@@ -207,8 +207,15 @@ use the engine's exact rendering (events hold redacted previews) and only when i
 digest matches the interrupted dispatch; a mismatch fails before the step run's
 binding changes. Retrying a failed deterministic step runs a new generation only
 when its call is settled and either read-only or never reached dispatch; any other
-failure is kept. The decision is persisted before execution. No schema, lock,
-cancellation or retry owner is added.
+failure is kept. The decision is persisted before execution. When a deterministic
+step's own `timeout_seconds` timer expires after the transport confirmed it wrote
+the task call to an executor (`dispatch_written_to_executor`: `sent`, which a
+forwarded call reaches only after the owner's own write), the task defers instead
+of failing the step; the re-entry settles it from that executor's receipt, so a
+late result is the step's outcome and a still-running call keeps the task
+waiting. Calls without a confirmed write (`pending`, `dispatching`), other
+timeouts and calls without a task fence still fail as timed out. No schema, lock, cancellation or retry owner is
+added.
 
 Chat loops (`/loop`) are owned by `core/conversation_drivers.py` and its
 `conversation_drivers` rows (metadata only: instruction, cadence, CAS claim,
@@ -732,6 +739,7 @@ custom heavy commands such as repo-wide mypy through
 `make validate COMMAND='...'`. Full runs default to CPU/2 workers (rounded down,
 minimum one; four on an eight-CPU host). Do not raise worker counts above it.
 Direct `uv`/`npm`/`npx` bypass the lock; never use them for heavy runs.
+`make test*` runs at low priority; run ad-hoc `pytest` with the same prefix: `nice -n 10 ionice -c2 -n7 uv run pytest ...`.
 
 Focused test runs skip the lock and use at most two workers. `make test` is
 focused when every positional argument in `PYTEST_ARGS` is a path or test node

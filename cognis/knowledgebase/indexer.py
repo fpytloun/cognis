@@ -17,6 +17,7 @@ from cognis.knowledgebase.extraction import extract_artifact_bytes_bounded, imag
 from cognis.knowledgebase.image_extraction import extract_image
 from cognis.knowledgebase.vector import VectorPoint, sparse_vector_from_text
 from cognis.logging import get_logger
+from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.store.content_liveness import artifact_mirror_is_readable, artifact_row_is_live
 from cognis.store.coordination import DatabaseLeaseStore, Lease
 from cognis.store.models import (
@@ -29,6 +30,7 @@ from cognis.store.queries import (
     delete_knowledgebase_chunks,
     enqueue_knowledgebase_job,
     get_artifact_record,
+    get_model_routing,
     insert_knowledgebase_chunks,
     list_knowledgebase_job_claim_candidates,
 )
@@ -171,6 +173,13 @@ class KnowledgebaseIndexer:
     async def run_once(self) -> bool:
         async with self._session_factory() as session:
             candidates = await list_knowledgebase_job_claim_candidates(session)
+            # The embedding route is chosen in onboarding, after startup. Without
+            # it, indexing jobs stay queued untouched (no attempt, no failure)
+            # while cleanup jobs, which embed nothing, still run.
+            if any(c.job_type not in _CLEANUP_JOB_TYPES for c in candidates) and (
+                await get_model_routing(session, "embedding", SYSTEM_USER_EMAIL) is None
+            ):
+                candidates = [c for c in candidates if c.job_type in _CLEANUP_JOB_TYPES]
         claimed: tuple[KnowledgebaseIndexJobRow, Lease] | None = None
         for candidate in candidates:
             resource_id = candidate.kb_artifact_id or candidate.job_id

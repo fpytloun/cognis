@@ -15,6 +15,7 @@
   // definition fields count, never evaluated values.
   $: identity = JSON.stringify([
     viewer?.revision() ?? '', block.source, block.source_artifact, block.libraries, block.params, block.actions,
+    block.links,
   ]);
 </script>
 

@@ -485,6 +485,12 @@
             ]
           },
           {
+            "type": "video",
+            "title": "Hallway sprint, slowed down",
+            "video": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "caption": "Embedded through the privacy-enhanced player; exports link to the video instead."
+          },
+          {
             "type": "mermaid",
             "title": "Treat delivery flow",
             "source": "flowchart LR\n  A[Human opens drawer] --> B[Cat appears instantly]\n  B --> C{Treat supplied?}\n  C -->|Yes| D[Purr]\n  C -->|No| E[Escalate meow]"

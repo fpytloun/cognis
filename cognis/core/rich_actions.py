@@ -261,11 +261,14 @@ class RichActions:
         action_name: str,
         request: ActionRunRequest,
         admits: Callable[[DeliverableRow], bool] | None = None,
+        authorize: Callable[[AsyncSession, str], Awaitable[None]] | None = None,
     ) -> ActionRunResponse:
         """Admit once, before dispatch, with no caller authority over owner execution.
 
         ``admits`` lets a caller add a policy over the exact revision that admission
         then requires to still be the lineage head (the document chat's own action list).
+        ``authorize`` rechecks a caller's own authority over that head inside the
+        admission transaction (an agent's write access), raising FeedbackError to refuse.
         """
         if len(encode(request.model_dump(mode="json"))) > 32_000:
             raise FeedbackError(422, "inputs_too_large", "Action inputs exceed the size limit")
@@ -401,6 +404,8 @@ class RichActions:
                     "The document changed; reload before running",
                     details={"latest_deliverable_id": latest.deliverable_id if latest else None},
                 )
+            if authorize is not None:
+                await authorize(db, head.deliverable_id)
             # Adoption competes with expiry cleanup through the same conditional
             # update. Run/task creation owns commit, so rejection releases every file.
             for row in files:

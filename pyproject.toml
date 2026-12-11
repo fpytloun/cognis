@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-controller"
-version = "0.22.2"
+version = "0.22.3"
 description = "Decoupled control plane for AI agents"
 readme = "README.md"
 license = { text = "BUSL-1.1" }
@@ -32,7 +32,7 @@ dependencies = [
     # Lift the cap once upstream worker stop/close handles overlapping cleanup.
     "aiosqlite>=0.20.0,<0.22",
     "alembic>=1.13.0",
-    "litellm>=1.82.0",
+    "litellm>=1.82.6,<1.83",
     "typer>=0.12.0",
     "argon2-cffi>=23.1.0",
     "cryptography>=42.0.0",
@@ -71,7 +71,7 @@ dependencies = [
     "psutil>=6.1.0",
     "youtube-transcript-api>=1.2.0",
     "pyotp>=2.9.0",
-    "cognis-common==0.22.2",
+    "cognis-common==0.22.3",
     "zstandard>=0.23",
     # Lifecycle rule regex conditions match with a per-call timeout.
     "regex>=2026.2.28",
@@ -251,4 +251,4 @@ name = "Upgrade notes"
 showcontent = true
 
 [tool.cognis.changelog]
-next_version = "0.22.2"
+next_version = "0.22.3"

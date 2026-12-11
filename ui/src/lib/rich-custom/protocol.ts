@@ -16,6 +16,7 @@ export const MAX_MESSAGE_CHARS = 65_536;
 export const MIN_FRAME_HEIGHT = 80;
 export const MAX_FRAME_HEIGHT = 4000;
 export const DEFAULT_FRAME_HEIGHT = 320;
+export const MAX_LINK_CHARS = 2048;
 const NAME = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const DATE_PRESET = /^(?:today|this_week|last_week|this_month|last_month|this_year|last_year|last_[1-9][0-9]{0,3}_days)$/;
 
@@ -24,6 +25,8 @@ export type FrameMessage =
   | { type: 'resize'; height: number }
   | { type: 'set_params'; request: number; params: Record<string, unknown> }
   | { type: 'run_action'; request: number; name: string; inputs: Record<string, unknown> }
+  /** `activated`: the frame shell saw a gesture inside the view (stamped by the shell). */
+  | { type: 'open_link'; request: number; url: string; activated: boolean }
   | { type: 'error'; message: string }
   | { type: 'navigated' };
 
@@ -32,6 +35,7 @@ const KEYS: Record<FrameMessage['type'], string> = {
   resize: 'channel,height,instance,type',
   set_params: 'channel,instance,params,request,type',
   run_action: 'channel,inputs,instance,name,request,type',
+  open_link: 'activated,channel,instance,request,type,url',
   error: 'channel,instance,message,type',
   navigated: 'channel,instance,type',
 };
@@ -79,12 +83,30 @@ export function parseFrameMessage(data: unknown, instance: string | null): Frame
     case 'run_action':
       return validRequest && typeof data.name === 'string' && NAME.test(data.name) && boundedRecord(data.inputs)
         ? { type, request: request as number, name: data.name, inputs: data.inputs } : null;
+    case 'open_link':
+      return validRequest && typeof data.url === 'string' && data.url.length <= MAX_LINK_CHARS
+        && typeof data.activated === 'boolean'
+        ? { type, request: request as number, url: data.url, activated: data.activated } : null;
     case 'error':
       return typeof data.message === 'string' && data.message.length <= 300 ? { type, message: data.message } : null;
     case 'navigated':
       return { type };
   }
   return null;
+}
+
+/**
+ * The http(s) URL `cognis.openLink` may open: no credentials, its host one of the block's
+ * declared `links` hosts or their subdomains (rich_custom.py validates the list). Returns
+ * the normalized URL to open, or null.
+ */
+export function allowedLink(raw: string, hosts: readonly string[]): string | null {
+  if (raw.length > MAX_LINK_CHARS || !/^https?:\/\//i.test(raw)) return null;
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) return null;
+  const host = url.hostname;
+  return hosts.some(allowed => host === allowed || host.endsWith(`.${allowed}`)) ? url.href : null;
 }
 
 function scalarChoice(value: unknown, options: unknown[] | null): boolean {

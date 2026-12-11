@@ -233,6 +233,33 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
     expect(posted.some(item => item.type === 'action' && (item.run as { status: string }).status === 'failed')).toBe(false);
   });
 
+  it('opens a declared link in a new tab once per gesture inside the view', async () => {
+    const linked = { ...payload, blocks: [{ ...payload.blocks[0], links: ['kofio.cz'] }, payload.blocks[1]] };
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    render(RichDeliverable, { props: { payload: linked, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });
+    const { frame, send } = await connectedFrame();
+    send({ type: 'open_link', request: 1, url: 'https://www.kofio.cz/kava/etiopie', activated: true });
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({
+      type: 'reply', request: 1, ok: false, error: 'Open links from a click or key press inside the view.',
+    })));
+    activate();
+    frame.tabIndex = 0;
+    frame.focus();
+    // A gesture in the viewer that moved focus into the frame: the shell saw no activation.
+    send({ type: 'open_link', request: 5, url: 'https://www.kofio.cz/kava/etiopie', activated: false });
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ type: 'reply', request: 5, ok: false })));
+    send({ type: 'open_link', request: 2, url: 'https://evil.example/?stock=640', activated: true });
+    send({ type: 'open_link', request: 3, url: 'https://www.kofio.cz/kava/etiopie', activated: true });
+    // The gesture is spent: a second link needs another click inside the view.
+    send({ type: 'open_link', request: 4, url: 'https://kofio.cz/', activated: true });
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ type: 'reply', request: 4, ok: false })));
+    expect(posted).toContainEqual(expect.objectContaining({
+      type: 'reply', request: 2, ok: false, error: 'This link is not declared for this view.',
+    }));
+    expect(posted).toContainEqual(expect.objectContaining({ type: 'reply', request: 3, ok: true, result: null }));
+    expect(open.mock.calls).toEqual([['https://www.kofio.cz/kava/etiopie', '_blank', 'noopener,noreferrer']]);
+  });
+
   it('refuses a run on a degraded result and confirms one on a document without sources', async () => {
     degraded = true;
     const first = render(RichDeliverable, { props: { payload, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });

@@ -212,6 +212,7 @@ class CognisConfig:
     knowledgebase_vector_backend: str
     knowledgebase_qdrant_url: str
     knowledgebase_qdrant_api_key: str
+    knowledgebase_qdrant_path: str
     knowledgebase_qdrant_collection: str
     knowledgebase_index_poll_interval_seconds: float
     knowledgebase_max_artifact_size_bytes: int
@@ -427,6 +428,7 @@ def load_config() -> CognisConfig:
         knowledgebase_qdrant_api_key=os.environ.get(
             "COGNIS_KNOWLEDGEBASE_QDRANT_API_KEY", ""
         ).strip(),
+        knowledgebase_qdrant_path=os.environ.get("COGNIS_KNOWLEDGEBASE_QDRANT_PATH", "").strip(),
         knowledgebase_qdrant_collection=os.environ.get(
             "COGNIS_KNOWLEDGEBASE_QDRANT_COLLECTION", "cognis_knowledgebase_chunks"
         ).strip(),
@@ -722,6 +724,7 @@ ENV_TEMPLATE = """\
 # COGNIS_KNOWLEDGEBASE_VECTOR_BACKEND=disabled
 # COGNIS_KNOWLEDGEBASE_QDRANT_URL=http://localhost:6333
 # COGNIS_KNOWLEDGEBASE_QDRANT_API_KEY=
+# COGNIS_KNOWLEDGEBASE_QDRANT_PATH=
 # COGNIS_KNOWLEDGEBASE_QDRANT_COLLECTION=cognis_knowledgebase_chunks
 # COGNIS_KNOWLEDGEBASE_INDEX_POLL_INTERVAL_SECONDS=5
 # COGNIS_KNOWLEDGEBASE_MAX_ARTIFACT_SIZE_MB=50

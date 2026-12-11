@@ -293,6 +293,10 @@ from cognis.core.session_cache import (
     drop_prompt_token_calibration_if_oversized,
 )
 from cognis.core.session_recovery import SESSION_TRANSIENT_MAX_ATTEMPTS, step_failure_traits
+from cognis.core.shell_file_inspection import (
+    is_shell_file_inspection,
+    shell_file_inspection_hint,
+)
 from cognis.core.skill_program_tools import (
     SKILL_PROGRAM_DISPATCH_KEY,
     SKILL_PROGRAM_SCOPE_PREFIX,
@@ -890,6 +894,10 @@ CONTROLLER_TOOL_TODO_WRITE = "todo_write"
 CONTROLLER_TOOL_TODO_LIST = "todo_list"
 _TODO_REMINDER_CYCLES_SINCE_WRITE = 10
 _TODO_REMINDER_CYCLES_BETWEEN_REMINDERS = 10
+# A file-tool hint follows this many file-inspecting bash calls, and repeats at
+# most once per this many cycles, so it stays rare in long turns.
+_SHELL_INSPECTION_HINT_CALLS = 3
+_SHELL_INSPECTION_HINT_MIN_CYCLES = 25
 _TODO_FRESHNESS_REMINDER = (
     "Todo tracking has not changed recently. Update it if the current work "
     "benefits from progress tracking. Clean up stale items if needed."
@@ -9866,6 +9874,9 @@ class AgentLoop:
         todo_cleanup_only_allowed = False
         # One reminder per turn for unanswered sent comments; never a loop.
         feedback_comments_reminded = False
+        # Bash calls that only inspected files since the last file-tool hint.
+        shell_inspection_calls_since_hint = 0
+        shell_inspection_hint_cycle: int | None = None
         step_output: StepOutput | None = None
         events_to_record: list[SessionEvent] = []
         events_to_record.extend(
@@ -11222,6 +11233,21 @@ class AgentLoop:
                     content=edit_guidance,
                 )
                 queued_edit_guidance_signature = edit_guidance_signature
+            if shell_inspection_calls_since_hint >= _SHELL_INSPECTION_HINT_CALLS and (
+                shell_inspection_hint_cycle is None
+                or agentic_step_count - shell_inspection_hint_cycle
+                >= _SHELL_INSPECTION_HINT_MIN_CYCLES
+            ):
+                shell_hint = shell_file_inspection_hint(visible_tool_names)
+                if shell_hint is not None:
+                    messages.append({"role": "system", "content": shell_hint})
+                    _queue_audit_message(
+                        role="developer",
+                        source="shell_file_inspection_hint",
+                        content=shell_hint,
+                    )
+                    shell_inspection_hint_cycle = agentic_step_count
+                    shell_inspection_calls_since_hint = 0
             logger.debug(
                 "Prepared tool exposure",
                 extra={
@@ -13314,6 +13340,8 @@ class AgentLoop:
                         tc.arguments,
                         argument_alias_tree,
                     )
+                if tc.name == "bash" and is_shell_file_inspection(tc.arguments.get("command")):
+                    shell_inspection_calls_since_hint += 1
 
             if tool_calls:
                 logger.info(

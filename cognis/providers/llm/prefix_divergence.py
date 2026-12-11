@@ -84,6 +84,7 @@ _KNOWN_NOTICE_SOURCES = frozenset(
         "project_context_exposure",
         "protected_tool_context",
         "routing_reminder",
+        "shell_file_inspection_hint",
         "skill_activation",
         "todo_freshness_reminder",
         "todos_reminder",

@@ -22,22 +22,29 @@ class CustomSourceUnavailable(LookupError):
     """The document declares no such source, or its author lost access to it."""
 
 
-def custom_source_artifacts(payload: dict[str, Any]) -> Iterator[tuple[str, str]]:
-    """Yield `(source_artifact, path)` for every custom block of a payload."""
+def custom_blocks(payload: dict[str, Any]) -> Iterator[tuple[dict[str, Any], str]]:
+    """Yield `(block, path)` for every custom block of a payload, in document order."""
 
-    def visit(blocks: list[Any], path: str) -> Iterator[tuple[str, str]]:
+    def visit(blocks: list[Any], path: str) -> Iterator[tuple[dict[str, Any], str]]:
         for index, block in enumerate(blocks):
             if not isinstance(block, dict):
                 continue
             block_path = f"{path}[{index}]"
-            if block.get("type") == "custom" and isinstance(block.get("source_artifact"), str):
-                yield block["source_artifact"], f"{block_path}.source_artifact"
+            if block.get("type") == "custom":
+                yield block, block_path
             for key in ("blocks", "children", "items"):
                 if isinstance(block.get(key), list):
                     yield from visit(block[key], f"{block_path}.{key}")
 
     for blocks, path in rich_block_roots(payload):
         yield from visit(blocks, path)
+
+
+def custom_source_artifacts(payload: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    """Yield `(source_artifact, path)` for every custom block of a payload."""
+    for block, path in custom_blocks(payload):
+        if isinstance(block.get("source_artifact"), str):
+            yield block["source_artifact"], f"{path}.source_artifact"
 
 
 async def load_custom_source(

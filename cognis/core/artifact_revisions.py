@@ -425,7 +425,12 @@ async def write_artifact_document(
         except DeliverableAuthoringError as exc:
             raise ArtifactRevisionError(exc.code, exc.message, path=exc.path) from exc
         except RichPayloadValidationError as exc:
-            raise ArtifactRevisionError(exc.reason, str(exc), path=exc.path) from exc
+            # Every issue, so an author fixes all failed bindings in one retry.
+            message = "; ".join(
+                f"{issue['reason']} at {issue['path']}: expected {issue['expected']}"
+                for issue in exc.issues
+            )
+            raise ArtifactRevisionError(exc.reason, message, path=exc.path) from exc
     if staged is None:
         # Inline storage needs an early authorization check before writing bytes.
         # Native bytes are already staged: their transaction must reconcile the

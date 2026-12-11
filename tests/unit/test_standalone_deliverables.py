@@ -355,10 +355,11 @@ def test_standalone_shell_headers_use_exact_csp_and_token_no_store() -> None:
     assert headers["Referrer-Policy"] == "no-referrer"
     assert headers["Content-Security-Policy"] == deliverable_routes.STANDALONE_CSP
     assert headers["Content-Security-Policy"] == (
-        "sandbox allow-scripts allow-same-origin allow-downloads; default-src 'none'; "
+        "sandbox allow-scripts allow-same-origin allow-downloads allow-popups "
+        "allow-popups-to-escape-sandbox; default-src 'none'; "
         "script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
         "img-src 'self' data:; font-src 'self' data:; media-src 'self' data:; "
-        "frame-src 'self'"
+        "frame-src 'self' https://www.youtube-nocookie.com https://player.vimeo.com"
     )
 
 

@@ -65,6 +65,7 @@ from cognis.models.rich_genealogy import (
     PhotoGridBlock,
 )
 from cognis.models.rich_map import MapBlock
+from cognis.models.rich_video import VideoBlock
 from cognis.models.tool import (
     NativeToolDefinition,
     NativeToolOperation,
@@ -496,6 +497,7 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
             for name, model in (
                 ("map", MapBlock),
                 ("calendar", CalendarBlock),
+                ("video", VideoBlock),
                 ("family_tree", FamilyTreeBlock),
                 ("person_profile", PersonProfileBlock),
                 ("person_grid", PersonGridBlock),
@@ -1152,11 +1154,14 @@ _GENERIC_RICH_COMPOSITION_GUIDE: dict[str, object] = {
             ),
         },
         "visual_evidence": {
-            "blocks": ["chart", "figure", "gallery", "mermaid"],
+            "blocks": ["chart", "figure", "gallery", "video", "mermaid"],
             "use_for": (
                 "chart only for genuinely multi-point quantitative series with a "
                 "source and timestamp; figure/gallery for images with alt text "
-                "and provenance; mermaid for diagrams."
+                "and provenance; video for an embedded YouTube or Vimeo player "
+                "(`video`: ID or URL, or {bind} to follow a param; optional title, "
+                "caption, start, aspect_ratio, media thumbnail for exports); "
+                "mermaid for diagrams."
             ),
         },
         "reference_and_code": {

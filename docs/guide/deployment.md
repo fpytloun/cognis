@@ -137,6 +137,42 @@ upstream requests at once. The configured provider sees requested tile
 coordinates and the controller's identifying User-Agent, not reader headers.
 Operators using OpenStreetMap must comply with its tile usage policy.
 
+## Knowledgebase vector storage
+
+Knowledgebases are optional. They need `COGNIS_KNOWLEDGEBASE_VECTOR_BACKEND=qdrant`
+and an `embedding` model route, and store their vectors in one of two ways:
+
+- **Qdrant server** (default): set `COGNIS_KNOWLEDGEBASE_QDRANT_URL` and, if the
+  server requires it, `COGNIS_KNOWLEDGEBASE_QDRANT_API_KEY`. Use this for
+  Docker, Kubernetes, HA and any deployment with more than one controller
+  process.
+- **Embedded**: set `COGNIS_KNOWLEDGEBASE_QDRANT_PATH` to a directory, for
+  example `$COGNIS_DATA_DIR/knowledgebase-qdrant`. The controller then runs
+  qdrant-client's local mode and no Qdrant server is needed. Search is the same
+  hybrid retrieval (dense plus sparse vectors fused with Reciprocal Rank
+  Fusion, with the same payload filters). When the path is set, the URL and API
+  key are ignored.
+
+Embedded mode is meant for a single-machine install, such as the native
+`uv` and Homebrew installs. Its limits:
+
+- One controller process owns the directory, through an exclusive file lock.
+  A second process on the same directory, such as another replica on a shared
+  volume or a multi-worker server, makes the controller refuse to start with an
+  error that names the path. The lock cannot detect replicas that each have
+  their own disk; they would silently index into separate stores, so never run
+  several replicas with this setting.
+- It is not high availability. HA and multi-replica deployments need a Qdrant
+  server.
+- The store is loaded into memory when the controller starts, and search
+  compares against every stored chunk. qdrant-client advises against it above
+  about 20,000 chunks; use a server for larger knowledgebases.
+- The directory is the only copy of the derived vectors. Back it up with the
+  data directory, or reindex the knowledgebase if it is lost.
+
+Switching between server and embedded mode does not move vectors. Reindex the
+knowledgebases after a switch.
+
 ## Database connections
 
 Each PostgreSQL controller process lazily opens and retains up to 15 database
@@ -816,8 +852,9 @@ Back up:
 
 - `COGNIS_DATA_DIR`, including JWT keys, secrets key, SQLite database, and artifacts
 - PostgreSQL database if using PostgreSQL instead of SQLite
-- Knowledgebase vector storage, such as the configured Qdrant collection, if
-  the optional Knowledgebase feature is enabled
+- Knowledgebase vector storage, such as the configured Qdrant collection or the
+  embedded `COGNIS_KNOWLEDGEBASE_QDRANT_PATH` directory, if the optional
+  Knowledgebase feature is enabled
 - Mnemory storage and vector data
 - Intaris database and event store
 - persistent executor homes if browser profiles or workspaces matter

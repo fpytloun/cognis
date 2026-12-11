@@ -92,6 +92,7 @@ from cognis.rendering.deliverables import (
 )
 from cognis.rendering.offline_deliverables import render_offline_html
 from cognis.rendering.render_worker import RenderWorkerError
+from cognis.rendering.rich_video import VIDEO_PLAYER_ORIGINS
 from cognis.rendering.rich_visuals import MediaReference, ResolvedMedia
 from cognis.store.content_liveness import deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
@@ -277,11 +278,15 @@ async def document_chat_timeline(
 DEFAULT_SHARE_TTL_SECONDS = DEFAULT_DELIVERABLE_SHARE_TTL_SECONDS
 MAX_SINGLE_HTML_BYTES = 32 * 1024 * 1024
 STANDALONE_CSP = (
-    "sandbox allow-scripts allow-same-origin allow-downloads; default-src 'none'; "
+    # Popups let links (and cognis.openLink) open in a new, unsandboxed tab; the custom
+    # block's own frame still has no popups.
+    "sandbox allow-scripts allow-same-origin allow-downloads allow-popups "
+    "allow-popups-to-escape-sandbox; default-src 'none'; "
     "script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
     "img-src 'self' data:; font-src 'self' data:; media-src 'self' data:; "
-    # Only the custom block sandbox, which applies its own opaque-origin CSP.
-    "frame-src 'self'"
+    # The custom block sandbox, which applies its own opaque-origin CSP, and the video
+    # block's privacy-enhanced players.
+    f"frame-src 'self' {' '.join(VIDEO_PLAYER_ORIGINS)}"
 )
 STATIC_CSP = (
     "sandbox allow-scripts allow-same-origin allow-downloads; default-src 'none'; "

@@ -28,6 +28,12 @@ CUSTOM_DEFAULT_HEIGHT = 320
 # hashes are pinned by the viewer that inlines them (ui/src/lib/rich-custom/).
 CUSTOM_LIBRARIES = ("chartjs", "d3")
 _RESERVED_DATA_NAMES = frozenset({"bind", "query"})
+CUSTOM_LINK_HOSTS_MAX = 16
+# A lowercase DNS name with a dot (no IP literals, ports or wildcards); it also admits its
+# subdomains. Mirrored by linkAllowed in ui/src/lib/rich-custom/protocol.ts.
+_LINK_HOST = re.compile(
+    r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?"
+)
 _ASPECT_RATIO = re.compile(r"^([1-9][0-9]?):([1-9][0-9]?)$")
 
 
@@ -100,6 +106,14 @@ class CustomBlock(Definition):
             "Declared actions the frame may run after a click inside it; admission is unchanged."
         ),
     )
+    links: list[str] = Field(
+        default_factory=list,
+        max_length=CUSTOM_LINK_HOSTS_MAX,
+        description=(
+            "Hosts (with their subdomains) that cognis.openLink(url) may open in a new tab "
+            "after a click inside the view, e.g. ['kofio.cz', 'youtube.com']."
+        ),
+    )
     libraries: list[Literal["chartjs", "d3"]] = Field(
         default_factory=list,
         max_length=len(CUSTOM_LIBRARIES),
@@ -150,4 +164,8 @@ class CustomBlock(Definition):
                 raise ValueError(f"{field} must not repeat a name")
         if len(set(self.libraries)) != len(self.libraries):
             raise ValueError("libraries must not repeat a name")
+        if any(_LINK_HOST.fullmatch(host) is None for host in self.links):
+            raise ValueError("links must list lowercase host names such as 'example.org'")
+        if len(set(self.links)) != len(self.links):
+            raise ValueError("links must not repeat a host")
         return self

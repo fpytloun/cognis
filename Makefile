@@ -30,6 +30,8 @@ PYTEST_XDIST_WORKERS ?= $(shell $(PYTHON) -c 'import os; cpus = len(os.sched_get
 VALIDATION_LOCK_TIMEOUT ?= 3600
 VALIDATION_LOCK = $(PYTHON) "$(abspath scripts/with_validation_lock.py)" --timeout $(VALIDATION_LOCK_TIMEOUT) --
 PYTEST_ARGS ?= tests/unit/ -v
+# Test runs yield CPU and IO to long-lived services on the same host. macOS has no ionice.
+TEST_PRIORITY ?= nice -n 10 $(if $(shell command -v ionice 2>/dev/null),ionice -c2 -n7)
 # A focused run skips the shared lock and uses at most two workers so a few
 # tests never wait behind another worktree's full run. It must be unambiguous:
 # every option is a known flag, a known value-taking option (its value is
@@ -204,15 +206,15 @@ e2e-promote:
 .PHONY: test test-serial
 test:
 	$(if $(PYTEST_TMPDIR),mkdir -p $(PYTEST_TMPDIR))
-	$(if $(PYTEST_FOCUSED),,$(VALIDATION_LOCK)) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n $(if $(PYTEST_FOCUSED),$(FOCUSED_PYTEST_WORKERS),$(PYTEST_XDIST_WORKERS))
+	$(TEST_PRIORITY) $(if $(PYTEST_FOCUSED),,$(VALIDATION_LOCK)) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n $(if $(PYTEST_FOCUSED),$(FOCUSED_PYTEST_WORKERS),$(PYTEST_XDIST_WORKERS))
 
 test-serial:
 	$(if $(PYTEST_TMPDIR),mkdir -p $(PYTEST_TMPDIR))
-	$(if $(PYTEST_FOCUSED),,$(VALIDATION_LOCK)) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n 0
+	$(TEST_PRIORITY) $(if $(PYTEST_FOCUSED),,$(VALIDATION_LOCK)) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n 0
 
 .PHONY: test-ui
 test-ui:
-	cd ui && $(if $(VITEST_FOCUSED),npm test -- $(filter-out --maxWorkers=%,$(VITEST_ARGS)) --maxWorkers=2,$(VALIDATION_LOCK) npm test -- $(VITEST_ARGS))
+	cd ui && $(TEST_PRIORITY) $(if $(VITEST_FOCUSED),npm test -- $(filter-out --maxWorkers=%,$(VITEST_ARGS)) --maxWorkers=2,$(VALIDATION_LOCK) npm test -- $(VITEST_ARGS))
 
 .PHONY: check-ui build-ui build-standalone validate
 check-ui:

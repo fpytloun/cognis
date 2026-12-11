@@ -253,7 +253,9 @@ Common variables:
 Optional Knowledgebases can index Cognis artifacts into a vector backend. They
 remain hidden/unavailable unless both `COGNIS_KNOWLEDGEBASE_VECTOR_BACKEND` is
 set to a supported backend such as `qdrant` and model routing has an
-`embedding` route. See [`docs/specs/knowledgebase.md`](docs/specs/knowledgebase.md)
+`embedding` route. Qdrant runs as a server (`COGNIS_KNOWLEDGEBASE_QDRANT_URL`)
+or embedded in a single controller process (`COGNIS_KNOWLEDGEBASE_QDRANT_PATH`).
+See [`docs/specs/knowledgebase.md`](docs/specs/knowledgebase.md)
 for the current API/configuration notes.
 
 Auto-generated unless overridden:

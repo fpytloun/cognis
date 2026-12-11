@@ -54,6 +54,7 @@ def test_declared_custom_block_normalizes_to_its_canonical_definition() -> None:
         data={"total": {"bind": "{{ data.state.grams }}"}, "rows": {"query": "SELECT 1 AS n"}},
         params=["process"],
         actions=["log"],
+        links=["kofio.cz", "youtube.com"],
         libraries=["chartjs"],
         fallback="Brew ratio calculator. Open the live document to use it.",
     )
@@ -67,6 +68,7 @@ def test_declared_custom_block_normalizes_to_its_canonical_definition() -> None:
         "data": {"total": {"bind": "{{ data.state.grams }}"}, "rows": {"query": "SELECT 1 AS n"}},
         "params": ["process"],
         "actions": ["log"],
+        "links": ["kofio.cz", "youtube.com"],
         "libraries": ["chartjs"],
         "fallback": "Brew ratio calculator. Open the live document to use it.",
     }
@@ -100,6 +102,15 @@ def test_inline_source_has_its_own_cap_above_the_shared_string_cap() -> None:
         (custom(html="<p>raw</p>"), "$.blocks[0].html"),
         (custom(title=""), "$.blocks[0].title"),
         (custom(height=True), "$.blocks[0].height"),
+        # Link hosts are bare lowercase DNS names: no scheme, wildcard, port, IP or bare label.
+        (custom(links=["https://kofio.cz"]), "$.blocks[0]"),
+        (custom(links=["*.kofio.cz"]), "$.blocks[0]"),
+        (custom(links=["Kofio.cz"]), "$.blocks[0]"),
+        (custom(links=["kofio.cz:443"]), "$.blocks[0]"),
+        (custom(links=["192.0.2.1"]), "$.blocks[0]"),
+        (custom(links=["localhost"]), "$.blocks[0]"),
+        (custom(links=["kofio.cz", "kofio.cz"]), "$.blocks[0]"),
+        (custom(links=[f"h{i}.example.org" for i in range(17)]), "$.blocks[0].links"),
     ],
 )
 def test_malformed_custom_blocks_are_rejected_with_a_path(block: dict[str, Any], path: str) -> None:

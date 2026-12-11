@@ -40,6 +40,36 @@ browser requests; attribution is shown. Operators can set `COGNIS_MAP_TILE_URL`
 or disable tiles with an empty value. Exports contain the authored Markdown
 `fallback` or a static note, not map rows or a map image.
 
+## Videos
+
+The `video` block embeds a YouTube or Vimeo player. YouTube plays through the
+privacy-enhanced `youtube-nocookie.com` player and Vimeo with `dnt=1`; the
+viewer frames no other origin.
+
+```json
+{
+  "type": "video",
+  "title": "Video of the day",
+  "video": {"bind": "{{ (data.cal.days | selectattr('day', 'equalto', params.day) | map(attribute='video_id') | list + [none]) | first }}"},
+  "caption": "Brewed with a V60, 15 g to 250 g.",
+  "start": 30,
+  "aspect_ratio": "16:9"
+}
+```
+
+`video` is a YouTube video ID or a YouTube or Vimeo URL (`watch?v=`,
+`youtu.be`, `shorts`, `live`, `embed`, `vimeo.com/<id>` with an optional
+unlisted hash, `player.vimeo.com/video/<id>`); a `t=` or `start=` in the URL
+becomes the start. `video` and `caption` (Markdown) accept `{"bind": ...}` so the
+video can follow a document param; an empty or null value shows a quiet
+"No video." note, not an error. Optional `start` (seconds, overrides the URL),
+`aspect_ratio` (`16:9` default, `4:3`, `1:1`, `9:16`, `21:9`) and a `media`
+thumbnail image complete the block.
+
+PDF, HTML, Markdown, channel and single-file exports never embed a player: they
+show the title, the `media` thumbnail when given, a "Watch on YouTube" link and
+the caption.
+
 ## Interactive calendars
 
 The `calendar` block shows dated events from a data source in a month view and
@@ -70,7 +100,9 @@ Overview, Studio and Insights. Do not use them for chapters of a report, a
 proposal or a Pulse: put alternatives inside a document, such as options 1, 2
 and 3, in `tabs` within a section and follow them with the comparison. A
 non-dashboard document with `pages` still validates, and composition feedback
-suggests tabs. A document has either `blocks` or `pages`,
+suggests tabs. A `dashboard` normally needs two metric/status blocks and a
+table, data_table or chart; a micro app whose working area is a `custom` block
+needs neither. A document has either `blocks` or `pages`,
 never both. Supply 2–8 pages with unique identifiers (the same identifier style
 as params/actions), a short title, optional viewer icon, and ordinary `blocks`:
 
@@ -247,6 +279,20 @@ value and the card accent. A NULL tone means neutral. A literal `delta` or `tone
 wins over a column. Number formatting (`number_format`, `unit`, `decimals`) and
 column footers are described in [Rich Deliverable Data Blocks](rich-deliverable-blocks-data.md).
 
+A binding is a Jinja expression: `{% if %}` and `x if cond else y` work,
+`{% set %}`, `{% for %}` and `~` are refused. `first` and `last` of an empty
+selection return null, so a lookup by a param that is still empty stays safe:
+
+```text
+{{ (data.cal.days | selectattr('day', 'equalto', params.day) | first).name if data.cal.days | selectattr('day', 'equalto', params.day) | first else '' }}
+```
+
+A binding that resolves to null, `""` or `[]` leaves its block empty (an empty
+markdown block shows nothing). Writing a document is refused only when a binding
+fails; the error lists each failing block with the cause, such as a forbidden
+construct or an undefined value. `data_table.rows` may bind a JSON array of
+objects as well as a query.
+
 Bindings can call `date_bucket(value, unit, timezone)`,
 `days_between(start, end)` and `now(timezone="UTC")`, and multiply numbers,
 for example remaining stock since a measured baseline:
@@ -317,10 +363,13 @@ and desktop, **2** on desktop only, and **3** in row detail only. Once any
 priority is declared, omitted priorities mean **3**; declare at least one
 priority **1** column. Phone layout applies below 640px of table width.
 Column order is unchanged. Without priorities, existing tables retain all columns.
-Use the **Details** chevron in the first cell to expand the whole record as a
-label/value list: every column except images, the same on every viewport. Set
-`"detail_columns": ["coffee", "stars", "bought"]` to choose and order the listed
-columns. The chevron appears when columns are hidden, a cell is clipped, or
+Use the **Details** chevron in the first cell to expand the row as a
+label/value list: every declared column except images, the same on every
+viewport. Set `"detail_columns": ["coffee", "stars", "bought"]` to choose and
+order declared columns; to show a field only in the expanded row, declare it as
+a column with `priority: 3`. Row fields that are not columns, `row_key`, link
+values or row-action references are dropped before the table reaches a viewer,
+so bound JSON records may carry more fields than the table uses. The chevron appears when columns are hidden, a cell is clipped, or
 `detail_columns` is declared.
 
 Columns of `table` and `data_table` size to their content. Short values
@@ -585,6 +634,14 @@ use the separate `actions` lane and do not appear in ordinary task lists or the
 board. Retrying the same submission returns the original run. Rate-limited
 submissions report when to try again.
 
+Agents run actions with `deliverable_action_run` (`deliverable_id`, `action`,
+optional `inputs`, `params` and `idempotency_key`) and follow a run with
+`deliverable_action_get` (`deliverable_id`, `run_id`). The agent needs write
+access to the document, the run uses the latest revision and is recorded as the
+person's own run, like a click on its button, and Intaris evaluates every run
+before it starts. Use it to test an action end to end after publishing, or to
+operate a micro app on the person's request. File inputs are not supported.
+
 ### Action input presentation
 
 Action cards, the Actions panel and row forms share the same controls. Without
@@ -789,6 +846,7 @@ outside the live viewer.
            "days": {"query": "SELECT day, sum(grams) AS grams FROM brews GROUP BY day"}},
   "params": ["process"],
   "actions": ["log_brew"],
+  "links": ["kofio.cz", "youtube.com"],
   "fallback": "Brew-ratio planner. Open the live document to use it."
 }
 ```
@@ -811,6 +869,7 @@ and more than two custom blocks.
 | `theme`, `on('theme', fn)` | Light/dark mode and `--cognis-*` CSS variables |
 | `status`, `on('status', fn)` | Evaluation status and error of the block's data |
 | `resize(height)` | A fixed height instead of following the content |
+| `openLink(url)` | Open an http(s) URL on a host declared in `links` in a new tab |
 
 `data` uses the same evaluator, sources, params and stale/last-good rules as
 other bound blocks, capped at 1 MiB per block; while a reload is pending or has
@@ -836,6 +895,15 @@ document `error()` check that refused it, but no server diagnostics; those stay
 in the status line below the view. File inputs are not
 available to custom views.
 
+`openLink(url)` opens a link in a new browser tab, without opener or referrer.
+The block declares the hosts in `links` (at most 16 lowercase host names such as
+`kofio.cz`; each also covers its subdomains, so `youtube.com` covers
+`www.youtube.com`). The URL must be `http` or `https` without credentials, and
+like `runAction` it needs a click or key press inside the view, opening at most
+one tab per gesture. An undeclared host or a call without a gesture is refused
+with an error the view can show. The view's own links and `window.open` stay
+blocked.
+
 `libraries` loads Chart.js 4 (`chartjs`) or d3 7 (`d3`) from the Cognis origin
 with a pinned integrity hash. Chart.js already draws the built-in charts; d3
 covers scales, shapes and layouts for bespoke SVG. Nothing else loads, but
@@ -860,6 +928,37 @@ the view starts without the WebRTC interfaces, and the frames that could restore
 them are refused. The author of a custom block is still responsible for its
 code: declare only the data the view needs. A view that loops can
 slow the page that shows it.
+
+**Background.** The view's `html` and `body` are transparent by default in light
+and dark, so a block blends with the document and rounded cards show the
+document behind their corners. A view that needs an opaque background sets it
+itself, for example `html { background: var(--cognis-surface) }`. The nested
+frame's `color-scheme` follows the document theme, because a browser paints an
+opaque backdrop behind an iframe whose scheme differs from its document's.
+
+**Testing a view.** `artifact_read(rendered=true)` shows only the fallback. An
+agent with write access to a published document calls `deliverable_custom_preview`
+(`deliverable_id`, optional `block` index in document order, `params` and `theme`
+`light` or `dark`). It writes a self-contained `text/html` artifact in the
+document's project (a private document's preview stays private; from work shared
+with another project the call is refused with `project_mismatch`). A preview is a
+snapshot of the data: it does not follow the chat or the document when either
+later moves to another project, so delete it with `artifact_delete` when you are
+done. The page runs
+the block in a nested sandboxed frame, as the viewer does, with the same
+`window.cognis` runtime, the block's data and action choices evaluated for the
+person with those params, its libraries and its source. Open
+`artifact_get_url(mode="view")` with `&raw=1` appended in the executor browser,
+so the preview is the top page, and screenshot it or click through it. The page
+itself stands in for the viewer: `setParams`, `runAction` and `openLink` get the
+viewer's answers for declared names, a gesture and `canAct`, but nothing runs,
+data is not re-evaluated and no tab opens. Input and param values are not
+checked there; the viewer and `deliverable_action_run` check them.
+`window.__cognisPreview` exposes `requests` (each with `activated`, whether a
+gesture was active), `errors`, `height` and `state`, and `finishRun(run_id,
+status)` and `setState({...})` to try the run outcome, loading and error states.
+Theme colours approximate the viewer's defaults, and the page's CSP has no
+`unsafe-eval`. Run real actions with `deliverable_action_run`.
 
 **Exports.** PDF, HTML, Markdown, channel fallbacks and the single-file HTML
 export never run custom code: they show the block's title, its `media` image and

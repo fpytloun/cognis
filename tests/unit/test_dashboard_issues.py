@@ -508,10 +508,11 @@ def test_dashboard_issues_suppress_recent_transient_executor_disconnect(
     monkeypatch: object,
     tmp_path: Path,
 ) -> None:
-    now = datetime.now(UTC)
     with _client(monkeypatch, tmp_path) as client:
 
         async def _seed() -> None:
+            # Taken after the app is built: startup under load must not eat the grace period.
+            now = datetime.now(UTC)
             async with client.app.state.session_factory() as session:
                 await create_user(
                     session,

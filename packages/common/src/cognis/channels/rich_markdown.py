@@ -16,6 +16,7 @@ from cognis.rendering.rich_pages import (
     live_block_static_note,
     rich_export_blocks,
 )
+from cognis.rendering.rich_video import parse_video_source, video_empty_note, video_link_label
 from cognis.rendering.rich_visuals import (
     chart_trend_text,
     icon_symbol,
@@ -588,6 +589,30 @@ def _render_block(
         reference = media_reference(block, context.assets or [])
         if reference:
             parts.append(_media_marker(reference.ref_id, reference.alt or reference.ref_id))
+    elif block_type == "video":
+        # Channels and Markdown exports get the thumbnail, if any, and a link, never a player.
+        if heading:
+            parts.append(heading)
+        video = parse_video_source(block.get("video"))
+        if video is None:
+            parts.append(video_empty_note(context.language))
+        else:
+            thumbnail = media_reference(block, context.assets or [])
+            if thumbnail:
+                parts.append(_media_marker(thumbnail.ref_id, thumbnail.alt or thumbnail.ref_id))
+            video_start = block.get("start")
+            parts.append(
+                _link(
+                    video_link_label(video, context.language),
+                    video.watch_url(
+                        video_start if type(video_start) is int and video_start >= 0 else None
+                    ),
+                    context,
+                )
+            )
+        video_caption = block.get("caption")
+        if isinstance(video_caption, str) and video_caption.strip():
+            parts.append(_markdown_or_plain(video_caption, context))
     elif block_type == "person_profile":
         pass  # The viewer's side panel for a selected person, not document content.
     elif block_type in LIVE_BLOCK_STATIC_NOTES:

@@ -13485,9 +13485,11 @@ async def test_explicit_cross_project_path_still_triggers_project_probe() -> Non
 
 @pytest.mark.asyncio
 async def test_read_only_tool_continues_after_project_context_load(tmp_path: Path) -> None:
+    import sqlite3
+
     from cognis.executor.call_journal import CallJournal
 
-    journal = CallJournal(tmp_path / "probe-receipts.sqlite3", max_calls=1)
+    journal = CallJournal(tmp_path / "probe-receipts.sqlite3")
 
     class JournaledProbeExecutor(_ReadOnlyProjectContextExecutor):
         async def tool_execute(
@@ -13589,20 +13591,15 @@ async def test_read_only_tool_continues_after_project_context_load(tmp_path: Pat
     assert len(probe_executor.probes) == 1
     assert len(fake_llm.calls) == 2
 
-    # A second probe must be admitted through the real bounded journal after
-    # the first result is consumed, without raising its one-call capacity.
-    next_probe = await probe_executor.tool_execute(
-        ToolCall(
-            call_id="next-project-probe",
-            name="_project_context_probe",
-            arguments={"path": "/workspace/other"},
-            runtime_metadata={
-                "session_id": "sess-read-only-project",
-                "turn_id": "turn-read-only-project",
-            },
+    # The controller acknowledges the consumed probe, which deletes its stored result.
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute(
+            "SELECT count(*), sum(acknowledged), count(result) FROM calls"
+        ).fetchone() == (
+            1,
+            1,
+            0,
         )
-    )
-    assert next_probe.metadata["project_context"]["project_root"] == "/workspace/other"
 
 
 @pytest.mark.asyncio
@@ -14758,7 +14755,7 @@ def test_static_surface_reduces_schemas_without_losing_managed_controls() -> Non
     previous_names = {tool.name for tool in previous_default_surface}
     reduced_names = {tool.name for tool in reduced_surface}
 
-    assert len(deferred_builtin_names) == 38
+    assert len(deferred_builtin_names) == 41
     assert previous_names & deferred_builtin_names == deferred_builtin_names
     assert not reduced_names & deferred_builtin_names
     assert sum(

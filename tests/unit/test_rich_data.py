@@ -893,7 +893,9 @@ async def test_data_sql_publishes_all_changed_revisions_once(dashboard) -> None:
     assert mismatch.is_error and value["code"] == "sql_retry_mismatch"
 
 
-async def test_html_fallback_and_exports_evaluate_current_source(dashboard) -> None:
+async def test_html_fallback_and_exports_evaluate_current_source(
+    dashboard, standalone_ui_build
+) -> None:
     import html
     import re
     import time
@@ -945,6 +947,103 @@ async def test_html_fallback_and_exports_evaluate_current_source(dashboard) -> N
     text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(pdf.content)).pages)
     assert re.search(r"\b900\b", text), text
     assert not re.search(r"\b450\b", text), text
+
+
+async def test_a_bound_video_follows_its_param_and_exports_link_to_it(
+    dashboard, standalone_ui_build
+) -> None:
+    client, factory, actor, _source, _row, _service = dashboard
+    calendar, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=json.dumps(
+            {
+                "days": [
+                    {"day": 1, "video_id": "dQw4w9WgXcQ", "note": "Washed Kenya"},
+                    {"day": 2, "video_id": "https://vimeo.com/76979871", "note": None},
+                    {"day": 3, "video_id": "", "note": "Rest day"},
+                ]
+            }
+        ).encode(),
+        filename="calendar.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+    )
+
+    def selected(field: str) -> str:
+        days = "data.cal.days | selectattr('day', 'equalto', params.day)"
+        return f"{{{{ ({days} | map(attribute='{field}') | list + [none]) | first }}}}"
+
+    authoring = await resolve_deliverable_authoring(
+        {
+            "action": "rich",
+            "payload": {
+                "title": "Advent",
+                "params": {"day": {"type": "number", "min": 1, "max": 24, "default": 3}},
+                "data_sources": {"cal": {"artifact": calendar.artifact_id}},
+                "blocks": [
+                    {
+                        "type": "video",
+                        "title": "Video of the day",
+                        "video": {"bind": selected("video_id")},
+                        "caption": {"bind": selected("note")},
+                        "start": 12,
+                    }
+                ],
+            },
+        },
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        owner_email=actor.user_email,
+        conversation_id=actor.conversation_id,
+        agent_id=actor.agent_id,
+    )
+    row = await write_deliverable_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        turn_id="advent",
+        step_run_id=None,
+        authoring=authoring,
+    )
+    url = f"/api/v1/deliverables/{row.deliverable_id}/data"
+
+    async def video(day: int) -> dict:
+        response = await client.get(url, params={"params": json.dumps({"day": day})})
+        assert response.status_code == 200, response.text
+        return response.json()["blocks"]["$.blocks[0]"]
+
+    first = await video(1)
+    assert first["status"] == "fresh"
+    assert first["fields"] == {"video": "dQw4w9WgXcQ", "caption": "Washed Kenya"}
+    # A missing caption does not empty the block; the video decides.
+    second = await video(2)
+    assert second["status"] == "fresh"
+    assert second["fields"]["video"] == "https://vimeo.com/76979871"
+    # A blank video, and a day without an entry, are no video: the block stays (with its
+    # title and caption) and shows its own quiet note, not a generic data error.
+    for day in (3, 24):
+        empty = await video(day)
+        assert empty["status"] == "fresh", empty
+        assert empty["fields"]["video"] is None
+        assert empty["error"] is None
+
+    # Exports evaluate the saved default day 3, which has no video.
+    markdown = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/download.md")
+    assert markdown.status_code == 200, markdown.text
+    assert "Video of the day" in markdown.text
+    assert "No video." in markdown.text
+    assert "Rest day" in markdown.text
+    assert "No data for this selection" not in markdown.text
+    # The single-file copy carries the video the chosen day evaluated to.
+    page = await client.get(
+        f"/api/v1/deliverables/{row.deliverable_id}/download.html",
+        params={"params": json.dumps({"day": 2})},
+    )
+    assert page.status_code == 200
+    assert "76979871" in page.text
 
 
 @pytest.fixture
@@ -2282,3 +2381,226 @@ async def test_cancelled_staging_leaves_no_untracked_file(dashboard, monkeypatch
         finish.set()
         await service.close()
         await service.runtime.close()
+
+
+_CALENDAR = {
+    "days": [
+        {
+            "day": 1,
+            "day_s": "1",
+            "name": "Ethiopia",
+            "rating": 4,
+            "notes": {"acidity": "high"},
+            "values": {"source": "import"},
+            "": {"source": "import"},
+            "2025": 3,
+            "0.00001": 42,
+            "1e+21": 7,
+            "meta": {"source": "import"},
+        },
+        {"day": 2, "day_s": "2", "name": "Kenya", "rating": None, "notes": None},
+    ]
+}
+
+
+async def _calendar_document(factory, actor, blocks):
+    source, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=json.dumps(_CALENDAR).encode(),
+        filename="calendar.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+    )
+    authoring = await resolve_deliverable_authoring(
+        {
+            "action": "rich",
+            "payload": {
+                "title": "Calendar",
+                "params": {"day": {"type": "text", "max_length": 8, "default": ""}},
+                "data_sources": {"cal": {"artifact": source.artifact_id}},
+                "blocks": blocks,
+            },
+        },
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        owner_email=actor.user_email,
+        conversation_id=actor.conversation_id,
+        agent_id=actor.agent_id,
+    )
+    return await write_deliverable_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        turn_id="calendar",
+        step_run_id=None,
+        authoring=authoring,
+    )
+
+
+_SELECTED_DAY = "data.cal.days | selectattr('day_s', 'equalto', params.day) | first"
+
+
+async def test_bindings_over_an_empty_selection_write_and_render_empty(dashboard) -> None:
+    _client, factory, actor, _source, _row, service = dashboard
+    document = await _calendar_document(
+        factory,
+        actor,
+        [
+            {
+                "type": "markdown",
+                "content": {
+                    "bind": "{{ (" + _SELECTED_DAY + ").name if " + _SELECTED_DAY + " else '' }}"
+                },
+            },
+            {
+                "type": "markdown",
+                "content": {
+                    "bind": "{{ ("
+                    + _SELECTED_DAY
+                    + ").name if "
+                    + _SELECTED_DAY
+                    + " else 'Pick a day' }}"
+                },
+            },
+            {
+                "type": "data_table",
+                "row_key": "day",
+                "columns": [
+                    {"key": "day", "label": "Day"},
+                    {"key": "name", "label": "Coffee"},
+                    {"key": "rating", "label": "Rating"},
+                ],
+                "rows": {"bind": "{{ data.cal.days }}"},
+            },
+            {
+                "type": "data_table",
+                "row_key": "day",
+                "columns": [
+                    "name",
+                    {"id": 2025.0, "label": "Cups"},
+                    {"id": 0.00001, "label": "Threshold"},
+                    {"id": 10**21, "label": "Total"},
+                    {"key": "", "id": "unused", "link": {"param": "day", "value": "meta"}},
+                    "",
+                ],
+                "rows": {"bind": "{{ data.cal.days }}"},
+            },
+            {
+                "type": "metric",
+                "label": "Rating",
+                "value": {
+                    "bind": "{{ data.cal.days | selectattr('day_s', 'equalto', params.day)"
+                    " | map(attribute='rating') | list }}"
+                },
+            },
+        ],
+    )
+
+    unset = await service.evaluate(document, {})
+    blocks = list(unset.blocks.values())
+    assert blocks[0].status == "empty"
+    assert blocks[1].fields["content"] == "Pick a day"
+    assert blocks[2].status == "fresh"
+    # Fields that are not columns (day_s, notes) never reach the viewer.
+    assert blocks[2].fields["rows"] == [
+        {"day": 1, "name": "Ethiopia", "rating": 4},
+        {"day": 2, "name": "Kenya", "rating": None},
+    ]
+    # Columns resolve as the viewer does (an `id` as text); a `values` object is no cell.
+    assert blocks[3].fields["rows"] == [
+        {"day": 1, "name": "Ethiopia", "2025": 3, "0.00001": 42, "1e+21": 7},
+        {"day": 2, "name": "Kenya"},
+    ]
+    assert blocks[4].status == "empty"
+
+    chosen = list((await service.evaluate(document, {"day": "2"})).blocks.values())
+    assert chosen[0].fields["content"] == "Kenya"
+    assert chosen[1].fields["content"] == "Kenya"
+
+
+async def test_failed_binding_write_names_the_block_and_the_cause(dashboard) -> None:
+    from cognis.models.deliverable import RichPayloadValidationError
+
+    _client, factory, actor, *_ = dashboard
+    with pytest.raises(RichPayloadValidationError) as exc_info:
+        await _calendar_document(
+            factory,
+            actor,
+            [
+                {"type": "markdown", "content": "Calendar"},
+                {
+                    "type": "markdown",
+                    "content": {
+                        "bind": "{% set d = "
+                        + _SELECTED_DAY
+                        + " %}{% if d %}{{ d.name }}{% endif %}"
+                    },
+                },
+            ],
+        )
+
+    assert exc_info.value.reason == "rich_binding_failed"
+    assert exc_info.value.path == "$.blocks[1]"
+    assert "forbidden" in exc_info.value.expected
+
+
+async def test_artifact_write_of_a_rich_source_names_every_failed_binding(dashboard) -> None:
+    from cognis.models.deliverable import ArtifactRevisionError
+
+    _client, factory, actor, *_ = dashboard
+    source, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=json.dumps(_CALENDAR).encode(),
+        filename="calendar.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+    )
+    failing = {"type": "markdown", "content": {"bind": "{% set d = 1 %}{{ d }}"}}
+    payload = {
+        "type": "report",
+        "title": "Calendar",
+        "data_sources": {"cal": {"artifact": source.artifact_id}},
+        "blocks": [failing, {"type": "markdown", "content": "Calendar"}, failing],
+    }
+
+    with pytest.raises(ArtifactRevisionError) as exc_info:
+        await write_artifact_document(
+            session_factory=factory,
+            artifact_store=factory.artifact_store,
+            actor=actor,
+            content=json.dumps(payload).encode(),
+            filename="calendar.rich.json",
+            mime_type="application/vnd.cognis.rich+json",
+            kind="file",
+            purpose="artifact_write",
+        )
+
+    assert "$.blocks[0]" in exc_info.value.message
+    assert "$.blocks[2]" in exc_info.value.message
+
+
+async def test_empty_metric_value_still_validates_its_companions(dashboard) -> None:
+    from cognis.models.deliverable import RichPayloadValidationError
+
+    _client, factory, actor, *_ = dashboard
+    with pytest.raises(RichPayloadValidationError) as exc_info:
+        await _calendar_document(
+            factory,
+            actor,
+            [
+                {
+                    "type": "metric",
+                    "label": "Rating",
+                    "value": {"bind": "{{ none }}"},
+                    "sparkline": {"bind": "{{ 'not a list' }}"},
+                }
+            ],
+        )
+
+    assert [issue["path"] for issue in exc_info.value.issues] == ["$.blocks[0]"]

@@ -60,3 +60,24 @@ def test_page_near_its_block_limit_and_large_unpaged_dashboard_get_hints() -> No
     assert "large_dashboard_without_pages" in _codes(unpaged)
     unpaged["blocks"] = unpaged["blocks"][:30]
     assert "large_dashboard_without_pages" not in _codes(unpaged)
+
+
+def test_micro_app_dashboard_gets_no_dashboard_slot_hints() -> None:
+    app = {
+        "type": "custom",
+        "title": "Calendar",
+        "source": "<div></div>",
+        "fallback": "Calendar",
+        "height": 600,
+    }
+    assert "missing_slot" not in _codes(_paged("dashboard", [app]))
+    assert "missing_slot" in _codes(
+        _paged(
+            "dashboard",
+            [
+                {"type": "metric", "label": "Stock", "value": 1},
+                {"type": "metric", "label": "Days", "value": 2},
+                {"type": "table", "columns": ["Bag"], "rows": [["A"]]},
+            ],
+        )
+    )

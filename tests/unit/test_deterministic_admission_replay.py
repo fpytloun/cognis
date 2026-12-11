@@ -797,6 +797,100 @@ async def test_unbound_side_effect_on_a_transport_without_send_fence_stays_uncer
         await rt.db.dispose()
 
 
+def _timed_append_workflow() -> Workflow:
+    return _executor_step_workflow(
+        {
+            "tool": "write",
+            "allow_side_effects": True,
+            "timeout_seconds": 1,
+            "args": {"file_path": "/notes/checked.md", "content": "checked"},
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "receipts",
+    [["appended"], ["active", "appended"], ["disk full"]],
+)
+async def test_timed_out_call_settles_from_its_late_executor_result(
+    tmp_path, monkeypatch, receipts
+):
+    async def result_arrives_late(call, before_send, on_sent):
+        await before_send("exec-active", "instance-before")
+        rt.executions.append(call.arguments["content"])
+        await on_sent("exec-active", "instance-before")
+        # The executor runs the call; its result does not come back in time.
+        await asyncio.Event().wait()
+
+    rt = await _append_runtime(tmp_path, monkeypatch, result_arrives_late)
+    rt.connection.fetch_tool_result = AsyncMock(
+        side_effect=[
+            {"executor_instance_id": "instance-before", "state": "active"}
+            if receipt == "active"
+            else {
+                "executor_instance_id": "instance-before",
+                "state": "terminal",
+                "result": {"output": receipt, "is_error": receipt == "disk full"},
+            }
+            for receipt in receipts
+        ]
+    )
+    workflow = _timed_append_workflow()
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        task = await controller.run(rt, claim, workflow)
+        for _receipt in receipts:
+            # The task waits until the executor reports the call's result.
+            assert task.status == TaskStatus.READY, _outcome(task)
+            await _make_due(rt, rt.task.task_id)
+            controller = _Controller.start(rt.factory)
+            task = await controller.run(rt, await controller.store.claim_ready(), workflow)
+
+        step = task.workflow_state.step_outputs["append"]
+        if receipts[-1] == "appended":
+            assert task.status == TaskStatus.COMPLETED, _outcome(task)
+            assert "appended" in json.dumps(step["outputs"])
+        else:
+            assert task.status == TaskStatus.FAILED
+            assert "disk full" in step["error"]
+            assert "timed out" not in step["error"]
+        # The executor's own result settles the step; the call never runs again.
+        assert rt.executions == ["checked"]
+        assert len(rt.ledger.admissions) == 1
+        assert rt.connection.fetch_tool_result.await_count == len(receipts)
+        assert rt.ledger.conflicts == []
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True])
+async def test_call_timed_out_before_reaching_the_executor_still_fails(
+    tmp_path, monkeypatch, bound
+):
+    async def not_accepted(call, before_send, on_sent):
+        if bound:
+            # Bound for sending, but the executor (or, for a forwarded call, the
+            # owning controller's write to it) never confirmed it received the call.
+            await before_send("exec-active", "instance-before")
+        await asyncio.Event().wait()
+
+    rt = await _append_runtime(tmp_path, monkeypatch, not_accepted)
+    rt.connection.fetch_tool_result = AsyncMock()
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        task = await controller.run(rt, claim, _timed_append_workflow())
+        assert task.status == TaskStatus.FAILED
+        assert "timed out" in task.workflow_state.step_outputs["append"]["error"]
+        assert rt.executions == []
+        rt.connection.fetch_tool_result.assert_not_awaited()
+    finally:
+        await rt.db.dispose()
+
+
 @pytest.mark.asyncio
 async def test_uncertain_side_effect_is_never_replayed_by_restart_or_retry(tmp_path, monkeypatch):
     async def controller_stops_after_send(call, before_send, on_sent):

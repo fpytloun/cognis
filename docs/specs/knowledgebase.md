@@ -30,7 +30,10 @@ configuration secrets.
 Capability notes include conditions such as
 `vector backend disabled`, `embedding route not configured`, or backend
 dependency/connectivity failures. The background indexer is not started while
-the feature is unhealthy.
+the vector backend is unhealthy. It does not need the embedding route at
+startup: each poll checks for the route, so indexing jobs stay queued (no
+attempt, no failure) until the route is configured and are then indexed without
+a restart. Cleanup jobs embed nothing and run regardless.
 
 ## Configuration
 
@@ -38,6 +41,8 @@ the feature is unhealthy.
 COGNIS_KNOWLEDGEBASE_VECTOR_BACKEND=qdrant
 COGNIS_KNOWLEDGEBASE_QDRANT_URL=http://localhost:6333
 COGNIS_KNOWLEDGEBASE_QDRANT_API_KEY=
+# Embedded Qdrant (no server); overrides the URL and API key when set.
+COGNIS_KNOWLEDGEBASE_QDRANT_PATH=
 COGNIS_KNOWLEDGEBASE_QDRANT_COLLECTION=cognis_knowledgebase_chunks
 COGNIS_KNOWLEDGEBASE_INDEX_POLL_INTERVAL_SECONDS=5
 COGNIS_KNOWLEDGEBASE_MAX_ARTIFACT_SIZE_MB=50
@@ -47,6 +52,22 @@ COGNIS_KNOWLEDGEBASE_EMBEDDING_BATCH_SIZE=32
 
 Install optional dependencies with the `knowledgebase` extra for Qdrant and
 DOCX support.
+
+### Embedded Qdrant
+
+Setting `COGNIS_KNOWLEDGEBASE_QDRANT_PATH` to a directory makes the controller
+use qdrant-client's local mode instead of a Qdrant server. The collection
+layout, hybrid retrieval and payload filters are identical, and health reports
+`mode: embedded`. qdrant-client calls run one at a time on a dedicated worker
+thread so they do not block the event loop.
+
+The directory has one owner: qdrant-client takes an exclusive file lock. If the
+lock or the directory cannot be opened at startup, the controller fails to start
+and names the path, instead of running with Knowledgebases disabled. HA,
+multi-replica and multi-worker deployments must use a Qdrant server. The lock
+cannot see replicas with separate disks, so this is an operator rule. Local mode
+loads the whole store into memory and scans it linearly; qdrant-client warns
+above 20,000 points. See the deployment guide for operating notes.
 
 ## Lifecycle and indexing
 
@@ -352,7 +373,8 @@ opaque `None` result.
 
 ## Current limitations
 
-- First backend implementation is Qdrant only.
+- First backend implementation is Qdrant only (server, or embedded local mode for
+  single-process installs).
 - Sparse vectors use deterministic hashed tokens rather than a corpus vocabulary.
 - Advanced metadata filter operators are validated and applied after Qdrant
   candidate retrieval; only simple `eq`/`in` filters are pushed down to Qdrant.

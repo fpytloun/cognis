@@ -150,7 +150,10 @@ def _tree(photo: str, foreign: str) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_tree_rows_and_photos_reach_readers_of_the_document(actions):  # noqa: F811
+async def test_tree_rows_and_photos_reach_readers_of_the_document(
+    actions,  # noqa: F811
+    standalone_ui_build,
+):
     h, _, client = actions
     photo = await _owned(
         h, owner=OWNER, purpose="family_photo", content=image_bytes(), mime="image/png"

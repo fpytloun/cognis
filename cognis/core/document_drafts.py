@@ -294,6 +294,23 @@ async def edit_draft(
                 )
     if content is None and isinstance(arguments.get("content"), str):
         content = arguments["content"].encode()
+    if (
+        content is None
+        and not editing
+        and isinstance(supersedes, str)
+        and ("patch" in arguments or "edits" in arguments)
+    ):
+        from cognis.core.document_patches import patch_document_source
+
+        # Start the draft from the patched published revision; the base is authorized
+        # again inside the draft transaction below.
+        content, _filename, _mime = await patch_document_source(
+            session_factory=session_factory,
+            artifact_store=artifact_store,
+            actor=actor,
+            supersedes=supersedes,
+            arguments=arguments,
+        )
     draft_id: str = (
         str(supersedes)
         if editing

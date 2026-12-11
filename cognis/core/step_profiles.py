@@ -189,6 +189,10 @@ _SEED_DEFERRED_BUILTINS = (
     "web_map",
     # Rarely used and large (recursive rule conditions); found through search_tools.
     "artifact_lifecycle_rule",
+    # Testing a document's actions and custom views is occasional work.
+    "deliverable_action_run",
+    "deliverable_action_get",
+    "deliverable_custom_preview",
 )
 SEED_DEFAULT_DEFERRED: tuple[str, ...] = (
     "source:local_mcp",

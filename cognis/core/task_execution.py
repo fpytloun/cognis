@@ -58,6 +58,21 @@ def send_fence_proves_unsent(descriptor: dict[str, Any]) -> bool:
     )
 
 
+def dispatch_written_to_executor(descriptor: dict[str, Any]) -> bool:
+    """Whether the transport confirmed it wrote the call's bound attempt to an executor.
+
+    ``sent`` is bound only after that write completed (for a forwarded call,
+    after the owner reported its own write), so the executor's receipt is the
+    authority on the outcome, including that it never processed the call.
+    ``dispatching`` is bound before the write and proves nothing about delivery.
+    """
+    return bool(
+        descriptor.get("dispatch_state") == "sent"
+        and descriptor.get("executor_id")
+        and descriptor.get("executor_instance_id")
+    )
+
+
 class StaleTaskExecutionOwner(RuntimeError):
     """Raised when a workflow task mutation has lost its ownership fence."""
 

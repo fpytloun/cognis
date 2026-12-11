@@ -6,7 +6,7 @@ const guideFor = (blockType: string): 'layout' | 'data' =>
   new Set([
     'hero', 'section', 'stack', 'columns', 'grid', 'tabs', 'accordion', 'modal',
     'markdown', 'callout', 'card', 'card_grid', 'quote', 'divider', 'figure',
-    'gallery', 'timeline', 'steps', 'section_header',
+    'gallery', 'video', 'timeline', 'steps', 'section_header',
   ]).has(blockType) ? 'layout' : 'data';
 
 export const richScenarioDocPreviews: RichScenarioPreview[] = [

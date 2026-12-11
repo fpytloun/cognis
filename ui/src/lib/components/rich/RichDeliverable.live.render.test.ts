@@ -603,4 +603,23 @@ describe('Rich live viewer', () => {
     expect(JSON.parse(new URL(location.href).searchParams.get('params')!).coffee).toEqual(['A']);
     expect(mutations).toEqual([]);
   });
+
+  it('renders an empty bound markdown block as nothing and an empty metric as a notice', async () => {
+    const bound = {
+      ...payload,
+      blocks: [
+        { type: 'metric', label: 'Stock', value: { bind: '{{ data.state.stock }}' } },
+        { type: 'markdown', content: { bind: '{{ data.state.note }}' } },
+      ],
+    };
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(Response.json({
+      ...result(0),
+      blocks: {
+        '$.blocks[0]': { status: 'empty', fields: { value: null }, error: null, source_time: null },
+        '$.blocks[1]': { status: 'empty', fields: { content: '' }, error: null, source_time: null },
+      },
+    }))));
+    render(RichDeliverable, { props: { payload: bound, instanceId: id, surface: 'standalone', standaloneUrl: '/coffee/view' } });
+    expect(await screen.findAllByText('No data for this selection.')).toHaveLength(1);
+  });
 });

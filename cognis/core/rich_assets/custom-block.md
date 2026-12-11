@@ -22,6 +22,7 @@ exports; a custom block shows only its fallback there.
   },
   "params": ["process"],
   "actions": ["log_brew"],
+  "links": ["kofio.cz", "youtube.com"],
   "fallback": "**Brew-ratio planner.** Open the live document to plan and log a brew."
 }
 ```
@@ -38,6 +39,9 @@ exports; a custom block shows only its fallback there.
   and `params` need declared `data_sources`.
 - `actions`: declared document actions the view may run. File inputs are not
   available to custom views; use an action card for uploads.
+- `links`: up to 16 lowercase host names (`kofio.cz`, not a URL) that
+  `cognis.openLink` may open; each covers its subdomains, so `youtube.com` also
+  covers `www.youtube.com`.
 - `libraries`: `chartjs` (Chart.js 4, global `Chart`) and `d3` (d3 7, global
   `d3`), served by Cognis with integrity checks. Nothing else loads.
 - `fallback` (Markdown) and optional `media` image: what exports, channels and
@@ -49,7 +53,8 @@ exports; a custom block shows only its fallback there.
 The source runs in an opaque-origin sandbox that blocks `fetch`, XHR,
 WebSocket, WebRTC, external scripts, stylesheets, images and fonts, nested
 frames, forms, popups, storage, cookies and navigation. Inline images as `data:`
-URLs. A navigation attempt closes the view. The view never sees other data,
+URLs. A navigation attempt closes the view, and `<a href>` or `window.open`
+do nothing; open external pages with `cognis.openLink`. The view never sees other data,
 credentials, artifact IDs or URLs. You are responsible for the code you write:
 declare only the data the view needs.
 
@@ -66,7 +71,15 @@ cognis.on('data' | 'params' | 'status' | 'theme' | 'action', listener) // return
 await cognis.setParam('process', 'Washed')   // or setParams({...}); rejects what evaluation would
 await cognis.runAction('log_brew', {grams: 18}) // only from a click or key press in the view
 cognis.resize(640)     // fixed height; otherwise the frame follows the content
+await cognis.openLink('https://www.kofio.cz/kava/etiopie') // new tab; declared host, click/key press only
 ```
+
+`openLink(url)` opens an `http`/`https` URL whose host is in `links` (or a
+subdomain of one) in a new tab, without opener or referrer. Call it directly in
+a `click` or `keydown` handler of the view: like `runAction`, one gesture opens
+at most one tab. It rejects an undeclared host, credentials in the URL or a call
+without a gesture with a readable message. Render a link as a button that calls
+it, e.g. `button.onclick = () => cognis.openLink(url).catch(e => show(e.message))`.
 
 `on('data')` and `on('params')` fire immediately with current values and again
 on every live update. `runAction` resolves when the run is admitted
@@ -87,6 +100,13 @@ Theme variables on `:root`: `--cognis-surface`, `--cognis-surface-raised`,
 and `--cognis-series-1` … `--cognis-series-8`. `html[data-theme]` is `light` or
 `dark`. Use them instead of fixed colours so the view matches the document.
 
+Background: the view's `html` and `body` are **transparent by default**, in light
+and dark, so the block sits on the document's own surface like a native block and
+rounded cards show the document behind their corners, not a square. The frame's
+`color-scheme` follows the document theme. To paint an opaque background, set it
+yourself, e.g. `html { background: var(--cognis-surface); }`; there is no other
+switch. Do not rely on a dark or light default behind transparent areas.
+
 ## Checklist
 
 1. Confirm that no block, chart, table, filter or action card covers the need.
@@ -95,4 +115,16 @@ and `--cognis-series-1` … `--cognis-series-8`. `html[data-theme]` is `light` o
 4. Disable controls while `cognis.canAct` is false; show admission and
    cancellation errors (a rejected `runAction` carries a readable message).
 5. Write a `fallback` that says what the view does, and set a height.
-6. Inspect `artifact_read(rendered=true)` in a draft before publishing.
+6. After publishing, test the view itself: `artifact_read(rendered=true)` shows
+   only the fallback. Call `deliverable_custom_preview(deliverable_id, block?,
+   params?, theme?)` from work in the document's project (or outside any
+   project for a private document), open `artifact_get_url(mode="view")` with
+   `&raw=1` appended in the executor browser, screenshot light and dark at
+   320 px and desktop widths, and click the controls (they are in a nested
+   frame). Read `window.__cognisPreview.errors` and `.requests` on the top page:
+   each request shows what the viewer would get (params, action and inputs,
+   link) and whether a gesture was active. Nothing runs, data is not
+   re-evaluated and input values are not checked in the preview; call the tool
+   again with other `params`, use `__cognisPreview.setState({status: 'failed',
+   error: '...'})` and `finishRun(run_id, 'failed')` for the other states, and
+   test a real run, including its input checks, with `deliverable_action_run`.

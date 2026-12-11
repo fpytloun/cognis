@@ -365,6 +365,70 @@ def test_dashboard_contract_rejects_missing_data_block() -> None:
     assert exc_info.value.path == "$.blocks"
 
 
+_APP_BLOCK = {
+    "type": "custom",
+    "title": "Advent calendar",
+    "source": "<div id='app'></div>",
+    "fallback": "Calendar",
+    "height": 600,
+}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"blocks": [_APP_BLOCK]},
+        {
+            "pages": [
+                {"id": "app", "title": "App", "blocks": [_APP_BLOCK]},
+                {
+                    "id": "overview",
+                    "title": "Overview",
+                    "blocks": [
+                        {"type": "metric", "label": "Rated", "value": 3},
+                        {"type": "metric", "label": "Average", "value": 4.5},
+                    ],
+                },
+            ]
+        },
+        {
+            "blocks": [
+                {"type": "metric", "label": "Rated", "value": 3},
+                {"type": "metric", "label": "Average", "value": 4.5},
+                {
+                    "type": "data_table",
+                    "row_key": "day",
+                    "columns": [{"key": "day", "label": "Day"}],
+                    "rows": [{"day": 1}],
+                },
+            ]
+        },
+    ],
+    ids=["custom-only", "custom-and-metrics-on-pages", "metrics-and-data-table"],
+)
+def test_dashboard_accepts_micro_apps_and_data_tables(document: dict[str, Any]) -> None:
+    payload, _ = normalize_rich_payload(
+        {"title": "Coffee calendar", "metadata": {"presentation": "dashboard"}, **document}
+    )
+
+    assert payload is not None
+    assert payload["metadata"]["presentation"] == "dashboard"
+
+
+def test_micro_app_dashboard_still_rejects_long_prose() -> None:
+    with pytest.raises(RichPayloadValidationError) as exc_info:
+        normalize_rich_payload(
+            {
+                "title": "Coffee calendar",
+                "metadata": {"presentation": "dashboard"},
+                "blocks": [_APP_BLOCK, *_markdown_blocks(3)],
+            }
+        )
+
+    assert exc_info.value.reason == "invalid_dashboard_composition"
+    assert exc_info.value.expected == "concise dashboard content instead of long-form prose"
+
+
 def _markdown_blocks(count: int) -> list[dict[str, Any]]:
     return [{"type": "markdown", "content": f"block {index}"} for index in range(count)]
 

@@ -31,6 +31,7 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
   'quote',
   'divider',
   'figure',
+  'video',
   'gallery',
   'table',
   'data_table',

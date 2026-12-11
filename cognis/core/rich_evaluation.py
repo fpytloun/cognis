@@ -6,6 +6,7 @@ import json
 import os
 import re
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -811,34 +812,52 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                                 ):
                                     fields["delta_detail"] = detail
                     if fields:
-                        concrete = {**block, **fields}
-                        if block.get("row_key") and "rows" in fields:
-                            keys = [row[block["row_key"]] for row in fields["rows"]]
-                            if len(set(keys)) != len(keys) or any(
-                                type(key) not in (str, int) for key in keys
-                            ):
-                                raise ValueError("row keys must be unique strings or integers")
-                        if block["type"] == "metric" and any(
-                            value is not None and type(value) not in (int, float, str)
-                            for key, value in fields.items()
-                            if key != "sparkline"
-                        ):
-                            raise ValueError("metric fields must be scalar")
-                        if block["type"] == "chart":
-                            _validate_canonical_chart(concrete, address, allow_empty=True)
-                        else:
-                            _normalize_block(concrete, address, None)
+                        if block["type"] == "data_table" and isinstance(fields.get("rows"), list):
+                            fields["rows"] = _project_rows(block, fields["rows"])
                         # A NULL delta (no previous period), tone or delta detail, bound or
                         # queried, and an empty sparkline resolve their field; only content
-                        # fields make a block empty.
-                        empty = any(
-                            value is None or value == []
+                        # fields make a block empty. A video block is never empty: without a
+                        # video it keeps its title and caption and shows its own quiet note.
+                        empty_keys = {
+                            key
                             for key, value in fields.items()
-                            if not (
+                            if block["type"] != "video"
+                            and (value is None or value == [] or value == "")
+                            and not (
                                 block["type"] == "metric"
                                 and key in {"delta", "tone", "delta_detail", "sparkline"}
                             )
-                        )
+                        }
+                        empty = bool(empty_keys)
+                        if block["type"] == "metric" and any(
+                            value is not None and type(value) not in (int, float, str)
+                            for key, value in fields.items()
+                            if key != "sparkline" and key not in empty_keys
+                        ):
+                            raise ValueError("metric fields must be scalar")
+                        # An empty selection is a state, not a malformed block: the empty
+                        # content fields stand in as their neutral value, every other field
+                        # is still validated. Bound markdown has no other field.
+                        if block["type"] != "markdown" or not empty:
+                            neutral = "" if block["type"] == "metric" else []
+                            concrete = {
+                                **block,
+                                **fields,
+                                **dict.fromkeys(empty_keys, neutral),
+                            }
+                            if block.get("row_key") and "rows" in fields and not empty:
+                                keys = [row[block["row_key"]] for row in fields["rows"]]
+                                if len(set(keys)) != len(keys) or any(
+                                    type(key) not in (str, int) for key in keys
+                                ):
+                                    raise ValueError("row keys must be unique strings or integers")
+                            if block["type"] == "chart":
+                                _validate_canonical_chart(concrete, address, allow_empty=True)
+                            else:
+                                normalized = _normalize_block(concrete, address, None)
+                                if block["type"] == "video" and "video" in fields:
+                                    # A blank bound video is no video (normalization gives None).
+                                    fields["video"] = normalized["video"]
                         blocks[address] = {
                             "status": "empty" if empty else "fresh",
                             "fields": fields,
@@ -879,6 +898,94 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
     finally:
         if connection:
             connection.close()
+
+
+def _js_string(value: Any) -> str:
+    """Return JavaScript ``String(value)`` for a JSON value."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return ",".join("" if item is None else _js_string(item) for item in value)
+    if isinstance(value, dict):
+        return "[object Object]"
+    # A JSON integer beyond 2**53 is a rounded double in JavaScript.
+    if isinstance(value, int) and abs(value) <= 2**53:
+        return str(value)
+    try:
+        value = float(value)
+    except OverflowError:
+        value = float("inf") if value > 0 else float("-inf")
+    if value in (float("inf"), float("-inf")):
+        return "Infinity" if value > 0 else "-Infinity"
+    # Number::toString: the shortest round-trip digits, positional for exponents -7..20.
+    sign = "-" if value < 0 else ""
+    if value == 0:
+        return "0"
+    digits_tuple = Decimal(repr(abs(value))).as_tuple()
+    digits = "".join(map(str, digits_tuple.digits)).rstrip("0") or "0"
+    point = len(digits_tuple.digits) + int(digits_tuple.exponent)
+    if len(digits) <= point <= 21:
+        return sign + digits + "0" * (point - len(digits))
+    if 0 < point <= 21:
+        return f"{sign}{digits[:point]}.{digits[point:]}"
+    if -6 < point <= 0:
+        return f"{sign}0.{'0' * -point}{digits}"
+    mantissa = digits[0] + (f".{digits[1:]}" if len(digits) > 1 else "")
+    return f"{sign}{mantissa}e{'+' if point > 0 else '-'}{abs(point - 1)}"
+
+
+def _project_rows(block: dict[str, Any], rows: list[Any]) -> list[Any]:
+    """Keep the row fields a data_table declares or references.
+
+    Bound JSON records and query rows often carry more fields than the table shows;
+    those are neither cells to validate nor data to send to viewers.
+    """
+    columns = block.get("columns")
+    if not isinstance(columns, list):
+        return rows
+    # Column keys as the viewers resolve them (`tableColumns`: key, id or label as
+    # JavaScript text); the viewer drops a column whose key is empty.
+    keep = {block.get("row_key")}
+    for column in columns:
+        if isinstance(column, dict):
+            name = next(
+                (column[name] for name in ("key", "id", "label") if column.get(name) is not None),
+                "",
+            )
+        elif isinstance(column, str):
+            name = column
+        else:
+            continue
+        key = _js_string(name)
+        if not key:
+            continue
+        keep.add(key)
+        link = column.get("link") if isinstance(column, dict) else None
+        if isinstance(link, dict):
+            keep.add(link.get("value"))
+    for row_action in block.get("row_actions") or []:
+        if isinstance(row_action, dict):
+            for column in (row_action.get("inputs") or {}).values():
+                # An image_crop input also starts from the row's `<column>_crop`.
+                keep.update((column, f"{column}_crop"))
+            when = row_action.get("when")
+            if isinstance(when, dict):
+                keep.add(when.get("column"))
+    return [
+        {
+            key: value
+            for key, value in row.items()
+            # A `values` array holds the row's positional cells.
+            if key in keep or (key == "values" and isinstance(value, list))
+        }
+        if isinstance(row, dict)
+        else row
+        for row in rows
+    ]
 
 
 def _custom_data(

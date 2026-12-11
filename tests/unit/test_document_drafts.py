@@ -151,6 +151,62 @@ async def test_artifact_write_patch_forms(drafts_env, draft, rich, form):
         assert read.metadata["draft_version" if draft else "revision"] == 1
 
 
+@pytest.mark.parametrize("rich", [False, True])
+async def test_patch_starts_a_draft_from_a_published_revision(drafts_env, rich):
+    env = drafts_env
+    old, new = "Day 1 unrated", "Day 1 rated"
+    payload = {"title": "Calendar", "blocks": [{"type": "markdown", "content": old}]}
+    published = await tool(
+        env,
+        "artifact_write",
+        {
+            "filename": "calendar.json" if rich else "calendar.txt",
+            "mime_type": "application/vnd.cognis.rich+json" if rich else "text/plain",
+            "content": json.dumps(payload) if rich else old + "\n",
+        },
+    )
+    assert not published.is_error, published.output
+    base = published.metadata["artifact_id"]
+    assert base.startswith("dlv_" if rich else "art_")
+
+    invalid = {
+        "supersedes": base,
+        "draft": True,
+        "edits": [{"old_string": "absent", "new_string": "x"}],
+    }
+    rejected = await tool(env, "artifact_write", invalid)
+    assert rejected.is_error
+    async with env.factory() as db:
+        assert await db.scalar(sa.select(sa.func.count()).select_from(DocumentDraftRow)) == 0
+
+    patch = (
+        {"patch": [{"op": "replace", "path": "/blocks/0/content", "value": new}]}
+        if rich
+        else {"edits": [{"old_string": old, "new_string": new}]}
+    )
+    arguments = {"supersedes": base, "draft": True, **patch}
+    assert (
+        validate_tool_arguments("artifact_write", arguments, schema=ARTIFACT_WRITE_TOOL.parameters)
+        is None
+    )
+    drafted = await tool(env, "artifact_write", arguments)
+    assert not drafted.is_error, drafted.output
+    assert drafted.metadata["draft_version"] == 1
+    assert drafted.metadata["base_revision_id"] == base
+    assert drafted.metadata["base_is_head"] is True
+    read = await tool(env, "artifact_get_content", {"artifact_id": drafted.metadata["artifact_id"]})
+    assert not read.is_error, read.output
+    if rich:
+        assert read.metadata["content"]["blocks"][0]["content"] == new
+    else:
+        assert read.metadata["content"] == new + "\n"
+    # The published revision is unchanged until the draft is published.
+    head = await tool(env, "artifact_get_content", {"artifact_id": base})
+    assert (
+        head.metadata["content"]["blocks"][0]["content"] if rich else head.metadata["content"]
+    ) == (old if rich else old + "\n")
+
+
 @pytest.mark.parametrize("draft", [False, True])
 async def test_json_literal_edits_count_all_string_values_and_are_atomic(drafts_env, draft):
     env = drafts_env

@@ -23,6 +23,7 @@ BINDABLE_FIELDS: dict[str, dict[str, bool]] = {
     "key_value": {"items": True},
     "status_grid": {"items": False},
     "markdown": {"content": False},
+    "video": {"video": False, "caption": False},
     **{kind: dict.fromkeys(spec.data_fields, True) for kind, spec in LIVE_BLOCKS.items()},
 }
 # The signed-in reader's email, bound only in a family tree's `home` query; empty for
@@ -282,7 +283,9 @@ def validate_data_contract(payload: dict[str, Any]) -> None:
                 ):
                     fail(
                         f"{block_path}.detail_columns",
-                        "1–64 unique keys of declared columns, in display order",
+                        "1–64 unique keys of declared columns, in display order; to show a "
+                        "field only in the expanded row, declare it as a column with "
+                        "priority 3",
                     )
             if kind == "data_table" and isinstance(block.get("columns"), list):
                 for column_index, column in enumerate(block["columns"]):

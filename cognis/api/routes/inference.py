@@ -13,7 +13,7 @@ from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select, update
 
 from cognis import json_codec as json
@@ -33,6 +33,16 @@ from cognis.store.models import InferenceCompanion
 
 router = APIRouter(tags=["inference"])
 logger = logging.getLogger(__name__)
+
+
+def _null_is_omitted(data: Any, *fields: str) -> Any:
+    """Treat an explicit JSON null as omitted for fields that have a non-null default.
+
+    OpenAI clients such as LiteLLM send null for options the caller left unset.
+    """
+    if not isinstance(data, dict):
+        return data
+    return {key: value for key, value in data.items() if key not in fields or value is not None}
 
 
 class ChatRequest(BaseModel):
@@ -55,6 +65,14 @@ class ChatRequest(BaseModel):
     presence_penalty: float | None = Field(default=None, ge=-2, le=2)
     frequency_penalty: float | None = Field(default=None, ge=-2, le=2)
     n: Literal[1] = 1
+    # OpenAI end-user identifier: accepted for client compatibility, never
+    # forwarded or recorded. The authenticated principal is the identity.
+    user: str | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _nulls_are_defaults(cls, data: Any) -> Any:
+        return _null_is_omitted(data, "stream", "n")
 
 
 class EmbeddingRequest(BaseModel):
@@ -63,6 +81,12 @@ class EmbeddingRequest(BaseModel):
     input: str | list[str]
     dimensions: int | None = Field(default=None, ge=1, le=65536)
     encoding_format: Literal["float", "base64"] = "float"
+    user: str | None = Field(default=None, exclude=True)  # accepted and ignored, as for chat
+
+    @model_validator(mode="before")
+    @classmethod
+    def _nulls_are_defaults(cls, data: Any) -> Any:
+        return _null_is_omitted(data, "encoding_format")
 
 
 def principal_for(request: Request) -> InferencePrincipal:

@@ -120,39 +120,18 @@
       "rows": [
        {
         "amount": 120.5,
-        "archived": false,
-        "booked": "2025-12-30",
-        "code": "X1",
-        "created": "2025-12-30T08:15:00",
         "id": 1,
-        "owner": "Ann",
-        "status": "Open",
-        "tags": "a,b",
-        "units": 3
+        "owner": "Ann"
        },
        {
         "amount": 10.1,
-        "archived": false,
-        "booked": "2026-03-01",
-        "code": null,
-        "created": "2026-03-01T00:00:00",
         "id": 4,
-        "owner": "Dana",
-        "status": "Open",
-        "tags": "c",
-        "units": 8
+        "owner": "Dana"
        },
        {
         "amount": 99.99,
-        "archived": false,
-        "booked": "2026-03-14",
-        "code": "Z9",
-        "created": "2026-03-14T18:30:00",
         "id": 5,
-        "owner": "Anna",
-        "status": "Open",
-        "tags": "a",
-        "units": 2
+        "owner": "Anna"
        }
       ]
      },
@@ -337,27 +316,13 @@
       "rows": [
        {
         "amount": 120.5,
-        "archived": false,
-        "booked": "2025-12-30",
-        "code": "X1",
-        "created": "2025-12-30T08:15:00",
         "id": 1,
-        "owner": "Ann",
-        "status": "Open",
-        "tags": "a,b",
-        "units": 3
+        "owner": "Ann"
        },
        {
         "amount": 99.99,
-        "archived": false,
-        "booked": "2026-03-14",
-        "code": "Z9",
-        "created": "2026-03-14T18:30:00",
         "id": 5,
-        "owner": "Anna",
-        "status": "Open",
-        "tags": "a",
-        "units": 2
+        "owner": "Anna"
        }
       ]
      },
@@ -565,27 +530,13 @@
       "rows": [
        {
         "amount": 80.0,
-        "archived": false,
-        "booked": "2026-01-14",
-        "code": "Y2",
-        "created": "2026-01-14T23:59:59.123456",
         "id": 2,
-        "owner": "O'Brien",
-        "status": "Closed",
-        "tags": null,
-        "units": 5
+        "owner": "O'Brien"
        },
        {
         "amount": 42.25,
-        "archived": true,
-        "booked": "2026-02-20",
-        "code": null,
-        "created": "2026-02-20T12:00:00",
         "id": 3,
-        "owner": "Ben",
-        "status": "Closed",
-        "tags": null,
-        "units": 1
+        "owner": "Ben"
        }
       ]
      },
@@ -1165,39 +1116,18 @@
       "rows": [
        {
         "amount": 120.5,
-        "archived": false,
-        "booked": "2025-12-30",
-        "code": "X1",
-        "created": "2025-12-30T08:15:00",
         "id": 1,
-        "owner": "Ann",
-        "status": "Open",
-        "tags": "a,b",
-        "units": 3
+        "owner": "Ann"
        },
        {
         "amount": 10.1,
-        "archived": false,
-        "booked": "2026-03-01",
-        "code": null,
-        "created": "2026-03-01T00:00:00",
         "id": 4,
-        "owner": "Dana",
-        "status": "Open",
-        "tags": "c",
-        "units": 8
+        "owner": "Dana"
        },
        {
         "amount": 99.99,
-        "archived": false,
-        "booked": "2026-03-14",
-        "code": "Z9",
-        "created": "2026-03-14T18:30:00",
         "id": 5,
-        "owner": "Anna",
-        "status": "Open",
-        "tags": "a",
-        "units": 2
+        "owner": "Anna"
        }
       ]
      },
@@ -1400,39 +1330,18 @@
       "rows": [
        {
         "amount": 120.5,
-        "archived": false,
-        "booked": "2025-12-30",
-        "code": "X1",
-        "created": "2025-12-30T08:15:00",
         "id": 1,
-        "owner": "Ann",
-        "status": "Open",
-        "tags": "a,b",
-        "units": 3
+        "owner": "Ann"
        },
        {
         "amount": 10.1,
-        "archived": false,
-        "booked": "2026-03-01",
-        "code": null,
-        "created": "2026-03-01T00:00:00",
         "id": 4,
-        "owner": "Dana",
-        "status": "Open",
-        "tags": "c",
-        "units": 8
+        "owner": "Dana"
        },
        {
         "amount": 99.99,
-        "archived": false,
-        "booked": "2026-03-14",
-        "code": "Z9",
-        "created": "2026-03-14T18:30:00",
         "id": 5,
-        "owner": "Anna",
-        "status": "Open",
-        "tags": "a",
-        "units": 2
+        "owner": "Anna"
        }
       ]
      },
@@ -1635,39 +1544,18 @@
       "rows": [
        {
         "amount": 120.5,
-        "archived": false,
-        "booked": "2025-12-30",
-        "code": "X1",
-        "created": "2025-12-30T08:15:00",
         "id": 1,
-        "owner": "Ann",
-        "status": "Open",
-        "tags": "a,b",
-        "units": 3
+        "owner": "Ann"
        },
        {
         "amount": 10.1,
-        "archived": false,
-        "booked": "2026-03-01",
-        "code": null,
-        "created": "2026-03-01T00:00:00",
         "id": 4,
-        "owner": "Dana",
-        "status": "Open",
-        "tags": "c",
-        "units": 8
+        "owner": "Dana"
        },
        {
         "amount": 99.99,
-        "archived": false,
-        "booked": "2026-03-14",
-        "code": "Z9",
-        "created": "2026-03-14T18:30:00",
         "id": 5,
-        "owner": "Anna",
-        "status": "Open",
-        "tags": "a",
-        "units": 2
+        "owner": "Anna"
        }
       ]
      },

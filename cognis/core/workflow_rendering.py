@@ -482,6 +482,10 @@ class AnalyticsRenderer(WorkflowRenderer):
             @pass_context
             def apply(context: Any, value: Any, *args: Any, **kwargs: Any) -> Any:
                 result = raw_filters.call_filter(name, value, args, kwargs, context=context)
+                if name in {"first", "last"} and isinstance(result, Undefined):
+                    # An empty selection, such as no row for the current parameter, is
+                    # null like an empty query result, so `x if sel | first else y` works.
+                    return None
                 return self._normalize(result)
 
             return apply
