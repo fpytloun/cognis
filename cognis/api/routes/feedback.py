@@ -47,7 +47,7 @@ from cognis.models.rich_actions import (
     ActionRunResponse,
     ActionRunsResponse,
 )
-from cognis.models.rich_custom import CustomSourceResponse
+from cognis.models.rich_custom import CustomAssetResponse, CustomSourceResponse
 from cognis.models.rich_data import DeliverableDataResponse, RichDefinitionResponse
 from cognis.models.rich_details import RichDetailsResponse
 from cognis.rendering.deliverables import render_standalone_shell
@@ -235,6 +235,29 @@ async def public_custom_source(artifact_id: str, request: Request) -> CustomSour
         raise FeedbackError(404, "not_found", "Custom block source unavailable") from exc
     note_content_access("artifact", artifact_id, "public")
     return CustomSourceResponse(artifact_id=artifact_id, source=source)
+
+
+@public_router.get("/custom-assets/{artifact_id}", response_model=CustomAssetResponse)
+async def public_custom_asset(artifact_id: str, request: Request) -> CustomAssetResponse:
+    """A link reader gets only assets the shared document itself declares."""
+    import base64
+
+    from cognis.core.rich_custom import CustomSourceUnavailable, document_custom_asset
+
+    actor, share = await public_source(request)
+    _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
+    try:
+        mime_type, content = await document_custom_asset(
+            request.app.state.session_factory, request.app.state.artifact_store, head, artifact_id
+        )
+    except CustomSourceUnavailable as exc:
+        raise FeedbackError(404, "not_found", "Custom block asset unavailable") from exc
+    note_content_access("artifact", artifact_id, "public")
+    return CustomAssetResponse(
+        artifact_id=artifact_id,
+        mime_type=mime_type,
+        data=base64.b64encode(content).decode("ascii"),
+    )
 
 
 @public_router.get("/events")

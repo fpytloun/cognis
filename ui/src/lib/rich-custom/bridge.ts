@@ -19,10 +19,16 @@ export interface CustomFrameState {
   can_act: boolean;
 }
 export interface CustomFrameTheme { mode: 'light' | 'dark'; tokens: Record<string, string>; series: string[] }
-export interface CustomFrameRun { status: 'submitted' | 'running' | 'completed' | 'failed'; run_id: string | null; error: string | null }
+export interface CustomFrameRun {
+  status: 'submitted' | 'running' | 'completed' | 'failed'; run_id: string | null; error: string | null;
+  /** Set when a one-click request was answered by an earlier identical run. */
+  joined?: 'in_flight' | 'debounced' | 'unchanged';
+}
 export interface CustomFrameHost {
   source: string;
   libraries: string[];
+  /** Declared asset name → data: URL. */
+  assets: Record<string, string>;
   actions: Record<string, unknown>;
   state(): CustomFrameState;
   theme(): CustomFrameTheme;
@@ -66,7 +72,7 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
         started = true;
         const state = host.state(), theme = host.theme();
         sentState = JSON.stringify(state); sentTheme = JSON.stringify(theme);
-        post({ type: 'init', source: host.source, libraries: host.libraries, actions: host.actions, state, theme });
+        post({ type: 'init', source: host.source, libraries: host.libraries, assets: host.assets, actions: host.actions, state, theme });
         return;
       }
       case 'resize': host.resize(message.height); return;
@@ -92,8 +98,11 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
         // Read activation now; it is transient. A click elsewhere in the viewer also
         // activates the page, so the gesture must have moved focus into this frame
         // (a cross-origin frame cannot take focus on its own). The host moves focus
-        // out before the next message, so one gesture starts at most one run.
-        const activated = (navigator.userActivation?.isActive ?? false) && document.activeElement === frame;
+        // out before the next message, so one gesture starts at most one run. As for
+        // open_link, the shell's activation proves the gesture was inside the view, not a
+        // key press in the viewer that tabbed into the frame.
+        const activated = message.activated === true && (navigator.userActivation?.isActive ?? false)
+          && document.activeElement === frame;
         host.runAction(message.name, message.inputs, activated, run => post({ type: 'action', run: { request: message.request, ...run } }))
           .then(run => reply(message.request, true, run), error => reply(message.request, false, reason(error)));
       }

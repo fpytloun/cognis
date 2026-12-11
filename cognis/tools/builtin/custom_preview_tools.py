@@ -10,6 +10,7 @@ links) and answers like the viewer would, without running or opening anything.
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -153,7 +154,7 @@ _HOST = r"""
   inner.style.colorScheme = frame.theme.mode === 'dark' ? 'dark' : 'light';
   inner.srcdoc = '<!doctype html><html><head><meta charset="utf-8">'
     + '<meta name="viewport" content="width=device-width, initial-scale=1"><style id="cognis-theme"></style>'
-    + script('(' + frame.runtime + ')(' + json({ state, theme: frame.theme, actions: frame.actions })
+    + script('(' + frame.runtime + ')(' + json({ state, theme: frame.theme, actions: frame.actions, assets: frame.assets })
       + ',' + json(CHANNEL) + ',' + frame.maxHeight + ')')
     + frame.libraries.map(script).join('') + '</head><body>' + frame.source;
   const post = message => inner.contentWindow.postMessage(Object.assign({ channel: CHANNEL }, message), '*');
@@ -263,6 +264,7 @@ def _frame_actions(
             "label": definition.get("label"),
             "description": definition.get("description"),
             "confirm": bool(definition.get("confirm")),
+            "one_click": definition.get("confirm_in_view") is False,
             "inputs": inputs,
         }
     return result
@@ -297,9 +299,11 @@ def preview_document(
     actions: dict[str, Any],
     declared: dict[str, list[str]],
     theme: str,
+    assets: dict[str, str] | None = None,
 ) -> str:
     """Assemble the preview page; the block runs in its nested srcdoc frame."""
     frame = {
+        "assets": assets or {},
         "runtime": _RUNTIME,
         "maxHeight": CUSTOM_FRAME_MAX_HEIGHT,
         "libraries": libraries,
@@ -363,6 +367,7 @@ async def handle_custom_preview_tool(
     from cognis.core.rich_custom import (
         CustomSourceUnavailable,
         custom_blocks,
+        document_custom_asset,
         document_custom_source,
     )
     from cognis.core.rich_data import for_viewer
@@ -431,6 +436,14 @@ async def handle_custom_preview_tool(
                 session_factory, actions.store, head, str(block.get("source_artifact"))
             )
         libraries = await asyncio.to_thread(_read_libraries, _strings(block.get("libraries")))
+        # Inlined as data: URLs, as the viewer delivers them.
+        assets: dict[str, str] = {}
+        declared_assets: dict[str, str] = block.get("assets") or {}
+        for name, artifact_id in declared_assets.items():
+            kind, content = await document_custom_asset(
+                session_factory, actions.store, head, artifact_id
+            )
+            assets[name] = f"data:{kind};base64,{base64.b64encode(content).decode('ascii')}"
     except CustomSourceUnavailable as exc:
         return _error("source_unavailable", str(exc))
     except FeedbackError as exc:
@@ -467,6 +480,7 @@ async def handle_custom_preview_tool(
         actions=_frame_actions(declared["actions"], payload.get("actions") or {}, options),
         declared=declared,
         theme=parsed.theme,
+        assets=assets,
     )
 
     async def same_project(db: Any, artifact_id: str, _created: bool) -> None:

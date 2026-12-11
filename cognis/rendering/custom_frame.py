@@ -53,6 +53,20 @@ _RUNTIME = r"""function (init, CHANNEL, MAX_HEIGHT) {
   const listeners = Object.fromEntries(events.map(name => [name, new Set()]));
   let state = init.state, theme = init.theme, nextRequest = 0, autoResize = true, reported = -1;
   const actions = init.actions;
+  // Declared assets as data: URLs (rich_custom.CUSTOM_ASSET_MIME_TYPES). Only base64 data
+  // URLs of those types and identifier names reach CSS, so neither can break out of it.
+  const ASSET_URL = /^data:(image\/(?:png|jpeg|gif|webp|avif|svg\+xml)|font\/woff2);base64,[A-Za-z0-9+\/]*={0,2}$/;
+  const assets = Object.freeze(Object.fromEntries(Object.entries(init.assets || {})
+    .filter(([name, url]) => /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(name) && typeof url === 'string' && ASSET_URL.test(url))));
+  const assetCss = Object.entries(assets).map(([name, url]) => url.startsWith('data:font/')
+    ? '@font-face{font-family:"' + name + '";src:url("' + url + '") format("woff2");font-display:block}'
+    : ':root{--cognis-asset-' + name + ':url("' + url + '")}').join('');
+  if (assetCss) {
+    const style = document.createElement('style');
+    style.id = 'cognis-assets';
+    style.textContent = assetCss;
+    document.head.append(style);
+  }
   const requests = new Map();
   const copy = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const send = (type, body) => host.postMessage(Object.assign({ channel: CHANNEL, type }, body), '*');
@@ -103,6 +117,7 @@ _RUNTIME = r"""function (init, CHANNEL, MAX_HEIGHT) {
     get canAct() { return state.can_act; },
     get theme() { return copy(theme); },
     get actions() { return copy(actions); },
+    get assets() { return assets; },
     on(name, listener) {
       if (!listeners[name] || typeof listener !== 'function') throw new TypeError('cognis.on(event, listener): unknown event ' + name);
       listeners[name].add(listener);
@@ -183,7 +198,7 @@ _SHELL = r"""
     inner.setAttribute('title', 'Custom view');
     inner.srcdoc = '<!doctype html><html><head><meta charset="utf-8">'
       + '<meta name="viewport" content="width=device-width, initial-scale=1"><style id="cognis-theme"></style>'
-      + script('(' + runtime + ')(' + json({ state: message.state, theme: message.theme, actions: message.actions })
+      + script('(' + runtime + ')(' + json({ state: message.state, theme: message.theme, actions: message.actions, assets: message.assets })
         + ',' + json(CHANNEL) + ',' + MAX_HEIGHT + ')')
       + message.libraries.map(script).join('') + '</head><body>' + message.source;
     // The srcdoc loads once; another load is a refused navigation's error page.
@@ -223,7 +238,7 @@ _SHELL = r"""
     // A gesture inside the view activates this shell (activation reaches ancestors), one in
     // the viewer does not (it never reaches descendants), so the viewer learns where the
     // gesture happened. The block cannot set this field: it is always overwritten here.
-    if (message.type === 'open_link') envelope.activated = navigator.userActivation?.isActive === true;
+    if (message.type === 'open_link' || message.type === 'run_action') envelope.activated = navigator.userActivation?.isActive === true;
     if (JSON.stringify(envelope).length > MAX_CHARS) return;
     host.postMessage(envelope, '*');
   };

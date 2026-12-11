@@ -37,6 +37,8 @@ export interface LiveContext {
   showPage?: () => void;
   /** HTML of a custom block's declared source artifact, authorized like the document's data. */
   customSource?: (artifactId: string) => Promise<string>;
+  /** A custom block's declared image or font as a data: URL, authorized like its source. */
+  customAsset?: (artifactId: string) => Promise<string>;
   watchDocument?: DocumentWatcher;
   /**
    * Data source name → Library artifact ID for sources this viewer may open.
@@ -52,7 +54,10 @@ export interface DocumentDataClient {
   definition(): Promise<{ deliverable_id: string; rich_payload: RichDeliverablePayload }>;
   watch(changed: (event: DocumentChange) => void): () => void;
   customSource?(artifactId: string): Promise<{ artifact_id: string; source: string }>;
+  customAsset?(artifactId: string): Promise<CustomAsset>;
 }
+/** One declared custom block asset: its type (from its bytes) and base64 bytes. */
+export interface CustomAsset { artifact_id: string; mime_type: string; data: string }
 export const DOCUMENT_DATA_CLIENT = Symbol('rich-data-client');
 export type DocumentWatcher = (
   viewId: string, id: string, mode: 'follow' | 'pinned', changed: (event: DocumentChange) => void, accessorConversationId?: string,

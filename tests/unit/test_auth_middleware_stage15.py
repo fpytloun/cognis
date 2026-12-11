@@ -195,6 +195,11 @@ def test_deliverable_private_and_signed_short_links_follow_real_auth_middleware(
         token = short_path.rsplit("/", 1)[-1]
         public_path = f"/api/v1/deliverables/share/{token}/view"
         assert client.get(public_path).status_code == 200
+        # Custom view sources and assets pass authentication; the route then refuses
+        # anything the shared document does not declare.
+        for kind in ("sources", "assets"):
+            undeclared = f"/api/v1/deliverables/share/{token}/custom-{kind}/art_{'0' * 32}"
+            assert client.get(undeclared).status_code == 404
 
 
 def test_signed_artifact_document_link_opens_without_a_session(

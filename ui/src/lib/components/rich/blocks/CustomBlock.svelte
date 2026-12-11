@@ -46,7 +46,7 @@
 
   let container: HTMLElement;
   let connection: CustomFrameConnection | null = null;
-  let prepared: { source: string; libraries: string[] } | null = null;
+  let prepared: { source: string; libraries: string[]; assets: Record<string, string> } | null = null;
   let failure = '';
   let height = 0;
   let fillHeight = 0;
@@ -196,21 +196,25 @@
           throw new Error(`Input ${key} has no choice to confirm.`);
         }
       }
-      const confirmed = JSON.stringify([definition, $liveState.params, params]);
       const owner = connection;
-      const fields = [
-        ...Object.entries(values).map(([key, value]) => ({
-          label: (definition.inputs?.[key] as { label?: string | null } | undefined)?.label || key, value: shown(value),
-        })),
-        ...Object.entries(params).map(([key, value]) => ({ label: `Filter: ${key}`, value: shown(value ?? null) })),
-      ];
-      if (!(await confirmRun(definition.label, fields))) throw new Error('The run was cancelled.');
-      if (connection !== owner || !get(actionState).canAct || !matches(get(liveState))) {
-        throw new Error('Running actions is not permitted for this view.');
-      }
-      const after = get(liveState);
-      if (JSON.stringify([get(actionState).definitions[name], after.params, after.result?.params]) !== confirmed) {
-        throw new Error('The document changed while the confirmation was open.');
+      // The author may make an action one-click for this view: then the click inside the
+      // view is the person's consent, and admission joins or skips identical requests.
+      if (definition.confirm_in_view !== false) {
+        const confirmed = JSON.stringify([definition, $liveState.params, params]);
+        const fields = [
+          ...Object.entries(values).map(([key, value]) => ({
+            label: (definition.inputs?.[key] as { label?: string | null } | undefined)?.label || key, value: shown(value),
+          })),
+          ...Object.entries(params).map(([key, value]) => ({ label: `Filter: ${key}`, value: shown(value ?? null) })),
+        ];
+        if (!(await confirmRun(definition.label, fields))) throw new Error('The run was cancelled.');
+        if (connection !== owner || !get(actionState).canAct || !matches(get(liveState))) {
+          throw new Error('Running actions is not permitted for this view.');
+        }
+        const after = get(liveState);
+        if (JSON.stringify([get(actionState).definitions[name], after.params, after.result?.params]) !== confirmed) {
+          throw new Error('The document changed while the confirmation was open.');
+        }
       }
       const chat = typeof definition.chat === 'string';
       const pendingId = chat ? undefined : runtime.begin(name, {}, values);
@@ -224,7 +228,15 @@
         // Server diagnostics stay in the viewer; the view learns only that admission failed.
         throw new Error('The action could not start. See the status below the view.');
       }
-      const started: CustomFrameRun = { status: 'running', run_id: admitted.run_id, error: null };
+      const joined = admitted.joined ?? undefined;
+      const ended = admitted.status === 'completed' ? 'completed' : FAILED_RUN.has(admitted.status) ? 'failed' : null;
+      if (joined && ended) {
+        // An earlier identical run answered the request; the reply carries its outcome.
+        const own = admitted.error_source === 'document' ? admitted.error : null;
+        run = { label: definition.label, status: ended, runId: admitted.run_id, error: ended === 'failed' ? admitted.error || 'The run did not complete.' : '' };
+        return { status: ended, run_id: admitted.run_id, error: ended === 'failed' ? own || 'The run did not complete.' : null, joined };
+      }
+      const started: CustomFrameRun = { status: 'running', run_id: admitted.run_id, error: null, ...(joined ? { joined } : {}) };
       run = { label: definition.label, status: started.status, runId: admitted.run_id, error: '' };
       if (connection === owner) followRun(admitted.run_id, definition.label, progress);
       return started;
@@ -284,7 +296,7 @@
   function bridge(node: HTMLIFrameElement) {
     loads = 0;
     connection = connectCustomFrame(node, {
-      source: prepared!.source, libraries: prepared!.libraries,
+      source: prepared!.source, libraries: prepared!.libraries, assets: prepared!.assets,
       // The document's own declarations: the action runtime is configured lazily and may not be yet.
       actions: frameActionMetadata(declaredActions, viewer?.actions() ?? $actionState.definitions, ownResult?.action_options ?? {}),
       state, theme: () => customFrameTheme(container), resize, setParams, runAction, openLink,
@@ -310,8 +322,11 @@
   $: push(connection, block, $liveState, $actionState);
 
   let mounted = false, requested = false, cancelled = false;
-  // An artifact source loads through the live data endpoint, which starts after the viewer mounts.
-  $: if (mounted && !requested && (typeof block.source === 'string' || ($liveState && live?.customSource))) {
+  $: declaredAssets = block.assets && typeof block.assets === 'object' && !Array.isArray(block.assets)
+    ? Object.entries(block.assets as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    : [];
+  // An artifact source or asset loads through the live data endpoint, which starts after the viewer mounts.
+  $: if (mounted && !requested && ((typeof block.source === 'string' && !declaredAssets.length) || ($liveState && live?.customSource))) {
     requested = true;
     void prepare();
   }
@@ -321,9 +336,15 @@
         : typeof block.source_artifact === 'string' && live?.customSource ? await live.customSource(block.source_artifact)
           : null;
       if (source === null) throw new Error('The custom view source is unavailable.');
-      const libraries = await Promise.all(strings(block.libraries).map(name => loadCustomLibrary(name as CustomLibrary)));
+      const [libraries, assets] = await Promise.all([
+        Promise.all(strings(block.libraries).map(name => loadCustomLibrary(name as CustomLibrary))),
+        Promise.all(declaredAssets.map(async ([name, artifactId]) => {
+          if (!live?.customAsset) throw new Error('A custom view asset is unavailable.');
+          return [name, await live.customAsset(artifactId)] as const;
+        })),
+      ]);
       if (cancelled) return;
-      prepared = { source, libraries };
+      prepared = { source, libraries, assets: Object.fromEntries(assets) };
       await tick();
     } catch (caught) {
       if (!cancelled) failure = caught instanceof Error ? caught.message : 'The custom view could not be loaded.';

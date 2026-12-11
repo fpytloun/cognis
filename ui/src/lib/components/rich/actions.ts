@@ -127,6 +127,10 @@ export interface ActionDefinition {
   require_any?: string[][];
   /** Present when the action asks the publishing agent instead of running a workflow. */
   chat?: string;
+  /** false: a custom block's request runs without the viewer's confirmation dialog. */
+  confirm_in_view?: boolean;
+  /** Opts a one-click workflow into reusing a matching completed run. */
+  idempotent?: boolean;
 }
 export interface ActionRun {
   run_id: string; deliverable_id: string; action: string; triggered_by: string;
@@ -138,6 +142,8 @@ export interface ActionRun {
   conversation_id: string | null; share_id: string | null;
   inputs: Record<string, unknown>; params: Record<string, unknown>;
   steps: { name: string; type: string; status: string }[]; owner_attention: string | null;
+  /** Only on a run request a one-click action answered with an earlier identical run. */
+  joined?: 'in_flight' | 'debounced' | 'unchanged' | null;
 }
 export interface ActionRuns { items: ActionRun[]; agent_name?: string | null; can_act: boolean; can_inspect: boolean }
 export function chatActionSubtitle(agentName: string | null): string {

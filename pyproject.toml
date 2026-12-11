@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-controller"
-version = "0.22.3"
+version = "0.23.0"
 description = "Decoupled control plane for AI agents"
 readme = "README.md"
 license = { text = "BUSL-1.1" }
@@ -71,7 +71,7 @@ dependencies = [
     "psutil>=6.1.0",
     "youtube-transcript-api>=1.2.0",
     "pyotp>=2.9.0",
-    "cognis-common==0.22.3",
+    "cognis-common==0.23.0",
     "zstandard>=0.23",
     # Lifecycle rule regex conditions match with a per-call timeout.
     "regex>=2026.2.28",
@@ -251,4 +251,4 @@ name = "Upgrade notes"
 showcontent = true
 
 [tool.cognis.changelog]
-next_version = "0.22.3"
+next_version = "0.23.1"

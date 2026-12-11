@@ -220,6 +220,8 @@ def test_action_run_ui_type_reads_only_response_fields() -> None:
     )
     with pytest.raises(ValidationError):
         ActionRunResponse.model_validate({**run, "error_source": "engine"})
+    assert "joined" in fields
+    assert ActionRunResponse.model_validate({**run, "joined": "unchanged"}).joined == "unchanged"
 
 
 def test_context_window_preview_contract_matches_producer_and_ui() -> None:

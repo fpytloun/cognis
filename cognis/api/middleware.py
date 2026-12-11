@@ -402,7 +402,7 @@ _AUTH_CACHE_INVALIDATOR_REGISTERED = False
 _PUBLIC_DELIVERABLE_SHARE_PATH = re.compile(
     r"/api/v1/deliverables/(?:s/[A-Za-z0-9_-]+|share/[A-Za-z0-9_-]+/"
     r"(?:view|data|download|download\.(?:pdf|html|md)|media/media_(?:[0-9a-f]{24}|[0-9a-f]{32})"
-    r"|map-tiles/[0-9]+/[0-9]+/[0-9]+\.png))"
+    r"|map-tiles/[0-9]+/[0-9]+/[0-9]+\.png|custom-(?:sources|assets)/art_[0-9a-f]{32}))"
 )
 _PUBLIC_DOCUMENT_LINK_PATH = re.compile(
     r"/api/v1/artifacts/latest/[a-z]{2,12}_[A-Za-z0-9_]+/(?:view|download)"

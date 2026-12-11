@@ -44,6 +44,17 @@ exports; a custom block shows only its fallback there.
   covers `www.youtube.com`.
 - `libraries`: `chartjs` (Chart.js 4, global `Chart`) and `d3` (d3 7, global
   `d3`), served by Cognis with integrity checks. Nothing else loads.
+- `assets`: images and fonts by reference, `{"logo": "art_…", "brand": "art_…"}`.
+  Publish each file with `artifact_publish` and name its exact revision; do
+  not inline base64 into the source. PNG, JPEG, GIF, WebP, AVIF, SVG and WOFF2,
+  recognized from the bytes; at most 1 MiB each, 4 MiB per block, 32 names
+  (identifiers). Like `data_sources`, every read is authorized for the
+  authoring agent and conversation, so link readers see the assets whenever
+  they see the document; a new revision keeps the references. The view gets
+  `cognis.assets.logo` as a `data:` URL (`img.src = cognis.assets.logo`),
+  CSS `var(--cognis-asset-logo)` as its `url(…)` (`background-image:
+  var(--cognis-asset-logo)`), and each font as `font-family: brand`, loaded
+  before the source runs. Exports show the fallback, as for every custom block.
 - `fallback` (Markdown) and optional `media` image: what exports, channels and
   any viewer that cannot run the view show.
 - At most eight custom blocks per document; prefer one.
@@ -65,8 +76,9 @@ cognis.data            // the evaluated `data` values; the last ones while reloa
 cognis.params          // declared params, current values
 cognis.status          // "fresh", "stale", "loading", "failed" …
 cognis.canAct          // whether this reader may run the declared actions
-cognis.actions         // {name: {label, description, confirm, inputs}}
+cognis.actions         // {name: {label, description, confirm, one_click, inputs}}
 cognis.theme           // {mode: "light"|"dark", tokens, series}
+cognis.assets          // {name: "data:image/png;base64,…"} for the declared assets
 cognis.on('data' | 'params' | 'status' | 'theme' | 'action', listener) // returns unsubscribe
 await cognis.setParam('process', 'Washed')   // or setParams({...}); rejects what evaluation would
 await cognis.runAction('log_brew', {grams: 18}) // only from a click or key press in the view
@@ -88,6 +100,20 @@ One click or key press handles at most one request. The viewer then asks the
 reader to confirm the run in its own dialog, showing the action, every input and
 every param as submitted, so design the control as the last step before that
 dialog. Give date range inputs as two ISO instants with an offset, not a preset.
+
+One-click: an action with `"confirm_in_view": false` (in the document's
+`actions`, `cognis.actions[name].one_click` is then true) runs on the click with
+no dialog, for **everyone who may act**, link visitors included. Use it only for
+low-risk, easily reversed changes. Admission joins an identical request (same
+action, inputs and params by the same person) to a queued or running run or to
+one admitted in the last 5 s. A workflow action can also declare `"idempotent":
+true` to reuse its latest identical completed run if the workflow definition
+still matches and no other document or data source revisions appeared around
+or since admission. Do not opt in for a toggle or other repeatable change.
+Then `runAction` resolves with `joined` (`in_flight`, `debounced`
+or `unchanged`); for an `unchanged` or finished run its `status` is already
+`completed` or `failed` and no `action` event follows. Show the view's own
+pending state on the click; the run status line below the view stays.
 A run is refused while data is unavailable. The normal admission still applies:
 permissions, **Allow actions** on links, idempotency, rate limits and the run
 audit. Date range params are a preset within the declared span or two ISO

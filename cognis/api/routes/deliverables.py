@@ -75,7 +75,7 @@ from cognis.models.rich_actions import (
     ActionRunResponse,
     ActionRunsResponse,
 )
-from cognis.models.rich_custom import CustomSourceResponse
+from cognis.models.rich_custom import CustomAssetResponse, CustomSourceResponse
 from cognis.models.rich_data import (
     DeliverableDataResponse,
     RichDefinitionResponse,
@@ -357,6 +357,27 @@ async def _custom_source_response(
         raise api_exception(404, "not_found", "Custom block source unavailable") from exc
     note_content_access("artifact", artifact_id, _reader(request))
     return CustomSourceResponse(artifact_id=artifact_id, source=source)
+
+
+async def _custom_asset_response(
+    request: Request, row: DeliverableRow, artifact_id: str, reader: AccessActor
+) -> CustomAssetResponse:
+    import base64
+
+    from cognis.core.rich_custom import CustomSourceUnavailable, document_custom_asset
+
+    try:
+        mime_type, content = await document_custom_asset(
+            request.app.state.session_factory, request.app.state.artifact_store, row, artifact_id
+        )
+    except CustomSourceUnavailable as exc:
+        raise api_exception(404, "not_found", "Custom block asset unavailable") from exc
+    note_content_access("artifact", artifact_id, reader)
+    return CustomAssetResponse(
+        artifact_id=artifact_id,
+        mime_type=mime_type,
+        data=base64.b64encode(content).decode("ascii"),
+    )
 
 
 @router.get("/{deliverable_id}", response_model=DeliverableResponse)
@@ -697,6 +718,31 @@ async def public_deliverable_custom_source(
 ) -> CustomSourceResponse:
     row = await _shared_deliverable(request, token)
     return await _custom_source_response(request, row, artifact_id)
+
+
+@router.get("/{deliverable_id}/custom-assets/{artifact_id}", response_model=CustomAssetResponse)
+async def deliverable_custom_asset(
+    request: Request,
+    deliverable_id: str,
+    artifact_id: str,
+    accessor_conversation_id: str | None = None,
+) -> CustomAssetResponse:
+    """Return a declared custom block asset, authorized for the reader and the author."""
+    row = await _authorized_deliverable(
+        request, deliverable_id, accessor_conversation_id=accessor_conversation_id
+    )
+    # As for sources: the bytes are read with the author's authority.
+    if accessor_conversation_id and row.owner_email != require_current_user(request).email:
+        row = await _authorized_deliverable(request, deliverable_id)
+    return await _custom_asset_response(request, row, artifact_id, _reader(request))
+
+
+@router.get("/share/{token}/custom-assets/{artifact_id}", response_model=CustomAssetResponse)
+async def public_deliverable_custom_asset(
+    request: Request, token: str, artifact_id: str
+) -> CustomAssetResponse:
+    row = await _shared_deliverable(request, token)
+    return await _custom_asset_response(request, row, artifact_id, _reader(request))
 
 
 @router.get("/share/{token}/definition", response_model=RichDefinitionResponse)

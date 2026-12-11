@@ -70,6 +70,7 @@ REFERRER_STATUSES = (
 MEDIA = "media"
 ICON = "icon"
 CUSTOM_SOURCE = "custom_source"
+CUSTOM_ASSET = "custom_asset"
 DATA_PINNED = "data_pinned"
 DATA_FOLLOW = "data_follow"
 DATA_BASE = "data_base"
@@ -109,7 +110,10 @@ REFERENCE_FIELDS: dict[str, str] = {
     "href": "URL: artifact and document links (url_link)",
     "link": "URL: artifact and document links (url_link)",
     "source_url": "URL: provenance link (url_link)",
-    "assets": "asset records: their content URLs (url_embed for url/src, else url_link)",
+    "assets": (
+        "asset records: their content URLs (url_embed for url/src, else url_link); "
+        "custom block assets: name to exact revision (custom_asset)"
+    ),
 }
 NON_REFERENCE_FIELDS: dict[str, str] = {
     "sources": "citation records: text and external URLs (URLs are scanned anyway)",
@@ -306,7 +310,7 @@ def extract_references(
     deliverable), the only content whose images it shows.
     """
     from cognis.core.deliverable_media import document_purposes, image_purposes
-    from cognis.core.rich_custom import custom_source_artifacts
+    from cognis.core.rich_custom import custom_asset_artifacts, custom_source_artifacts
 
     found: list[PayloadReference] = []
     if isinstance(payload, dict):
@@ -320,6 +324,10 @@ def extract_references(
         found += [
             PayloadReference(CUSTOM_SOURCE, artifact_id)
             for artifact_id, _path in custom_source_artifacts(payload)
+        ]
+        found += [
+            PayloadReference(CUSTOM_ASSET, artifact_id)
+            for artifact_id, _path in custom_asset_artifacts(payload)
         ]
         sources = payload.get("data_sources")
         for declaration in (sources or {}).values() if isinstance(sources, dict) else ():

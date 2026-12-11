@@ -27,6 +27,24 @@ CUSTOM_DEFAULT_HEIGHT = 320
 # Platform-served libraries the frame can load by name. Versions and integrity
 # hashes are pinned by the viewer that inlines them (ui/src/lib/rich-custom/).
 CUSTOM_LIBRARIES = ("chartjs", "d3")
+# Images and fonts a block names in `assets`, delivered into the frame as data: URLs
+# (the frame CSP allows only data: images and fonts). The type comes from the bytes,
+# not the stored MIME type. Mirrored by the asset URL checks in custom_frame.py and
+# ui/src/lib/rich-custom/protocol.ts.
+CUSTOM_ASSET_MIME_TYPES = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+        "image/svg+xml",
+        "font/woff2",
+    }
+)
+CUSTOM_ASSET_MAX_BYTES = 1024 * 1024
+CUSTOM_ASSETS_MAX_BYTES = 4 * 1024 * 1024
+CUSTOM_ASSETS_MAX = 32
 _RESERVED_DATA_NAMES = frozenset({"bind", "query"})
 CUSTOM_LINK_HOSTS_MAX = 16
 # A lowercase DNS name with a dot (no IP literals, ports or wildcards); it also admits its
@@ -42,6 +60,14 @@ class CustomSourceResponse(Definition):
 
     artifact_id: str
     source: str
+
+
+class CustomAssetResponse(Definition):
+    """Bytes of one declared asset as base64 JSON, so it never renders on the API origin."""
+
+    artifact_id: str
+    mime_type: str
+    data: str
 
 
 class CustomBlock(Definition):
@@ -114,6 +140,16 @@ class CustomBlock(Definition):
             "after a click inside the view, e.g. ['kofio.cz', 'youtube.com']."
         ),
     )
+    assets: dict[str, str] = Field(
+        default_factory=dict,
+        max_length=CUSTOM_ASSETS_MAX,
+        description=(
+            "Name to exact artifact revision (art_) of a PNG, JPEG, GIF, WebP, AVIF or SVG "
+            "image or a WOFF2 font, at most 1 MiB each and 4 MiB per block. The view gets "
+            "cognis.assets[name] as a data: URL, CSS var(--cognis-asset-<name>) as url(), "
+            "and each font as font-family <name>."
+        ),
+    )
     libraries: list[Literal["chartjs", "d3"]] = Field(
         default_factory=list,
         max_length=len(CUSTOM_LIBRARIES),
@@ -162,6 +198,11 @@ class CustomBlock(Definition):
                 raise ValueError(f"{field} must list bounded identifiers")
             if len(set(names)) != len(names):
                 raise ValueError(f"{field} must not repeat a name")
+        for name, artifact_id in self.assets.items():
+            if re.fullmatch(NAME_PATTERN, name) is None:
+                raise ValueError(f"asset name {name!r} must be a bounded identifier")
+            if re.fullmatch(ARTIFACT_PATTERN, artifact_id) is None:
+                raise ValueError(f"asset {name!r} must name an exact artifact revision (art_)")
         if len(set(self.libraries)) != len(self.libraries):
             raise ValueError("libraries must not repeat a name")
         if any(_LINK_HOST.fullmatch(host) is None for host in self.links):

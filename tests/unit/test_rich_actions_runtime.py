@@ -29,9 +29,16 @@ from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.models import feedback as dto
 from cognis.models.feedback_routes import CAPABILITY_HEADER, GUEST_HEADER
 from cognis.models.tool import ToolCall
-from cognis.store.models import DeliverableActionRun, Task
+from cognis.models.workflow import Workflow
+from cognis.store.models import (
+    ArtifactRecordRow,
+    DeliverableActionRun,
+    DeliverableRow,
+    StepRun,
+    Task,
+)
 from cognis.store.project_queries import upsert_project_agent
-from cognis.store.queries import create_project, create_project_grant
+from cognis.store.queries import create_project, create_project_grant, update_workflow
 from tests.unit.test_feedback_runtime import (
     OTHER,
     OWNER,
@@ -95,6 +102,7 @@ async def publish(
     chat=False,
     source=None,
     body=None,
+    extra=None,
 ):
     definition = {
         "label": label,
@@ -112,6 +120,7 @@ async def publish(
                 }
             }
         ),
+        **(extra or {}),
     }
     payload = {
         "type": "report",
@@ -359,6 +368,254 @@ async def test_typed_inputs_idempotency_rate_and_changed_head(actions):
     )
     assert changed.status_code == 409
     assert changed.json()["detail"]["details"]["latest_deliverable_id"] == newest.deliverable_id
+
+
+@pytest.mark.asyncio
+async def test_one_click_requests_join_or_skip_identical_runs(actions):
+    from cognis.core.artifact_revisions import write_artifact_document
+
+    h, _, client = actions
+    source = await h.source(b'{"products":["A","B"]}', "application/json", "stock.json")
+    one_click = {"confirm_in_view": False, "idempotent": True, "limit_per_minute": 60}
+    row = await publish(h, source=source.source.content_ref, extra=one_click)
+    headers = {"x-test-user": OWNER}
+
+    async def request(key, grams=25, document=row):
+        response = await client.post(
+            endpoint(document),
+            headers=headers,
+            json={"idempotency_key": key, "inputs": {"grams": grams, "product": "B"}},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def runs():
+        async with h.factory() as db:
+            return await db.scalar(select(func.count()).select_from(DeliverableActionRun))
+
+    async def age():
+        # A minute passes: everything recorded so far gets older.
+        async with h.factory() as db:
+            for model in (DeliverableActionRun, DeliverableRow, ArtifactRecordRow):
+                for recorded in (await db.scalars(select(model))).all():
+                    recorded.created_at -= timedelta(minutes=1)
+            await db.commit()
+
+    async def finish(run_id, status="completed"):
+        async with h.factory() as db:
+            run = await db.get(DeliverableActionRun, run_id)
+            task = await db.get(Task, run.task_id)
+            task.status, task.completed_at = status, datetime.now(UTC)
+            await db.commit()
+        await age()
+
+    await age()
+    other = await request("other-input", grams=30)
+    # Two clicks with distinct keys while a run is queued: one run.
+    first, second = await asyncio.gather(request("click-1"), request("click-2"))
+    assert first["run_id"] == second["run_id"] != other["run_id"]
+    assert {first["joined"], second["joined"]} == {None, "in_flight"}
+    assert await runs() == 2
+    await finish(other["run_id"])
+    await finish(first["run_id"])
+
+    # The latest completed run matches and nothing changed since: nothing runs.
+    unchanged = await request("again")
+    assert (unchanged["run_id"], unchanged["joined"]) == (first["run_id"], "unchanged")
+    assert unchanged["status"] == "completed"
+    assert await runs() == 2
+
+    # The run's own step wrote a source revision: that is the state it produced.
+    async with h.factory() as db:
+        task_id = (await db.get(DeliverableActionRun, first["run_id"])).task_id
+        db.add(
+            StepRun(
+                step_run_id="step-own-write",
+                task_id=task_id,
+                step_name="apply",
+                step_type="agent",
+                agent_id=h.agent_id,
+                session_id="sess-own-step",
+            )
+        )
+        await db.commit()
+    own, _ = await write_artifact_document(
+        session_factory=h.factory,
+        artifact_store=h.store,
+        actor=ContentActor(OWNER, h.agent_id, h.conversation_id, "sess-own-step"),
+        content=b'{"products":["A","B","C"]}',
+        filename="stock.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=source.source.content_ref,
+    )
+    still = await request("again-after-own-write")
+    assert (still["run_id"], still["joined"]) == (first["run_id"], "unchanged")
+
+    # Another writer's source revision means the target may differ: it runs. Even
+    # one stamped just before the run was admitted, as a late commit would be.
+    changed, _ = await write_artifact_document(
+        session_factory=h.factory,
+        artifact_store=h.store,
+        actor=ContentActor(OWNER, h.agent_id, h.conversation_id, None),
+        content=b'{"products":["A","B"]}',
+        filename="stock.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=own.artifact_id,
+    )
+    async with h.factory() as db:
+        admitted = (await db.get(DeliverableActionRun, first["run_id"])).created_at
+        (await db.get(type(changed), changed.artifact_id)).created_at = admitted - timedelta(
+            seconds=2
+        )
+        await db.commit()
+    rerun = await request("after-data-change")
+    assert rerun["joined"] is None and rerun["run_id"] != first["run_id"]
+    assert await runs() == 3
+
+    # A failed identical run admitted moments ago is joined, not repeated.
+    async with h.factory() as db:
+        task = await db.get(Task, (await db.get(DeliverableActionRun, rerun["run_id"])).task_id)
+        task.status = "failed"
+        await db.commit()
+    debounced = await request("double-click")
+    assert (debounced["run_id"], debounced["joined"]) == (rerun["run_id"], "debounced")
+    await finish(rerun["run_id"], "failed")
+    retried = await request("retry")
+    assert retried["joined"] is None and await runs() == 4
+
+    # A newer document revision also runs the identical request again.
+    await finish(retried["run_id"])
+    newer = await publish(
+        h, supersedes=row.deliverable_id, source=source.source.content_ref, extra=one_click
+    )
+    after_revision = await request("after-revision", document=newer)
+    assert after_revision["joined"] is None and await runs() == 5
+
+
+@pytest.mark.asyncio
+async def test_one_click_toggle_runs_again_after_debounce(actions):
+    h, _, client = actions
+    row = await publish(
+        h,
+        label="Toggle flag",
+        extra={
+            "confirm_in_view": False,
+            "limit_per_minute": 60,
+            "workflow": {
+                "steps": [{"name": "toggle", "type": "run", "prompt": "Toggle the flag."}]
+            },
+        },
+    )
+
+    async def click(key):
+        response = await client.post(
+            endpoint(row), headers={"x-test-user": OWNER}, json={"idempotency_key": key}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first, joined = await asyncio.gather(click("first"), click("concurrent"))
+    assert first["run_id"] == joined["run_id"]
+    assert {first["joined"], joined["joined"]} == {None, "in_flight"}
+    async with h.factory() as db:
+        run = await db.get(DeliverableActionRun, first["run_id"])
+        task = await db.get(Task, run.task_id)
+        task.status, task.completed_at = "completed", datetime.now(UTC)
+        await db.commit()
+    assert (await click("bounce"))["joined"] == "debounced"
+    async with h.factory() as db:
+        run = await db.get(DeliverableActionRun, first["run_id"])
+        run.created_at -= timedelta(minutes=1)
+        await db.commit()
+
+    second = await click("second")
+    assert second["joined"] is None
+    assert second["task_id"] != first["task_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit_workflow", [True, False], ids=["edited", "missing-digest"])
+async def test_one_click_reuse_requires_matching_pinned_workflow(actions, edit_workflow):
+    h, service, client = actions
+    workflow = Workflow.model_validate(
+        {
+            "workflow_id": "wf-stock",
+            "name": "Set stock",
+            "owner_email": OWNER,
+            "steps": [
+                {"name": "set", "type": "run", "prompt": "Set stock to the requested amount."}
+            ],
+        }
+    )
+    await service.registry.create(workflow)
+    row = await publish(
+        h,
+        extra={
+            "confirm_in_view": False,
+            "idempotent": True,
+            "limit_per_minute": 60,
+            "workflow": workflow.workflow_id,
+        },
+    )
+
+    async def click(key):
+        response = await client.post(
+            endpoint(row), headers={"x-test-user": OWNER}, json={"idempotency_key": key}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = await click("first")
+    async with h.factory() as db:
+        run = await db.get(DeliverableActionRun, first["run_id"])
+        run.created_at -= timedelta(minutes=1)
+        task = await db.get(Task, first["task_id"])
+        task.status, task.completed_at = "completed", datetime.now(UTC)
+        await db.commit()
+
+    reused = await click("same-definition")
+    assert (reused["run_id"], reused["joined"]) == (first["run_id"], "unchanged")
+
+    edited = workflow.model_dump(mode="json", exclude_none=True)
+    async with h.factory() as db:
+        if edit_workflow:
+            edited["steps"][0]["prompt"] = "Set stock in the new ledger."
+            assert await update_workflow(db, workflow.workflow_id, updates={"definition": edited})
+        else:
+            task = await db.get(Task, first["task_id"])
+            task.workflow_state = {
+                key: value
+                for key, value in task.workflow_state.items()
+                if key != "effective_workflow_digest"
+            }
+        await db.commit()
+
+    second = await click("no-matching-digest")
+    assert second["joined"] is None
+    assert second["task_id"] != first["task_id"]
+    async with h.factory() as db:
+        task = await db.get(Task, second["task_id"])
+        assert task.workflow_state["effective_workflow_definition"]["steps"][0]["prompt"] == (
+            "Set stock in the new ledger."
+            if edit_workflow
+            else "Set stock to the requested amount."
+        )
+
+
+@pytest.mark.asyncio
+async def test_confirmed_actions_never_join_identical_runs(actions):
+    h, _, client = actions
+    row = await publish(h, extra={"limit_per_minute": 60})
+    headers = {"x-test-user": OWNER}
+    bodies = [{"idempotency_key": key, "inputs": {"grams": 25}} for key in ("a", "b")]
+    responses = [await client.post(endpoint(row), headers=headers, json=b) for b in bodies]
+    assert [r.status_code for r in responses] == [200, 200]
+    assert responses[0].json()["run_id"] != responses[1].json()["run_id"]
+    assert responses[1].json()["joined"] is None
 
 
 @pytest.mark.asyncio

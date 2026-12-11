@@ -634,6 +634,48 @@ use the separate `actions` lane and do not appear in ordinary task lists or the
 board. Retrying the same submission returns the original run. Rate-limited
 submissions report when to try again.
 
+### One-click actions in custom views
+
+By default the viewer asks the reader to confirm every run a custom view
+requests. `"confirm_in_view": false` on an action removes that dialog: a click
+or key press inside the view runs the action at once. This applies to **every
+person who may act on the document**, including link visitors with **Allow
+actions**, so use it only for low-risk, easily reversed changes such as marking
+a day or toggling a flag. Permissions, Intaris, rate limits and the run audit
+still apply, and a request without a gesture inside the view is still refused.
+Action cards and panels keep their own `confirm` setting.
+
+Admission protects one-click actions from repeated runs. A request is identical
+to an earlier run of the same person when the action, inputs and evaluated
+params are equal. An identical request then:
+
+- joins a queued or running identical run instead of starting another;
+- joins an identical run admitted in the last 5 seconds, whatever its outcome.
+
+Outside those cases, a click starts a new run by default. Set `"idempotent":
+true` on a one-click workflow action to let it reuse its latest completed run.
+Use this only when repeating the same request should have no further effect,
+such as setting a flag to a specific value. Do not use it to toggle a flag,
+append a row, or increment a count. Chat actions never reuse a completed run.
+
+Reuse requires matching inputs, evaluated params, and the same workflow
+definition that the completed task ran. A revision of the document or its
+data sources created since 5 seconds before that task was admitted also
+prevents reuse, except for the document revision it ran on and revisions its
+own steps wrote.
+
+The run response then carries `joined`: `in_flight`, `debounced` or `unchanged`
+with the earlier run's ID and status, and no new run, task or revision exists.
+This applies to every request for a one-click action, from the view, an action
+card or `deliverable_action_run`. A joined answer is not recorded under the
+request's idempotency key: a retry of the same key is decided again, like another
+click.
+Any other target state the workflow can check (a row that already has the
+value, for example) is the workflow's own job; let it finish without writing.
+An input with `"default": "now"` changes on every request, so such an action is
+never skipped. Requests of different people are not joined; concurrent writes
+stay CAS-checked with `supersedes`.
+
 Agents run actions with `deliverable_action_run` (`deliverable_id`, `action`,
 optional `inputs`, `params` and `idempotency_key`) and follow a run with
 `deliverable_action_get` (`deliverable_id`, `run_id`). The agent needs write
@@ -858,6 +900,19 @@ content), `aspect_ratio` such as `16:9`, or `fill` for the single block of a
 `pages` page that should use the viewport below the page bar. A document holds
 at most eight custom blocks; composition hints flag a missing fallback or size
 and more than two custom blocks.
+
+**Assets.** Images and fonts are referenced, not inlined: `"assets": {"logo":
+"art_…", "brand": "art_…"}` names exact revisions of published PNG, JPEG, GIF,
+WebP, AVIF or SVG images and WOFF2 fonts (recognized from their bytes), at most
+1 MiB each, 4 MiB per block and 32 names. They are authorized like
+`data_sources`: for the authoring agent and conversation on every read, so
+anyone who may read the document, link readers included, gets them, and a new
+revision keeps the references. The viewer fetches each one as JSON
+(`/custom-assets/{artifact_id}` next to `/custom-sources/`) and hands it to the
+view before its source runs: `cognis.assets.<name>` is a `data:` URL, the CSS
+custom property `--cognis-asset-<name>` holds its `url(…)`, and every font is
+available as `font-family: <name>`. Exports show the fallback, so they need no
+assets.
 
 **What the view can use.** The script gets `window.cognis`:
 

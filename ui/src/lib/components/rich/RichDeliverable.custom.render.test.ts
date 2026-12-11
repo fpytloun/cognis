@@ -72,6 +72,8 @@ beforeEach(() => {
   held = null;
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     if (String(input).endsWith('/definition')) return Response.json({ deliverable_id: revision, rich_payload: payload });
+    const asset = /\/custom-assets\/(art_[0-9a-f]{32})/.exec(String(input))?.[1];
+    if (asset) return Response.json({ artifact_id: asset, mime_type: asset.endsWith('f') ? 'font/woff2' : 'image/png', data: 'AAAA' });
     await held;
     if (dataDown) return new Response('', { status: 503 });
     const params = JSON.parse(new URL(String(input), location.origin).searchParams.get('params') ?? '{}');
@@ -133,8 +135,10 @@ async function connectedFrame() {
   const frame = await screen.findByTestId('rich-custom-frame') as HTMLIFrameElement;
   const target = frame.contentWindow!;
   vi.spyOn(target, 'postMessage').mockImplementation(message => { posted.push(message as Record<string, unknown>); });
-  const send = (data: Record<string, unknown>) =>
-    window.dispatchEvent(new MessageEvent('message', { data: { channel: CUSTOM_CHANNEL, ...data }, source: target, origin: 'null' }));
+  // The frame shell stamps every run request with its own activation; tests model a gesture inside the view.
+  const send = (data: Record<string, unknown>) => window.dispatchEvent(new MessageEvent('message', {
+    data: { channel: CUSTOM_CHANNEL, ...(data.type === 'run_action' ? { activated: true } : {}), ...data }, source: target, origin: 'null',
+  }));
   send({ type: 'ready' });
   await waitFor(() => expect(posted[0]?.type).toBe('init'));
   const instance = posted[0].instance as string;
@@ -231,6 +235,39 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
     const after = posted.slice(posted.findIndex(item => item.type === 'action'));
     expect(after.some(item => item.type === 'state' && (item.state as { status: string }).status === 'loading')).toBe(true);
     expect(posted.some(item => item.type === 'action' && (item.run as { status: string }).status === 'failed')).toBe(false);
+  });
+
+  it('runs a one-click action on a click inside the view without a dialog', async () => {
+    const oneClick = { ...payload, actions: { ...payload.actions, log: { ...payload.actions.log, confirm_in_view: false } } };
+    render(RichDeliverable, { props: { payload: oneClick, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });
+    const { frame, send } = await connectedFrame();
+    await waitFor(() => expect(posted.at(-1)).toMatchObject({ state: { data: { stock: 640 } } }));
+    // Without a gesture the request is still refused.
+    send({ type: 'run_action', request: 1, name: 'log', inputs: { grams: 20 } });
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({
+      type: 'reply', request: 1, ok: false, error: 'Start actions from a click or key press inside the view.',
+    })));
+    activate();
+    frame.tabIndex = 0;
+    frame.focus();
+    send({ type: 'run_action', request: 2, name: 'log', inputs: { grams: 20 } });
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({
+      type: 'reply', request: 2, ok: true, result: { status: 'running', run_id: 'run_7', error: null },
+    })));
+    expect(screen.queryByRole('dialog', { name: 'Confirm action' })).toBeNull();
+    // An identical request the server answered with the earlier completed run ends at once.
+    vi.mocked(request).mockImplementation((async (_url: string, init?: RequestInit) => init?.method === 'POST' ? {
+      run_id: 'run_7', deliverable_id: id, action: 'log', triggered_by: 'user:owner@test.invalid', surface: 'owner',
+      guest_label: null, status: 'completed', outcome_summary: null, error: null, task_id: null, submission_id: null,
+      created_at: '2026-11-26T10:00:00Z', completed_at: '2026-11-26T10:00:05Z', conversation_id: null, share_id: null,
+      inputs: { grams: 20 }, params: {}, steps: [], owner_attention: null, joined: 'unchanged',
+    } : { items: runs, can_act: true, can_inspect: false }) as never);
+    frame.focus();
+    send({ type: 'run_action', request: 3, name: 'log', inputs: { grams: 20 } });
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({
+      type: 'reply', request: 3, ok: true, result: { status: 'completed', run_id: 'run_7', error: null, joined: 'unchanged' },
+    })));
+    expect(vi.mocked(request).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2);
   });
 
   it('opens a declared link in a new tab once per gesture inside the view', async () => {
@@ -396,8 +433,11 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
   });
 
   it('gives a followed revision with the same code a new frame before its data arrives', async () => {
+    let finishInitialLoad!: () => void;
+    held = new Promise(resolve => { finishInitialLoad = resolve; });
     render(RichDeliverable, { props: { payload, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });
     const first = await connectedFrame();
+    finishInitialLoad();
     await waitFor(() => expect(posted.some(item => item.type === 'state')).toBe(true));
     activate();
     first.frame.tabIndex = 0;
@@ -431,8 +471,11 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
   });
 
   it('labels a followed definition with its own revision when the head moved again', async () => {
+    let finishInitialLoad!: () => void;
+    held = new Promise(resolve => { finishInitialLoad = resolve; });
     render(RichDeliverable, { props: { payload, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });
     const first = await connectedFrame();
+    finishInitialLoad();
     await waitFor(() => expect(posted.some(item => item.type === 'state')).toBe(true));
     // The notification names B, but C is the head when the definition is read.
     const notified = 'dlv_' + 'b'.repeat(32);
@@ -529,6 +572,18 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
     const second = await connectedFrame();
     expect(second.frame).not.toBe(first.frame);
     expect(posted[0]).toMatchObject({ type: 'init', source: '<p>planner v2</p>', actions: {} });
+  });
+
+  it('delivers declared assets into the frame as data URLs', async () => {
+    const logo = 'art_' + 'a'.repeat(32), font = 'art_' + 'f'.repeat(32);
+    const withAssets = { ...payload, blocks: [{ ...payload.blocks[0], assets: { logo, brand: font } }, payload.blocks[1]] };
+    render(RichDeliverable, { props: { payload: withAssets, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });
+    await connectedFrame();
+    expect(posted[0]).toMatchObject({
+      type: 'init', assets: { logo: 'data:image/png;base64,AAAA', brand: 'data:font/woff2;base64,AAAA' },
+    });
+    const reads = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
+    expect(reads).toContain(`/api/v1/deliverables/${id}/custom-assets/${logo}`);
   });
 
   it('lists the declared actions before the action runtime is configured', async () => {

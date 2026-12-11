@@ -7,7 +7,7 @@ import io
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from sqlalchemy import Table, select, update
@@ -46,6 +46,7 @@ from cognis.models.rich_actions import (
     InlineActionWorkflow,
     unmet_require_any,
 )
+from cognis.models.rich_data import SourceRevision
 from cognis.models.task import TaskDelivery
 from cognis.models.workflow import (
     CompletionDeliveryPolicy,
@@ -53,6 +54,7 @@ from cognis.models.workflow import (
     DeliverableActionContext,
     Workflow,
     WorkflowState,
+    canonical_workflow_digest,
     pin_effective_workflow,
 )
 from cognis.rendering.render_worker import RenderWorkerError
@@ -77,6 +79,22 @@ from cognis.store.queries import (
 )
 
 logger = logging.getLogger(__name__)
+
+# A one-click request identical to a run admitted this recently joins that run.
+ONE_CLICK_DEBOUNCE = timedelta(seconds=5)
+_TERMINAL_RUN = frozenset({"completed", "failed", "cancelled"})
+
+
+class _Joined(Exception):
+    """Admission found an earlier run that answers this one-click request."""
+
+    def __init__(self, run_id: str, kind: Literal["in_flight", "debounced", "unchanged"]):
+        super().__init__(run_id)
+        self.run_id, self.kind = run_id, kind
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 async def resolve_action_workflow(
@@ -382,6 +400,29 @@ class RichActions:
             params=evaluated.params,
             sources={name: ref.artifact_id for name, ref in evaluated.source_vector.items()},
         )
+        reuse_digest = (
+            canonical_workflow_digest(workflow)
+            if definition.idempotent and not definition.confirm_in_view and workflow is not None
+            else None
+        )
+        if not definition.confirm_in_view:
+            # A chat run's audit status follows its receipt only when read; refresh the
+            # caller's unsettled ones (receipt reads stay outside admission) so a
+            # finished run is not joined as in flight.
+            async with self.factory() as db:
+                unsettled = (
+                    await db.scalars(
+                        select(DeliverableActionRun).where(
+                            DeliverableActionRun.lineage_id == head.lineage_id,
+                            DeliverableActionRun.action == action_name,
+                            DeliverableActionRun.triggered_by == context.triggered_by,
+                            DeliverableActionRun.task_id.is_(None),
+                            DeliverableActionRun.status.not_in(_TERMINAL_RUN),
+                        )
+                    )
+                ).all()
+            for pending in unsettled:
+                await self._sync(pending)
 
         async def admit(
             db: AsyncSession,
@@ -406,6 +447,9 @@ class RichActions:
                 )
             if authorize is not None:
                 await authorize(db, head.deliverable_id)
+            if not definition.confirm_in_view:
+                # Under the lineage lock, so identical concurrent requests serialize here.
+                await self._join_identical(db, head, context, evaluated.source_vector, reuse_digest)
             # Adoption competes with expiry cleanup through the same conditional
             # update. Run/task creation owns commit, so rejection releases every file.
             for row in files:
@@ -479,6 +523,10 @@ class RichActions:
             else:
                 assert definition.chat is not None
                 await self._chat(run_id, subject.owner_email, head, definition, context, admit)
+        except _Joined as joined:
+            # Nothing was created: the transaction that found the earlier run rolled back.
+            response = await self.get(actor, subject_id, joined.run_id)
+            return response.model_copy(update={"joined": joined.kind})
         except (IntegrityError, FeedbackError) as exc:
             if isinstance(exc, FeedbackError) and exc.code not in {
                 "idempotency_conflict",
@@ -493,6 +541,115 @@ class RichActions:
                     raise
         await self._changed(run_id)
         return await self.get(actor, subject_id, run_id)
+
+    @staticmethod
+    async def _join_identical(
+        db: AsyncSession,
+        head: DeliverableRow,
+        context: DeliverableActionContext,
+        sources: dict[str, SourceRevision],
+        reuse_digest: str | None,
+    ) -> None:
+        """Raise _Joined when an earlier run by the same caller answers this request.
+
+        Identical means the same action, inputs and evaluated params. A queued or
+        running identical run is joined; one admitted within the debounce window is
+        joined whatever its outcome. Only an opted-in workflow may reuse the
+        latest completed run, and only if its pinned definition, inputs, params,
+        and document and source revisions still qualify.
+        """
+        mine = (
+            DeliverableActionRun.lineage_id == head.lineage_id,
+            DeliverableActionRun.action == context.action,
+            DeliverableActionRun.triggered_by == context.triggered_by,
+        )
+        now = datetime.now(UTC)
+        # Unsettled rows (the row status lags its task) and the debounce window,
+        # however many other runs the caller started meanwhile.
+        candidates = (
+            await db.scalars(
+                select(DeliverableActionRun).where(
+                    *mine,
+                    DeliverableActionRun.status.not_in(_TERMINAL_RUN)
+                    | (DeliverableActionRun.created_at >= now - ONE_CLICK_DEBOUNCE),
+                )
+            )
+        ).all()
+        for row in sorted(candidates, key=lambda item: _aware(item.created_at), reverse=True):
+            if row.inputs != context.inputs or row.params != context.params:
+                continue
+            task = await db.get(Task, row.task_id) if row.task_id else None
+            submission = (
+                await db.get(FeedbackSubmissionRow, row.submission_id)
+                if task is None and row.submission_id
+                else None
+            )
+            # A chat run whose submission was rejected never runs, whatever its audit says.
+            rejected = submission is not None and submission.delivery == "rejected"
+            status = task.status if task is not None else row.status
+            if status not in _TERMINAL_RUN and not rejected:
+                raise _Joined(row.run_id, "in_flight")
+            if _aware(row.created_at) >= now - ONE_CLICK_DEBOUNCE:
+                raise _Joined(row.run_id, "debounced")
+        if reuse_digest is None:
+            return
+        # Compare with what actually ran, not the current definition under the same ID.
+        completed = (
+            await db.execute(
+                select(
+                    DeliverableActionRun,
+                    Task.workflow_state["effective_workflow_digest"].as_string(),
+                )
+                .join(Task, Task.task_id == DeliverableActionRun.task_id)
+                .where(*mine, Task.status == "completed")
+                .order_by(DeliverableActionRun.created_at.desc())
+                .limit(1)
+            )
+        ).one_or_none()
+        if completed is None:
+            return
+        latest, pinned_digest = completed
+        if (
+            pinned_digest != reuse_digest
+            or latest.inputs != context.inputs
+            or latest.params != context.params
+        ):
+            return
+        # A revision created shortly before admission may have committed after the
+        # run read its sources, so the run did not necessarily see it.
+        admitted = _aware(latest.created_at) - ONE_CLICK_DEBOUNCE
+        own_sessions = select(StepRun.session_id).where(
+            StepRun.task_id == latest.task_id, StepRun.session_id.is_not(None)
+        )
+        newer_document = await db.scalar(
+            select(DeliverableRow.deliverable_id)
+            .where(
+                DeliverableRow.lineage_id == head.lineage_id,
+                DeliverableRow.deliverable_id != latest.deliverable_id,
+                DeliverableRow.created_at > admitted,
+                DeliverableRow.session_id.is_(None)
+                | DeliverableRow.session_id.not_in(own_sessions),
+            )
+            .limit(1)
+        )
+        if newer_document is not None:
+            return
+        lineages = {source.lineage_id for source in sources.values()}
+        if lineages:
+            newer = await db.scalar(
+                select(ArtifactRecordRow.artifact_id)
+                .where(
+                    (ArtifactRecordRow.lineage_id.in_(lineages))
+                    | (ArtifactRecordRow.artifact_id.in_(lineages)),
+                    ArtifactRecordRow.created_at > admitted,
+                    ArtifactRecordRow.session_id.is_(None)
+                    | ArtifactRecordRow.session_id.not_in(own_sessions),
+                )
+                .limit(1)
+            )
+            if newer is not None:
+                return
+        raise _Joined(latest.run_id, "unchanged")
 
     async def upload(
         self,

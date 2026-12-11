@@ -1,7 +1,7 @@
 import { get } from 'svelte/store';
 import { resolveDataResponse, type RichDataResponse, type RichParameter } from '$lib/rich-deliverable';
 import type { RichDetails } from './details';
-import type { DocumentChange, DocumentDataClient, LiveContext } from './live-data';
+import type { CustomAsset, DocumentChange, DocumentDataClient, LiveContext } from './live-data';
 
 /** One mounted view owns generations, aborts, parameters and its event subscription. */
 export function startLiveData(options: {
@@ -264,6 +264,18 @@ export function startLiveData(options: {
     if (!response.ok) throw new Error('The custom view source is unavailable.');
     return (await response.json()).source;
   };
+  context.customAsset = async artifactId => {
+    let asset: CustomAsset;
+    if (options.client) {
+      if (!options.client.customAsset) throw new Error('Custom block assets are unavailable.');
+      asset = await options.client.customAsset(artifactId);
+    } else {
+      const response = await fetch(scoped(`${endpoint}/custom-assets/${encodeURIComponent(artifactId)}`), { credentials: 'same-origin' });
+      if (!response.ok) throw new Error('A custom view asset is unavailable.');
+      asset = await response.json();
+    }
+    return `data:${asset.mime_type};base64,${asset.data}`;
+  };
   // Fetched once per shown revision, only when a reader opens a chart's provenance.
   let artifacts: { id: string; value: Promise<Record<string, string>> } | null = null;
   context.sourceArtifacts = () => {
@@ -332,6 +344,7 @@ export function startLiveData(options: {
     context.refresh = undefined;
     context.showPage = undefined;
     context.customSource = undefined;
+    context.customAsset = undefined;
     context.sourceArtifacts = undefined;
   };
 }

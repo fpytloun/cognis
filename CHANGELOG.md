@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 <!-- towncrier release notes start -->
 
+## [0.23.0] - 2026-12-11
+
+### Added
+
+- Custom blocks can reference published images and WOFF2 fonts with `assets: {name: artifact_id}` instead of inlining them; the view gets them as `cognis.assets[name]`, a `--cognis-asset-<name>` CSS property and a font family, authorized like the document's data sources.
+- Custom views can run low-risk actions with one click: an action with `confirm_in_view: false` skips the viewer's confirmation dialog for everyone who may act. Identical requests join a queued, running, or just-started run rather than starting a duplicate.
+
+### Fixed
+
+- One-click Rich actions run again after the five-second debounce unless the workflow action declares `idempotent: true`. This lets repeat actions such as toggles work normally. Opted-in actions reuse a completed result only if the workflow definition still matches the one that ran. Identical queued or running requests still join.
 ## [0.22.3] - 2026-12-11
 
 ### Added

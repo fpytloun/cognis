@@ -388,6 +388,58 @@ async def test_source_artifact_must_be_html_the_author_can_publish(author) -> No
     assert caught.value.reason == "custom_source_unavailable"
 
 
+_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+_WOFF2 = b"wOF2" + b"\x00" * 44
+
+
+async def test_assets_must_be_images_or_fonts_the_author_can_publish(author) -> None:
+    from cognis.core.content_references import CUSTOM_ASSET, extract_references
+    from cognis.models.rich_custom import CUSTOM_ASSET_MAX_BYTES
+
+    publish, write = author
+    # The type comes from the bytes: a font stored as octet-stream is still a font.
+    logo = await publish(_PNG, "logo.png", "image/png")
+    font = await publish(_WOFF2, "brand.woff2", "application/octet-stream")
+    svg = await publish(b'<?xml version="1.0"?>\n<svg xmlns="x"/>', "mark.svg", "image/svg+xml")
+
+    def block(assets: dict[str, str]) -> dict[str, Any]:
+        source = "<p>x</p>"
+        return {
+            "title": "Lab",
+            "blocks": [{"type": "custom", "title": "P", "source": source, "assets": assets}],
+        }
+
+    resolved = await write(block({"logo": logo, "brand": font, "mark": svg}))
+    assert resolved.rich["blocks"][0]["assets"] == {"logo": logo, "brand": font, "mark": svg}
+    kinds = {(ref.ref_kind, ref.target_id) for ref in extract_references(resolved.rich, None)}
+    assert {(CUSTOM_ASSET, logo), (CUSTOM_ASSET, font), (CUSTOM_ASSET, svg)} <= kinds
+
+    script = await publish(b"alert(1)", "logo.png", "image/png")
+    with pytest.raises(RichPayloadValidationError) as caught:
+        await write(block({"logo": script}))
+    assert (caught.value.reason, caught.value.path) == (
+        "custom_asset_unavailable",
+        "$.blocks[0].assets.logo",
+    )
+    with pytest.raises(RichPayloadValidationError) as caught:
+        await write(block({"logo": logo}), conversation_id="conv-unrelated")
+    assert caught.value.reason == "custom_asset_unavailable"
+
+    big = _PNG + b"\x00" * (CUSTOM_ASSET_MAX_BYTES - len(_PNG))
+    parts = [await publish(big, f"p{index}.png", "image/png") for index in range(5)]
+    with pytest.raises(RichPayloadValidationError) as caught:
+        await write(block({f"p{index}": ref for index, ref in enumerate(parts)}))
+    assert caught.value.reason == "custom_assets_too_large"
+    # The viewer delivers every name, so aliases of one artifact count each time.
+    with pytest.raises(RichPayloadValidationError) as caught:
+        await write(block({f"alias{index}": parts[0] for index in range(5)}))
+    assert caught.value.reason == "custom_assets_too_large"
+    too_big = await publish(big + b"\x00", "huge.png", "image/png")
+    with pytest.raises(RichPayloadValidationError) as caught:
+        await write(block({"huge": too_big}))
+    assert caught.value.reason == "custom_asset_unavailable"
+
+
 def _csp(header: str) -> dict[str, list[str]]:
     directives = {}
     for part in header.split(";"):
@@ -460,14 +512,14 @@ async def custom_document(task_continuation_db, monkeypatch):
         )
         await session.commit()
 
-    async def publish(content: bytes, filename: str) -> str:
+    async def publish(content: bytes, filename: str, mime_type: str = "text/html") -> str:
         row, _ = await write_artifact_document(
             session_factory=factory,
             artifact_store=factory.artifact_store,
             actor=actor,
             content=content,
             filename=filename,
-            mime_type="text/html",
+            mime_type=mime_type,
             kind="file",
             purpose="artifact_write",
         )
@@ -475,13 +527,20 @@ async def custom_document(task_continuation_db, monkeypatch):
 
     declared = await publish("<p>Brew planner ☕</p>".encode(), "planner.html")
     undeclared = await publish(b"<p>Private draft</p>", "draft.html")
+    logo = await publish(_PNG, "logo.png", "image/png")
+    private_image = await publish(_PNG + b"private", "private.png", "image/png")
     authoring = await resolve_deliverable_authoring(
         {
             "action": "rich",
             "payload": {
                 "title": "Lab",
                 "blocks": [
-                    {"type": "custom", "title": "Planner", "source_artifact": declared},
+                    {
+                        "type": "custom",
+                        "title": "Planner",
+                        "source_artifact": declared,
+                        "assets": {"logo": logo},
+                    },
                 ],
             },
         },
@@ -510,6 +569,7 @@ async def custom_document(task_continuation_db, monkeypatch):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     ) as client:
+        client.assets = (logo, private_image)
         yield client, row, declared, undeclared
 
 
@@ -536,3 +596,32 @@ async def test_custom_sources_serve_only_declared_html_as_json(custom_document) 
 
     client._transport.app.state.current_user.email = "unrelated@example.com"
     assert (await client.get(f"{base}/{declared}")).status_code == 404
+
+
+async def test_custom_assets_serve_only_declared_bytes_as_base64_json(custom_document) -> None:
+    import base64
+    import time
+
+    from cognis.core.deliverable_links import _sign_share_token
+
+    client, row, _declared, _undeclared = custom_document
+    logo, private_image = client.assets
+    base = f"/api/v1/deliverables/{row.deliverable_id}/custom-assets"
+    response = await client.get(f"{base}/{logo}")
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    expected = {
+        "artifact_id": logo,
+        "mime_type": "image/png",
+        "data": base64.b64encode(_PNG).decode(),
+    }
+    assert response.json() == expected
+    assert (await client.get(f"{base}/{private_image}")).status_code == 404
+
+    token = _sign_share_token("test-secret", row.deliverable_id, int(time.time()) + 60)
+    shared = f"/api/v1/deliverables/share/{token}/custom-assets"
+    assert (await client.get(f"{shared}/{logo}")).json() == expected
+    assert (await client.get(f"{shared}/{private_image}")).status_code == 404
+
+    client._transport.app.state.current_user.email = "unrelated@example.com"
+    assert (await client.get(f"{base}/{logo}")).status_code == 404

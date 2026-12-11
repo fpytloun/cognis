@@ -24,8 +24,8 @@ export type FrameMessage =
   | { type: 'ready' }
   | { type: 'resize'; height: number }
   | { type: 'set_params'; request: number; params: Record<string, unknown> }
-  | { type: 'run_action'; request: number; name: string; inputs: Record<string, unknown> }
   /** `activated`: the frame shell saw a gesture inside the view (stamped by the shell). */
+  | { type: 'run_action'; request: number; name: string; inputs: Record<string, unknown>; activated: boolean }
   | { type: 'open_link'; request: number; url: string; activated: boolean }
   | { type: 'error'; message: string }
   | { type: 'navigated' };
@@ -34,7 +34,7 @@ const KEYS: Record<FrameMessage['type'], string> = {
   ready: 'channel,type',
   resize: 'channel,height,instance,type',
   set_params: 'channel,instance,params,request,type',
-  run_action: 'channel,inputs,instance,name,request,type',
+  run_action: 'activated,channel,inputs,instance,name,request,type',
   open_link: 'activated,channel,instance,request,type,url',
   error: 'channel,instance,message,type',
   navigated: 'channel,instance,type',
@@ -82,7 +82,8 @@ export function parseFrameMessage(data: unknown, instance: string | null): Frame
       return validRequest && boundedRecord(data.params) ? { type, request: request as number, params: data.params } : null;
     case 'run_action':
       return validRequest && typeof data.name === 'string' && NAME.test(data.name) && boundedRecord(data.inputs)
-        ? { type, request: request as number, name: data.name, inputs: data.inputs } : null;
+        && typeof data.activated === 'boolean'
+        ? { type, request: request as number, name: data.name, inputs: data.inputs, activated: data.activated } : null;
     case 'open_link':
       return validRequest && typeof data.url === 'string' && data.url.length <= MAX_LINK_CHARS
         && typeof data.activated === 'boolean'
@@ -251,7 +252,10 @@ export function frameActionMetadata(
       if (entry.default && typeof entry.default === 'object' && 'bind' in (entry.default as object)) delete entry.default;
       inputs[key] = entry;
     }
-    result[name] = { label: definition.label, description: definition.description ?? null, confirm: Boolean(definition.confirm), inputs };
+    result[name] = {
+      label: definition.label, description: definition.description ?? null, confirm: Boolean(definition.confirm),
+      one_click: definition.confirm_in_view === false, inputs,
+    };
   }
   return result;
 }

@@ -13,8 +13,8 @@ describe('custom frame protocol', () => {
     expect(parseFrameMessage(message({ type: 'resize', height: 420 }), instance)).toEqual({ type: 'resize', height: 420 });
     expect(parseFrameMessage(message({ type: 'set_params', request: 1, params: { process: 'Washed' } }), instance))
       .toEqual({ type: 'set_params', request: 1, params: { process: 'Washed' } });
-    expect(parseFrameMessage(message({ type: 'run_action', request: 2, name: 'log', inputs: { grams: 18 } }), instance))
-      .toEqual({ type: 'run_action', request: 2, name: 'log', inputs: { grams: 18 } });
+    expect(parseFrameMessage(message({ type: 'run_action', request: 2, name: 'log', inputs: { grams: 18 }, activated: false }), instance))
+      .toEqual({ type: 'run_action', request: 2, name: 'log', inputs: { grams: 18 }, activated: false });
     expect(parseFrameMessage(message({ type: 'navigated' }), instance)).toEqual({ type: 'navigated' });
     expect(parseFrameMessage(message({ type: 'open_link', request: 3, url: 'https://kofio.cz/kava', activated: true }), instance))
       .toEqual({ type: 'open_link', request: 3, url: 'https://kofio.cz/kava', activated: true });
@@ -44,11 +44,12 @@ describe('custom frame protocol', () => {
     ['a cloned Map', message({ type: 'set_params', request: 1, params: { values: new Map() } })],
     ['an invalid request id', message({ type: 'set_params', request: 0, params: {} })],
     ['a fractional request id', message({ type: 'set_params', request: 1.5, params: {} })],
-    ['an invalid action name', message({ type: 'run_action', request: 1, name: '../log', inputs: {} })],
+    ['an invalid action name', message({ type: 'run_action', request: 1, name: '../log', inputs: {}, activated: true })],
+    ['a run without the shell activation stamp', message({ type: 'run_action', request: 1, name: 'log', inputs: {} })],
     ['a link that is not a string', message({ type: 'open_link', request: 1, url: { href: 'https://kofio.cz' }, activated: true })],
     ['an oversized link', message({ type: 'open_link', request: 1, url: 'https://kofio.cz/' + 'x'.repeat(2048), activated: true })],
     ['a link without the shell activation stamp', message({ type: 'open_link', request: 1, url: 'https://kofio.cz/' })],
-    ['an invalid input name', message({ type: 'run_action', request: 1, name: 'log', inputs: { 'a b': 1 } })],
+    ['an invalid input name', message({ type: 'run_action', request: 1, name: 'log', inputs: { 'a b': 1 }, activated: true })],
     ['an array of params', message({ type: 'set_params', request: 1, params: ['process'] })],
     ['an oversized message', message({ type: 'set_params', request: 1, params: { notes: 'x'.repeat(MAX_MESSAGE_CHARS) } })],
     ['a sparse array with a huge length', message({ type: 'set_params', request: 1, params: { origin: new Array(1e9) } })],
@@ -135,7 +136,7 @@ describe('custom frame protocol', () => {
     const metadata = frameActionMetadata(['log'], definitions, { log: { origin: ['Kenya'] } });
     expect(metadata).toEqual({
       log: {
-        label: 'Log a brew', description: null, confirm: true,
+        label: 'Log a brew', description: null, confirm: true, one_click: false,
         inputs: {
           grams: { type: 'number', min: 1, max: 60, label: null, description: null },
           origin: { type: 'enum', options: ['Kenya'], label: null, description: null },

@@ -9,7 +9,7 @@ function setup(overrides: Partial<CustomFrameHost> = {}) {
   const frameWindow = frame.contentWindow!;
   vi.spyOn(frameWindow, 'postMessage').mockImplementation(message => { posted.push(message as Record<string, unknown>); });
   const host: CustomFrameHost = {
-    source: '<p>view</p>', libraries: [], actions: {},
+    source: '<p>view</p>', libraries: [], assets: {}, actions: {},
     state: () => ({ data: { total: 1 }, params: { process: 'All' }, status: 'fresh', error: null, can_act: true }),
     theme: () => ({ mode: 'dark', tokens: { '--cognis-text': 'rgb(1, 2, 3)' }, series: [] }),
     resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(), openLink: vi.fn(),
@@ -63,7 +63,7 @@ describe('custom frame bridge', () => {
     await vi.waitFor(() => expect(context.posted.at(-1)).toMatchObject({
       type: 'reply', request: 3, ok: false, error: 'Value for process is outside its declared type or bounds.',
     }));
-    context.send({ channel: CUSTOM_CHANNEL, instance, type: 'run_action', request: 4, name: 'log', inputs: { grams: 18 } });
+    context.send({ channel: CUSTOM_CHANNEL, instance, type: 'run_action', request: 4, name: 'log', inputs: { grams: 18 }, activated: true });
     await vi.waitFor(() => expect(context.posted.at(-1)).toMatchObject({
       type: 'reply', request: 4, ok: true, result: { status: 'running', run_id: 'run_1' },
     }));

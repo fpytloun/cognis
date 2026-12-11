@@ -409,11 +409,13 @@ export function richFilterParams(blocks: RichBlock[]): string[] {
   return [...names];
 }
 
-/** Whether a custom block loads its source from an artifact, which needs the live data endpoint. */
+/** Whether a custom block loads its source or assets from artifacts, which needs the live data endpoint. */
 export function richUsesCustomSourceArtifact(payload: unknown): boolean {
   const normalized = normalizeRichDeliverable(payload);
   const visit = (block: RichBlock): boolean =>
-    (block.type === 'custom' && typeof block.source_artifact === 'string') || blockChildren(block).some(visit);
+    (block.type === 'custom' && (typeof block.source_artifact === 'string'
+      || (!!block.assets && typeof block.assets === 'object' && Object.keys(block.assets).length > 0)))
+    || blockChildren(block).some(visit);
   return [...normalized.blocks, ...(normalized.pages ?? []).flatMap(page => page.blocks)].some(visit);
 }
 

@@ -219,6 +219,12 @@ class ActionDefinition(Definition):
     workflow: str | InlineActionWorkflow | None = None
     chat: str | None = Field(default=None, min_length=1, max_length=8192)
     limit_per_minute: int | None = Field(default=None, ge=1, le=60)
+    # False makes a custom block's request a one-click run for everyone who may act;
+    # admission then joins identical requests (RichActions.run). Omitted
+    # when true so stored payloads and inline workflow IDs keep their shape.
+    confirm_in_view: bool = Field(default=True, exclude_if=lambda value: value is True)
+    # Only one-click workflows can reuse a completed result.
+    idempotent: bool = Field(default=False, exclude_if=lambda value: value is False)
 
     @model_validator(mode="after")
     def check_target(self) -> ActionDefinition:
@@ -559,6 +565,11 @@ class ActionRunResponse(Definition):
     params: dict[str, Any] = Field(default_factory=dict)
     steps: list[ActionStepResponse] = Field(default_factory=list)
     owner_attention: str | None = None
+    # Set only on a run request answered by an earlier run of a one-click action
+    # (confirm_in_view false): "in_flight" joined a queued or running identical
+    # run, "debounced" an identical run admitted moments ago, "unchanged" the
+    # last completed identical run of an opted-in workflow with nothing changed.
+    joined: Literal["in_flight", "debounced", "unchanged"] | None = None
 
 
 class ActionStepResponse(Definition):
